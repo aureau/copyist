@@ -1,0 +1,581 @@
+//! One staff of one bar: its chords and rests, their lengths and pitches, and its voices.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::frac::Q;
+use crate::page::{Glyph, Page, Staff, VLine};
+use crate::smufl;
+
+/// What the reader does not take: the system it is in is refused, with this reason.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Untaken(pub String);
+
+impl Untaken {
+    pub fn new(why: impl Into<String>) -> Untaken {
+        Untaken(why.into())
+    }
+}
+
+pub type Res<T> = Result<T, Untaken>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rest {
+    /// A note or chord.
+    None,
+    /// A printed rest glyph.
+    Printed(Glyph),
+    /// A rest alone in its bar: the whole bar's rest, whatever the time.
+    Bar,
+    /// Time a voice has with nothing printed (the program hid its rests).
+    Blank,
+}
+
+/// A chord or a rest of one staff.
+#[derive(Clone, Debug)]
+pub struct Ev {
+    pub heads: Vec<Glyph>,
+    pub stem: Option<VLine>,
+    /// Stem up, down, or none (a whole note, a rest).
+    pub up: Option<bool>,
+    pub x: f64,
+    pub rest: Rest,
+    pub dur: Q,
+    pub beam_polys: BTreeSet<usize>,
+    /// Staff places tied on to the next note.
+    pub tied: BTreeSet<i32>,
+    pub marks: Vec<&'static str>,
+    pub dynamic: Option<String>,
+    pub slur_open: u32,
+    pub slur_close: u32,
+    /// The staff place of each head, in the order of `heads`.
+    pub place_of: Vec<i32>,
+    /// The distinct places, low to high.
+    pub places: Vec<i32>,
+    /// Printed accidentals by place: (alteration, in parentheses).
+    pub accs: BTreeMap<i32, (i32, bool)>,
+}
+
+impl Ev {
+    fn new(heads: Vec<Glyph>, stem: Option<VLine>, up: Option<bool>) -> Ev {
+        let x = heads.iter().map(|h| h.x0).fold(f64::MAX, f64::min);
+        Ev {
+            heads,
+            stem,
+            up,
+            x: if x == f64::MAX { 0.0 } else { x },
+            rest: Rest::None,
+            dur: Q::ZERO,
+            beam_polys: BTreeSet::new(),
+            tied: BTreeSet::new(),
+            marks: Vec::new(),
+            dynamic: None,
+            slur_open: 0,
+            slur_close: 0,
+            place_of: Vec::new(),
+            places: Vec::new(),
+            accs: BTreeMap::new(),
+        }
+    }
+
+    pub fn spacer(dur: Q, x: f64) -> Ev {
+        let mut e = Ev::new(Vec::new(), None, None);
+        e.rest = Rest::Blank;
+        e.dur = dur;
+        e.x = x;
+        e
+    }
+
+    pub fn is_note(&self) -> bool {
+        self.rest == Rest::None
+    }
+
+    pub fn right(&self) -> f64 {
+        self.heads.iter().map(|h| h.x1).fold(f64::MIN, f64::max)
+    }
+
+    pub fn left(&self) -> f64 {
+        self.heads.iter().map(|h| h.x0).fold(f64::MAX, f64::min)
+    }
+
+    /// Height: a rest's, or the mean of the heads'.
+    pub fn y(&self) -> f64 {
+        match &self.rest {
+            Rest::Printed(g) => g.y,
+            _ if !self.heads.is_empty() => {
+                self.heads.iter().map(|h| h.y).sum::<f64>() / self.heads.len() as f64
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// A beam's middle height where it crosses x, or None when it does not reach x.
+pub fn poly_y_at(poly: &[(f64, f64)], x: f64) -> Option<f64> {
+    let lo = poly.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    let hi = poly.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+    if !(lo - 1.0 <= x && x <= hi + 1.0) {
+        return None;
+    }
+    let x = x.clamp(lo, hi);
+    // where the outline's edges cross x (a sloped beam is higher at one end)
+    let mut hits = Vec::new();
+    for i in 0..poly.len() {
+        let (ax, ay) = poly[i];
+        let (bx, by) = poly[(i + 1) % poly.len()];
+        if ax == bx {
+            if (ax - x).abs() < 1e-6 {
+                hits.push(ay);
+                hits.push(by);
+            }
+        } else if ax.min(bx) <= x && x <= ax.max(bx) {
+            hits.push(ay + (by - ay) * (x - ax) / (bx - ax));
+        }
+    }
+    let ys: Vec<f64> = if hits.is_empty() {
+        poly.iter().map(|p| p.1).collect()
+    } else {
+        hits
+    };
+    let a = ys.iter().cloned().fold(f64::MAX, f64::min);
+    let b = ys.iter().cloned().fold(f64::MIN, f64::max);
+    Some((a + b) / 2.0)
+}
+
+/// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
+pub fn read_staff_bar(
+    pg: &Page,
+    glyphs: &[Glyph],
+    staff: &Staff,
+    l: f64,
+    r: f64,
+    sp: f64,
+    clef: &str,
+) -> Res<Vec<Ev>> {
+    let (top, bottom) = (staff.top(), staff.bottom());
+    let inside: Vec<Glyph> = glyphs
+        .iter()
+        .filter(|g| l < g.x0 && g.x0 < r)
+        .copied()
+        .collect();
+    if inside
+        .iter()
+        .any(|g| smufl::head(g.code).is_some() && g.size < 0.8 * pg.size)
+    {
+        return Err(Untaken::new("a grace note"));
+    }
+    if inside.iter().any(|g| smufl::is_tuplet_digit(g.code)) {
+        return Err(Untaken::new("a tuplet"));
+    }
+    if let Some(why) = inside.iter().find_map(|g| smufl::untaken(g.code)) {
+        return Err(Untaken::new(why));
+    }
+    let heads: Vec<Glyph> = inside
+        .iter()
+        .filter(|g| smufl::head(g.code).is_some())
+        .copied()
+        .collect();
+    let stems: Vec<VLine> = pg
+        .vlines
+        .iter()
+        .filter(|v| {
+            l < v.x
+                && v.x < r
+                && v.w < 0.13 * sp
+                && v.y1 - v.y0 > 1.2 * sp
+                && v.y1 > top - 6.0 * sp
+                && v.y0 < bottom + 6.0 * sp
+        })
+        .copied()
+        .collect();
+    // stem index -> its heads, each with the side it hangs from (up, down, or set across)
+    let mut chords: BTreeMap<usize, Vec<(Glyph, Option<bool>)>> = BTreeMap::new();
+    let mut loose = Vec::new();
+    for h in &heads {
+        let (x0, x1) = (h.x0, h.x1);
+        // the stem it hangs from, with its side; and any stem up or down from it
+        let mut best: Option<(usize, Option<bool>)> = None;
+        let (mut up_s, mut down_s): (Option<usize>, Option<usize>) = (None, None);
+        for (si, s) in stems.iter().enumerate() {
+            if !(s.y0 - 0.6 * sp <= h.y && h.y <= s.y1 + 0.6 * sp) {
+                continue;
+            }
+            if (s.x - x1).abs() < 0.25 * sp && s.y0 < h.y - 0.3 * sp {
+                best = Some((si, Some(true))); // up: from the head's right
+                up_s = Some(si);
+            } else if (s.x - x0).abs() < 0.25 * sp && s.y1 > h.y + 0.3 * sp {
+                best = Some((si, Some(false))); // down: from its left
+                down_s = Some(si);
+            } else if best.is_none()
+                && ((s.x - x0).abs() < 0.25 * sp || (s.x - x1).abs() < 0.25 * sp)
+            {
+                best = Some((si, None)); // a head set to the other side of the stem (a second)
+            }
+        }
+        match (up_s, down_s, best) {
+            (Some(u), Some(d), _)
+                if h.y - stems[u].y0 > 2.5 * sp && stems[d].y1 - h.y > 2.5 * sp =>
+            {
+                // one head, a stem up and a stem down: a note both voices sound
+                chords.entry(u).or_default().push((*h, Some(true)));
+                chords.entry(d).or_default().push((*h, Some(false)));
+            }
+            (_, _, Some((si, side))) => chords.entry(si).or_default().push((*h, side)),
+            _ => loose.push(*h),
+        }
+    }
+    let mut out: Vec<Ev> = Vec::new();
+    for (si, hs) in chords {
+        let s = stems[si];
+        let up = hs
+            .iter()
+            .find_map(|(_, u)| *u)
+            .unwrap_or_else(|| s.y0 < hs.iter().map(|(h, _)| h.y).fold(f64::MAX, f64::min));
+        out.push(Ev::new(
+            hs.into_iter().map(|(h, _)| h).collect(),
+            Some(s),
+            Some(up),
+        ));
+    }
+    loose.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    for h in loose {
+        // stemless: whole notes
+        if h.code != 0xE0A2 && h.code != 0xE0A0 {
+            return Err(Untaken::new("a notehead without its stem"));
+        }
+        if let Some(c) = out
+            .iter_mut()
+            .find(|c| c.stem.is_none() && (c.x - h.x0).abs() < 0.5 * sp)
+        {
+            c.heads.push(h);
+        } else {
+            out.push(Ev::new(vec![h], None, None));
+        }
+    }
+    // lengths: the head, then flags or beams
+    let beams: Vec<(usize, &Vec<(f64, f64)>)> = pg
+        .polys
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            let lo = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
+            let hi = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
+            l - 2.0 * sp < lo && hi < r + 2.0 * sp
+        })
+        .collect();
+    for c in out.iter_mut() {
+        let kinds: BTreeSet<u32> = c.heads.iter().map(|h| h.code).collect();
+        if kinds.len() > 1 {
+            return Err(Untaken::new("noteheads of two kinds on one stem"));
+        }
+        let mut base = smufl::head(*kinds.iter().next().unwrap()).unwrap();
+        if let (Some(stem), true) = (c.stem, base == Q::ONE) {
+            let tip = if c.up == Some(true) { stem.y0 } else { stem.y1 };
+            let mut n = glyphs
+                .iter()
+                .filter(|g| (g.x0 - stem.x).abs() < 0.4 * sp && (g.y - tip).abs() < 0.6 * sp)
+                .filter_map(|g| smufl::flag(g.code))
+                .max()
+                .unwrap_or(0);
+            let mut crossing = BTreeSet::new();
+            for (i, p) in &beams {
+                if let Some(y) = poly_y_at(p, stem.x) {
+                    if stem.y0 - 0.6 * sp <= y
+                        && y <= stem.y1 + 0.6 * sp
+                        && (y - tip).abs() < 3.5 * sp
+                    {
+                        crossing.insert(*i);
+                    }
+                }
+            }
+            if !crossing.is_empty() {
+                n = n.max(crossing.len() as u32);
+                c.beam_polys = crossing;
+            }
+            base = Q::new(1, 1 << n);
+        }
+        c.dur = base;
+    }
+    // rests
+    for g in &inside {
+        if let Some(d) = smufl::rest(g.code) {
+            if top - 4.0 * sp <= g.y && g.y <= bottom + 4.0 * sp {
+                let mut c = Ev::new(Vec::new(), None, None);
+                c.rest = Rest::Printed(*g);
+                c.x = g.x0;
+                c.dur = d;
+                out.push(c);
+            }
+        }
+    }
+    // dots: right of the rightmost head (or the rest), before the next head, up to two
+    for c in out.iter_mut() {
+        let (right, ys) = match &c.rest {
+            Rest::Printed(g) => (g.x1, vec![g.y]),
+            _ => (c.right(), c.heads.iter().map(|h| h.y).collect()),
+        };
+        let next = heads
+            .iter()
+            .filter(|h| h.x0 > right - 0.1 * sp)
+            .map(|h| h.x0)
+            .fold(1e18, f64::min);
+        let mut ds: Vec<i64> = inside
+            .iter()
+            .filter(|g| {
+                g.code == smufl::DOT
+                    && 0.0 < g.x0 - right
+                    && g.x0 - right < 1.4 * sp
+                    && g.x0 < next
+                    && ys.iter().any(|y| (g.y - y).abs() < 0.8 * sp)
+            })
+            .map(|g| g.x0.round() as i64)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        ds.sort();
+        let mut merged: Vec<i64> = Vec::new();
+        for d in ds {
+            if merged.last().is_none_or(|m| (d - m) as f64 > 0.3 * sp) {
+                merged.push(d);
+            }
+        }
+        let dots = merged.len().min(2);
+        let (mut add, mut step) = (Q::ZERO, c.dur / Q::int(2));
+        for _ in 0..dots {
+            add += step;
+            step = step / Q::int(2);
+        }
+        c.dur += add;
+    }
+    // pitches: the place on the staff, counted from the bottom line
+    let base = smufl::clef_bottom(clef);
+    let mut accs: Vec<Glyph> = inside
+        .iter()
+        .filter(|g| smufl::accidental(g.code).is_some())
+        .copied()
+        .collect();
+    let parens: Vec<Glyph> = inside
+        .iter()
+        .filter(|g| smufl::is_paren(g.code))
+        .copied()
+        .collect();
+    for c in out.iter_mut() {
+        c.place_of = c
+            .heads
+            .iter()
+            .map(|h| base + ((bottom - h.y) / (sp / 2.0)).round() as i32)
+            .collect();
+        c.places = c
+            .place_of
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (hi, h) in c.heads.clone().iter().enumerate() {
+            let mine: Vec<usize> = (0..accs.len())
+                .filter(|&k| {
+                    (accs[k].y - h.y).abs() < 0.3 * sp
+                        && h.x0 - accs[k].x1 >= 0.0
+                        && h.x0 - accs[k].x1 < 4.0 * sp
+                })
+                .collect();
+            if let Some(&k) = mine
+                .iter()
+                .max_by(|&&a, &&b| accs[a].x1.total_cmp(&accs[b].x1))
+            {
+                let g = accs.remove(k);
+                let cautious = parens
+                    .iter()
+                    .any(|p| (p.y - h.y).abs() < 0.6 * sp && (p.x0 - g.x0).abs() < 1.5 * sp);
+                c.accs.insert(
+                    c.place_of[hi],
+                    (smufl::accidental(g.code).unwrap(), cautious),
+                );
+            }
+        }
+    }
+    out.sort_by(|a, b| a.x.total_cmp(&b.x).then((!a.is_note()).cmp(&!b.is_note())));
+    Ok(out)
+}
+
+fn total(evs: &[Ev]) -> Q {
+    evs.iter().map(|e| e.dur).sum()
+}
+
+const TWO_VOICES: &str =
+    "two voices that do not each fill the bar (a voice entering later, or an unseen rest)";
+
+/// One voice, or two (notes sounding at once that are not one chord). In two, the upper voice
+/// has the stems up (or, unstemmed, stands higher), the lower the stems down. `short`: the bar may
+/// hold less than `bar_len` (a pickup, or a last bar), when its voices agree.
+pub fn voices_of(
+    mut events: Vec<Ev>,
+    sp: f64,
+    bar_len: Q,
+    right: Option<f64>,
+    short: bool,
+) -> Res<Vec<Vec<Ev>>> {
+    let together = (0..events.len()).any(|i| {
+        (i + 1..events.len()).any(|j| {
+            (events[i].x - events[j].x).abs() < 0.6 * sp
+                && (events[i].is_note() || events[j].is_note())
+        })
+    });
+    if !together {
+        let t = total(&events);
+        if t == bar_len || (short && t < bar_len && !t.is_zero()) {
+            return Ok(vec![events]);
+        }
+        if events.len() == 1 && !events[0].is_note() {
+            events[0].rest = Rest::Bar; // a whole rest alone is the whole bar's rest, in any time
+            return Ok(vec![events]);
+        }
+        return Err(Untaken::new("a bar whose notes do not add up to the time"));
+    }
+    let notes: Vec<f64> = events
+        .iter()
+        .filter(|e| e.is_note())
+        .map(|e| e.y())
+        .collect();
+    let mid = notes.iter().sum::<f64>() / notes.len() as f64;
+    let (mut v1, mut v2): (Vec<Ev>, Vec<Ev>) = (Vec::new(), Vec::new());
+    for e in events {
+        let upper = match (e.is_note(), e.up) {
+            (true, Some(u)) => u,
+            _ => e.y() < mid,
+        };
+        if upper {
+            v1.push(e)
+        } else {
+            v2.push(e)
+        }
+    }
+    v1.sort_by(|a, b| a.x.total_cmp(&b.x));
+    v2.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let full_len = if short {
+        total(&v1).max(total(&v2))
+    } else {
+        bar_len
+    };
+    if total(&v1) != full_len || total(&v2) != full_len {
+        // a program hides a voice's rests: when one voice fills the bar, time the other's notes
+        // by the notes of the full one they stand with, and fill what is left with blank time
+        let v1_full = total(&v1) == full_len;
+        let (full, short_v) = if v1_full { (&v1, &v2) } else { (&v2, &v1) };
+        if total(full) != full_len || total(short_v) > full_len {
+            return Err(Untaken::new(TWO_VOICES));
+        }
+        let mut onsets = Vec::new();
+        let mut t = Q::ZERO;
+        for e in full {
+            onsets.push((e.x, t));
+            t += e.dur;
+        }
+        let mut anchors = onsets.clone();
+        if let Some(r) = right {
+            anchors.push((r, full_len));
+        }
+        let mut padded: Vec<Ev> = Vec::new();
+        let mut now = Q::ZERO;
+        for e in short_v {
+            let mut at = onsets
+                .iter()
+                .find(|(x, _)| (x - e.x).abs() < 0.6 * sp)
+                .map(|&(_, t)| t);
+            if at.is_none() {
+                // between two of the full voice's notes: by its place between them, on its own grid
+                for w in anchors.windows(2) {
+                    let ((xa, ta), (xb, tb)) = (w[0], w[1]);
+                    if xa < e.x && e.x < xb {
+                        let guess = ta.to_f64() + (tb - ta).to_f64() * (e.x - xa) / (xb - xa);
+                        let grid = e.dur.min(Q::new(1, 2));
+                        let snap = grid * Q::int((guess / grid.to_f64()).round() as i64);
+                        if (guess - snap.to_f64()).abs() < 0.3 * grid.to_f64()
+                            && ta < snap
+                            && snap < tb
+                        {
+                            at = Some(snap);
+                        }
+                        break;
+                    }
+                }
+            }
+            let at = match at {
+                Some(a) if a >= now => a,
+                _ => return Err(Untaken::new(TWO_VOICES)),
+            };
+            if at > now {
+                padded.push(Ev::spacer(at - now, e.x));
+            }
+            padded.push(e.clone());
+            now = at + e.dur;
+        }
+        if now > full_len {
+            return Err(Untaken::new(TWO_VOICES));
+        }
+        if now < full_len {
+            let x = padded.last().map(|e| e.x + 0.01).unwrap_or(0.0);
+            padded.push(Ev::spacer(full_len - now, x));
+        }
+        if v1_full {
+            v2 = padded;
+        } else {
+            v1 = padded;
+        }
+    }
+    Ok(vec![v1, v2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sloped_beam_is_met_where_it_crosses() {
+        // a beam falling from y 704 at x 274.7 to 710 at x 309.5, 2.4 thick
+        let p = vec![
+            (274.7, 704.2),
+            (309.5, 710.3),
+            (309.5, 712.7),
+            (274.7, 706.6),
+            (274.7, 704.2),
+        ];
+        let y = poly_y_at(&p, 309.3).unwrap();
+        assert!((y - 711.4).abs() < 0.2, "{y}");
+        assert!(poly_y_at(&p, 400.0).is_none());
+    }
+
+    fn note(x: f64, y: f64, dur: Q, up: bool) -> Ev {
+        let g = Glyph {
+            code: 0xE0A4,
+            x0: x,
+            x1: x + 1.2,
+            y,
+            size: 1.0,
+        };
+        let mut e = Ev::new(vec![g], None, Some(up));
+        e.dur = dur;
+        e
+    }
+
+    #[test]
+    fn a_voice_whose_rests_are_hidden_is_filled_with_blank_time() {
+        // upper: a quarter then four sixteenths; lower: three sixteenths after a hidden one
+        let q = Q::new(1, 4);
+        let ev = vec![
+            note(0.0, 10.0, Q::ONE, true),
+            note(0.0, 10.0, q, false),
+            note(2.0, 12.0, q, false),
+            note(4.0, 12.0, q, false),
+            note(6.0, 12.0, q, false),
+            note(8.0, 10.0, q, true),
+            note(10.0, 10.0, q, true),
+            note(12.0, 10.0, q, true),
+            note(14.0, 10.0, q, true),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(2), Some(16.0), false).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(total(&v[1]), Q::int(2));
+        assert_eq!(v[1].last().unwrap().rest, Rest::Blank);
+    }
+}

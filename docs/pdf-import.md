@@ -1,0 +1,84 @@
+# PDF import: a notation program's PDF read from its vectors
+
+Built 2026-11-29: `crates/fm-vector` (the reader), `apps/fermata-pdf` (it
+behind wasm-bindgen), `apps/fermata-web/pdf/worker.js` and
+`apps/fermata-web/src/pdf.rs` (the web app's side). It runs in the
+browser, on the reader's machine: no server, no model, nothing uploaded.
+
+## What it is for
+
+Most sheet music sold or shared today as a PDF was not scanned: MuseScore,
+Dorico, Sibelius or Finale printed it. Such a PDF holds the music as the
+engraver set it. Every notehead, rest, clef, accidental, flag and dot is a
+glyph of a SMuFL music font at its exact place. Every staff line, stem,
+barline and beam is a drawn line or shape. The words are text. Read from
+there, a notehead's pitch is its place on the staff and a note's length is
+its head plus its flags or beams and dots: nothing is guessed from a
+picture. A scan goes to `docs/scan-import.md` instead; this reader says
+"a scan" and stops.
+
+Measured on two such PDFs (an easy-piano song from MuseScore, 13 systems;
+a voice-and-piano song in 2/4 and 3/4 with hidden rests, 9 systems): both
+read whole. The notes match the reviewed transcription of the first in
+468 of 469 notes, as the Python reader it was ported from did, and the
+words match that reader's token for token. Reading takes 5 to 25 ms a PDF
+natively.
+
+## How it reads
+
+`fm_vector::read_pdf(bytes) -> Result<Reading, Refusal>`:
+
+1. **Pages** (`page.rs`): hayro (pure Rust) interprets each page into a
+   `Device` that keeps music glyphs (code points in the Private Use Area,
+   E000 to F8FF, are SMuFL), the text's letters, stroked lines (horizontal
+   and vertical), filled straight-edged shapes (beams; hayro hands a
+   rectangular one over as a rectangle) and curved fills (ties, slurs).
+   A barline drawn a staff at a time is joined into one line.
+2. **Layout** (`layout.rs`): five evenly spaced long lines are a staff;
+   staves a vertical line joins are a system. In the fullest system, staves
+   joined by barlines are a piano's (the last two of a group), and a staff
+   with words under it is a voice. The title is the largest line of text on
+   the first page; the composer a right-aligned line under it.
+3. **Bars** (`staff.rs`, `read.rs`): per system and staff, heads hang from
+   stems; a stem's flags or crossing beams give its length; rests, dots,
+   accidentals, ties, slurs, dynamics, fermatas and articulations are
+   placed. Two voices on a staff split by stem direction; a voice whose
+   rests the program hid is timed by the other voice's notes and padded with
+   blank time. Key, time and clef come from each system's start.
+4. **Words** (`words.rs`, `lyrics.rs`): letters become words (some
+   programs show every letter on its own, some a whole line in one string
+   placed a syllable at a time), lines under a voice's staff become verse
+   lines, and hyphens and extender lines drawn after a syllable say whether
+   the word goes on or the syllable is held. Syllables are matched to the
+   sung notes in order by where they stand. A song with no voice part (easy
+   piano) takes the words between the piano's staves when most systems have
+   them.
+5. **Out**: the bars are written as `.fmn` (`docs/transcribing.md`) and
+   compiled by `fm_transcribe` system after system, so what comes out
+   always opens; a system's words that do not fit are left out with a
+   notice, and its notes are kept.
+
+It refuses, saying which system and why: a scan, a music font that is not
+SMuFL (LilyPond's, older Sibelius and Finale fonts), a tuplet, a grace note,
+an ornament, a pedal mark, an ottava, a clef change inside a system, or a
+voice that enters mid-bar with nothing to time it by. Chord symbols,
+endings, hairpins and words over the staff are not read; D.S. and coda
+jumps are not written (the score reads straight through, as printed, and a
+notice says so).
+
+## In the web app
+
+Opening (or dropping) a `.pdf` starts a worker of its own
+(`pdf/worker.js`, `fermata_pdf.wasm`), built by `cargo xtask pdf` and
+copied by Trunk as the diction worker is. It is fetched only when a PDF is
+opened, so the PDF interpreter and the standard fonts it carries never
+weigh on the page's own wasm, and it is terminated with its answer, so its
+heap goes with it (`docs/workers.md`). Its wasm is 5.1 MB raw and
+1.6 MB gzipped before wasm-opt (hayro's standard fonts are 0.23 MB of
+that, and kept: a PDF that sets its words in Times without embedding it
+needs them); the service worker precaches it with the rest of the shell,
+so a PDF opens offline. The MusicXML it answers with is
+taken in as a MusicXML file of the PDF's name would be, kept in the library
+with the PDF's bytes as its origin (so the same PDF again opens the kept
+piece). A refusal is shown as the open's red note without an error report:
+it is an answer, not a fault. The notices go to the log.

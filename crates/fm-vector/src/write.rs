@@ -1,0 +1,257 @@
+//! A voice of a bar as `.fmn` tokens (docs/transcribing.md).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::frac::Q;
+use crate::smufl::STEPS;
+use crate::staff::{Ev, Res, Rest, Untaken};
+
+/// A length as the format writes it: 1 2 4 8 16, dots after.
+pub fn dur_token(d: Q) -> Res<String> {
+    for (base, name) in [(8, 0), (4, 1), (2, 2), (1, 4)]
+        .map(|(n, t)| (Q::int(n), t))
+        .into_iter()
+        .chain([(2, 8), (4, 16), (8, 32), (16, 64)].map(|(d, t)| (Q::new(1, d), t)))
+    {
+        let (mut v, mut step) = (base, base / Q::int(2));
+        for dots in 0..3 {
+            if v == d {
+                if name == 0 {
+                    return Err(Untaken::new("a double whole note"));
+                }
+                return Ok(format!("{name}{}", ".".repeat(dots)));
+            }
+            v += step;
+            step = step / Q::int(2);
+        }
+    }
+    Err(Untaken::new("a length the format has no single note for"))
+}
+
+/// A length as written lengths, longest first (blank time may need more than one).
+pub fn plain_lengths(mut d: Q) -> Res<Vec<Q>> {
+    let mut out = Vec::new();
+    for base in [
+        (4, 1),
+        (3, 1),
+        (2, 1),
+        (3, 2),
+        (1, 1),
+        (3, 4),
+        (1, 2),
+        (3, 8),
+        (1, 4),
+        (1, 8),
+        (1, 16),
+    ] {
+        let b = Q::new(base.0, base.1);
+        while d >= b {
+            out.push(b);
+            d -= b;
+        }
+    }
+    if !d.is_zero() {
+        return Err(Untaken::new("a length the format has no single note for"));
+    }
+    Ok(out)
+}
+
+pub fn pitch_name(place: i32, alt: i32) -> String {
+    let acc = match alt {
+        -2 => "ff",
+        -1 => "f",
+        1 => "s",
+        2 => "ss",
+        _ => "",
+    };
+    format!(
+        "{}{acc}{}",
+        STEPS[place.rem_euclid(7) as usize],
+        place.div_euclid(7)
+    )
+}
+
+/// What the key signature does to a staff place.
+pub fn key_alter(fifths: i32, place: i32) -> i32 {
+    let letter = STEPS[place.rem_euclid(7) as usize];
+    if fifths > 0 && "fcgdaeb".chars().take(fifths as usize).any(|c| c == letter) {
+        return 1;
+    }
+    if fifths < 0
+        && "beadgcf"
+            .chars()
+            .take((-fifths) as usize)
+            .any(|c| c == letter)
+    {
+        return -1;
+    }
+    0
+}
+
+/// `[` and `]` for the printed beam groups, where they differ from the beat's (the compiler's own
+/// grouping): else nothing.
+pub fn beam_marks(events: &[Ev], beat: Q) -> Vec<String> {
+    let mut printed: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    for (i, e) in events.iter().enumerate() {
+        let joins = e.is_note()
+            && !e.beam_polys.is_empty()
+            && cur
+                .last()
+                .is_some_and(|&k| !events[k].beam_polys.is_disjoint(&e.beam_polys));
+        if joins {
+            cur.push(i);
+        } else {
+            if cur.len() > 1 {
+                printed.push(std::mem::take(&mut cur));
+            }
+            cur = if e.is_note() && !e.beam_polys.is_empty() {
+                vec![i]
+            } else {
+                Vec::new()
+            };
+        }
+    }
+    if cur.len() > 1 {
+        printed.push(cur);
+    }
+    let mut default: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<(usize, i64)> = Vec::new();
+    let mut onset = Q::ZERO;
+    let eps = Q::new(1, 1000);
+    for (i, e) in events.iter().enumerate() {
+        let beamable = e.is_note() && e.dur < Q::ONE;
+        let unit = onset.floor_div(beat);
+        let fits = (onset + e.dur - eps).floor_div(beat) == unit;
+        if beamable && fits && cur.last().is_some_and(|&(_, u)| u == unit) {
+            cur.push((i, unit));
+        } else {
+            if cur.len() > 1 {
+                default.push(cur.iter().map(|&(k, _)| k).collect());
+            }
+            cur = if beamable && fits {
+                vec![(i, unit)]
+            } else {
+                Vec::new()
+            };
+        }
+        onset += e.dur;
+    }
+    if cur.len() > 1 {
+        default.push(cur.iter().map(|&(k, _)| k).collect());
+    }
+    let mut marks = vec![String::new(); events.len()];
+    if printed != default {
+        for g in &printed {
+            marks[g[0]].push('[');
+            marks[*g.last().unwrap()].push(']');
+        }
+    }
+    marks
+}
+
+/// One voice of one staff in one bar as tokens. `state`: the bar's accidentals so far by staff
+/// place (a staff's voices share it, as printed); `ties_in`: {place: alteration} of the notes tied
+/// over from before. Returns the tokens and the {place: alteration} tied on.
+pub fn write_voice(
+    events: &[Ev],
+    fifths: i32,
+    state: &mut BTreeMap<i32, i32>,
+    ties_in: &BTreeMap<i32, i32>,
+    beat: Q,
+) -> Res<(String, BTreeMap<i32, i32>)> {
+    let mut toks = Vec::new();
+    let mut out_ties = BTreeMap::new();
+    let marks = beam_marks(events, beat);
+    for (e, bm) in events.iter().zip(marks) {
+        let mut t = e
+            .dynamic
+            .as_ref()
+            .map(|d| format!("\\{d} "))
+            .unwrap_or_default();
+        match &e.rest {
+            Rest::Bar => t.push('R'),
+            Rest::Blank => {
+                let parts: Res<Vec<String>> = plain_lengths(e.dur)?
+                    .into_iter()
+                    .map(|d| dur_token(d).map(|s| format!("s/{s}")))
+                    .collect();
+                t.push_str(&parts?.join(" "));
+            }
+            Rest::Printed(_) => t.push_str(&format!("r/{}", dur_token(e.dur)?)),
+            Rest::None => {
+                let mut names = Vec::new();
+                let mut alts = BTreeMap::new();
+                let places: BTreeSet<i32> = e.places.iter().copied().collect();
+                for &place in &e.places {
+                    let (alt, mark) = if let Some(&(alt, cautious)) = e.accs.get(&place) {
+                        let redundant =
+                            *state.get(&place).unwrap_or(&key_alter(fifths, place)) == alt;
+                        state.insert(place, alt);
+                        (
+                            alt,
+                            if cautious {
+                                "?"
+                            } else if redundant {
+                                "!"
+                            } else {
+                                ""
+                            },
+                        )
+                    } else if let Some(&alt) = ties_in.get(&place) {
+                        (alt, "")
+                    } else {
+                        (*state.get(&place).unwrap_or(&key_alter(fifths, place)), "")
+                    };
+                    alts.insert(place, alt);
+                    let mut nm = pitch_name(place, alt) + mark;
+                    if e.places.len() > 1 && e.tied.contains(&place) && e.tied != places {
+                        nm.push('~');
+                    }
+                    names.push(nm);
+                }
+                if names.len() == 1 {
+                    t.push_str(&names[0]);
+                } else {
+                    t.push_str(&format!("<{}>", names.join(" ")));
+                }
+                t.push('/');
+                t.push_str(&dur_token(e.dur)?);
+                if !e.tied.is_empty() && e.tied.is_superset(&places) {
+                    t.push('~');
+                }
+                out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
+            }
+        }
+        for m in &e.marks {
+            t.push_str(m);
+        }
+        t.push_str(&")".repeat(e.slur_close as usize));
+        t.push_str(&"(".repeat(e.slur_open as usize));
+        t.push_str(&bm);
+        toks.push(t);
+    }
+    Ok((toks.join(" "), out_ties))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lengths_and_names() {
+        assert_eq!(dur_token(Q::new(3, 2)).unwrap(), "4.");
+        assert_eq!(dur_token(Q::new(1, 4)).unwrap(), "16");
+        assert_eq!(dur_token(Q::new(7, 2)).unwrap(), "2..");
+        assert!(dur_token(Q::new(5, 4)).is_err());
+        assert_eq!(
+            plain_lengths(Q::new(5, 4)).unwrap(),
+            vec![Q::ONE, Q::new(1, 4)]
+        );
+        assert_eq!(pitch_name(4 * 7 + 6, -1), "bf4");
+        assert_eq!(pitch_name(4 * 7, 1), "cs4");
+        assert_eq!(key_alter(-2, 4 * 7 + 6), -1);
+        assert_eq!(key_alter(-2, 4 * 7 + 5), 0);
+        assert_eq!(key_alter(3, 4 * 7 + 4), 1);
+    }
+}
