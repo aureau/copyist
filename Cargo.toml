@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/fm-vector", "crates/fm-transcribe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/fermata-music/copyist"
+
+[workspace.dependencies]
+fm-transcribe = { path = "crates/fm-transcribe" }
+anyhow = "1"
+hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }
+hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
+# Only the tests and examples read the compiled MusicXML back, with Fermata's reader. It comes
+# from Fermata's private repository at a fixed commit; before copyist is published these
+# checks must stand without it.
+fm-musicxml = { git = "ssh://git@github.com/imedwei/fermata.git", rev = "6c2adb6b260eef6b3845674ed48734525fe205bb" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+needless_range_loop = "allow"
+
+[profile.dev.package."*"]
+# Reading a PDF's pages is slow at opt-level 0.
+opt-level = 2

@@ -1,0 +1,7 @@
+# Pinned to a release, never "stable": a new stable brings new clippy lints. The same Rust as
+# Fermata's, so the crates move between the two unchanged.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

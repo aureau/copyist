@@ -1,0 +1,4 @@
+# fm-musicxml (tests and examples only) comes from Fermata's private GitHub repository: the
+# system git, with its credentials, fetches it, not cargo's own client.
+[net]
+git-fetch-with-cli = true

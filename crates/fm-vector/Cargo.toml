@@ -4,15 +4,15 @@ description = "A notation program's PDF read from its vectors: every notehead, s
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
+publish = false
 
 [dependencies]
 fm-transcribe.workspace = true
 # embed-fonts: substitutes for the 14 standard fonts a PDF may leave out (its words in Times or
 # Helvetica, not embedded), so their letters are still read. No images: none are read.
-hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }
-hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
+hayro-interpret.workspace = true
+hayro-syntax.workspace = true
 
 [dev-dependencies]
 # the example says in what order the score it read plays (repeats, endings, jumps)
