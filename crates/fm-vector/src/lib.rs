@@ -13,14 +13,15 @@
 //! comes out always opens. It takes notes and chords in up to two voices a staff (rests a program
 //! hid are filled in), rests, dots, ties, slurs, accidentals (cautionary ones too), key, time and
 //! clef changes, a pickup, dynamics, fermatas and the common articulations, the barlines (double,
-//! final, repeats), printed beams that differ from the beat, and the words of each voice, hyphens
+//! final, repeats), endings, the segno and coda, To Coda, Fine, D.S. and D.C., printed beams that differ from the beat, and the words of each voice, hyphens
 //! and held syllables included. A PDF with anything it does not take (a tuplet, a grace note, an
 //! ornament, a pedal mark, an ottava, a clef change inside a system, a voice that enters mid-bar
 //! with nothing to time it by) is refused, saying where and why; so is a scan, or a PDF in a
-//! music font that is not SMuFL. Chord symbols, endings, hairpins and words over the staff are
-//! not read.
+//! music font that is not SMuFL. Chord symbols, hairpins and other words over the staff are not
+//! read.
 
 mod frac;
+mod jumps;
 mod layout;
 mod lyrics;
 mod page;

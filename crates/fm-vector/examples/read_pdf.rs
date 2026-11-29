@@ -33,6 +33,32 @@ fn main() {
             for n in r.notices {
                 println!("notice: {n}");
             }
+            // the bars in the order they play, runs written as from-to
+            let score = fm_musicxml::parse_str(&r.musicxml).expect("its own MusicXML reads");
+            let labels: Vec<String> = score.bars.iter().map(|b| b.label.clone()).collect();
+            match score.playback_order() {
+                Ok(order) => {
+                    let mut runs: Vec<(usize, usize)> = Vec::new();
+                    for &i in order.as_slice() {
+                        match runs.last_mut() {
+                            Some(run) if run.1 + 1 == i => run.1 = i,
+                            _ => runs.push((i, i)),
+                        }
+                    }
+                    let text: Vec<String> = runs
+                        .iter()
+                        .map(|&(a, b)| {
+                            if a == b {
+                                labels[a].clone()
+                            } else {
+                                format!("{}-{}", labels[a], labels[b])
+                            }
+                        })
+                        .collect();
+                    println!("plays: {} ({} bars)", text.join(", "), order.len());
+                }
+                Err(e) => println!("plays: no order ({e:?})"),
+            }
         }
         Err(e) => {
             println!("refused after {:?}: {e}", t.elapsed());

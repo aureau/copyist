@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::frac::Q;
+use crate::jumps;
 use crate::layout::{self, Kind, Part, System};
 use crate::lyrics;
 use crate::page::{Glyph, Page, Staff};
@@ -185,15 +186,6 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
     };
     let mut done = String::new();
     let mut notices = Vec::new();
-    if pages
-        .iter()
-        .any(|p| p.glyphs.iter().any(|g| smufl::is_jump(g.code)))
-    {
-        notices.push(
-            "the score's D.S./coda jumps are not written: it reads straight through, as printed"
-                .to_string(),
-        );
-    }
     let mut total_bars = 0;
     let last_system = systems.len() - 1;
     for (si, sys) in systems.iter().enumerate() {
@@ -213,7 +205,7 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             }
         };
         let first_piece = si == 0;
-        let read = read_system(
+        let mut read = read_system(
             &pages[sys.page],
             sys,
             &names,
@@ -231,6 +223,21 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
                 header.push_str(&format!("clef {name} {clef}\n"));
             }
             done = header.clone();
+        }
+        // the jumps and endings over it, on their bars
+        let ceiling = si
+            .checked_sub(1)
+            .map(|p| &systems[p])
+            .filter(|p| p.page == sys.page)
+            .and_then(|p| p.staves.last())
+            .map_or(0.0, |s| s.bottom());
+        let edges: Vec<(f64, f64)> = read.bars.iter().map(|b| (b.left, b.right)).collect();
+        let marks = jumps::marks(&pages[sys.page], sys, &edges, ceiling);
+        for (b, name) in marks.jumps {
+            read.bars[b].jumps.push(name);
+        }
+        for (b, nums) in marks.endings {
+            read.bars[b].ending = Some(nums);
         }
         // the notes first: a system whose notes compile is kept
         let notes_text = read.text(&BTreeMap::new());
@@ -325,6 +332,9 @@ struct BarRead {
     staves: Vec<(Vec<String>, Vec<Ev>)>,
     left: f64,
     right: f64,
+    /// Its jumps (`segno`, `to-coda`, `ds-al-coda`, ...) and its ending's numbers.
+    jumps: Vec<&'static str>,
+    ending: Option<String>,
 }
 
 impl SystemRead {
@@ -359,6 +369,12 @@ impl SystemRead {
             }
             if let Some(e) = bar.end {
                 lines.push(format!("barline {e}"));
+            }
+            if !bar.jumps.is_empty() {
+                lines.push(format!("jump {}", bar.jumps.join(" ")));
+            }
+            if let Some(n) = &bar.ending {
+                lines.push(format!("ending {n}"));
             }
             if b == 0 {
                 if let Some(s) = self.opens_with {
@@ -958,6 +974,8 @@ fn read_system(
             staves,
             left: if b > 0 { edges[b] } else { left },
             right: r,
+            jumps: Vec::new(),
+            ending: None,
         });
         number += 1;
     }

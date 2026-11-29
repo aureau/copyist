@@ -284,9 +284,69 @@ struct Bar {
     tempo: Option<(String, Option<(u32, f64)>)>,
     left: Option<&'static str>,
     right: Option<&'static str>,
+    /// The jumps marked on the bar, in the order written (`jump ...`).
+    jumps: Vec<Jump>,
+    /// The ending (volta) the bar is in, as its numbers (`ending 1`, `ending 1,2`).
+    ending: Option<String>,
     voices: BTreeMap<VoiceKey, Vec<Item>>,
     /// (part, staff, voice, verse) -> (tokens, line)
     lyrics: BTreeMap<VerseKey, LyricLine>,
+}
+
+/// A jump mark (`jump NAME` in a bar): where the music goes on a later pass.
+/// Written as MusicXML's sign or words with its `<sound>` playback hint,
+/// which a player follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Jump {
+    /// The segno sign at the bar's start: where a D.S. goes back to.
+    Segno,
+    /// The coda sign at the bar's start: where "To Coda" goes on to.
+    Coda,
+    /// "To Coda" at the bar's end: on the pass after the jump, on to the coda.
+    ToCoda,
+    /// "Fine" at the bar's end: on the pass after the jump, the end.
+    Fine,
+    /// D.S. at the bar's end: back to the segno (al Coda, al Fine or plain).
+    DalSegno(&'static str),
+    /// D.C. at the bar's end: back to the start (al Coda, al Fine or plain).
+    DaCapo(&'static str),
+}
+
+impl Jump {
+    fn named(w: &str) -> Option<Jump> {
+        Some(match w {
+            "segno" => Jump::Segno,
+            "coda" => Jump::Coda,
+            "to-coda" => Jump::ToCoda,
+            "fine" => Jump::Fine,
+            "ds" => Jump::DalSegno(""),
+            "ds-al-coda" => Jump::DalSegno(" al Coda"),
+            "ds-al-fine" => Jump::DalSegno(" al Fine"),
+            "dc" => Jump::DaCapo(""),
+            "dc-al-coda" => Jump::DaCapo(" al Coda"),
+            "dc-al-fine" => Jump::DaCapo(" al Fine"),
+            _ => return None,
+        })
+    }
+
+    /// Marked at the bar's start (a sign), or at its end (words).
+    fn at_start(self) -> bool {
+        matches!(self, Jump::Segno | Jump::Coda)
+    }
+
+    fn xml(self) -> String {
+        let (mark, sound) = match self {
+            Jump::Segno => ("<segno/>".to_owned(), "segno=\"s1\""),
+            Jump::Coda => ("<coda/>".to_owned(), "coda=\"c1\""),
+            Jump::ToCoda => ("<words>To Coda</words>".to_owned(), "tocoda=\"c1\""),
+            Jump::Fine => ("<words>Fine</words>".to_owned(), "fine=\"yes\""),
+            Jump::DalSegno(al) => (format!("<words>D.S.{al}</words>"), "dalsegno=\"s1\""),
+            Jump::DaCapo(al) => (format!("<words>D.C.{al}</words>"), "dacapo=\"yes\""),
+        };
+        format!(
+            "      <direction placement=\"above\"><direction-type>{mark}</direction-type><sound {sound}/></direction>\n"
+        )
+    }
 }
 
 /// What the compiler made, with what is worth saying about it.
@@ -599,6 +659,39 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
                 Some(b) => b.tempo = Some(t),
                 None => doc.tempo = Some(t),
             }
+        }
+        "jump" => {
+            let b = bar
+                .as_mut()
+                .ok_or_else(|| anyhow!("jump goes inside a bar"))?;
+            for w in rest.split_whitespace() {
+                let j = Jump::named(w).ok_or_else(|| {
+                    anyhow!(
+                        "unknown jump {w:?} (segno, coda, to-coda, fine, ds, ds-al-coda, \
+                         ds-al-fine, dc, dc-al-coda, dc-al-fine)"
+                    )
+                })?;
+                b.jumps.push(j);
+            }
+        }
+        "ending" => {
+            let b = bar
+                .as_mut()
+                .ok_or_else(|| anyhow!("ending goes inside a bar"))?;
+            let nums: Vec<u32> = rest
+                .split(',')
+                .map(|n| n.trim().parse::<u32>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| anyhow!("ending is its numbers, e.g. `ending 1` or `ending 1,2`"))?;
+            if nums.contains(&0) {
+                bail!("ending numbers start at 1");
+            }
+            b.ending = Some(
+                nums.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
         }
         "barline" => {
             let b = bar
@@ -1731,8 +1824,20 @@ fn write(doc: &Doc) -> Result<String> {
             } else if bar.new_system {
                 x.push_str("      <print new-system=\"yes\"/>\n");
             }
+            // an ending starts where the bar before is in no ending or another,
+            // and ends where the bar after is
+            let ending_starts =
+                bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending);
+            let ending_ends =
+                bar.ending.is_some() && doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending);
+            let start_mark = match (&bar.ending, ending_starts) {
+                (Some(n), true) => format!("<ending number=\"{n}\" type=\"start\">{n}.</ending>"),
+                _ => String::new(),
+            };
             if bar.left == Some("repeat-start") {
-                x.push_str("      <barline location=\"left\"><bar-style>heavy-light</bar-style><repeat direction=\"forward\"/></barline>\n");
+                let _ = writeln!(x, "      <barline location=\"left\"><bar-style>heavy-light</bar-style>{start_mark}<repeat direction=\"forward\"/></barline>");
+            } else if !start_mark.is_empty() {
+                let _ = writeln!(x, "      <barline location=\"left\">{start_mark}</barline>");
             }
             // attributes
             let mut attrs = String::new();
@@ -1786,6 +1891,12 @@ fn write(doc: &Doc) -> Result<String> {
             }
             if !attrs.is_empty() {
                 let _ = writeln!(x, "      <attributes>{attrs}</attributes>");
+            }
+            // the signs on the first part (the score's structure is the first part's)
+            if pi == 0 {
+                for j in bar.jumps.iter().filter(|j| j.at_start()) {
+                    x.push_str(&j.xml());
+                }
             }
             // tempo on the first part's first staff
             let tempo = if bi == 0 {
@@ -1846,14 +1957,43 @@ fn write(doc: &Doc) -> Result<String> {
                     bail!("internal: a voice short of its length");
                 }
             }
+            if pi == 0 {
+                for j in bar.jumps.iter().filter(|j| !j.at_start()) {
+                    x.push_str(&j.xml());
+                }
+            }
+            // an ending closed with a hook where it repeats, open where it does not
+            let end_mark = match (&bar.ending, ending_ends) {
+                (Some(n), true) => {
+                    let kind = if bar.right == Some("repeat-end") {
+                        "stop"
+                    } else {
+                        "discontinue"
+                    };
+                    format!("<ending number=\"{n}\" type=\"{kind}\"/>")
+                }
+                _ => String::new(),
+            };
+            // a repeat closing an ending of several passes ("1, 2") is taken
+            // that many times, and the music goes on to the next ending after
+            let times = bar
+                .ending
+                .as_deref()
+                .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
+                .filter(|&last| last >= 2)
+                .map(|last| format!(" times=\"{}\"", last + 1))
+                .unwrap_or_default();
             if let Some(r) = bar.right {
                 let inner = match r {
-                    "final" => "<bar-style>light-heavy</bar-style>".to_owned(),
-                    "double" => "<bar-style>light-light</bar-style>".to_owned(),
-                    _ => "<bar-style>light-heavy</bar-style><repeat direction=\"backward\"/>"
-                        .to_owned(),
+                    "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
+                    "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
+                    _ => format!(
+                        "<bar-style>light-heavy</bar-style>{end_mark}<repeat direction=\"backward\"{times}/>"
+                    ),
                 };
                 let _ = writeln!(x, "      <barline location=\"right\">{inner}</barline>");
+            } else if !end_mark.is_empty() {
+                let _ = writeln!(x, "      <barline location=\"right\">{end_mark}</barline>");
             }
             x.push_str("    </measure>\n");
         }
@@ -2171,6 +2311,41 @@ mod tests {
             Ok(_) => panic!("compiled"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    #[test]
+    fn jumps_and_endings_play_in_their_order() {
+        let bar = |n: u32, extra: &str| format!("bar {n}\n{extra}V: R\nP.1: R\nP.2: R\n");
+        // 1 |: 2 [1. 3 :|] [2. 4] segno 5, To Coda 6, D.S. al Coda 7 || coda 8, 9
+        let body = [
+            bar(1, ""),
+            bar(2, "barline repeat-start\n"),
+            bar(3, "ending 1\nbarline repeat-end\n"),
+            bar(4, "ending 2\n"),
+            bar(5, "jump segno\n"),
+            bar(6, "jump to-coda\n"),
+            bar(7, "jump ds-al-coda\nbarline double\n"),
+            bar(8, "jump coda\n"),
+            bar(9, "barline final\n"),
+        ]
+        .concat();
+        let x = ok(&body);
+        assert!(x.contains("<words>D.S. al Coda</words>"));
+        assert!(x.contains("<ending number=\"1\" type=\"stop\"/>"));
+        assert!(x.contains("<ending number=\"2\" type=\"discontinue\"/>"));
+        let score = fm_musicxml::parse_str(&x).unwrap();
+        let b = &score.bars;
+        assert!(b[4].segno && b[5].to_coda && b[6].dal_segno && b[7].coda);
+        assert_eq!(b[2].ending, Some(vec![1]));
+        let order: Vec<usize> = score
+            .playback_order()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .map(|i| i + 1)
+            .collect();
+        assert_eq!(order, [1, 2, 3, 2, 4, 5, 6, 7, 5, 6, 8, 9]);
+        assert!(err("bar 1\njump dsx\nV: R\nP.1: R\nP.2: R\n").contains("unknown jump"));
     }
 
     #[test]

@@ -14,5 +14,9 @@ fm-transcribe.workspace = true
 hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }
 hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+# the example says in what order the score it read plays (repeats, endings, jumps)
+fm-musicxml.workspace = true
+
 [lints]
 workspace = true

@@ -650,12 +650,26 @@ P.2: r/8
 bar 1 system                   # system / page: the source starts one here
 key 1 major                    # key, time, clef, tempo change in a bar
 barline final                  # final double repeat-start repeat-end
+jump segno                     # segno coda (at the bar's start); to-coda fine ds
+                               # ds-al-coda ds-al-fine dc dc-al-coda dc-al-fine (at its end)
+ending 1                       # the bar is in this ending (volta): `ending 1,2`
 V: bf4/8.( c5/16) d5/8 ef5
 V lyrics: che _ sa- pe-
 P.1: \p bf3/16 d4 f4 d4 bf3 d4 f4 d4
 P.1/2: ...                     # staff 1, voice 2: stems apart
 P.2: bf2/4-. r
 ```
+
+**Jumps and endings** are what a player follows, written as MusicXML's
+signs and words with their `<sound>` hints. `jump segno` and `jump coda`
+put the sign at the bar's start; `to-coda`, `fine`, the D.S. and the D.C.
+stand at its end. Each bar of an ending (a volta bracket) says its
+numbers (`ending 1`, `ending 1,2`); the bracket runs over the bars that
+say the same, closed with a hook where the bar repeats. A repeat closing
+an ending of several passes (`ending 1,2`) is taken that many times, so
+the third pass goes on to `ending 3`. As played: after a D.S. or D.C. the
+repeats are not taken again (the last ending of each is), up to the coda,
+whose own repeats are.
 
 **A line of music** is `PART[.STAFF][/VOICE]: tokens`. Every voice line
 must fill the bar (a pickup's or a `short` bar's voices must agree with
@@ -711,7 +725,6 @@ note and a rest take none):
   credits; the source, the rights and the transcriber go into
   `<identification>`.
 
-What it does not do yet (add it to `transcribe.rs` with a test when a
-score needs it): first and second endings, D.C./D.S./coda marks, cross-staff
-notes, tremolos, pedal marks, ottavas, figured bass, chord symbols, and
+What it does not do yet (add it to `crates/fm-transcribe/src/lib.rs` with a
+test when a score needs it): cross-staff notes, tremolos, pedal marks, ottavas, figured bass, chord symbols, and
 nested tuplets.

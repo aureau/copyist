@@ -53,7 +53,16 @@ natively.
    sung notes in order by where they stand. A song with no voice part (easy
    piano) takes the words between the piano's staves when most systems have
    them.
-5. **Out**: the bars are written as `.fmn` (`docs/transcribing.md`) and
+5. **Jumps and endings** (`jumps.rs`): over each system's top staff, the
+   segno and coda signs (glyphs, often of the font's text companion) are
+   put on the bar they open; "To Coda", "Fine", "D.S. al Coda", "D.C. al
+   Fine" and their kind on the bar whose barline they end at; an ending's
+   number ("1.", "1, 2") with the bracket line over it on the bars under
+   that line. The coda sign printed beside "To Coda" is that jump's. On the
+   easy-piano song (a segno, To Coda, endings 1, 2 and 3, D.S. al Coda, a
+   coda with its own endings) the score plays as written: 1-50, 21-50,
+   21-49, 51, 21-34, 52-62, 55-61, 63-64.
+6. **Out**: the bars are written as `.fmn` (`docs/transcribing.md`) and
    compiled by `fm_transcribe` system after system, so what comes out
    always opens; a system's words that do not fit are left out with a
    notice, and its notes are kept.
@@ -62,9 +71,7 @@ It refuses, saying which system and why: a scan, a music font that is not
 SMuFL (LilyPond's, older Sibelius and Finale fonts), a tuplet, a grace note,
 an ornament, a pedal mark, an ottava, a clef change inside a system, or a
 voice that enters mid-bar with nothing to time it by. Chord symbols,
-endings, hairpins and words over the staff are not read; D.S. and coda
-jumps are not written (the score reads straight through, as printed, and a
-notice says so).
+hairpins and other words over the staff are not read.
 
 ## In the web app
 

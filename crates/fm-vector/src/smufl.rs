@@ -141,9 +141,4 @@ pub fn untaken(c: u32) -> Option<&'static str> {
     }
 }
 
-/// A jump's mark: a segno or a coda (the format writes no jumps; the music reads on straight).
-pub fn is_jump(c: u32) -> bool {
-    (0xE045..=0xE048).contains(&c)
-}
-
 pub const STEPS: [char; 7] = ['c', 'd', 'e', 'f', 'g', 'a', 'b'];
