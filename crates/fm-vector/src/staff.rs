@@ -272,7 +272,7 @@ pub fn read_staff_bar(
     loose.sort_by(|a, b| a.x0.total_cmp(&b.x0));
     for h in loose {
         // stemless: whole notes
-        if h.code != 0xE0A2 && h.code != 0xE0A0 {
+        if smufl::head(h.code).is_none_or(|d| d < Q::int(4)) {
             return Err(Untaken::new("a notehead without its stem"));
         }
         if let Some(c) = out.iter_mut().find(|c| {
@@ -323,7 +323,10 @@ pub fn read_staff_bar(
         let mut base = smufl::head(*kinds.iter().next().unwrap()).unwrap();
         if let (Some(stem), true) = (c.stem, base == Q::ONE) {
             let tip = if c.up == Some(true) { stem.y0 } else { stem.y1 };
-            let mut n = glyphs
+            // the page's, not the staff's band: a flag hangs at the stem's tip, which may reach
+            // past the band's edge halfway to the next staff
+            let mut n = pg
+                .glyphs
                 .iter()
                 .filter(|g| (g.x0 - stem.x).abs() < 0.4 * sp && (g.y - tip).abs() < 0.6 * sp)
                 .filter_map(|g| smufl::flag(g.code))

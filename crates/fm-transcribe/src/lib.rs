@@ -14,7 +14,7 @@
 //! so a committed `score.musicxml` is checked against its `.fmn` by
 //! `tests/transcribed.rs`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -296,7 +296,7 @@ type PitchKey = (char, i8, i8);
 /// A bar's line of words: its tokens and its line in the text.
 type LyricLine = (Vec<String>, usize);
 /// Per verse: the note with the last syllable, and whether it goes on.
-type LyricState = HashMap<VerseKey, (Option<usize>, bool)>;
+type LyricState = BTreeMap<VerseKey, (Option<usize>, bool)>;
 
 #[derive(Debug, Clone, Default)]
 struct Bar {
@@ -1249,20 +1249,20 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
         .ok_or_else(|| anyhow!("no time signature (`time 2/4` before the first bar)"))?;
     let mut key = doc.key.0;
     // pending ties per voice: pitches tied out of the last note
-    let mut ties: HashMap<VoiceKey, (Vec<PitchKey>, i64)> = HashMap::new();
-    let mut slurs: HashMap<VoiceKey, (i64, i64)> = HashMap::new();
+    let mut ties: BTreeMap<VoiceKey, (Vec<PitchKey>, i64)> = BTreeMap::new();
+    let mut slurs: BTreeMap<VoiceKey, (i64, i64)> = BTreeMap::new();
     // per voice the numbers of its open slurs (innermost last), per part
     // the numbers in use
-    let mut slur_nums: HashMap<VoiceKey, Vec<u8>> = HashMap::new();
-    let mut part_nums: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut wedges: HashMap<(String, u8), (Option<&'static str>, i64)> = HashMap::new();
+    let mut slur_nums: BTreeMap<VoiceKey, Vec<u8>> = BTreeMap::new();
+    let mut part_nums: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut wedges: BTreeMap<(String, u8), (Option<&'static str>, i64)> = BTreeMap::new();
     // lyrics: per (part, staff, voice, verse): the note carrying the last
     // syllable, and whether that syllable continues
-    let mut lyric_state: LyricState = HashMap::new();
+    let mut lyric_state: LyricState = BTreeMap::new();
     // glissandos waiting for their note, per voice (from the bar numbered)
-    let mut glisses: HashMap<VoiceKey, i64> = HashMap::new();
+    let mut glisses: BTreeMap<VoiceKey, i64> = BTreeMap::new();
     // the ottava over each staff: (octaves, from the bar numbered)
-    let mut octaves: HashMap<(String, u8), (i8, i64)> = HashMap::new();
+    let mut octaves: BTreeMap<(String, u8), (i8, i64)> = BTreeMap::new();
     let last = doc.bars.len() - 1;
     for bi in 0..doc.bars.len() {
         if let Some(t) = doc.bars[bi].time {
@@ -1550,7 +1550,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
 fn place_octaves(
     doc: &mut Doc,
     bi: usize,
-    open: &mut HashMap<(String, u8), (i8, i64)>,
+    open: &mut BTreeMap<(String, u8), (i8, i64)>,
 ) -> Result<()> {
     let number = doc.bars[bi].number;
     let mut staves: Vec<(String, u8)> = doc.bars[bi]
@@ -1691,7 +1691,7 @@ fn place_accidentals(doc: &mut Doc, bi: usize, fifths: i8) -> Result<()> {
                 .then_with(|| y.grace.is_some().cmp(&x.grace.is_some()))
                 .then(a.cmp(b))
         });
-        let mut state: HashMap<(char, i8), i8> = HashMap::new();
+        let mut state: BTreeMap<(char, i8), i8> = BTreeMap::new();
         for n in ns {
             let ev = &mut doc.notes[n];
             let Kind::Pitches(ps) = &ev.kind else {

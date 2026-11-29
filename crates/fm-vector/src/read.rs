@@ -494,6 +494,68 @@ fn read_system(
                 .collect()
         })
         .collect();
+    // a note between two staves is the staff's whose ledger lines reach it (halfway is only a
+    // guess): it goes there with its accidentals and dots
+    let mut staff_glyphs = staff_glyphs;
+    for i in 0..mine.len().saturating_sub(1) {
+        let (above, below) = (mine[i].bottom(), mine[i + 1].top());
+        let ledgers_reach = |h: &Glyph, from: f64, dir: f64| -> bool {
+            let mut k = 1;
+            loop {
+                let y = from + dir * k as f64 * sp;
+                let found = pg.hlines.iter().any(|l| {
+                    (l.y - y).abs() < 0.15 * sp
+                        && l.x0 <= h.x0 + 0.3 * sp
+                        && l.x1 >= h.x1 - 0.3 * sp
+                        && l.x1 - l.x0 < 4.0 * sp
+                });
+                if !found {
+                    break;
+                }
+                k += 1;
+            }
+            // the last ledger, or the staff's edge: the head on it or just past it
+            let edge = from + dir * (k - 1) as f64 * sp;
+            (h.y - edge) * dir < 0.75 * sp
+        };
+        let gap = |h: &Glyph| above + 0.6 * sp < h.y && h.y < below - 0.6 * sp;
+        let heads: Vec<(usize, Glyph)> = [i, i + 1]
+            .iter()
+            .flat_map(|&s| {
+                staff_glyphs[s]
+                    .iter()
+                    .filter(|g| smufl::head(g.code).is_some() && gap(g))
+                    .map(move |g| (s, *g))
+            })
+            .collect();
+        for (from_staff, h) in heads {
+            let up = ledgers_reach(&h, above, 1.0);
+            let down = ledgers_reach(&h, below, -1.0);
+            let to = match (up, down) {
+                (true, false) => i,
+                (false, true) => i + 1,
+                _ => continue,
+            };
+            if to == from_staff {
+                continue;
+            }
+            let goes = |g: &Glyph| {
+                (g.y - h.y).abs() < 0.3 * sp
+                    && g.x0 > h.x0 - 4.0 * sp
+                    && g.x0 < h.x1 + 2.0 * sp
+                    && (g.x0 == h.x0 && g.code == h.code
+                        || smufl::accidental(g.code).is_some()
+                        || g.code == smufl::DOT)
+            };
+            let moved: Vec<Glyph> = staff_glyphs[from_staff]
+                .iter()
+                .filter(|g| goes(g))
+                .copied()
+                .collect();
+            staff_glyphs[from_staff].retain(|g| !goes(g));
+            staff_glyphs[to].extend(moved);
+        }
+    }
     let first_event = staff_glyphs
         .iter()
         .flatten()
@@ -619,20 +681,43 @@ fn read_system(
         clef_changes.push(change);
     }
     let g0 = &staff_glyphs[0];
-    let sig: Vec<&Glyph> = g0
+    // the key signature: the accidentals before the first note, set evenly one after another;
+    // one after a wider gap is the first note's own. A lone one beside a note at its height is
+    // the note's.
+    let mut before: Vec<&Glyph> = g0
         .iter()
-        .filter(|g| {
-            smufl::accidental(g.code).is_some()
-                && g.x0 < first_event
-                && g.y < bot0 + sp
-                && !g0.iter().any(|h| {
-                    smufl::head(h.code).is_some()
-                        && 0.0 < h.x0 - g.x1
-                        && h.x0 - g.x1 < 3.0 * sp
-                        && (h.y - g.y).abs() < 0.3 * sp
-                })
-        })
+        .filter(|g| smufl::accidental(g.code).is_some() && g.x0 < first_event && g.y < bot0 + sp)
         .collect();
+    before.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let beside_note = |g: &Glyph| {
+        g0.iter().any(|h| {
+            smufl::head(h.code).is_some()
+                && 0.0 < h.x0 - g.x1
+                && h.x0 - g.x1 < 3.0 * sp
+                && (h.y - g.y).abs() < 0.3 * sp
+        })
+    };
+    let mut sig: Vec<&Glyph> = Vec::new();
+    for g in before {
+        let gap = sig.last().map(|p| g.x0 - p.x0);
+        let step = if sig.len() >= 2 {
+            Some(sig[1].x0 - sig[0].x0)
+        } else {
+            None
+        };
+        let fits = match (gap, step) {
+            (None, _) => true,
+            (Some(d), Some(s)) => d < 1.5 * s && d < 2.0 * sp,
+            (Some(d), None) => d < 1.6 * sp,
+        };
+        if !fits {
+            break;
+        }
+        sig.push(g);
+    }
+    if sig.len() == 1 && beside_note(sig[0]) {
+        sig.clear();
+    }
     let mut fifths = carry.fifths;
     if !sig.is_empty() || first_piece {
         let flats = sig
@@ -653,6 +738,19 @@ fn read_system(
     if !ts.is_empty() {
         time = time_of(&ts)?;
     }
+    // where the system's clefs, key and time end
+    let opening_end = staff_glyphs
+        .iter()
+        .flatten()
+        .filter(|g| {
+            g.x0 < first_event
+                && (smufl::clef(g.code).is_some()
+                    || smufl::is_time(g.code)
+                    || sig.iter().any(|s| (s.x0 - g.x0).abs() < 0.3 * sp))
+        })
+        .map(|g| g.x1 + 0.1)
+        .fold(f64::MIN, f64::max)
+        .max(left);
     let ev_x: Vec<f64> = staff_glyphs
         .iter()
         .flatten()
@@ -713,8 +811,10 @@ fn read_system(
         let l = if b > 0 {
             edges[b]
         } else {
+            // after the clef, key and time: the first note's own accidental is the bar's
             first_event - 0.5 * sp
-        };
+        }
+        .min(if b == 0 { opening_end } else { f64::MAX });
         let r = edges[b + 1];
         for (i, st) in mine.iter().enumerate() {
             let bar_name = |e: Untaken| {
@@ -1047,14 +1147,22 @@ fn read_system(
         let mut staves = Vec::new();
         for (i, vs) in voices_per_staff.into_iter().enumerate() {
             let name = &names[i];
-            let mut state = BTreeMap::new();
+            let mut printed: Vec<(Q, i32, i32)> = Vec::new();
+            for v in &vs {
+                let mut t = Q::ZERO;
+                for e in v {
+                    printed.extend(e.accs.iter().map(|(&p, &(a, _))| (t, p, a)));
+                    t += e.takes();
+                }
+            }
+            printed.sort_by_key(|a| a.0);
             let mut lines = Vec::new();
             for (vi, v) in vs.iter().enumerate() {
                 let key = (name.clone(), vi + 1);
                 let (line, tied_on) = write_voice(
                     v,
                     fifths,
-                    &mut state,
+                    &printed,
                     ties.get(&key).unwrap_or(&BTreeMap::new()),
                     beat,
                 )?;

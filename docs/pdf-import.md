@@ -86,10 +86,26 @@ SMuFL (LilyPond's, older Sibelius and Finale fonts), a bar whose voices do
 not add up however its rests are given out, and a notehead without its
 stem. Figured bass is not read.
 
+Dorico sets Bravura's own alternate noteheads (U+F4BC to F4BE), which are
+read as the standard ones.
+
 On the library of about 2,800 PDFs it was tried on, 2,100 are scans and
-585 use a music font that is not SMuFL; of the 62 SMuFL PDFs it reads 6
-whole (from 2 before these marks), and refuses the rest at one bar, most
-often two voices it cannot time (23) or a bar that does not add up (13).
+545 use a music font that is not SMuFL (mostly Sibelius's Opus and
+Finale's Maestro); of the 102 SMuFL PDFs it reads 12 whole (from 2 before
+these marks), and refuses the rest at one bar, most often a bar that does
+not add up (24) or two voices it cannot time (22).
+
+**Measured against answers.** Six of the PDFs have the MusicXML their
+program exported beside them (four songs, two in two keys). Compared bar
+by bar and staff by staff (each note's pitch, onset and length; not which
+voice, nor ties, slurs, words or dynamics), 568 of the 607 staff-bars are
+read right and none is written wrong: the rest are refused (21 in one
+song's triplets) or in a system refused whole (20). Before the fixes this
+measure found (a key signature's last flat taken for the first note's, the
+first note's own accidental cut off, an accidental not carried to the
+staff's other voice, a flag past the band's halfway line, a note on one
+staff's ledger lines given to the other) 16 were written wrong. Only 3 of
+the 607 had more than one reading that fills the bar.
 
 ## In the web app
 

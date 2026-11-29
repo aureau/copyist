@@ -150,13 +150,14 @@ pub fn beam_marks(events: &[Ev], beat: Q) -> Vec<String> {
     marks
 }
 
-/// One voice of one staff in one bar as tokens. `state`: the bar's accidentals so far by staff
-/// place (a staff's voices share it, as printed); `ties_in`: {place: alteration} of the notes tied
-/// over from before. Returns the tokens and the {place: alteration} tied on.
+/// One voice of one staff in one bar as tokens. `ties_in`: {place: alteration} of the notes tied
+/// over from before; `printed`: the accidentals printed on the staff in the bar, in any of its
+/// voices, as (onset, place, alteration): one holds from its note on, whichever voice's note
+/// comes after it. Returns the tokens and the {place: alteration} tied on.
 pub fn write_voice(
     events: &[Ev],
     fifths: i32,
-    state: &mut BTreeMap<i32, i32>,
+    printed: &[(Q, i32, i32)],
     ties_in: &BTreeMap<i32, i32>,
     beat: Q,
 ) -> Res<(String, BTreeMap<i32, i32>)> {
@@ -172,7 +173,10 @@ pub fn write_voice(
         marks[*k] = m;
     }
     let mut open: Vec<usize> = Vec::new(); // the tuplet groups open, outermost first
+    let mut next_onset = Q::ZERO;
     for (e, bm) in events.iter().zip(marks) {
+        let now = next_onset;
+        next_onset += e.takes();
         // tuplets: close the groups this note is not in, open the ones it starts
         let ids: Vec<usize> = e.tuplets.iter().map(|t| t.2).collect();
         let keep = open.iter().zip(&ids).take_while(|(a, b)| a == b).count();
@@ -206,14 +210,21 @@ pub fn write_voice(
             }
             Rest::Printed(_) => t.push_str(&format!("r/{}", dur_token(e.written())?)),
             Rest::None => {
+                // the bar's accidental on a place so far: the last printed before this note on the
+                // staff, in any voice (this voice's own included), else the key's
+                // `with`: a head both voices share at this onset takes the other's accidental
+                let so_far = |place: i32, with: bool| -> i32 {
+                    printed
+                        .iter()
+                        .rfind(|&&(o, p, _)| p == place && (o < now || (with && o == now)))
+                        .map_or_else(|| key_alter(fifths, place), |t| t.2)
+                };
                 let mut names = Vec::new();
                 let mut alts = BTreeMap::new();
                 let places: BTreeSet<i32> = e.places.iter().copied().collect();
                 for &place in &e.places {
                     let (alt, mark) = if let Some(&(alt, cautious)) = e.accs.get(&place) {
-                        let redundant =
-                            *state.get(&place).unwrap_or(&key_alter(fifths, place)) == alt;
-                        state.insert(place, alt);
+                        let redundant = so_far(place, false) == alt;
                         (
                             alt,
                             if cautious {
@@ -227,7 +238,7 @@ pub fn write_voice(
                     } else if let Some(&alt) = ties_in.get(&place) {
                         (alt, "")
                     } else {
-                        (*state.get(&place).unwrap_or(&key_alter(fifths, place)), "")
+                        (so_far(place, true), "")
                     };
                     alts.insert(place, alt);
                     let mut nm = pitch_name(place, alt) + mark;
@@ -340,13 +351,30 @@ mod tests {
         let mut events = vec![grace];
         events.extend(t);
         events.push(low);
-        let (line, _) =
-            write_voice(&events, 0, &mut BTreeMap::new(), &BTreeMap::new(), Q::ONE).unwrap();
+        let (line, _) = write_voice(&events, 0, &[], &BTreeMap::new(), Q::ONE).unwrap();
         assert!(
             line.starts_with(r"gs:d4/8 3:2{ \clef:bass c4/8-f1"),
             "{line}"
         );
         assert!(line.contains("e4/8"), "{line}");
         assert!(line.contains(r"} c3/4@2-gliss \!"), "{line}");
+    }
+
+    #[test]
+    fn an_accidental_holds_across_the_staff_s_voices_from_its_note_on() {
+        let a4 = 4 * 7 + 5;
+        // voice 2: a, then a sharp at beat 2; voice 1: a at beats 1 and 3
+        let printed = vec![(Q::ONE, a4, 1)];
+        let v1: Vec<Ev> = (0..4).map(|_| ev(a4, Q::ONE)).collect();
+        let (line, _) = write_voice(&v1, 1, &printed, &BTreeMap::new(), Q::ONE).unwrap();
+        // before the sharp: natural; at its onset (a head both voices share) and after: sharp
+        assert_eq!(line, "a4/4 as4/4 as4/4 as4/4", "{line}");
+        // a voice's own accidental the other voice printed already is shown, marked
+        let mut own = ev(a4, Q::ONE);
+        own.accs.insert(a4, (1, false));
+        let v2 = vec![ev(a4, Q::ONE), ev(a4, Q::ONE), own];
+        let printed = vec![(Q::ONE, a4, 1), (Q::int(2), a4, 1)];
+        let (line, _) = write_voice(&v2, 1, &printed, &BTreeMap::new(), Q::ONE).unwrap();
+        assert_eq!(line, "a4/4 as4/4 as4!/4", "{line}");
     }
 }

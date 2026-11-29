@@ -15,6 +15,10 @@ pub fn head(c: u32) -> Option<Q> {
         0xE0A2 => Some(Q::int(4)),
         0xE0A3 => Some(Q::int(2)),
         0xE0A4 => Some(Q::ONE),
+        // Bravura's own alternates, which Dorico sets: the whole, half and black heads
+        0xF4BC => Some(Q::int(4)),
+        0xF4BD => Some(Q::int(2)),
+        0xF4BE => Some(Q::ONE),
         _ => None,
     }
 }
@@ -179,3 +183,16 @@ pub fn is_tuplet_digit(c: u32) -> bool {
 }
 
 pub const STEPS: [char; 7] = ['c', 'd', 'e', 'f', 'g', 'a', 'b'];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bravura_s_own_heads_are_heads() {
+        // Dorico sets these alternates in place of the standard noteheads
+        assert_eq!(head(0xF4BC), Some(Q::int(4)));
+        assert_eq!(head(0xF4BD), Some(Q::int(2)));
+        assert_eq!(head(0xF4BE), Some(Q::ONE));
+    }
+}
