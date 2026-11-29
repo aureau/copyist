@@ -89,23 +89,47 @@ stem. Figured bass is not read.
 Dorico sets Bravura's own alternate noteheads (U+F4BC to F4BE), which are
 read as the standard ones.
 
+A tuplet's bracket may be drawn as two filled shapes, each half hooked at
+its outer end, rather than as lines: a thin shape that stops at a tuplet
+number, level with it, is the bracket's and no note's beam, and a sloped
+half is met at its inner end. A number between two staves may be either's:
+each staff takes it only if it stands within 2.5 spaces of the notes it
+would group, and of two numbers over the same notes (one staff's own, the
+other's set between them) the nearer wins. With two voices under a number,
+its notes are the voice its stems point to; a rest of the other voice at a
+note's place stays out, and a note whose stem was turned (unbeamed, with
+no note of the other voice beside it) is counted in the number's voice.
+When every stem points one way but two voices sound together, the heights
+tell the voices apart. A small note that the bar needs, or that leads to
+nothing, is a cue note in either voice. A rest standing out between two
+staves of a part, where its staff's bar does not add up, goes to the staff
+beside if both then do. A barline that only closes a break in the staff
+lines (a coda set apart on the line) ends no bar. A tie whose next note has
+an accidental of its own at its place is a slur; a curve run off a system
+that the next system does not take up as a tie (no note at its place) is
+taken out of the system before. Of two voices' notes at a slur's end, the
+one stemmed like the note at its other end (or, coming from the system
+before, like the note it left) is taken, then the one nearer its height.
+
 On the library of about 2,800 PDFs it was tried on, 2,100 are scans and
 545 use a music font that is not SMuFL (mostly Sibelius's Opus and
-Finale's Maestro); of the 102 SMuFL PDFs it reads 12 whole (from 2 before
-these marks), and refuses the rest at one bar, most often a bar that does
-not add up (24) or two voices it cannot time (22).
+Finale's Maestro); of the 102 SMuFL PDFs it reads 28 whole (12 before the
+answer measure below, 2 before these marks), and refuses the rest at one
+bar, most often a bar that does not add up (28) or two voices it cannot
+time (17).
 
 **Measured against answers.** Six of the PDFs have the MusicXML their
 program exported beside them (four songs, two in two keys). Compared bar
 by bar and staff by staff (each note's pitch, onset and length; not which
-voice, nor ties, slurs, words or dynamics), 568 of the 607 staff-bars are
-read right and none is written wrong: the rest are refused (21 in one
-song's triplets) or in a system refused whole (20). Before the fixes this
-measure found (a key signature's last flat taken for the first note's, the
-first note's own accidental cut off, an accidental not carried to the
+voice, nor ties, slurs, words or dynamics), all 607 staff-bars are read
+right, and all six PDFs read whole. Before the fixes this measure found, 16
+were written wrong (a key signature's last flat taken for the first note's,
+the first note's own accidental cut off, an accidental not carried to the
 staff's other voice, a flag past the band's halfway line, a note on one
-staff's ledger lines given to the other) 16 were written wrong. Only 3 of
-the 607 had more than one reading that fills the bar.
+staff's ledger lines given to the other) and 39 refused (one song's
+triplets in filled brackets, a coda set apart on its line, and the ties
+and slurs between two voices at a system's end). Only 3 of the 607 had
+more than one reading that fills the bar.
 
 ## In the web app
 

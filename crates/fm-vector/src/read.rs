@@ -68,6 +68,8 @@ struct Carry {
     ties: BTreeMap<(String, usize), BTreeMap<i32, i32>>,
     /// staff -> slurs open over the system's end.
     slurs: BTreeMap<String, u32>,
+    /// staff -> the stem of the note the last of them leaves (its voice).
+    slur_stems: BTreeMap<String, Option<bool>>,
     /// A repeat's start at the end of the system before.
     starts_with: Option<&'static str>,
     next_bar: i64,
@@ -261,7 +263,7 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
         }
         // the notes first: a system whose notes compile is kept
         let notes_text = read.text(&BTreeMap::new());
-        let check = |text: &str| -> Result<(), String> {
+        let check = |done: &str, text: &str| -> Result<(), String> {
             match fm_transcribe::compile(&format!("{done}\n{text}")) {
                 Ok(_) => Ok(()),
                 Err(e) => {
@@ -284,7 +286,19 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
                 }
             }
         };
-        check(&notes_text).map_err(|e| {
+        // a curve run off the system before that its next system does not take up as a tie (no
+        // note there at its place) was a slur's or a mark's: the tie goes
+        let mut tries = 0;
+        let first = read.last_bar - read.bars.len() as i64 + 1;
+        while let Err(e) = check(&done, &notes_text) {
+            let all = format!("{done}\n{notes_text}");
+            let fixed = tries < 4 && unties_last(&mut done, &e, first, &all);
+            if !fixed {
+                break;
+            }
+            tries += 1;
+        }
+        check(&done, &notes_text).map_err(|e| {
             #[cfg(not(target_arch = "wasm32"))]
             if let Ok(p) = std::env::var("FMV_REFUSED") {
                 let _ = std::fs::write(p, format!("{done}\n{notes_text}"));
@@ -306,7 +320,7 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
         let mut text = notes_text;
         if !words.is_empty() {
             let with = read.text(&words);
-            match check(&with) {
+            match check(&done, &with) {
                 Ok(()) => text = with,
                 Err(e) => notices.push(format!(
                     "the words of system {} were left out: they did not fit its notes ({})",
@@ -344,6 +358,7 @@ struct SystemRead {
     last_bar: i64,
     ends_with_start: Option<&'static str>,
     slurs_out: BTreeMap<String, u32>,
+    slur_stems: BTreeMap<String, Option<bool>>,
     slurs_in_left: BTreeMap<String, u32>,
     ties_out: BTreeMap<(String, usize), BTreeMap<i32, i32>>,
     opens_with: Option<&'static str>,
@@ -452,6 +467,9 @@ impl SystemRead {
             *slurs.entry(k.clone()).or_default() += v;
         }
         carry.slurs = slurs;
+        for (k, v) in &self.slur_stems {
+            carry.slur_stems.insert(k.clone(), *v);
+        }
         carry.starts_with = self.ends_with_start;
         carry.next_bar = self.last_bar + 1;
     }
@@ -594,6 +612,21 @@ fn read_system(
         .into_iter()
         .filter(|g| g.last().unwrap() - left > 3.0 * sp && *g.last().unwrap() >= first_event)
         .collect();
+    // a barline that only closes a break in the lines (the coda's start, set apart) ends no bar
+    let mut groups = groups;
+    let mut k = 1;
+    while k < groups.len() {
+        let (from, to) = (*groups[k - 1].last().unwrap(), groups[k][0]);
+        if mine[0]
+            .breaks
+            .iter()
+            .any(|&(a, b)| a < from + 1.0 * sp && b > to - 1.0 * sp)
+        {
+            groups.remove(k);
+        } else {
+            k += 1;
+        }
+    }
     if groups.is_empty() {
         return Err(Untaken::new("no barlines found through its top staff"));
     }
@@ -844,6 +877,7 @@ fn read_system(
         }
     }
     let mut slurs_out: BTreeMap<String, u32> = BTreeMap::new();
+    let mut slur_stems: BTreeMap<String, Option<bool>> = BTreeMap::new();
     let bot_last = mine.last().unwrap().bottom();
     for c in &pg.curves {
         if !(left - sp < c.x0
@@ -909,12 +943,14 @@ fn read_system(
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
             // one running off the system's end is a tie only if it is flat and passes over no
-            // other note
+            // other note of its voice (one stemmed the other way is the other voice's)
+            let other_voice =
+                |u: (usize, usize)| matches!((ev(a).up, ev(u).up), (Some(p), Some(q)) if p != q);
             let runs_off = c.x1 > right - 2.0 * sp
                 && c.y1 - c.y0 < 1.5 * sp
                 && !notes.iter().any(|&u| {
                     let x = ev(u).x;
-                    x > ev(a).x + 0.5 * sp && x < c.x1 - sp
+                    x > ev(a).x + 0.5 * sp && x < c.x1 - sp && !other_voice(u)
                 });
             if bnext.is_some() || runs_off {
                 let (hk, ha) = ev(a)
@@ -952,22 +988,46 @@ fn read_system(
             continue; // a mark too small to be a slur
         }
         // a slur: from the note at its left end to the note at its right
-        let lefts = notes
-            .iter()
-            .copied()
-            .min_by(|&p, &q| (ev(p).x - c.x0).abs().total_cmp(&(ev(q).x - c.x0).abs()))
-            .unwrap();
+        // of two voices' notes at its right end, the one whose head is nearer its height
+        let off_r = |p: (usize, usize)| (ev(p).right() - c.x1).abs();
+        let best_r = notes.iter().map(|&p| off_r(p)).fold(f64::MAX, f64::min);
+        let height = |p: (usize, usize)| {
+            ev(p)
+                .heads
+                .iter()
+                .map(|h| (h.y - h.y.clamp(c.y0, c.y1)).abs())
+                .fold(f64::MAX, f64::min)
+        };
+        // (one from the system before: the voice it left, by its note's stem, where that is known)
+        let name = names[si].clone();
+        let incoming = c.x0 < first_event - sp;
+        let from_stem = carry.slur_stems.get(&name).copied().flatten();
+        let unlike_from =
+            |p: (usize, usize)| incoming && from_stem.is_some() && ev(p).up != from_stem;
         let rights = notes
             .iter()
             .copied()
+            .filter(|&p| off_r(p) < best_r + 0.5 * sp)
             .min_by(|&p, &q| {
-                (ev(p).right() - c.x1)
-                    .abs()
-                    .total_cmp(&(ev(q).right() - c.x1).abs())
+                unlike_from(p)
+                    .cmp(&unlike_from(q))
+                    .then(height(p).total_cmp(&height(q)))
+                    .then(off_r(p).total_cmp(&off_r(q)))
             })
             .unwrap();
-        let name = names[si].clone();
-        if c.x0 < first_event - sp {
+        // of two voices' notes at its left end, the one stemmed as the note at its right
+        let off = |p: (usize, usize)| (ev(p).x - c.x0).abs();
+        let best = notes.iter().map(|&p| off(p)).fold(f64::MAX, f64::min);
+        let lefts = notes
+            .iter()
+            .copied()
+            .filter(|&p| off(p) < best + 0.5 * sp)
+            .min_by(|&p, &q| {
+                let unlike = |t: (usize, usize)| ev(t).up != ev(rights).up;
+                unlike(p).cmp(&unlike(q)).then(off(p).total_cmp(&off(q)))
+            })
+            .unwrap();
+        if incoming {
             // it comes from the system before (else it is a tie's second half)
             if let Some(k) = slurs_in.get_mut(&name).filter(|k| **k > 0) {
                 *k -= 1;
@@ -976,6 +1036,7 @@ fn read_system(
             continue;
         }
         if c.x1 > right - sp {
+            slur_stems.insert(name.clone(), ev(lefts).up);
             per_bar[lefts.0][si][lefts.1].slur_open += 1;
             *slurs_out.entry(name).or_default() += 1; // it goes on into the next system
             continue;
@@ -1114,6 +1175,49 @@ fn read_system(
                 .collect()
         })
         .collect();
+    // a rest out between two staves of one part may be either's: where a staff's bar does not
+    // add up, its rests in the gap go to the staff beside, if both then do
+    let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        for i in 0..mine.len() {
+            if all_voices[b][i].is_ok() {
+                continue;
+            }
+            for j in [i.wrapping_sub(1), i + 1] {
+                if j >= mine.len() || part(&names[i]) != part(&names[j]) {
+                    continue;
+                }
+                let toward_j = |y: f64| {
+                    if j < i {
+                        y < mine[i].top() - 2.0 * sp && y > mine[j].bottom()
+                    } else {
+                        y > mine[i].bottom() + 2.0 * sp && y < mine[j].top()
+                    }
+                };
+                let (gone, kept): (Vec<Ev>, Vec<Ev>) =
+                    per_bar[b][i].iter().cloned().partition(|e| {
+                        matches!(e.rest, crate::staff::Rest::Printed(_)) && toward_j(e.y())
+                    });
+                if gone.is_empty() || kept.is_empty() {
+                    continue;
+                }
+                let mut there = per_bar[b][j].clone();
+                there.extend(gone);
+                there.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let here_v = voices_of(kept.clone(), sp, len, Some(edges[b + 1]), may_be_short);
+                let there_v = voices_of(there.clone(), sp, len, Some(edges[b + 1]), may_be_short);
+                if let (Ok(h), Ok(t)) = (here_v, there_v) {
+                    per_bar[b][i] = kept;
+                    per_bar[b][j] = there;
+                    all_voices[b][i] = Ok(h);
+                    all_voices[b][j] = Ok(t);
+                    break;
+                }
+            }
+        }
+    }
     untie_strays(&mut all_voices);
     let mut ties = carry.ties.clone();
     let mut number = first_number;
@@ -1221,6 +1325,7 @@ fn read_system(
         last_bar: number - 1,
         ends_with_start: styles.last().and_then(|s| s.1),
         slurs_out,
+        slur_stems,
         slurs_in_left,
         ties_out: ties,
         opens_with: opens_with.or(first_bar_start),
@@ -1395,11 +1500,84 @@ fn cross_staff(per_bar: &mut [Vec<Vec<Ev>>], names: &[String]) {
     }
 }
 
+/// Takes out the tie that a compile error says finds no note in the next bar, where that bar is
+/// `first` (a new system's first) and the tie is in the text before it.
+fn unties_last(done: &mut String, msg: &str, first: i64, all: &str) -> bool {
+    let Some(at) = msg.find("the tie from bar ") else {
+        return false;
+    };
+    let rest = &msg[at + "the tie from bar ".len()..];
+    let Some((from, rest)) = rest.split_once(" wants ") else {
+        return false;
+    };
+    let Some((pitch, _)) = rest.split_once(" next") else {
+        return false;
+    };
+    if from.parse::<i64>().ok() != Some(first - 1) {
+        return false;
+    }
+    // the voice: the label of the line the error names
+    let Some(line_no) = msg
+        .split("line ")
+        .nth(1)
+        .and_then(|t| t.split(':').next())
+        .and_then(|t| t.trim().parse::<usize>().ok())
+    else {
+        return false;
+    };
+    let Some(label) = all
+        .lines()
+        .nth(line_no.saturating_sub(1))
+        .and_then(|l| l.split_once(':'))
+        .map(|(a, _)| a.trim().to_string())
+    else {
+        return false;
+    };
+    // the bar's block, the voice's line in it, and the last tie on that pitch there
+    let mut in_bar = false;
+    let mut offset = 0;
+    let mut target: Option<(usize, String)> = None;
+    for line in done.split_inclusive('\n') {
+        let t = line.trim_end();
+        if let Some(n) = t.strip_prefix("bar ") {
+            in_bar = n.split_whitespace().next() == Some(from);
+        } else if in_bar && t.split_once(':').is_some_and(|(a, _)| a.trim() == label) {
+            target = Some((offset, line.to_string()));
+        }
+        offset += line.len();
+    }
+    let Some((start, line)) = target else {
+        return false;
+    };
+    let mut cut = None;
+    for (i, _) in line.match_indices(pitch) {
+        // the pitch whole (not the end of another), then its tie in the same token
+        let before = line[..i].chars().last();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let tail = &line[i + pitch.len()..];
+        let token_end = tail.find([' ', '>']).unwrap_or(tail.len());
+        if let Some(k) = tail[..token_end.max(tail.find(' ').unwrap_or(tail.len()))]
+            .find('~')
+            .filter(|&k| !tail[..k].contains(' '))
+        {
+            cut = Some(i + pitch.len() + k);
+        }
+    }
+    let Some(k) = cut else {
+        return false;
+    };
+    done.replace_range(start + k..start + k + 1, "");
+    true
+}
+
 /// A bar's voices, staff by staff, or why a staff's could not be timed.
 type BarVoices = Vec<Result<Vec<Vec<Ev>>, String>>;
 
 /// Ties drawn to a note of another voice (two voices on a staff): a tie whose voice's next note,
-/// in the bar or the next, does not have its place is not this voice's, and is dropped.
+/// in the bar or the next, does not have its place is not this voice's, and is dropped. So is one
+/// to a note with an accidental of its own there: the pitch changes, and the curve is a slur's.
 fn untie_strays(all: &mut [BarVoices]) {
     let staves = all.first().map_or(0, |b| b.len());
     for st in 0..staves {
@@ -1425,7 +1603,14 @@ fn untie_strays(all: &mut [BarVoices]) {
                     continue;
                 }
                 let next: BTreeSet<i32> = match &all[bb][st] {
-                    Ok(vs) => vs[vi][kb].places.iter().copied().collect(),
+                    Ok(vs) => {
+                        let n = &vs[vi][kb];
+                        n.places
+                            .iter()
+                            .copied()
+                            .filter(|p| n.accs.get(p).is_none_or(|a| a.1))
+                            .collect()
+                    }
                     Err(_) => continue,
                 };
                 if let Ok(vs) = &mut all[ba][st] {
@@ -1433,5 +1618,24 @@ fn untie_strays(all: &mut [BarVoices]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tie_the_next_system_does_not_take_up_is_taken_out() {
+        let mut done = "bar 31\nP.1: c5/4 a4/2.~\nP.1/2: a4/8 c4/8~ c4/4 <a3 c4>/4\n".to_string();
+        let all = format!("{done}\nbar 32 system\nP.1: f4/2 a4/8 g4/8 f4/4\n");
+        let msg = "bar 32, line 6: the tie from bar 31 wants a4 next, and this note is f4";
+        assert!(unties_last(&mut done, msg, 32, &all));
+        assert_eq!(
+            done,
+            "bar 31\nP.1: c5/4 a4/2.\nP.1/2: a4/8 c4/8~ c4/4 <a3 c4>/4\n"
+        );
+        // a tie from further back is not the new system's to take out
+        assert!(!unties_last(&mut done, msg, 33, &all));
     }
 }

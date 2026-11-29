@@ -59,6 +59,8 @@ pub struct Staff {
     pub lines: [f64; 5],
     pub left: f64,
     pub right: f64,
+    /// Where its lines stop and start again within it (a coda set apart on the line).
+    pub breaks: Vec<(f64, f64)>,
 }
 
 impl Staff {
@@ -401,10 +403,21 @@ impl Page {
                 let xs = run.iter().flat_map(|(_, xs)| xs.iter());
                 let left = xs.clone().map(|x| x.0).fold(f64::MAX, f64::min);
                 let right = xs.map(|x| x.1).fold(f64::MIN, f64::max);
+                let mut top: Vec<(f64, f64)> = run[0].1.clone();
+                top.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut breaks = Vec::new();
+                let mut reach = f64::MIN;
+                for (x0, x1) in top {
+                    if reach > f64::MIN && x0 - reach > 2.0 * lo {
+                        breaks.push((reach, x0));
+                    }
+                    reach = reach.max(x1);
+                }
                 out.push(Staff {
                     lines: [run[0].0, run[1].0, run[2].0, run[3].0, run[4].0],
                     left,
                     right,
+                    breaks,
                 });
                 i += 5;
             } else {
@@ -412,5 +425,40 @@ impl Page {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_staff_s_lines_stopped_and_started_again_are_a_break() {
+        // a coda set apart on the line: each line drawn from 70 to 150, and again from 170
+        let mut hlines = Vec::new();
+        for k in 0..5 {
+            let y = 100.0 + 3.4 * k as f64;
+            hlines.push(HLine {
+                x0: 70.0,
+                x1: 150.0,
+                y,
+                w: 0.5,
+            });
+            hlines.push(HLine {
+                x0: 170.0,
+                x1: 570.0,
+                y,
+                w: 0.5,
+            });
+        }
+        let pg = Page {
+            width: 600.0,
+            hlines,
+            ..Page::default()
+        };
+        let st = pg.staves();
+        assert_eq!(st.len(), 1);
+        assert_eq!((st[0].left, st[0].right), (70.0, 570.0));
+        assert_eq!(st[0].breaks, vec![(150.0, 170.0)]);
     }
 }
