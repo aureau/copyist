@@ -1,0 +1,18 @@
+[package]
+name = "fm-transcribe"
+description = "The .fmn compiler: a score written as text (docs/transcribing.md) checked bar by bar and compiled to MusicXML. Used by the CLI, the scan-to-score skill and the web player's PDF reading."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The tests read the compiled MusicXML back.
+fm-musicxml.workspace = true
