@@ -61,10 +61,10 @@ pub const DOT: u32 = 0xE1E7;
 
 pub fn clef(c: u32) -> Option<&'static str> {
     match c {
-        0xE050 => Some("treble"),
+        0xE050 | 0xE07A => Some("treble"),
         0xE052 => Some("treble8"),
-        0xE062 => Some("bass"),
-        0xE05C => Some("alto"),
+        0xE062 | 0xE07C => Some("bass"),
+        0xE05C | 0xE07B => Some("alto"),
         _ => None,
     }
 }
@@ -104,6 +104,38 @@ pub fn dynamic_letter(c: u32) -> Option<char> {
     }
 }
 
+/// A dynamic drawn as one glyph (SMuFL's ligatures), as its letters.
+pub fn dynamic_word(c: u32) -> Option<&'static str> {
+    Some(match c {
+        0xE529 => "pppp",
+        0xE52A => "ppp",
+        0xE52B => "pp",
+        0xE52C => "mp",
+        0xE52D => "mf",
+        0xE52E => "pf",
+        0xE52F => "ff",
+        0xE530 => "fff",
+        0xE531 => "ffff",
+        0xE534 => "fp",
+        0xE535 => "fz",
+        0xE536 => "sf",
+        0xE537 => "sfp",
+        0xE538 => "sfpp",
+        0xE539 => "sfz",
+        0xE53B => "sffz",
+        0xE53C => "rf",
+        0xE53D => "rfz",
+        _ => return None,
+    })
+}
+
+/// A dynamic's letters, from a letter glyph or a ligature.
+pub fn dynamic_text(c: u32) -> Option<String> {
+    dynamic_letter(c)
+        .map(String::from)
+        .or_else(|| dynamic_word(c).map(String::from))
+}
+
 pub fn is_fermata(c: u32) -> bool {
     c == 0xE4C0 || c == 0xE4C1
 }
@@ -120,6 +152,23 @@ pub fn articulation(c: u32) -> Option<&'static str> {
     }
 }
 
+/// An ornament, a breath, an arpeggio or a tremolo's strokes, as the format writes it.
+pub fn ornament(c: u32) -> Option<&'static str> {
+    match c {
+        0xE566 => Some("-tr"),
+        0xE567 | 0xE568 => Some("-turn"),
+        0xE56C => Some("-prall"),
+        0xE56D => Some("-mordent"),
+        0xE4CE | 0xE4CF => Some("-breath"),
+        0xE63C | 0xE63D | 0xE634 | 0xE635 => Some("-arp"),
+        0xE220 => Some("-trem1"),
+        0xE221 => Some("-trem2"),
+        0xE222 => Some("-trem3"),
+        0xE223 => Some("-trem4"),
+        _ => None,
+    }
+}
+
 /// Repeat dots: two in one glyph, or one each.
 pub fn is_repeat_dot(c: u32) -> bool {
     c == 0xE043 || c == 0xE044
@@ -127,18 +176,6 @@ pub fn is_repeat_dot(c: u32) -> bool {
 
 pub fn is_tuplet_digit(c: u32) -> bool {
     (0xE880..=0xE889).contains(&c)
-}
-
-/// Marks the reader does not take, named for the reason it gives.
-pub fn untaken(c: u32) -> Option<&'static str> {
-    match c {
-        0xE566 => Some("a trill"),
-        0xE567 => Some("a turn"),
-        0xE56C | 0xE56D => Some("a mordent"),
-        0xE650 | 0xE655 => Some("a pedal mark"),
-        0xE510..=0xE514 => Some("an ottava"),
-        _ => None,
-    }
 }
 
 pub const STEPS: [char; 7] = ['c', 'd', 'e', 'f', 'g', 'a', 'b'];

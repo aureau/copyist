@@ -18,13 +18,15 @@ use crate::words::{words_of, Word};
 pub struct Marks {
     pub jumps: Vec<(usize, &'static str)>,
     pub endings: Vec<(usize, String)>,
+    /// The ending whose bracket runs on past the system's end (no hook closes it there).
+    pub runs_on: Option<String>,
 }
 
 const SEGNO: u32 = 0xE047;
 const CODA: u32 = 0xE048;
 
 /// Words on one baseline that run on, as phrases ("D.S. al Coda").
-fn phrases(words: Vec<Word>) -> Vec<Word> {
+pub fn phrases(words: Vec<Word>) -> Vec<Word> {
     let mut ws = words;
     ws.sort_by(|a, b| a.base.total_cmp(&b.base).then(a.x0.total_cmp(&b.x0)));
     let mut out: Vec<Word> = Vec::new();
@@ -46,7 +48,7 @@ fn phrases(words: Vec<Word>) -> Vec<Word> {
 }
 
 /// A phrase as a jump's name, when it is one.
-fn jump_named(text: &str) -> Option<&'static str> {
+pub fn jump_named(text: &str) -> Option<&'static str> {
     let t: String = text
         .to_lowercase()
         .split_whitespace()
@@ -90,7 +92,7 @@ fn jump_named(text: &str) -> Option<&'static str> {
 }
 
 /// An ending's number as printed ("1.", "2", "1, 2."), as `1` or `1,2`.
-fn ending_numbers(text: &str) -> Option<String> {
+pub fn ending_numbers(text: &str) -> Option<String> {
     let t = text.trim().trim_end_matches('.');
     let nums: Vec<&str> = t.split(',').map(str::trim).collect();
     if nums.iter().all(|n| {
@@ -104,8 +106,15 @@ fn ending_numbers(text: &str) -> Option<String> {
 
 /// The marks over a system whose bars stand between the given edges (left,
 /// right). `ceiling` is where the system's band begins (the system above's
-/// last staff, or the page's top).
-pub fn marks(pg: &Page, sys: &System, bars: &[(f64, f64)], ceiling: f64) -> Marks {
+/// last staff, or the page's top); `carried`, the ending whose bracket ran on
+/// from the system before.
+pub fn marks(
+    pg: &Page,
+    sys: &System,
+    bars: &[(f64, f64)],
+    ceiling: f64,
+    carried: Option<&str>,
+) -> Marks {
     let mut out = Marks::default();
     let (Some(top), Some(&(first_left, _)), Some(&(_, last_right))) =
         (sys.staves.first(), bars.first(), bars.last())
@@ -154,9 +163,36 @@ pub fn marks(pg: &Page, sys: &System, bars: &[(f64, f64)], ceiling: f64) -> Mark
                         out.endings.push((b, nums.clone()));
                     }
                 }
+                if runs_past(pg, l, last_right, sp) {
+                    out.runs_on = Some(nums.clone());
+                }
             }
         }
     }
+    // an ending's bracket run on from the system before: a line over the first bars with no
+    // number at its start
+    if let Some(nums) = carried {
+        let numbered: Vec<f64> = out.endings.iter().map(|e| bars[e.0].0).collect();
+        let line = pg.hlines.iter().find(|l| {
+            above(l.y)
+                && top.top() - l.y < 8.0 * sp
+                && l.x0 < first_left + 2.0 * sp
+                && l.x1 - l.x0 > 2.0 * sp
+                && !numbered.iter().any(|&x| (x - l.x0).abs() < 2.0 * sp)
+        });
+        if let Some(l) = line {
+            for (b, &(bl, br)) in bars.iter().enumerate() {
+                let mid = (bl + br) / 2.0;
+                if mid <= l.x1 + sp && !out.endings.iter().any(|e| e.0 == b) {
+                    out.endings.push((b, nums.to_string()));
+                }
+            }
+            if runs_past(pg, l, last_right, sp) {
+                out.runs_on = Some(nums.to_string());
+            }
+        }
+    }
+    out.endings.sort();
     for g in pg
         .glyphs
         .iter()
@@ -184,6 +220,14 @@ pub fn marks(pg: &Page, sys: &System, bars: &[(f64, f64)], ceiling: f64) -> Mark
     out.jumps.sort();
     out.jumps.dedup();
     out
+}
+
+/// Whether an ending's bracket reaches the system's end open (no hook down at its end).
+fn runs_past(pg: &Page, l: &crate::page::HLine, last_right: f64, sp: f64) -> bool {
+    l.x1 > last_right - sp
+        && !pg.vlines.iter().any(|v| {
+            (v.x - l.x1).abs() < 0.4 * sp && (v.y0 - l.y).abs() < 0.4 * sp && v.y1 - v.y0 > sp
+        })
 }
 
 #[cfg(test)]

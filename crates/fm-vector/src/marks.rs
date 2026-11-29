@@ -1,0 +1,788 @@
+//! A system's marks that are not notes, each put on the note it stands at as the format writes
+//! it: hairpins, words over and under the staves (tempo, expression), chord symbols, rehearsal
+//! marks, the pedal, ottava lines, glissandos and fingering. Hairpins, the pedal and ottava lines
+//! run on from one system into the next.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::jumps::{ending_numbers, jump_named, phrases};
+use crate::page::{Glyph, Page, Staff};
+use crate::staff::{Ev, Rest};
+use crate::words::{words_of, Word};
+
+/// What runs on over a system's end.
+#[derive(Clone, Debug, Default)]
+pub struct Open {
+    /// Staves with a hairpin open.
+    pub hairpins: BTreeSet<String>,
+    /// Staves whose pedal is down.
+    pub pedal: BTreeSet<String>,
+    /// Staves under an ottava line.
+    pub ottava: BTreeSet<String>,
+}
+
+/// A system as the marks need it.
+pub struct Sys<'a> {
+    pub pg: &'a Page,
+    pub staves: &'a [Staff],
+    pub names: &'a [String],
+    /// Each bar's left and right edges.
+    pub bars: &'a [(f64, f64)],
+    pub sp: f64,
+    pub right: f64,
+    /// The first note or rest of the system (what stands left of it is the system's start).
+    pub first_event: f64,
+    /// Where the system's band begins above.
+    pub ceiling: f64,
+    /// Staves with words sung under them: no other words are read there.
+    pub sung: &'a BTreeSet<usize>,
+}
+
+/// Per bar, per staff: its notes and rests.
+pub type Bars = Vec<Vec<Vec<Ev>>>;
+
+impl Sys<'_> {
+    fn bar_at(&self, x: f64) -> usize {
+        self.bars
+            .iter()
+            .position(|&(_, r)| x < r)
+            .unwrap_or(self.bars.len() - 1)
+    }
+
+    /// The staff a mark at height y belongs to: the one over it, or the top one.
+    /// The staff a mark between staves is of: the upper one (a piano's marks stand between its
+    /// hands), unless the mark stands much nearer the lower one (a singer's stand over the staff).
+    fn staff_over(&self, y: f64) -> usize {
+        let above = (0..self.staves.len())
+            .filter(|&j| self.staves[j].top() < y)
+            .max()
+            .unwrap_or(0);
+        let below = above + 1;
+        if below < self.staves.len() && y > self.staves[above].bottom() {
+            let up = y - self.staves[above].bottom();
+            let down = self.staves[below].top() - y;
+            if down < 0.5 * up {
+                return below;
+            }
+        }
+        above
+    }
+
+    /// The staff a mark is nearest (above it or below it), and whether the mark is above it.
+    fn nearest_staff(&self, y: f64) -> (usize, bool) {
+        let d = |j: usize| {
+            let s = &self.staves[j];
+            if y < s.top() {
+                s.top() - y
+            } else if y > s.bottom() {
+                y - s.bottom()
+            } else {
+                0.0
+            }
+        };
+        let j = (0..self.staves.len())
+            .min_by(|&a, &b| d(a).total_cmp(&d(b)))
+            .unwrap_or(0);
+        (j, y < self.staves[j].top() + 2.0 * self.sp)
+    }
+
+    fn top(&self) -> f64 {
+        self.staves[0].top()
+    }
+
+    fn bottom(&self) -> f64 {
+        self.staves.last().map_or(0.0, |s| s.bottom())
+    }
+}
+
+/// Put `tok` on staff `i` at x: before the first note or rest at x or after it in x's bar, else
+/// after the bar's last.
+pub fn put(bars: &mut Bars, s: &Sys, i: usize, x: f64, tok: String) {
+    let b = s.bar_at(x);
+    let tol = 0.8 * s.sp;
+    let evs = &mut bars[b][i];
+    if let Some(e) = evs
+        .iter_mut()
+        .filter(|e| e.rest != Rest::Blank && e.grace.is_none())
+        .find(|e| e.x >= x - tol)
+    {
+        e.before.push(tok);
+    } else if let Some(e) = evs.iter_mut().rev().find(|e| e.grace.is_none()) {
+        e.after.push(tok);
+    }
+}
+
+/// Put `tok` before the first note or rest of staff `i` in the system.
+fn put_first(bars: &mut Bars, i: usize, tok: String) {
+    for bar in bars.iter_mut() {
+        if let Some(e) = bar[i]
+            .iter_mut()
+            .find(|e| e.rest != Rest::Blank && e.grace.is_none())
+        {
+            e.before.push(tok);
+            return;
+        }
+    }
+}
+
+/// What the marks give besides the notes' own.
+#[derive(Debug, Default)]
+pub struct Placed {
+    /// A bar's tempo (`"Moderately" 2=79`), by the bar's index in the system.
+    pub tempos: Vec<(usize, String)>,
+}
+
+/// A drawn line neither level nor upright: x0, y0, x1, y1, width.
+type Diagonal = (f64, f64, f64, f64, f64);
+
+/// A fingering digit by its note: its distance, the digit, the head it is of.
+type Finger = (f64, u8, Option<usize>);
+
+/// Everything, in order.
+pub fn place(s: &Sys, bars: &mut Bars, open: &mut Open) -> Placed {
+    let mut used: Vec<usize> = Vec::new(); // diagonals taken
+    hairpins(s, bars, open, &mut used);
+    ottavas(s, bars, open);
+    pedals(s, bars, open);
+    glissandos(s, bars, &used);
+    let words = band_words(s);
+    let mut taken = vec![false; words.len()];
+    fingering(s, bars, &words, &mut taken);
+    texts(s, bars, &words, &mut taken)
+}
+
+/// The page's words in the system's band, not in a chord frame.
+fn band_words(s: &Sys) -> Vec<Word> {
+    let lo = s.top() - 10.0 * s.sp;
+    let hi = s.bottom() + 6.0 * s.sp;
+    let (l, r) = (s.bars[0].0 - 2.0 * s.sp, s.right + 2.0 * s.sp);
+    words_of(s.pg)
+        .into_iter()
+        .filter(|w| {
+            let cx = (w.x0 + w.x1) / 2.0;
+            let cy = w.base - 0.35 * w.size;
+            w.base > s.ceiling.max(lo)
+                && w.base < hi
+                && l < cx
+                && cx < r
+                && !s.pg.in_frame(cx, cy)
+                && !s
+                    .pg
+                    .frames
+                    .iter()
+                    .any(|f| f.1 - 1.0 < cy && cy < f.3 && f.0 - 3.0 * s.sp < cx && cx < f.2)
+        })
+        .collect()
+}
+
+/// Hairpins: two straight lines from one point opening apart (a crescendo opens to the right).
+fn hairpins(s: &Sys, bars: &mut Bars, open: &mut Open, used: &mut Vec<usize>) {
+    let sp = s.sp;
+    let ds: Vec<(usize, &Diagonal)> =
+        s.pg.diagonals
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.2 - d.0 > 1.5 * sp
+                    && (d.3 - d.1).abs() < 0.35 * (d.2 - d.0)
+                    && d.1 > s.top() - 8.0 * sp
+                    && d.1 < s.bottom() + 8.0 * sp
+                    && d.0 > s.bars[0].0 - 3.0 * sp
+                    && d.2 < s.right + sp
+            })
+            .collect();
+    // the pairs: (crescendo, staff, left, right)
+    let mut pins: Vec<(bool, usize, f64, f64)> = Vec::new();
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    for (a, &(ia, da)) in ds.iter().enumerate() {
+        for &(ib, db) in &ds[a + 1..] {
+            if taken.contains(&ia) || taken.contains(&ib) {
+                continue;
+            }
+            if (da.0 - db.0).abs() > 0.5 * sp || (da.2 - db.2).abs() > 0.5 * sp {
+                continue;
+            }
+            let gl = (da.1 - db.1).abs();
+            let gr = (da.3 - db.3).abs();
+            // one end closed (or nearly, where a hairpin runs on from the system before), the
+            // other open
+            if gl.max(gr) < 0.5 * sp || gl.max(gr) > 3.0 * sp || (gl - gr).abs() < 0.3 * sp {
+                continue;
+            }
+            taken.insert(ia);
+            taken.insert(ib);
+            used.extend([ia, ib]);
+            let y = (da.1 + da.3 + db.1 + db.3) / 4.0;
+            pins.push((gl < gr, s.staff_over(y), da.0.min(db.0), da.2.max(db.2)));
+        }
+    }
+    pins.sort_by(|a, b| a.2.total_cmp(&b.2));
+    // a hairpin from the system before runs on in one at this one's start, or ended there
+    let before = open.hairpins.clone();
+    let mut continued: BTreeSet<usize> = BTreeSet::new();
+    for (k, p) in pins.iter().enumerate() {
+        if p.2 < s.first_event
+            && before.contains(&s.names[p.1])
+            && !continued.iter().any(|&c| pins[c].1 == p.1)
+        {
+            continued.insert(k);
+        }
+    }
+    for (i, name) in s.names.iter().enumerate() {
+        if before.contains(name) && !continued.iter().any(|&c| pins[c].1 == i) {
+            put_first(bars, i, "\\!".into());
+            open.hairpins.remove(name);
+        }
+    }
+    for (k, &(cresc, i, x0, x1)) in pins.iter().enumerate() {
+        let name = &s.names[i];
+        if !continued.contains(&k) {
+            put(
+                bars,
+                s,
+                i,
+                x0,
+                if cresc { "\\<" } else { "\\>" }.to_string(),
+            );
+        }
+        if x1 > s.right - 0.8 * sp {
+            open.hairpins.insert(name.clone());
+        } else {
+            put(bars, s, i, x1, "\\!".into());
+            open.hairpins.remove(name);
+        }
+    }
+}
+
+/// Glyphs of the music font over the system, of the given codes.
+fn glyphs_of<'a>(s: &'a Sys, codes: &'a [u32]) -> impl Iterator<Item = &'a Glyph> + 'a {
+    let (lo, hi) = (
+        (s.top() - 10.0 * s.sp).max(s.ceiling),
+        s.bottom() + 8.0 * s.sp,
+    );
+    let (l, r) = (s.bars[0].0 - 3.0 * s.sp, s.right + s.sp);
+    s.pg.glyphs
+        .iter()
+        .filter(move |g| codes.contains(&g.code) && lo < g.y && g.y < hi && l < g.x0 && g.x0 < r)
+}
+
+/// Where a line drawn in pieces from x (dashes, or a pedal's line broken by its changes) ends:
+/// the level pieces at about height y, each starting within `gap` of the one before. Returns
+/// the end and the gaps between pieces.
+fn line_from(pg: &Page, x: f64, y: f64, tol: f64, gap: f64) -> Option<(f64, Vec<(f64, f64)>)> {
+    let mut pieces: Vec<(f64, f64, f64)> = pg
+        .hlines
+        .iter()
+        .filter(|h| (h.y - y).abs() < tol && h.x1 > x)
+        .map(|h| (h.x0, h.x1, h.y))
+        .collect();
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let first = pieces.iter().position(|p| p.0 < x + gap)?;
+    let line_y = pieces[first].2;
+    let mut end = pieces[first].1;
+    let mut gaps = Vec::new();
+    for p in &pieces[first + 1..] {
+        if (p.2 - line_y).abs() > 0.3 {
+            continue;
+        }
+        if p.0 > end + gap {
+            break;
+        }
+        if p.0 > end + 0.3 {
+            gaps.push((end, p.0));
+        }
+        end = end.max(p.1);
+    }
+    Some((end, gaps))
+}
+
+/// Ottava lines: `8va` (or `8vb`, `15ma`, `15mb`) and a dashed line to the last note it covers.
+/// The notes are read as printed; the compiler sounds them where the line says.
+fn ottavas(s: &Sys, bars: &mut Bars, open: &mut Open) {
+    let sp = s.sp;
+    let codes = [
+        0xE510, 0xE511, 0xE512, 0xE513, 0xE514, 0xE515, 0xE516, 0xE51C, 0xE51D,
+    ];
+    let mut here: BTreeSet<usize> = BTreeSet::new();
+    let mut gs: Vec<&Glyph> = glyphs_of(s, &codes).collect();
+    gs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    // one mark a line: an "8" and its "va" are one
+    gs.dedup_by(|b, a| (b.x0 - a.x1) < 0.5 * sp && (b.y - a.y).abs() < sp);
+    for g in gs {
+        let fifteen = matches!(g.code, 0xE514 | 0xE515 | 0xE516 | 0xE51D);
+        // below its staff (or marked bassa) it sounds lower
+        let bassa = matches!(g.code, 0xE512 | 0xE513 | 0xE516 | 0xE51C | 0xE51D)
+            || s.staves
+                .iter()
+                .any(|st| g.y > st.bottom() && g.y < st.bottom() + 6.0 * sp)
+                && !s
+                    .staves
+                    .iter()
+                    .any(|st| g.y < st.top() && g.y > st.top() - 6.0 * sp);
+        let i = if bassa {
+            (0..s.staves.len())
+                .filter(|&j| s.staves[j].bottom() < g.y)
+                .max()
+                .unwrap_or(0)
+        } else {
+            (0..s.staves.len())
+                .find(|&j| s.staves[j].top() > g.y)
+                .unwrap_or(s.staves.len() - 1)
+        };
+        let name = &s.names[i];
+        let tok = match (fifteen, bassa) {
+            (false, false) => "\\8va",
+            (false, true) => "\\8vb",
+            (true, false) => "\\15ma",
+            (true, true) => "\\15mb",
+        };
+        let end =
+            line_from(s.pg, g.x1, g.y - 0.4 * sp, 1.2 * sp, 2.0 * sp).map_or(g.x1, |(e, _)| e);
+        let runs_on = g.x0 < s.first_event && open.ottava.contains(name);
+        if !runs_on {
+            if open.ottava.contains(name) {
+                put(bars, s, i, g.x0, "\\loco".into());
+            }
+            put(bars, s, i, g.x0, tok.into());
+        }
+        here.insert(i);
+        if end > s.right - sp {
+            open.ottava.insert(name.clone());
+        } else {
+            // the line ends over its last note: the music after it is as printed
+            put(bars, s, i, end + 0.8 * sp + 0.01, "\\loco".into());
+            open.ottava.remove(name);
+        }
+    }
+    for i in 0..s.names.len() {
+        if !here.contains(&i) && open.ottava.remove(&s.names[i]) {
+            put_first(bars, i, "\\loco".into());
+        }
+    }
+}
+
+/// The pedal: `Ped.` where it goes down and `*` where it comes up, or a line under the notes
+/// from `Ped.` to a hook, notched where it changes.
+fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
+    let sp = s.sp;
+    let mut marks: Vec<(f64, usize, &'static str)> = Vec::new();
+    let mut lined: BTreeSet<usize> = BTreeSet::new();
+    let mut runs_off: BTreeSet<usize> = BTreeSet::new();
+    let mut starts: Vec<(f64, f64, usize)> = Vec::new(); // where a line may start: x, y, staff
+    for g in glyphs_of(s, &[0xE650, 0xE651, 0xE655, 0xE656]) {
+        let i = s.staff_over(g.y);
+        match g.code {
+            0xE650 | 0xE651 => {
+                marks.push((g.x0, i, "\\ped"));
+                starts.push((g.x1, g.y, i));
+            }
+            0xE655 => marks.push((g.x0, i, "\\ped*")),
+            _ => marks.push((g.x0, i, "\\ped^")),
+        }
+    }
+    // a line that runs on from the system before
+    for (i, name) in s.names.iter().enumerate() {
+        if open.pedal.contains(name) {
+            let st = &s.staves[i];
+            if let Some(h) = s.pg.hlines.iter().find(|h| {
+                h.x0 < s.first_event
+                    && h.x1 > s.first_event
+                    && h.y > st.bottom() + sp
+                    && h.y < st.bottom() + 8.0 * sp
+                    && h.x1 - h.x0 > 2.0 * sp
+            }) {
+                starts.push((h.x0, h.y, i));
+            }
+        }
+    }
+    for (x, y, i) in starts {
+        let Some((end, gaps)) = line_from(s.pg, x, y, 1.5 * sp, 2.5 * sp) else {
+            continue;
+        };
+        if end - x < 1.0 * sp {
+            continue;
+        }
+        lined.insert(i);
+        for (a, b) in gaps {
+            marks.push(((a + b) / 2.0, i, "\\ped^"));
+        }
+        if end > s.right - sp {
+            runs_off.insert(i);
+        } else {
+            marks.push((end, i, "\\ped*"));
+        }
+    }
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (x, i, tok) in marks {
+        let name = &s.names[i];
+        match tok {
+            "\\ped" => {
+                open.pedal.insert(name.clone());
+            }
+            "\\ped*" => {
+                open.pedal.remove(name);
+            }
+            _ => {}
+        }
+        put(bars, s, i, x, tok.into());
+    }
+    // a line that goes on into the next system leaves the pedal down
+    for i in lined {
+        if runs_off.contains(&i) {
+            open.pedal.insert(s.names[i].clone());
+        }
+    }
+}
+
+/// Glissandos: a straight line from a note's head to a later head, not level.
+fn glissandos(s: &Sys, bars: &mut Bars, used: &[usize]) {
+    let sp = s.sp;
+    for (k, d) in s.pg.diagonals.iter().enumerate() {
+        if used.contains(&k) || d.2 - d.0 < 1.5 * sp || (d.3 - d.1).abs() < 0.3 * sp {
+            continue;
+        }
+        if !(s.top() - 4.0 * sp < d.1 && d.1 < s.bottom() + 4.0 * sp) {
+            continue;
+        }
+        // the note it leaves and the one it reaches
+        let mut from: Option<(usize, usize, usize)> = None;
+        let mut to = false;
+        for (b, bar) in bars.iter().enumerate() {
+            for (i, evs) in bar.iter().enumerate() {
+                for (n, e) in evs.iter().enumerate() {
+                    if !e.is_note() {
+                        continue;
+                    }
+                    let near = |x: f64, y: f64, right: bool| {
+                        e.heads.iter().any(|h| {
+                            let dx = if right { x - h.x1 } else { h.x0 - x };
+                            -0.3 * sp < dx && dx < 1.5 * sp && (h.y - y).abs() < 1.2 * sp
+                        })
+                    };
+                    if near(d.0, d.1, true) {
+                        from = Some((b, i, n));
+                    }
+                    if near(d.2, d.3, false) {
+                        to = true;
+                    }
+                }
+            }
+        }
+        if let (Some((b, i, n)), true) = (from, to) {
+            bars[b][i][n].gliss = true;
+        }
+    }
+}
+
+/// Fingering: a digit 1 to 5 by a note's heads, set as text or in the music font.
+fn fingering(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) {
+    let sp = s.sp;
+    let mut digits: Vec<(f64, f64, u8, Option<usize>)> = Vec::new(); // x, y, finger, word
+    for (k, w) in words.iter().enumerate() {
+        if w.text.len() == 1 && w.size < 3.0 * sp {
+            if let Some(f) = w.text.chars().next().and_then(|c| c.to_digit(10)) {
+                if (1..=5).contains(&f) {
+                    digits.push((
+                        (w.x0 + w.x1) / 2.0,
+                        w.base - 0.35 * w.size,
+                        f as u8,
+                        Some(k),
+                    ));
+                }
+            }
+        }
+    }
+    for g in glyphs_of(s, &[0xED11, 0xED12, 0xED13, 0xED14, 0xED15]) {
+        digits.push((
+            (g.x0 + g.x1) / 2.0,
+            g.y - 0.4 * sp,
+            (g.code - 0xED10) as u8,
+            None,
+        ));
+    }
+    // per note: the digits by it
+    let mut by_note: BTreeMap<(usize, usize, usize), Vec<Finger>> = BTreeMap::new();
+    for (x, y, f, k) in digits {
+        if x < s.first_event - 0.5 * sp {
+            continue; // a bar's number
+        }
+        let mut best: Option<((usize, usize, usize), f64)> = None;
+        for (b, bar) in bars.iter().enumerate() {
+            for (i, evs) in bar.iter().enumerate() {
+                for (n, e) in evs.iter().enumerate() {
+                    if !e.is_note() || x < e.left() - 0.6 * sp || x > e.right() + 0.6 * sp {
+                        continue;
+                    }
+                    let dy = e
+                        .heads
+                        .iter()
+                        .map(|h| (h.y - y).abs())
+                        .fold(f64::MAX, f64::min);
+                    if dy < 3.0 * sp && best.is_none_or(|(_, d)| dy < d) {
+                        best = Some(((b, i, n), dy));
+                    }
+                }
+            }
+        }
+        if let Some((at, _)) = best {
+            by_note.entry(at).or_default().push((y, f, k));
+        }
+    }
+    for ((b, i, n), mut ds) in by_note {
+        let e = &mut bars[b][i][n];
+        ds.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // the heads top to bottom, by place
+        let mut heads: Vec<(f64, i32)> = e
+            .heads
+            .iter()
+            .zip(&e.place_of)
+            .map(|(h, &p)| (h.y, p))
+            .collect();
+        heads.sort_by(|a, b| a.0.total_cmp(&b.0));
+        heads.dedup_by_key(|h| h.1);
+        if ds.len() == heads.len() {
+            for ((_, f, _), (_, p)) in ds.iter().zip(&heads) {
+                e.fingers.insert(*p, *f);
+            }
+        } else {
+            for (y, f, _) in &ds {
+                let p = heads
+                    .iter()
+                    .min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))
+                    .map(|h| h.1);
+                if let Some(p) = p {
+                    e.fingers.insert(p, *f);
+                }
+            }
+        }
+        for (_, _, k) in ds {
+            if let Some(k) = k {
+                taken[k] = true;
+            }
+        }
+    }
+}
+
+/// Whether a word is boxed (a rehearsal mark): level lines over it and under it.
+fn boxed(pg: &Page, w: &Word) -> bool {
+    let spans = |lo: f64, hi: f64| {
+        pg.hlines.iter().any(|h| {
+            lo < h.y && h.y < hi && h.x0 <= w.x0 + 0.1 * w.size && h.x1 >= w.x1 - 0.1 * w.size
+        })
+    };
+    spans(w.base - 1.8 * w.size, w.base - 0.6 * w.size)
+        && spans(w.base - 0.1 * w.size, w.base + 0.8 * w.size)
+}
+
+/// A chord symbol's pieces run together (a raised extension, a flat set apart).
+fn chord_runs(ws: &[Word]) -> Vec<(Word, Vec<usize>)> {
+    let mut idx: Vec<usize> = (0..ws.len()).collect();
+    idx.sort_by(|&a, &b| ws[a].x0.total_cmp(&ws[b].x0));
+    let mut out: Vec<(Word, Vec<usize>)> = Vec::new();
+    let mut used = vec![false; ws.len()];
+    for &a in &idx {
+        if used[a] {
+            continue;
+        }
+        used[a] = true;
+        let mut w = ws[a].clone();
+        let mut ks = vec![a];
+        for &b in &idx {
+            let v = &ws[b];
+            if used[b] {
+                continue;
+            }
+            if v.x0 >= w.x1 - 0.05 * w.size
+                && v.x0 - w.x1 < 0.15 * w.size
+                && (v.base - w.base).abs() < 0.6 * w.size
+                && v.size <= w.size * 1.05
+            {
+                used[b] = true;
+                w.text.push_str(&v.text);
+                w.x1 = v.x1;
+                ks.push(b);
+            }
+        }
+        out.push((w, ks));
+    }
+    out
+}
+
+/// The words: chord symbols, rehearsal marks, tempo and expression words.
+fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed {
+    let sp = s.sp;
+    let mut placed = Placed::default();
+    // words under a sung staff are its song's
+    let sung_band = |w: &Word| {
+        s.sung.iter().any(|&i| {
+            let st = &s.staves[i];
+            let next = s
+                .staves
+                .get(i + 1)
+                .map_or(st.bottom() + 12.0 * sp, |n| n.top());
+            w.base > st.bottom() && w.base < next
+        })
+    };
+    let free: Vec<Word> = words
+        .iter()
+        .enumerate()
+        .filter(|(k, w)| !taken[*k] && !sung_band(w))
+        .map(|(_, w)| w.clone())
+        .collect();
+    // chord symbols first, from the pieces they are set in
+    let mut chord_used = vec![false; free.len()];
+    for (w, ks) in chord_runs(&free) {
+        let text = w.text.replace(['(', ')'], "");
+        let above = s.staves.iter().position(|st| w.base < st.top());
+        let Some(i) = above else { continue };
+        if w.base < s.staves[i].top() - 10.0 * sp
+            || !fm_transcribe::is_chord_symbol(&w.text)
+            || jump_named(&text).is_some()
+        {
+            continue;
+        }
+        // a lone capital in a box is a rehearsal mark
+        if boxed(s.pg, &w) {
+            continue;
+        }
+        // a word of a phrase ("Verse A") is no chord
+        let in_phrase = free.iter().enumerate().any(|(k, v)| {
+            !ks.contains(&k)
+                && (v.base - w.base).abs() < 0.2 * w.size
+                && (v.x0 - w.x1).max(w.x0 - v.x1) < 0.6 * w.size
+                && !fm_transcribe::is_chord_symbol(&v.text)
+        });
+        if in_phrase {
+            continue;
+        }
+        // over the staff below it, not one of a part lower down: the nearest staff under it
+        if i > 0 && w.base < s.staves[i - 1].bottom() + sp {
+            continue;
+        }
+        for k in ks {
+            chord_used[k] = true;
+        }
+        put(bars, s, i, w.x0, format!("\\chord:{}", w.text));
+    }
+    let rest: Vec<Word> = free
+        .into_iter()
+        .zip(chord_used)
+        .filter(|(_, u)| !u)
+        .map(|(w, _)| w)
+        .collect();
+    let mut ps = phrases(rest);
+    // a metronome mark: a note of the music font between its words ("Moderately (" and "= 79)")
+    let mut gone = vec![false; ps.len()];
+    // the notes of SMuFL's metronome marks, in its first range and its newer one
+    let notes = [
+        0xE1D2, 0xE1D3, 0xE1D4, 0xE1D5, 0xE1D6, 0xE1D7, 0xE1D8, 0xE1D9, 0xECA2, 0xECA3, 0xECA4,
+        0xECA5, 0xECA6, 0xECA7, 0xECA8, 0xECA9, 0xECAA,
+    ];
+    for g in glyphs_of(s, &notes).filter(|g| g.y < s.top()) {
+        let unit = match g.code {
+            0xE1D2 | 0xECA2 => 1,
+            0xE1D3 | 0xE1D4 | 0xECA3 | 0xECA4 => 2,
+            0xE1D5 | 0xE1D6 | 0xECA5 | 0xECA6 => 4,
+            0xE1D7 | 0xE1D8 | 0xECA7 | 0xECA8 => 8,
+            _ => 16,
+        };
+        let dotted = s.pg.glyphs.iter().any(|d| {
+            (d.code == crate::smufl::DOT || d.code == 0xECB7)
+                && d.x0 > g.x0
+                && d.x0 - g.x1 < 1.0 * sp
+                && (d.y - g.y).abs() < 1.0 * sp
+        });
+        let line = |p: &Word| (p.base - g.y).abs() < 1.0 * sp;
+        let right = ps.iter().position(|p| {
+            line(p) && p.x0 > g.x0 && p.x0 - g.x1 < 2.0 * sp && p.text.trim_start().starts_with('=')
+        });
+        let Some(r) = right else { continue };
+        let digits: String = ps[r]
+            .text
+            .trim_start()
+            .trim_start_matches('=')
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let Ok(bpm) = digits.parse::<f64>() else {
+            continue;
+        };
+        let left = ps
+            .iter()
+            .position(|p| line(p) && p.x1 <= g.x0 + 0.2 * sp && g.x0 - p.x1 < 2.0 * sp);
+        let words = left
+            .map(|l| {
+                ps[l]
+                    .text
+                    .trim()
+                    .trim_end_matches('(')
+                    .trim()
+                    .replace('"', "'")
+            })
+            .unwrap_or_default();
+        gone[r] = true;
+        if let Some(l) = left {
+            gone[l] = true;
+        }
+        let x = left.map_or(g.x0, |l| ps[l].x0);
+        let b = s.bar_at(x.max(s.bars[0].0));
+        placed.tempos.push((
+            b,
+            format!("\"{words}\" {unit}{}={bpm}", if dotted { "." } else { "" }),
+        ));
+    }
+    let mut k = 0;
+    ps.retain(|_| {
+        k += 1;
+        !gone[k - 1]
+    });
+    // a line of several words under a staff is its lyrics (a staff read as not sung), not marks
+    let lyric_line = |p: &Word| {
+        let (i, above) = s.nearest_staff(p.base - 0.35 * p.size);
+        !above
+            && ps
+                .iter()
+                .filter(|q| {
+                    (q.base - p.base).abs() < 0.3 * sp
+                        && s.nearest_staff(q.base - 0.35 * q.size) == (i, false)
+                })
+                .count()
+                >= 4
+    };
+    let lyrics: Vec<bool> = ps.iter().map(lyric_line).collect();
+    for (p, _) in ps.iter().zip(&lyrics).filter(|(_, l)| !**l) {
+        let t = p.text.trim();
+        if t.is_empty()
+            || jump_named(t).is_some()
+            || ending_numbers(t).is_some()
+            || t.chars()
+                .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+        {
+            continue;
+        }
+        let lower = t.to_lowercase();
+        if [
+            "ped.", "ped", "*", "gliss.", "gliss", "8va", "8vb", "15ma", "loco",
+        ]
+        .contains(&lower.as_str())
+            || lower.starts_with('©')
+            || lower.contains("copyright")
+        {
+            continue;
+        }
+        let quoted = t.replace('"', "'");
+        if boxed(s.pg, p) && p.base < s.top() {
+            put(bars, s, 0, p.x0, format!("\\mark:\"{quoted}\""));
+            continue;
+        }
+        let (i, above) = s.nearest_staff(p.base - 0.35 * p.size);
+        // over the top staff, only near it: what stands higher is the page's head
+        if p.base < s.top() - 6.0 * sp {
+            continue;
+        }
+        let tok = format!("{}\"{quoted}\"", if above { '^' } else { '_' });
+        put(bars, s, i, p.x0, tok);
+    }
+    placed
+}

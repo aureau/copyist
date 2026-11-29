@@ -12,18 +12,20 @@
 //! (docs/transcribing.md), compiling each after the ones before it with [`fm_transcribe`]: what
 //! comes out always opens. It takes notes and chords in up to two voices a staff (rests a program
 //! hid are filled in), rests, dots, ties, slurs, accidentals (cautionary ones too), key, time and
-//! clef changes, a pickup, dynamics, fermatas and the common articulations, the barlines (double,
-//! final, repeats), endings, the segno and coda, To Coda, Fine, D.S. and D.C., printed beams that differ from the beat, and the words of each voice, hyphens
-//! and held syllables included. A PDF with anything it does not take (a tuplet, a grace note, an
-//! ornament, a pedal mark, an ottava, a clef change inside a system, a voice that enters mid-bar
-//! with nothing to time it by) is refused, saying where and why; so is a scan, or a PDF in a
-//! music font that is not SMuFL. Chord symbols, hairpins and other words over the staff are not
-//! read.
+//! clef changes (inside a system too), a pickup, dynamics, fermatas, the common articulations and
+//! ornaments, tuplets, grace and cue notes, tremolos, fingering, glissandos, cross-staff notes, the
+//! barlines (double, final, repeats), endings, the segno and coda, To Coda, Fine, D.S. and D.C.,
+//! printed beams that differ from the beat, and the words of each voice, hyphens and held
+//! syllables included; and over and under the staves (`marks.rs`) hairpins, words, a tempo and
+//! its metronome mark, rehearsal marks, chord symbols, the pedal and ottava lines. A bar it cannot
+//! time (two voices that do not add up however its rests are given out) is refused, saying where
+//! and why; so is a scan, or a PDF in a music font that is not SMuFL.
 
 mod frac;
 mod jumps;
 mod layout;
 mod lyrics;
+mod marks;
 mod page;
 mod read;
 mod smufl;
@@ -89,6 +91,83 @@ pub fn describe_layout(bytes: &[u8]) -> Result<String, String> {
             p.glyphs.len(),
             braces,
             p.vlines.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Everything drawn over one system (1-based), for looking into a refusal: the music glyphs, the
+/// words, and the short lines, shapes and curves, by place.
+#[doc(hidden)]
+pub fn dump_system(bytes: &[u8], system: usize) -> Result<String, String> {
+    let pages = page::read_pages(bytes)?;
+    let systems = layout::systems(&pages);
+    let s = systems
+        .get(system.wrapping_sub(1))
+        .ok_or("no such system")?;
+    let pg = &pages[s.page];
+    let sp = s.staves[0].sp();
+    let (lo, hi) = (
+        s.staves[0].top() - 12.0 * sp,
+        s.staves.last().unwrap().bottom() + 8.0 * sp,
+    );
+    let inside = |y: f64| lo <= y && y <= hi;
+    let mut out = format!(
+        "page {} sp {sp:.2} head size {:.1} staves {:?}\n",
+        s.page + 1,
+        pg.size,
+        s.staves.iter().map(|t| t.top().round()).collect::<Vec<_>>()
+    );
+    for g in pg.glyphs.iter().filter(|g| inside(g.y)) {
+        out.push_str(&format!(
+            "glyph {:04X} x {:.1}-{:.1} y {:.1} size {:.1}\n",
+            g.code, g.x0, g.x1, g.y, g.size
+        ));
+    }
+    for w in words::words_of(pg).iter().filter(|w| inside(w.base)) {
+        out.push_str(&format!(
+            "word {:?} x {:.1}-{:.1} base {:.1} size {:.1}\n",
+            w.text, w.x0, w.x1, w.base, w.size
+        ));
+    }
+    for l in pg
+        .hlines
+        .iter()
+        .filter(|l| inside(l.y) && l.x1 - l.x0 < 0.07 * pg.width)
+    {
+        out.push_str(&format!(
+            "hline x {:.1}-{:.1} y {:.1} w {:.2}\n",
+            l.x0, l.x1, l.y, l.w
+        ));
+    }
+    for v in pg.vlines.iter().filter(|v| inside(v.y0)) {
+        out.push_str(&format!(
+            "vline x {:.1} y {:.1}-{:.1} w {:.2}\n",
+            v.x, v.y0, v.y1, v.w
+        ));
+    }
+    for p in pg.polys.iter().filter(|p| p.iter().any(|q| inside(q.1))) {
+        let xs = p.iter().map(|q| q.0);
+        let ys = p.iter().map(|q| q.1);
+        out.push_str(&format!(
+            "poly {} pts x {:.1}-{:.1} y {:.1}-{:.1}\n",
+            p.len(),
+            xs.clone().fold(f64::MAX, f64::min),
+            xs.fold(f64::MIN, f64::max),
+            ys.clone().fold(f64::MAX, f64::min),
+            ys.fold(f64::MIN, f64::max)
+        ));
+    }
+    for c in pg.curves.iter().filter(|c| inside(c.y0)) {
+        out.push_str(&format!(
+            "curve x {:.1}-{:.1} y {:.1}-{:.1}\n",
+            c.x0, c.x1, c.y0, c.y1
+        ));
+    }
+    for l in pg.diagonals.iter().filter(|l| inside(l.1)) {
+        out.push_str(&format!(
+            "diag ({:.1},{:.1})-({:.1},{:.1}) w {:.2}\n",
+            l.0, l.1, l.2, l.3, l.4
         ));
     }
     Ok(out)

@@ -160,15 +160,41 @@ pub fn write_voice(
     ties_in: &BTreeMap<i32, i32>,
     beat: Q,
 ) -> Res<(String, BTreeMap<i32, i32>)> {
-    let mut toks = Vec::new();
+    let mut toks: Vec<String> = Vec::new();
     let mut out_ties = BTreeMap::new();
-    let marks = beam_marks(events, beat);
+    // the beams by the notes that take time; a grace note's are its own
+    let timed: Vec<usize> = (0..events.len())
+        .filter(|&i| events[i].grace.is_none())
+        .collect();
+    let timed_evs: Vec<Ev> = timed.iter().map(|&i| events[i].clone()).collect();
+    let mut marks = vec![String::new(); events.len()];
+    for (k, m) in timed.iter().zip(beam_marks(&timed_evs, beat)) {
+        marks[*k] = m;
+    }
+    let mut open: Vec<usize> = Vec::new(); // the tuplet groups open, outermost first
     for (e, bm) in events.iter().zip(marks) {
+        // tuplets: close the groups this note is not in, open the ones it starts
+        let ids: Vec<usize> = e.tuplets.iter().map(|t| t.2).collect();
+        let keep = open.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        for _ in keep..open.len() {
+            toks.push("}".into());
+        }
+        open.truncate(keep);
+        for &(a, n, id) in &e.tuplets[keep..] {
+            toks.push(format!("{a}:{n}{{"));
+            open.push(id);
+        }
+        toks.extend(e.before.iter().cloned());
         let mut t = e
             .dynamic
             .as_ref()
             .map(|d| format!("\\{d} "))
             .unwrap_or_default();
+        match e.grace {
+            Some(true) => t.push_str("gs:"),
+            Some(false) => t.push_str("g:"),
+            None => {}
+        }
         match &e.rest {
             Rest::Bar => t.push('R'),
             Rest::Blank => {
@@ -178,7 +204,7 @@ pub fn write_voice(
                     .collect();
                 t.push_str(&parts?.join(" "));
             }
-            Rest::Printed(_) => t.push_str(&format!("r/{}", dur_token(e.dur)?)),
+            Rest::Printed(_) => t.push_str(&format!("r/{}", dur_token(e.written())?)),
             Rest::None => {
                 let mut names = Vec::new();
                 let mut alts = BTreeMap::new();
@@ -216,9 +242,27 @@ pub fn write_voice(
                     t.push_str(&format!("<{}>", names.join(" ")));
                 }
                 t.push('/');
-                t.push_str(&dur_token(e.dur)?);
+                t.push_str(&dur_token(e.written())?);
                 if !e.tied.is_empty() && e.tied.is_superset(&places) {
                     t.push('~');
+                }
+                if let Some(st) = e.on_staff {
+                    t.push_str(&format!("@{st}"));
+                }
+                // fingering: every note of the chord's, or the one note's
+                let fs: Vec<u8> = e
+                    .places
+                    .iter()
+                    .filter_map(|p| e.fingers.get(p).copied())
+                    .collect();
+                if !fs.is_empty() && fs.len() == e.places.len() {
+                    t.push_str("-f");
+                    for f in fs {
+                        t.push(char::from(b'0' + f));
+                    }
+                }
+                if e.gliss {
+                    t.push_str("-gliss");
                 }
                 out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
             }
@@ -230,6 +274,10 @@ pub fn write_voice(
         t.push_str(&"(".repeat(e.slur_open as usize));
         t.push_str(&bm);
         toks.push(t);
+        toks.extend(e.after.iter().cloned());
+    }
+    for _ in 0..open.len() {
+        toks.push("}".into());
     }
     Ok((toks.join(" "), out_ties))
 }
@@ -253,5 +301,52 @@ mod tests {
         assert_eq!(key_alter(-2, 4 * 7 + 6), -1);
         assert_eq!(key_alter(-2, 4 * 7 + 5), 0);
         assert_eq!(key_alter(3, 4 * 7 + 4), 1);
+    }
+
+    fn ev(place: i32, dur: Q) -> Ev {
+        let g = crate::page::Glyph {
+            code: 0xE0A4,
+            x0: 0.0,
+            x1: 1.0,
+            y: 0.0,
+            size: 1.0,
+        };
+        let mut e = Ev::new(vec![g], None, Some(true));
+        e.dur = dur;
+        e.place_of = vec![place];
+        e.places = vec![place];
+        e
+    }
+
+    #[test]
+    fn a_voice_with_its_marks_as_tokens() {
+        let c4 = 4 * 7;
+        let third = Q::new(1, 3);
+        let mut grace = ev(c4 + 1, Q::new(1, 2));
+        grace.grace = Some(true);
+        let mut t: Vec<Ev> = (0..3)
+            .map(|k| {
+                let mut e = ev(c4 + k, third);
+                e.tuplets = vec![(3, 2, 7)];
+                e
+            })
+            .collect();
+        t[0].fingers.insert(c4, 1);
+        t[0].before.push(r"\clef:bass".into());
+        let mut low = ev(c4 - 7, Q::ONE);
+        low.on_staff = Some(2);
+        low.gliss = true;
+        low.after.push(r"\!".into());
+        let mut events = vec![grace];
+        events.extend(t);
+        events.push(low);
+        let (line, _) =
+            write_voice(&events, 0, &mut BTreeMap::new(), &BTreeMap::new(), Q::ONE).unwrap();
+        assert!(
+            line.starts_with(r"gs:d4/8 3:2{ \clef:bass c4/8-f1"),
+            "{line}"
+        );
+        assert!(line.contains("e4/8"), "{line}");
+        assert!(line.contains(r"} c3/4@2-gliss \!"), "{line}");
     }
 }

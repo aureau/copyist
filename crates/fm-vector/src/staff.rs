@@ -53,10 +53,23 @@ pub struct Ev {
     pub places: Vec<i32>,
     /// Printed accidentals by place: (alteration, in parentheses).
     pub accs: BTreeMap<i32, (i32, bool)>,
+    /// A grace note: `Some(slashed)`. It takes no time in its bar.
+    pub grace: Option<bool>,
+    /// The tuplets it is in, outermost first: (actual, normal, the group's number).
+    pub tuplets: Vec<(u32, u32, usize)>,
+    /// Marks written before its token and after it (`\ped`, `^"dolce"`, `\loco`).
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    /// Fingering by place.
+    pub fingers: BTreeMap<i32, u8>,
+    /// Drawn on another staff of its part (a cross-staff note): that staff's number.
+    pub on_staff: Option<u8>,
+    /// A glissando line runs from it to the voice's next note.
+    pub gliss: bool,
 }
 
 impl Ev {
-    fn new(heads: Vec<Glyph>, stem: Option<VLine>, up: Option<bool>) -> Ev {
+    pub(crate) fn new(heads: Vec<Glyph>, stem: Option<VLine>, up: Option<bool>) -> Ev {
         let x = heads.iter().map(|h| h.x0).fold(f64::MAX, f64::min);
         Ev {
             heads,
@@ -74,6 +87,29 @@ impl Ev {
             place_of: Vec::new(),
             places: Vec::new(),
             accs: BTreeMap::new(),
+            grace: None,
+            tuplets: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            fingers: BTreeMap::new(),
+            on_staff: None,
+            gliss: false,
+        }
+    }
+
+    /// Its length as printed: what it lasts, before its tuplets' ratios.
+    pub fn written(&self) -> Q {
+        self.tuplets
+            .iter()
+            .fold(self.dur, |d, &(a, n, _)| d * Q::new(a as i64, n as i64))
+    }
+
+    /// What it takes of its bar: nothing for a grace note.
+    pub fn takes(&self) -> Q {
+        if self.grace.is_some() {
+            Q::ZERO
+        } else {
+            self.dur
         }
     }
 
@@ -149,7 +185,7 @@ pub fn read_staff_bar(
     l: f64,
     r: f64,
     sp: f64,
-    clef: &str,
+    clefs: &[(f64, &'static str)],
 ) -> Res<Vec<Ev>> {
     let (top, bottom) = (staff.top(), staff.bottom());
     let inside: Vec<Glyph> = glyphs
@@ -157,18 +193,6 @@ pub fn read_staff_bar(
         .filter(|g| l < g.x0 && g.x0 < r)
         .copied()
         .collect();
-    if inside
-        .iter()
-        .any(|g| smufl::head(g.code).is_some() && g.size < 0.8 * pg.size)
-    {
-        return Err(Untaken::new("a grace note"));
-    }
-    if inside.iter().any(|g| smufl::is_tuplet_digit(g.code)) {
-        return Err(Untaken::new("a tuplet"));
-    }
-    if let Some(why) = inside.iter().find_map(|g| smufl::untaken(g.code)) {
-        return Err(Untaken::new(why));
-    }
     let heads: Vec<Glyph> = inside
         .iter()
         .filter(|g| smufl::head(g.code).is_some())
@@ -181,6 +205,7 @@ pub fn read_staff_bar(
             l < v.x
                 && v.x < r
                 && v.w < 0.13 * sp
+                && !pg.in_frame(v.x, (v.y0 + v.y1) / 2.0)
                 && v.y1 - v.y0 > 1.2 * sp
                 && v.y1 > top - 6.0 * sp
                 && v.y0 < bottom + 6.0 * sp
@@ -226,10 +251,18 @@ pub fn read_staff_bar(
     let mut out: Vec<Ev> = Vec::new();
     for (si, hs) in chords {
         let s = stems[si];
-        let up = hs
-            .iter()
-            .find_map(|(_, u)| *u)
-            .unwrap_or_else(|| s.y0 < hs.iter().map(|(h, _)| h.y).fold(f64::MAX, f64::min));
+        // up when the stem runs on further above the heads than below them (a head set to the
+        // stem's other side, a second, hangs from the wrong side for its own guess)
+        let hi = hs.iter().map(|(h, _)| h.y).fold(f64::MAX, f64::min);
+        let lo = hs.iter().map(|(h, _)| h.y).fold(f64::MIN, f64::max);
+        let up = match (
+            hs.iter().all(|(_, u)| *u == Some(true)),
+            hs.iter().all(|(_, u)| *u == Some(false)),
+        ) {
+            (true, _) => true,
+            (_, true) => false,
+            _ => hi - s.y0 > s.y1 - lo,
+        };
         out.push(Ev::new(
             hs.into_iter().map(|(h, _)| h).collect(),
             Some(s),
@@ -242,13 +275,33 @@ pub fn read_staff_bar(
         if h.code != 0xE0A2 && h.code != 0xE0A0 {
             return Err(Untaken::new("a notehead without its stem"));
         }
-        if let Some(c) = out
-            .iter_mut()
-            .find(|c| c.stem.is_none() && (c.x - h.x0).abs() < 0.5 * sp)
-        {
+        if let Some(c) = out.iter_mut().find(|c| {
+            // one chord: whole notes side by side (a second sets a head beside the others),
+            // not two at one place
+            c.stem.is_none()
+                && (c.x - h.x0).abs() < 2.0 * sp
+                && !c.heads.iter().any(|o| (o.y - h.y).abs() < 0.2 * sp)
+        }) {
             c.heads.push(h);
         } else {
             out.push(Ev::new(vec![h], None, None));
+        }
+    }
+    // grace notes: smaller heads, slashed when a stroke crosses the stem
+    for c in out.iter_mut() {
+        // a music font is set four staff spaces to the em: a head well under that is a grace
+        // note's (a small staff's heads are small with it)
+        if !c.heads.is_empty() && c.heads.iter().all(|h| h.size < 0.8 * 4.0 * sp) {
+            let slashed = c.stem.is_some_and(|st| {
+                pg.diagonals.iter().any(|d| {
+                    d.0 < st.x
+                        && st.x < d.2
+                        && d.2 - d.0 < 1.6 * sp
+                        && d.1.min(d.3) < st.y1
+                        && d.1.max(d.3) > st.y0
+                })
+            });
+            c.grace = Some(slashed);
         }
     }
     // lengths: the head, then flags or beams
@@ -346,8 +399,16 @@ pub fn read_staff_bar(
         }
         c.dur += add;
     }
-    // pitches: the place on the staff, counted from the bottom line
-    let base = smufl::clef_bottom(clef);
+    // pitches: the place on the staff, counted from the bottom line, by the clef the head stands
+    // after
+    let base_at = |x: f64| {
+        let c = clefs
+            .iter()
+            .rev()
+            .find(|(cx, _)| *cx < x)
+            .map_or(clefs[0].1, |c| c.1);
+        smufl::clef_bottom(c)
+    };
     let mut accs: Vec<Glyph> = inside
         .iter()
         .filter(|g| smufl::accidental(g.code).is_some())
@@ -362,7 +423,7 @@ pub fn read_staff_bar(
         c.place_of = c
             .heads
             .iter()
-            .map(|h| base + ((bottom - h.y) / (sp / 2.0)).round() as i32)
+            .map(|h| base_at(h.x0) + ((bottom - h.y) / (sp / 2.0)).round() as i32)
             .collect();
         c.places = c
             .place_of
@@ -395,11 +456,217 @@ pub fn read_staff_bar(
         }
     }
     out.sort_by(|a, b| a.x.total_cmp(&b.x).then((!a.is_note()).cmp(&!b.is_note())));
+    place_tuplets(pg, &inside, staff, l, r, sp, &mut out);
     Ok(out)
 }
 
+/// A tuplet's number as printed (`3`, `5`, `3:2`): its actual and normal notes. A number alone
+/// stands for the power of two below it (3 in the time of 2, 5 of 4, 7 of 4), or for half again
+/// as many when it is one (2 in the time of 3, 4 of 6).
+pub fn tuplet_ratio(text: &str) -> Option<(u32, u32)> {
+    let (a, n) = match text.split_once(':') {
+        Some((a, n)) => (a.trim().parse().ok()?, Some(n.trim().parse().ok()?)),
+        None => (text.trim().parse::<u32>().ok()?, None),
+    };
+    if !(2..=32).contains(&a) {
+        return None;
+    }
+    let n = n.unwrap_or_else(|| {
+        if a.is_power_of_two() {
+            a * 3 / 2
+        } else {
+            1 << (31 - a.leading_zeros())
+        }
+    });
+    (n > 0).then_some((a, n))
+}
+
+static NEXT_GROUP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// A tuplet's number: its text, left and right edges, and the height of its middle.
+struct Number {
+    text: String,
+    x0: f64,
+    x1: f64,
+    y: f64,
+}
+
+/// Tuplets: a number over or under its notes, set in the music font or as text, in the bracket
+/// it breaks or on the beam of its notes. Each of its notes lasts its ratio of what it shows.
+fn place_tuplets(
+    pg: &Page,
+    inside: &[Glyph],
+    staff: &Staff,
+    l: f64,
+    r: f64,
+    sp: f64,
+    out: &mut [Ev],
+) {
+    let mut nums: Vec<Number> = Vec::new();
+    let mut ds: Vec<&Glyph> = inside
+        .iter()
+        .filter(|g| smufl::is_tuplet_digit(g.code) || g.code == 0xE88A)
+        .collect();
+    ds.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    for g in ds {
+        let ch = if g.code == 0xE88A {
+            ':'
+        } else {
+            char::from_digit(g.code - 0xE880, 10).unwrap_or('?')
+        };
+        match nums.last_mut() {
+            Some(n) if (g.y - 0.5 * sp - n.y).abs() < 0.3 * sp && g.x0 - n.x1 < 0.4 * sp => {
+                n.text.push(ch);
+                n.x1 = g.x1;
+            }
+            _ => nums.push(Number {
+                text: ch.to_string(),
+                x0: g.x0,
+                x1: g.x1,
+                y: g.y - 0.5 * sp,
+            }),
+        }
+    }
+    let words = crate::words::words_of(pg);
+    for w in &words {
+        let cx = (w.x0 + w.x1) / 2.0;
+        // a number run on with other text is a chord symbol's (C7/E) or a word's
+        let joined = words.iter().any(|v| {
+            !std::ptr::eq(v, w)
+                && (v.base - w.base).abs() < 0.6 * w.size
+                && (v.x0 - w.x1).max(w.x0 - v.x1) < 0.3 * w.size
+        });
+        if joined {
+            continue;
+        }
+        if !(l < cx && cx < r)
+            || w.base < staff.top() - 7.0 * sp
+            || w.base > staff.bottom() + 7.0 * sp
+            || w.size > 2.5 * sp
+            || w.text.len() > 5
+        {
+            continue;
+        }
+        if w.text.chars().all(|c| c.is_ascii_digit() || c == ':') && tuplet_ratio(&w.text).is_some()
+        {
+            nums.push(Number {
+                text: w.text.clone(),
+                x0: w.x0,
+                x1: w.x1,
+                y: w.base - 0.35 * w.size,
+            });
+        }
+    }
+    // each number's notes; the widest group first (an outer tuplet holds the inner)
+    let mut groups: Vec<((u32, u32), Vec<usize>, f64)> = Vec::new();
+    for n in nums {
+        let Some(ratio) = tuplet_ratio(&n.text) else {
+            continue;
+        };
+        let Some(span) = tuplet_span(pg, &n, l, r, sp, out) else {
+            continue;
+        };
+        let mut members: Vec<usize> = (0..out.len())
+            .filter(|&i| out[i].grace.is_none() && span.0 <= out[i].x && out[i].x <= span.1)
+            .collect();
+        // two voices under it: the notes whose stems point to the number
+        let ups = members.iter().filter(|&&i| out[i].up == Some(true)).count();
+        let downs = members
+            .iter()
+            .filter(|&&i| out[i].up == Some(false))
+            .count();
+        if ups > 0 && downs > 0 {
+            let heads_y = members
+                .iter()
+                .filter(|&&i| out[i].is_note())
+                .map(|&i| out[i].y())
+                .sum::<f64>()
+                / (ups + downs) as f64;
+            let want = n.y < heads_y;
+            members.retain(|&i| out[i].up.is_none_or(|u| u == want));
+        }
+        if members.is_empty() {
+            continue;
+        }
+        groups.push((ratio, members, span.1 - span.0));
+    }
+    groups.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (ratio, members, _) in groups {
+        let id = NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for i in members {
+            let e = &mut out[i];
+            e.tuplets.push((ratio.0, ratio.1, id));
+            e.dur = e.dur * Q::new(ratio.1 as i64, ratio.0 as i64);
+        }
+    }
+}
+
+/// The stretch of the bar a tuplet's number covers: its bracket's, or its beam's notes'.
+fn tuplet_span(pg: &Page, n: &Number, l: f64, r: f64, sp: f64, out: &[Ev]) -> Option<(f64, f64)> {
+    let cx = (n.x0 + n.x1) / 2.0;
+    // a bracket: lines at the number's middle (level, or sloped with its notes), broken for it
+    // or under it
+    let segs = pg.hlines.iter().map(|h| (h.x0, h.y, h.x1, h.y)).chain(
+        pg.diagonals
+            .iter()
+            .filter(|d| (d.3 - d.1).abs() < 0.5 * (d.2 - d.0))
+            .map(|d| (d.0, d.1, d.2, d.3)),
+    );
+    let mut span: Option<(f64, f64)> = None;
+    for (x0, y0, x1, y1) in segs {
+        if x1 - x0 < 0.5 * sp || x1 - x0 > r - l + 2.0 * sp {
+            continue;
+        }
+        // its height where it meets the number
+        let at = |x: f64| y0 + (y1 - y0) * ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let meets = if x1 > n.x0 - 1.0 * sp && x1 < n.x1 + 0.5 * sp {
+            Some(y1)
+        } else if x0 < n.x1 + 1.0 * sp && x0 > n.x0 - 0.5 * sp {
+            Some(y0)
+        } else if x0 < n.x0 && x1 > n.x1 {
+            Some(at(cx))
+        } else {
+            None
+        };
+        if meets.is_some_and(|y| (y - n.y).abs() < 0.8 * sp) {
+            span = Some(match span {
+                Some((a, b)) => (a.min(x0), b.max(x1)),
+                None => (x0, x1),
+            });
+        }
+    }
+    if let Some((a, b)) = span {
+        return Some((a - 1.2 * sp, b + 0.5 * sp));
+    }
+    // the beam it stands on: the notes the beam nearest it joins
+    let dist = |b: usize| -> f64 {
+        let p = &pg.polys[b];
+        let lo = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
+        let hi = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
+        if cx < lo - 0.5 * sp || cx > hi + 0.5 * sp {
+            return 1e9;
+        }
+        poly_y_at(p, cx.clamp(lo, hi)).map_or(1e9, |by| (by - n.y).abs())
+    };
+    let beam = out
+        .iter()
+        .filter(|e| e.is_note())
+        .flat_map(|e| e.beam_polys.iter().copied())
+        .filter(|&b| dist(b) < 3.0 * sp)
+        .min_by(|&a, &b| dist(a).total_cmp(&dist(b)))?;
+    let xs: Vec<f64> = out
+        .iter()
+        .filter(|e| e.beam_polys.contains(&beam))
+        .map(|e| e.x)
+        .collect();
+    Some((
+        xs.iter().cloned().fold(f64::MAX, f64::min) - 0.1 * sp,
+        xs.iter().cloned().fold(f64::MIN, f64::max) + 0.1 * sp,
+    ))
+}
+
 fn total(evs: &[Ev]) -> Q {
-    evs.iter().map(|e| e.dur).sum()
+    evs.iter().map(|e| e.takes()).sum()
 }
 
 const TWO_VOICES: &str =
@@ -409,6 +676,50 @@ const TWO_VOICES: &str =
 /// has the stems up (or, unstemmed, stands higher), the lower the stems down. `short`: the bar may
 /// hold less than `bar_len` (a pickup, or a last bar), when its voices agree.
 pub fn voices_of(
+    events: Vec<Ev>,
+    sp: f64,
+    bar_len: Q,
+    right: Option<f64>,
+    short: bool,
+) -> Res<Vec<Vec<Ev>>> {
+    // grace notes take no time: the voices are found without them, and each goes before the
+    // note it leads to
+    let (graces, timed): (Vec<Ev>, Vec<Ev>) =
+        events.iter().cloned().partition(|e| e.grace.is_some());
+    let mut voices = match voices_untimed(timed, sp, bar_len, right, short) {
+        Ok(v) => v,
+        // small notes that the bar needs the time of are cue notes, not grace notes
+        Err(e) if !graces.is_empty() => {
+            let cued: Vec<Ev> = events
+                .into_iter()
+                .map(|mut e| {
+                    e.grace = None;
+                    e
+                })
+                .collect();
+            return voices_untimed(cued, sp, bar_len, right, short).map_err(|_| e);
+        }
+        Err(e) => return Err(e),
+    };
+    for g in graces {
+        let gy = g.y();
+        let best = (0..voices.len())
+            .filter_map(|v| {
+                voices[v]
+                    .iter()
+                    .position(|e| e.x > g.x && e.rest != Rest::Blank)
+                    .map(|k| (v, k, (voices[v][k].x - g.x) + (voices[v][k].y() - gy).abs()))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        match best {
+            Some((v, k, _)) => voices[v].insert(k, g),
+            None => return Err(Untaken::new("a grace note after the bar's last note")),
+        }
+    }
+    Ok(voices)
+}
+
+fn voices_untimed(
     mut events: Vec<Ev>,
     sp: f64,
     bar_len: Q,
@@ -430,7 +741,32 @@ pub fn voices_of(
             events[0].rest = Rest::Bar; // a whole rest alone is the whole bar's rest, in any time
             return Ok(vec![events]);
         }
-        return Err(Untaken::new("a bar whose notes do not add up to the time"));
+        // two voices that never sound at once where they start (stems up and down, or a held
+        // note beside stemmed ones): split as two
+        let ups = events.iter().any(|e| e.is_note() && e.up == Some(true));
+        let downs = events.iter().any(|e| e.is_note() && e.up == Some(false));
+        let bare = events.iter().any(|e| e.is_note() && e.up.is_none());
+        // a whole rest beside notes that fill the bar: the other voice rests through it
+        let whole_rest = events
+            .iter()
+            .position(|e| !e.is_note() && e.dur == Q::int(4) && e.rest != Rest::Blank);
+        if let Some(w) = whole_rest {
+            let mut rest = events.remove(w);
+            if total(&events) == bar_len && events.iter().any(|e| e.is_note()) {
+                rest.rest = Rest::Bar;
+                let rest_low =
+                    rest.y() > events.iter().map(|e| e.y()).sum::<f64>() / events.len() as f64;
+                return Ok(if rest_low {
+                    vec![events, vec![rest]]
+                } else {
+                    vec![vec![rest], events]
+                });
+            }
+            events.insert(w, rest);
+        }
+        if !((ups && downs) || (bare && (ups || downs))) {
+            return Err(Untaken::new("a bar whose notes do not add up to the time"));
+        }
     }
     let notes: Vec<f64> = events
         .iter()
@@ -438,18 +774,60 @@ pub fn voices_of(
         .map(|e| e.y())
         .collect();
     let mid = notes.iter().sum::<f64>() / notes.len() as f64;
-    let (mut v1, mut v2): (Vec<Ev>, Vec<Ev>) = (Vec::new(), Vec::new());
-    for e in events {
-        let upper = match (e.is_note(), e.up) {
+    // a stemmed note's voice is its stem's; a rest's or a stemless note's is a guess by its
+    // height, tried the other way too where the guess does not fill both voices
+    let guess: Vec<bool> = events
+        .iter()
+        .map(|e| match (e.is_note(), e.up) {
             (true, Some(u)) => u,
             _ => e.y() < mid,
-        };
-        if upper {
-            v1.push(e)
-        } else {
-            v2.push(e)
+        })
+        .collect();
+    let free: Vec<usize> = (0..events.len())
+        .filter(|&i| !(events[i].is_note() && events[i].up.is_some()))
+        .collect();
+    let free = &free[..free.len().min(10)];
+    let mut flips: Vec<u32> = (0..1u32 << free.len()).collect();
+    flips.sort_by_key(|m| m.count_ones());
+    let mut first_err = None;
+    for m in flips {
+        let mut upper = guess.clone();
+        for (k, &i) in free.iter().enumerate() {
+            if m >> k & 1 == 1 {
+                upper[i] = !upper[i];
+            }
+        }
+        let (mut v1, mut v2): (Vec<Ev>, Vec<Ev>) = (Vec::new(), Vec::new());
+        for (e, &u) in events.iter().zip(&upper) {
+            if u {
+                v1.push(e.clone())
+            } else {
+                v2.push(e.clone())
+            }
+        }
+        if v1.iter().all(|e| !e.is_note()) || v2.iter().all(|e| !e.is_note()) {
+            continue; // a voice of rests alone is no voice
+        }
+        match fill_two(v1, v2, sp, bar_len, right, short) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
         }
     }
+    Err(first_err.unwrap_or_else(|| Untaken::new(TWO_VOICES)))
+}
+
+/// Two voices as split: each fills the bar, or one does and the other's notes stand with its
+/// notes (a program hides a voice's rests).
+fn fill_two(
+    mut v1: Vec<Ev>,
+    mut v2: Vec<Ev>,
+    sp: f64,
+    bar_len: Q,
+    right: Option<f64>,
+    short: bool,
+) -> Res<Vec<Vec<Ev>>> {
     v1.sort_by(|a, b| a.x.total_cmp(&b.x));
     v2.sort_by(|a, b| a.x.total_cmp(&b.x));
     let full_len = if short {
@@ -458,8 +836,8 @@ pub fn voices_of(
         bar_len
     };
     if total(&v1) != full_len || total(&v2) != full_len {
-        // a program hides a voice's rests: when one voice fills the bar, time the other's notes
-        // by the notes of the full one they stand with, and fill what is left with blank time
+        // time the other's notes by the notes of the full one they stand with, and fill what
+        // is left with blank time
         let v1_full = total(&v1) == full_len;
         let (full, short_v) = if v1_full { (&v1, &v2) } else { (&v2, &v1) };
         if total(full) != full_len || total(short_v) > full_len {
@@ -469,7 +847,7 @@ pub fn voices_of(
         let mut t = Q::ZERO;
         for e in full {
             onsets.push((e.x, t));
-            t += e.dur;
+            t += e.takes();
         }
         let mut anchors = onsets.clone();
         if let Some(r) = right {
@@ -478,9 +856,12 @@ pub fn voices_of(
         let mut padded: Vec<Ev> = Vec::new();
         let mut now = Q::ZERO;
         for e in short_v {
+            // with a note of the full voice: at its place, or a head's width beside it (a
+            // second, or a stem down set left of a stem up)
             let mut at = onsets
                 .iter()
-                .find(|(x, _)| (x - e.x).abs() < 0.6 * sp)
+                .filter(|&&(x, t)| (x - e.x).abs() < 1.5 * sp && t >= now)
+                .min_by(|a, b| (a.0 - e.x).abs().total_cmp(&(b.0 - e.x).abs()))
                 .map(|&(_, t)| t);
             if at.is_none() {
                 // between two of the full voice's notes: by its place between them, on its own grid
@@ -488,7 +869,15 @@ pub fn voices_of(
                     let ((xa, ta), (xb, tb)) = (w[0], w[1]);
                     if xa < e.x && e.x < xb {
                         let guess = ta.to_f64() + (tb - ta).to_f64() * (e.x - xa) / (xb - xa);
-                        let grid = e.dur.min(Q::new(1, 2));
+                        // straight on from the voice's note before, where that is near
+                        if ta <= now
+                            && now < tb
+                            && (guess - now.to_f64()).abs() <= 0.5 * (tb - ta).to_f64()
+                        {
+                            at = Some(now);
+                            break;
+                        }
+                        let grid = e.takes().min(Q::new(1, 2));
                         let snap = grid * Q::int((guess / grid.to_f64()).round() as i64);
                         if (guess - snap.to_f64()).abs() < 0.3 * grid.to_f64()
                             && ta < snap
@@ -508,7 +897,7 @@ pub fn voices_of(
                 padded.push(Ev::spacer(at - now, e.x));
             }
             padded.push(e.clone());
-            now = at + e.dur;
+            now = at + e.takes();
         }
         if now > full_len {
             return Err(Untaken::new(TWO_VOICES));
@@ -577,5 +966,110 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(total(&v[1]), Q::int(2));
         assert_eq!(v[1].last().unwrap().rest, Rest::Blank);
+    }
+
+    fn rest(x: f64, y: f64, dur: Q) -> Ev {
+        let g = Glyph {
+            code: 0xE4E5,
+            x0: x,
+            x1: x + 1.0,
+            y,
+            size: 1.0,
+        };
+        let mut e = Ev::new(Vec::new(), None, None);
+        e.rest = Rest::Printed(g);
+        e.dur = dur;
+        e.x = x;
+        e
+    }
+
+    fn whole(x: f64, y: f64) -> Ev {
+        let mut e = note(x, y, Q::int(4), true);
+        e.up = None;
+        e.stem = None;
+        e
+    }
+
+    #[test]
+    fn a_rest_goes_to_the_voice_it_fills() {
+        // a held whole note over quarters and rests in turn: the rests stand higher than the
+        // quarters but are theirs
+        let ev = vec![
+            whole(0.0, 6.0),
+            rest(0.1, 8.0, Q::ONE),
+            note(3.0, 9.0, Q::ONE, false),
+            rest(6.0, 8.0, Q::ONE),
+            note(9.0, 9.0, Q::ONE, false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(12.0), false).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].len(), 1);
+        assert_eq!(total(&v[1]), Q::int(4));
+    }
+
+    #[test]
+    fn a_whole_rest_beside_notes_is_the_other_voice_resting() {
+        let ev = vec![
+            note(0.0, 8.0, Q::int(2), false),
+            rest(4.0, 4.0, Q::int(4)),
+            note(8.0, 8.0, Q::int(2), false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(12.0), false).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0][0].rest, Rest::Bar);
+        assert_eq!(total(&v[1]), Q::int(4));
+    }
+
+    #[test]
+    fn a_stem_down_set_beside_its_chord_starts_with_it() {
+        // the lower voice's half, a head's width left of the upper's first quarter, then a
+        // dotted quarter's worth straight on
+        let ev = vec![
+            note(-1.2, 9.0, Q::new(3, 2), false),
+            note(0.0, 6.0, Q::ONE, true),
+            note(3.0, 6.0, Q::ONE, true),
+            note(4.0, 9.0, Q::ONE, false),
+            note(6.0, 6.0, Q::ONE, true),
+            note(9.0, 6.0, Q::ONE, true),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(12.0), false).unwrap();
+        assert_eq!(total(&v[1]), Q::int(4));
+        // the dotted quarter, the quarter straight after it, then blank time
+        assert_eq!(v[1][1].dur, Q::ONE);
+        assert_eq!(v[1][2].rest, Rest::Blank);
+    }
+
+    #[test]
+    fn grace_notes_take_no_time_and_lead_to_their_note() {
+        let mut g = note(-1.0, 6.0, Q::new(1, 2), true);
+        g.grace = Some(true);
+        let ev = vec![
+            g,
+            note(0.0, 6.0, Q::int(2), true),
+            note(4.0, 6.0, Q::int(2), true),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(8.0), false).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0][0].grace, Some(true));
+        assert_eq!(total(&v[0]), Q::int(4));
+    }
+
+    #[test]
+    fn small_notes_the_bar_needs_are_cue_notes() {
+        let mut a = note(0.0, 6.0, Q::int(2), true);
+        a.grace = Some(false);
+        let ev = vec![a, note(4.0, 6.0, Q::int(2), true)];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(8.0), false).unwrap();
+        assert_eq!(total(&v[0]), Q::int(4));
+        assert!(v[0].iter().all(|e| e.grace.is_none()));
+    }
+
+    #[test]
+    fn a_tuplet_ratio_is_read_from_its_number() {
+        assert_eq!(tuplet_ratio("3"), Some((3, 2)));
+        assert_eq!(tuplet_ratio("5"), Some((5, 4)));
+        assert_eq!(tuplet_ratio("6"), Some((6, 4)));
+        assert_eq!(tuplet_ratio("2"), Some((2, 3)));
+        assert_eq!(tuplet_ratio("3:2"), Some((3, 2)));
     }
 }

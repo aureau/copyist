@@ -85,6 +85,12 @@ pub struct Page {
     pub polys: Vec<Vec<(f64, f64)>>,
     /// Filled shapes with curved edges (ties and slurs), as their bounding boxes.
     pub curves: Vec<Rect>,
+    /// Stroked lines neither level nor upright (hairpins, glissandos, a pedal's change), as
+    /// (x0, y0, x1, y1, width) with x0 <= x1.
+    pub diagonals: Vec<(f64, f64, f64, f64, f64)>,
+    /// Guitar chord frames (a grid of strings and frets over the staff), as (x0, y0, x1, y1): their
+    /// lines are no stems, their dots no ties, their numbers no fingering.
+    pub frames: Vec<(f64, f64, f64, f64)>,
     /// The most common notehead size: a smaller head is a grace note. 0 when the page has no
     /// SMuFL noteheads (no music, or a music font this reader does not know).
     pub size: f64,
@@ -121,6 +127,7 @@ struct Collect {
     vlines: Vec<VLine>,
     polys: Vec<Vec<(f64, f64)>>,
     curves: Vec<Rect>,
+    diagonals: Vec<(f64, f64, f64, f64, f64)>,
     runs: usize,
 }
 
@@ -168,7 +175,9 @@ impl Collect {
                 None => vlines.push(v),
             }
         }
+        let frames = frames_of(&vlines);
         Page {
+            frames,
             width,
             glyphs: self.glyphs,
             letters: self.letters,
@@ -176,8 +185,63 @@ impl Collect {
             vlines,
             polys: self.polys,
             curves: self.curves,
+            diagonals: self.diagonals,
             size,
         }
+    }
+}
+
+/// Guitar chord frames: four or more thin upright lines of one length, side by side at an even
+/// spacing (the strings).
+fn frames_of(vlines: &[VLine]) -> Vec<(f64, f64, f64, f64)> {
+    let mut by_span: HashMap<(i64, i64), Vec<&VLine>> = HashMap::new();
+    for v in vlines.iter().filter(|v| v.w < 0.6 && v.y1 - v.y0 > 4.0) {
+        by_span
+            .entry(((v.y0 * 2.0).round() as i64, (v.y1 * 2.0).round() as i64))
+            .or_default()
+            .push(v);
+    }
+    let mut out = Vec::new();
+    for vs in by_span.values_mut() {
+        vs.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut run: Vec<&VLine> = Vec::new();
+        let mut flush = |run: &mut Vec<&VLine>| {
+            if run.len() >= 4 {
+                out.push((
+                    run[0].x - 1.0,
+                    run[0].y0 - 1.0,
+                    run.last().unwrap().x + 1.0,
+                    run[0].y1 + 1.0,
+                ));
+            }
+            run.clear();
+        };
+        for v in vs.iter() {
+            let even = match run.as_slice() {
+                [.., a, b] => ((v.x - b.x) - (b.x - a.x)).abs() < 0.5,
+                [b] => v.x - b.x < 8.0,
+                [] => true,
+            };
+            if !even
+                || run
+                    .last()
+                    .is_some_and(|b| v.x - b.x > 8.0 || v.x - b.x < 1.0)
+            {
+                flush(&mut run);
+            }
+            run.push(v);
+        }
+        flush(&mut run);
+    }
+    out
+}
+
+impl Page {
+    /// Whether a point stands in a guitar chord frame.
+    pub fn in_frame(&self, x: f64, y: f64) -> bool {
+        self.frames
+            .iter()
+            .any(|f| f.0 <= x && x <= f.2 && f.1 <= y && y <= f.3)
     }
 }
 
@@ -207,6 +271,9 @@ impl<'a> Device<'a> for Collect {
                                     y1: a.y.max(b.y),
                                     w,
                                 });
+                            } else {
+                                let (p, q) = if a.x <= b.x { (a, b) } else { (b, a) };
+                                self.diagonals.push((p.x, p.y, q.x, q.y, w));
                             }
                             last = b;
                         }

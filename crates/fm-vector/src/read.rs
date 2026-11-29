@@ -8,6 +8,7 @@ use crate::frac::Q;
 use crate::jumps;
 use crate::layout::{self, Kind, Part, System};
 use crate::lyrics;
+use crate::marks;
 use crate::page::{Glyph, Page, Staff};
 use crate::smufl;
 use crate::staff::{read_staff_bar, voices_of, Ev, Res, Untaken};
@@ -53,7 +54,8 @@ fn refuse(why: impl Into<String>) -> Refusal {
 }
 
 const DYNAMICS: &[&str] = &[
-    "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "rfz", "fz",
+    "pppp", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "ffff", "sf", "sfz", "sfp", "fp", "fz",
+    "rfz", "rf", "sffz", "mfp", "pf", "sfpp",
 ];
 
 /// What carries from one system to the next.
@@ -72,6 +74,10 @@ struct Carry {
     /// Words: whether verse 1's last syllable is held on, and the places tied into a voice's next note.
     held: bool,
     lyric_ties: BTreeMap<String, BTreeSet<i32>>,
+    /// Hairpins, the pedal and ottava lines open over the system's end.
+    open: marks::Open,
+    /// The ending whose bracket runs on over the system's end.
+    ending: Option<String>,
 }
 
 fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
@@ -205,6 +211,16 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             }
         };
         let first_piece = si == 0;
+        // the band over the system: from the system above on its page, or the page's top
+        let ceiling = si
+            .checked_sub(1)
+            .map(|p| &systems[p])
+            .filter(|p| p.page == sys.page)
+            .and_then(|p| p.staves.last())
+            .map_or(0.0, |s| s.bottom());
+        let sung: BTreeSet<usize> = (0..names.len())
+            .filter(|&i| voice_staves.contains(&names[i]))
+            .collect();
         let mut read = read_system(
             &pages[sys.page],
             sys,
@@ -212,8 +228,11 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             &mut carry,
             first_piece,
             si == last_system,
+            ceiling,
+            &sung,
         )
         .map_err(|u| at(u.0))?;
+        notices.append(&mut read.notices);
         if first_piece {
             header.push_str(&format!(
                 "\nkey {} major\ntime {}/{}\n",
@@ -225,14 +244,15 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             done = header.clone();
         }
         // the jumps and endings over it, on their bars
-        let ceiling = si
-            .checked_sub(1)
-            .map(|p| &systems[p])
-            .filter(|p| p.page == sys.page)
-            .and_then(|p| p.staves.last())
-            .map_or(0.0, |s| s.bottom());
         let edges: Vec<(f64, f64)> = read.bars.iter().map(|b| (b.left, b.right)).collect();
-        let marks = jumps::marks(&pages[sys.page], sys, &edges, ceiling);
+        let marks = jumps::marks(
+            &pages[sys.page],
+            sys,
+            &edges,
+            ceiling,
+            carry.ending.as_deref(),
+        );
+        carry.ending = marks.runs_on.clone();
         for (b, name) in marks.jumps {
             read.bars[b].jumps.push(name);
         }
@@ -250,7 +270,12 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
                     let open = ["never lands", "never ends", "is never closed"]
                         .iter()
                         .any(|w| msg.contains(w));
-                    if open && si != last_system && msg.contains(&format!("bar {}", read.last_bar))
+                    // a hairpin or an ottava line may run on over several systems
+                    let runs_on = msg.contains("is never closed")
+                        && (msg.contains("hairpin") || msg.contains("ottava"));
+                    if open
+                        && si != last_system
+                        && (runs_on || msg.contains(&format!("bar {}", read.last_bar)))
                     {
                         Ok(())
                     } else {
@@ -260,6 +285,10 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             }
         };
         check(&notes_text).map_err(|e| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(p) = std::env::var("FMV_REFUSED") {
+                let _ = std::fs::write(p, format!("{done}\n{notes_text}"));
+            }
             at(format!(
                 "its bars as read do not compile: {}",
                 e.lines().last().unwrap_or("")
@@ -319,6 +348,9 @@ struct SystemRead {
     ties_out: BTreeMap<(String, usize), BTreeMap<i32, i32>>,
     opens_with: Option<&'static str>,
     prev_time: (i64, i64),
+    /// Each staff's clef at the system's end (a clef changed inside it).
+    end_clefs: Vec<&'static str>,
+    notices: Vec<String>,
 }
 
 struct BarRead {
@@ -335,6 +367,8 @@ struct BarRead {
     /// Its jumps (`segno`, `to-coda`, `ds-al-coda`, ...) and its ending's numbers.
     jumps: Vec<&'static str>,
     ending: Option<String>,
+    /// Its tempo mark, as the format's `tempo` line takes it.
+    tempo: Option<String>,
 }
 
 impl SystemRead {
@@ -363,6 +397,9 @@ impl SystemRead {
             };
             if bar.time != before {
                 lines.push(format!("time {}/{}", bar.time.0, bar.time.1));
+            }
+            if let Some(t) = &bar.tempo {
+                lines.push(format!("tempo {t}"));
             }
             if let Some(s) = bar.start_before {
                 lines.push(format!("barline {s}"));
@@ -406,7 +443,7 @@ impl SystemRead {
     fn commit(&self, carry: &mut Carry, names: &[String]) {
         carry.fifths = self.fifths;
         carry.time = self.bars.last().map(|b| b.time).unwrap_or(carry.time);
-        for (n, c) in names.iter().zip(&self.clefs) {
+        for (n, c) in names.iter().zip(&self.end_clefs) {
             carry.clef.insert(n.clone(), c);
         }
         carry.ties = self.ties_out.clone();
@@ -420,6 +457,7 @@ impl SystemRead {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_system(
     pg: &Page,
     sys: &System,
@@ -427,6 +465,8 @@ fn read_system(
     carry: &mut Carry,
     first_piece: bool,
     last_piece: bool,
+    ceiling: f64,
+    sung: &BTreeSet<usize>,
 ) -> Res<SystemRead> {
     let mine = &sys.staves;
     let sp = mine[0].sp();
@@ -647,6 +687,26 @@ fn read_system(
     }
     let first_number = if first_piece { 1 } else { carry.next_bar };
 
+    // clefs changed inside the system: each staff's clef from where it stands on
+    let mut clef_runs: Vec<Vec<(f64, &'static str)>> = Vec::new();
+    let mut clef_marks: Vec<(usize, f64, &'static str)> = Vec::new();
+    for (i, gs) in staff_glyphs.iter().enumerate() {
+        let mut run = vec![(f64::MIN, clefs[i])];
+        let mut inner: Vec<&Glyph> = gs
+            .iter()
+            .filter(|g| smufl::clef(g.code).is_some() && g.x0 > first_event)
+            .collect();
+        inner.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        for g in inner {
+            let c = smufl::clef(g.code).unwrap();
+            if c != run.last().unwrap().1 {
+                run.push((g.x0, c));
+                clef_marks.push((i, g.x1, c));
+            }
+        }
+        clef_runs.push(run);
+    }
+    let end_clefs: Vec<&'static str> = clef_runs.iter().map(|r| r.last().unwrap().1).collect();
     // every staff's every bar
     let mut per_bar: Vec<Vec<Vec<Ev>>> = vec![Vec::new(); groups.len()];
     for b in 0..groups.len() {
@@ -665,19 +725,16 @@ fn read_system(
                     e.0
                 ))
             };
-            if staff_glyphs[i].iter().any(|g| {
-                smufl::clef(g.code).is_some() && l < g.x0 && g.x0 < r && g.x0 > first_event
-            }) {
-                return Err(bar_name(Untaken::new("a clef change inside a system")));
-            }
-            let ev =
-                read_staff_bar(pg, &staff_glyphs[i], st, l, r, sp, clefs[i]).map_err(bar_name)?;
+            let ev = read_staff_bar(pg, &staff_glyphs[i], st, l, r, sp, &clef_runs[i])
+                .map_err(bar_name)?;
             if ev.is_empty() {
                 return Err(bar_name(Untaken::new("a staff with nothing on it")));
             }
             per_bar[b].push(ev);
         }
     }
+
+    cross_staff(&mut per_bar, names);
 
     // ties and slurs: the filled curves
     let mut slurs_in = BTreeMap::new();
@@ -697,6 +754,9 @@ fn read_system(
             continue;
         }
         let cy = (c.y0 + c.y1) / 2.0;
+        if pg.in_frame((c.x0 + c.x1) / 2.0, cy) {
+            continue; // a guitar frame's dot
+        }
         // the staff whose noteheads stand nearest the curve's two ends
         let reach = |i: usize| -> f64 {
             let hs: Vec<&Glyph> = per_bar
@@ -748,7 +808,15 @@ fn read_system(
             .min_by(|&p, &q| ev(p).x.total_cmp(&ev(q).x));
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
-            if bnext.is_some() || c.x1 > right - 2.0 * sp {
+            // one running off the system's end is a tie only if it is flat and passes over no
+            // other note
+            let runs_off = c.x1 > right - 2.0 * sp
+                && c.y1 - c.y0 < 1.5 * sp
+                && !notes.iter().any(|&u| {
+                    let x = ev(u).x;
+                    x > ev(a).x + 0.5 * sp && x < c.x1 - sp
+                });
+            if bnext.is_some() || runs_off {
                 let (hk, ha) = ev(a)
                     .heads
                     .iter()
@@ -824,7 +892,7 @@ fn read_system(
         let mut v: Vec<Glyph> = staff_glyphs
             .iter()
             .flatten()
-            .filter(|g| smufl::dynamic_letter(g.code).is_some())
+            .filter(|g| smufl::dynamic_text(g.code).is_some())
             .copied()
             .collect();
         v.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.y.total_cmp(&b.y)));
@@ -857,7 +925,7 @@ fn read_system(
         for w in words {
             let text: String = w
                 .iter()
-                .filter_map(|g| smufl::dynamic_letter(g.code))
+                .filter_map(|g| smufl::dynamic_text(g.code))
                 .collect();
             if !DYNAMICS.contains(&text.as_str()) {
                 return Err(Untaken::new(format!(
@@ -881,7 +949,7 @@ fn read_system(
         for g in &staff_glyphs[i] {
             let mark = if smufl::is_fermata(g.code) {
                 "-fermata"
-            } else if let Some(a) = smufl::articulation(g.code) {
+            } else if let Some(a) = smufl::articulation(g.code).or(smufl::ornament(g.code)) {
                 a
             } else {
                 continue;
@@ -893,7 +961,7 @@ fn read_system(
             let notes: Vec<(usize, usize)> = all
                 .iter()
                 .copied()
-                .filter(|&(b, k)| per_bar[b][i][k].is_note())
+                .filter(|&(b, k)| per_bar[b][i][k].is_note() && per_bar[b][i][k].grace.is_none())
                 .collect();
             let pool = if notes.is_empty() { &all } else { &notes };
             if let Some(&(b, k)) = pool.iter().min_by(|&&(b, k), &&(c, l)| {
@@ -901,13 +969,52 @@ fn read_system(
                     .abs()
                     .total_cmp(&(per_bar[c][i][l].x + 0.6 * sp - cx).abs())
             }) {
-                per_bar[b][i][k].marks.push(mark);
+                // one mark of a kind (an arpeggio is drawn as a chain of wiggles)
+                if !per_bar[b][i][k].marks.contains(&mark) {
+                    per_bar[b][i][k].marks.push(mark);
+                }
             }
         }
     }
 
+    // the marks that are not notes: clefs changed, hairpins, words, chord symbols, the pedal, ...
+    let bar_edges: Vec<(f64, f64)> = (0..groups.len())
+        .map(|b| (if b > 0 { edges[b] } else { left }, edges[b + 1]))
+        .collect();
+    let msys = marks::Sys {
+        pg,
+        staves: mine,
+        names,
+        bars: &bar_edges,
+        sp,
+        right,
+        first_event,
+        ceiling,
+        sung,
+    };
+    for &(i, x, c) in &clef_marks {
+        marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
+    }
+    let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
+    let notices = Vec::new();
+
     // the voices, and the bars as text
     let mut bars = Vec::new();
+    // every bar's voices first: a tie is kept only where its voice's next note has its place
+    let mut all_voices: Vec<BarVoices> = (0..groups.len())
+        .map(|b| {
+            let len = bar_len(bar_times[b]);
+            let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+            per_bar[b]
+                .iter()
+                .map(|ev| {
+                    voices_of(ev.clone(), sp, len, Some(edges[b + 1]), may_be_short)
+                        .map_err(|e| e.0)
+                })
+                .collect()
+        })
+        .collect();
+    untie_strays(&mut all_voices);
     let mut ties = carry.ties.clone();
     let mut number = first_number;
     let nb = groups.len();
@@ -916,9 +1023,8 @@ fn read_system(
         let may_be_short = (first_piece && b == 0) || (last_piece && b == nb - 1);
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
-        for (i, ev) in per_bar[b].iter().enumerate() {
-            let v = voices_of(ev.clone(), sp, len, Some(r), may_be_short)
-                .map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e.0)))?;
+        for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
+            let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)))?;
             voices_per_staff.push(v);
         }
         let held: Q = voices_per_staff
@@ -976,6 +1082,7 @@ fn read_system(
             right: r,
             jumps: Vec::new(),
             ending: None,
+            tempo: placed.tempos.iter().find(|t| t.0 == b).map(|t| t.1.clone()),
         });
         number += 1;
     }
@@ -1001,6 +1108,8 @@ fn read_system(
         },
         clefs,
         clef_changes,
+        end_clefs,
+        notices,
         last_bar: number - 1,
         ends_with_start: styles.last().and_then(|s| s.1),
         slurs_out,
@@ -1041,6 +1150,9 @@ fn place_words(
         let mut tie_in = carry.lyric_ties.get(name).cloned().unwrap_or_default();
         for (b, bar) in read.bars.iter().enumerate() {
             for e in &bar.staves[i].1 {
+                if e.grace.is_some() {
+                    continue; // a grace note takes no syllable
+                }
                 if !e.is_note() {
                     kinds.push((b, K::Rest));
                     tie_in.clear();
@@ -1124,4 +1236,94 @@ fn place_words(
         }
     }
     out
+}
+
+/// Notes beamed with a part's other staff (a run passing from one hand's staff to the other's):
+/// they are the voice's of the staff where most of the beam's notes stand, drawn on the other.
+/// Where they stand, the other staff has time with nothing written.
+fn cross_staff(per_bar: &mut [Vec<Vec<Ev>>], names: &[String]) {
+    let part_of = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    let number_of = |n: &str| n.split('.').nth(1).and_then(|k| k.parse::<u8>().ok());
+    for bar in per_bar.iter_mut() {
+        for a in 0..names.len() {
+            for b in a + 1..names.len() {
+                if part_of(&names[a]) != part_of(&names[b]) {
+                    continue;
+                }
+                let (Some(na), Some(nb)) = (number_of(&names[a]), number_of(&names[b])) else {
+                    continue;
+                };
+                // the beams the two staves' notes share
+                let beams_a: BTreeSet<usize> = bar[a]
+                    .iter()
+                    .flat_map(|e| e.beam_polys.iter().copied())
+                    .collect();
+                let shared: BTreeSet<usize> = bar[b]
+                    .iter()
+                    .flat_map(|e| e.beam_polys.iter().copied())
+                    .filter(|p| beams_a.contains(p))
+                    .collect();
+                if shared.is_empty() {
+                    continue;
+                }
+                let on = |e: &Ev| e.is_note() && !e.beam_polys.is_disjoint(&shared);
+                let in_a = bar[a].iter().filter(|e| on(e)).count();
+                let in_b = bar[b].iter().filter(|e| on(e)).count();
+                // home: the staff with more of the beam's notes (the upper on a tie)
+                let (home, away, away_no) = if in_a >= in_b { (a, b, nb) } else { (b, a, na) };
+                let mut moved = Vec::new();
+                for e in bar[away].iter_mut() {
+                    if on(e) {
+                        let blank = Ev::spacer(e.dur, e.x);
+                        let mut m = std::mem::replace(e, blank);
+                        m.on_staff = Some(away_no);
+                        moved.push(m);
+                    }
+                }
+                bar[home].extend(moved);
+                bar[home].sort_by(|p, q| p.x.total_cmp(&q.x));
+            }
+        }
+    }
+}
+
+/// A bar's voices, staff by staff, or why a staff's could not be timed.
+type BarVoices = Vec<Result<Vec<Vec<Ev>>, String>>;
+
+/// Ties drawn to a note of another voice (two voices on a staff): a tie whose voice's next note,
+/// in the bar or the next, does not have its place is not this voice's, and is dropped.
+fn untie_strays(all: &mut [BarVoices]) {
+    let staves = all.first().map_or(0, |b| b.len());
+    for st in 0..staves {
+        for vi in 0..2 {
+            // the voice's notes in order, as (bar, index)
+            let mut seq: Vec<(usize, usize)> = Vec::new();
+            for (b, bar) in all.iter().enumerate() {
+                match bar.get(st) {
+                    Some(Ok(vs)) => match vs.get(vi) {
+                        Some(v) => seq.extend(
+                            (0..v.len())
+                                .filter(|&k| v[k].is_note() && v[k].grace.is_none())
+                                .map(|k| (b, k)),
+                        ),
+                        None => seq.push((b, usize::MAX)), // the voice stops: nothing to check
+                    },
+                    _ => seq.push((b, usize::MAX)),
+                }
+            }
+            for w in seq.windows(2) {
+                let ((ba, ka), (bb, kb)) = (w[0], w[1]);
+                if ka == usize::MAX || kb == usize::MAX {
+                    continue;
+                }
+                let next: BTreeSet<i32> = match &all[bb][st] {
+                    Ok(vs) => vs[vi][kb].places.iter().copied().collect(),
+                    Err(_) => continue,
+                };
+                if let Ok(vs) = &mut all[ba][st] {
+                    vs[vi][ka].tied.retain(|p| next.contains(p));
+                }
+            }
+        }
+    }
 }

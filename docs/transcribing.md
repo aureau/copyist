@@ -624,7 +624,8 @@ itself, a draft not needing to compile: Audiveris drops notes and beats).
 
 ## The format
 
-One statement a line; `#` starts a comment. Metadata first, then the
+One statement a line; `#` starts a comment at a line's start or after a space
+(so `F#7` and `#6` stay whole). Metadata first, then the
 parts, then the defaults, then the bars.
 
 ```
@@ -687,12 +688,21 @@ each other); a staff with no line rests the bar.
 | `-turnsharp` `-turnflat` `-turnnatural`; `-sharpturn` `-flatturn` `-naturalturn` | a turn with an accidental printed under it (its lower note) or over it (its upper) |
 | `bf4!` `bf4?` | an accidental shown even where not needed, plain or in parentheses (a cautionary) |
 | `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed) |
-| `3:2{ c5/8 d5 ef5 }` | a tuplet: 3 in the time of 2 |
+| `3:2{ c5/8 d5 ef5 }` | a tuplet: 3 in the time of 2; tuplets nest (`3:2{ c5/4 3:2{ d5/8 e5 f5 } g5/4 }`) |
+| `-f1` `-f135` | fingering: one digit a note, a chord's low to high |
+| `-trem3` | a tremolo of three strokes on the note; `-trem2=` joins it to the next note (a two-note tremolo: each is written at the whole length, and takes half) |
+| `-gliss` | a glissando to the voice's next note |
+| `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
 | `\p` `\sf` `\fp` ... | a dynamic before the next note |
 | `\<` `\>` `\!` | a hairpin opens, closes |
 | `^"dolce"` `_"cresc."` | words above, below |
 | `\clef:bass` | a clef change in the bar |
+| `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
+| `\mark:A` `\mark:"Verse"` | a rehearsal mark |
+| `\ped` `\ped^` `\ped*` | the pedal down, changed, up |
+| `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes |
+| `\fig:6/4` `\fig:#6/_` | figured bass: the figures top to bottom, `/` between, `_` an extender |
 
 **A line of words** is `PART[.STAFF][/VOICE] lyrics[N]: tokens`, one token
 per sung note of that voice in the bar (a note reached by a tie, a grace
@@ -726,5 +736,6 @@ note and a rest take none):
   `<identification>`.
 
 What it does not do yet (add it to `crates/fm-transcribe/src/lib.rs` with a
-test when a score needs it): cross-staff notes, tremolos, pedal marks, ottavas, figured bass, chord symbols, and
-nested tuplets.
+test when a score needs it): three or more voices on a staff, harmonics,
+bowings and other string marks, lines of words (`cresc. - - -`), and
+lyrics in more than one language at once.

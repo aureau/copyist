@@ -67,11 +67,29 @@ natively.
    always opens; a system's words that do not fit are left out with a
    notice, and its notes are kept.
 
+Besides the notes it reads (`marks.rs`, `staff.rs`): tuplets (the number,
+as digits of the music font or of the text, over a bracket or a beam;
+nested ones too), grace notes and acciaccaturas (heads smaller than the
+staff's own; small notes the bar needs the time of are cue notes and
+played), the ornaments (trill, turn, mordent, prall, arpeggio, breath),
+tremolo strokes, hairpins (over systems too), words above and below the
+staves, a tempo mark with its metronome note, rehearsal marks (boxed
+words), chord symbols (guitar frames are passed over), the pedal (signs
+and brackets), ottava lines, glissandos, fingering, clef changes inside a
+system, cross-staff notes (beamed with the part's other staff) and
+endings whose bracket runs on into the next system. In a staff of two
+voices it tries which voice each rest and stemless note is of until both
+fill the bar; a whole rest beside notes is the other voice resting.
+
 It refuses, saying which system and why: a scan, a music font that is not
-SMuFL (LilyPond's, older Sibelius and Finale fonts), a tuplet, a grace note,
-an ornament, a pedal mark, an ottava, a clef change inside a system, or a
-voice that enters mid-bar with nothing to time it by. Chord symbols,
-hairpins and other words over the staff are not read.
+SMuFL (LilyPond's, older Sibelius and Finale fonts), a bar whose voices do
+not add up however its rests are given out, and a notehead without its
+stem. Figured bass is not read.
+
+On the library of about 2,800 PDFs it was tried on, 2,100 are scans and
+585 use a music font that is not SMuFL; of the 62 SMuFL PDFs it reads 6
+whole (from 2 before these marks), and refuses the rest at one bar, most
+often two voices it cannot time (23) or a bar that does not add up (13).
 
 ## In the web app
 
