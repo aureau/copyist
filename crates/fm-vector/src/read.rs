@@ -461,8 +461,11 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         // (and, reading in part, lines that pair with nothing are left out a system at a time,
         // and a staff's bar the compiler will not have is left as a rest)
         let mut blanked: Vec<Unread> = Vec::new();
+        // (as many as the system has staves' bars: a bar as written compiles or goes unread,
+        // and how much of a PDF may go unread is said for the whole of it)
+        let most = (read.bars.len() * names.len()).max(8);
         while let Err(e) = check(&done, &notes_text) {
-            if tries >= 48 {
+            if tries >= 48 + most {
                 break;
             }
             tries += 1;
@@ -486,14 +489,15 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 without_lines_or_bars(&mut done, &mut notes_text, &e, &mut blanked)
             {
                 notices.push(format!("left out: {what} (system {})", si + 1));
-            } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < 8) {
+            } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < most)
+            {
                 blanked.push(u);
             } else if let Some(mut us) =
-                blank_named(&mut done, &mut notes_text, &e).filter(|_| blanked.len() < 8)
+                blank_named(&mut done, &mut notes_text, &e).filter(|_| blanked.len() < most)
             {
                 blanked.append(&mut us);
             } else if let Some(u) =
-                blank_line(&done, &mut notes_text, &e).filter(|_| blanked.len() < 8)
+                blank_line(&done, &mut notes_text, &e).filter(|_| blanked.len() < most)
             {
                 blanked.push(u);
             } else {
