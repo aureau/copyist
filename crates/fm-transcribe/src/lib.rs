@@ -199,6 +199,8 @@ enum DirKind {
     Harmony(String),
     /// A rehearsal mark (`A`, `12`, `Verse`).
     Rehearsal(String),
+    /// A tempo mark inside the bar (`\tempo:"Più mosso":4=96`).
+    Tempo(String, Option<Bpm>),
     /// The damper pedal: `start`, `change` or `stop`.
     Pedal(&'static str),
     /// An ottava line starts: the octaves the printed notes sound above
@@ -501,7 +503,7 @@ struct Bar {
     own_keys: Vec<(Scope, (i8, String))>,
     own_times: Vec<(Scope, Time)>,
     clefs: Vec<(String, u8, Clef)>,
-    tempo: Option<(String, Option<(u32, f64)>)>,
+    tempo: Option<Tempo>,
     left: Option<&'static str>,
     right: Option<&'static str>,
     /// The jumps marked on the bar, in the order written (`jump ...`).
@@ -596,7 +598,7 @@ struct Doc {
     /// "Hi-hat"`): (part, the place as the pitch a treble clef gives it and the head if the
     /// drum is that head's alone, the MIDI note, the name).
     drums: Vec<(String, DrumPlace, u8, String)>,
-    tempo: Option<(String, Option<(u32, f64)>)>,
+    tempo: Option<Tempo>,
     bars: Vec<Bar>,
     notes: Vec<NoteEv>,
 }
@@ -666,20 +668,72 @@ fn quoted(s: &str) -> Result<(String, &str)> {
     Ok((rest[..end].to_owned(), &rest[end + 1..]))
 }
 
-/// `4=72` or `4.=60`: the beat's note and its count a minute.
-fn parse_bpm(s: &str) -> Result<(u32, f64)> {
+/// A tempo's number: the beat's note and its count a minute as written, the same in quarter
+/// notes a minute, and whether the number is printed (`4=72!`) or ours, for playing only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Bpm {
+    base: u32,
+    dotted: bool,
+    per: f64,
+    quarters: f64,
+    shown: bool,
+}
+
+/// A tempo mark: its words as printed, and its number.
+type Tempo = (String, Option<Bpm>);
+
+/// `4=72` or `4.=60`: the beat's note and its count a minute; `4=72!` where the score prints
+/// the number.
+fn parse_bpm(s: &str) -> Result<Bpm> {
     let (unit, n) = s
         .split_once('=')
         .ok_or_else(|| anyhow!("tempo {s:?} is not like 4=72"))?;
     let dotted = unit.ends_with('.');
     let base: u32 = unit.trim_end_matches('.').parse()?;
-    let per: f64 = n.parse()?;
+    let shown = n.ends_with('!');
+    let per: f64 = n.trim_end_matches('!').parse()?;
+    if shown && ![1, 2, 4, 8, 16, 32, 64].contains(&base) {
+        bail!("tempo {s:?}: a printed beat is a note, 1 2 4 8 16 32 or 64");
+    }
     // the count in quarter notes a minute, for <sound tempo>
     let quarters = 4.0 / base as f64 * if dotted { 1.5 } else { 1.0 };
-    Ok((base, per * quarters))
+    Ok(Bpm {
+        base,
+        dotted,
+        per,
+        quarters: per * quarters,
+        shown,
+    })
 }
 
-fn parse_tempo(rest: &str) -> Result<(String, Option<(u32, f64)>)> {
+/// A tempo mark as MusicXML: its words, the metronome mark where the number is printed, then
+/// `tail` (the voice and staff it is on) and the tempo to play at.
+fn tempo_xml(words: &str, bpm: Option<Bpm>, tail: &str) -> String {
+    let shown = bpm.filter(|b| b.shown);
+    let mut marks = String::new();
+    if !(words.is_empty() && shown.is_some()) {
+        let _ = write!(
+            marks,
+            "<direction-type><words font-weight=\"bold\">{}</words></direction-type>",
+            esc(words)
+        );
+    }
+    if let Some(b) = shown {
+        let _ = write!(
+            marks,
+            "<direction-type><metronome><beat-unit>{}</beat-unit>{}<per-minute>{}</per-minute></metronome></direction-type>",
+            type_name(b.base),
+            if b.dotted { "<beat-unit-dot/>" } else { "" },
+            trim_float(b.per)
+        );
+    }
+    let sound = bpm
+        .map(|b| format!("<sound tempo=\"{}\"/>", trim_float(b.quarters)))
+        .unwrap_or_default();
+    format!("      <direction placement=\"above\">{marks}{tail}{sound}</direction>\n")
+}
+
+fn parse_tempo(rest: &str) -> Result<Tempo> {
     let (words, after) = quoted(rest)?;
     let after = after.trim();
     let bpm = if after.is_empty() {
@@ -1399,6 +1453,18 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                             DirKind::Harmony(c)
                         } else if let Some(m) = d.strip_prefix("mark:") {
                             DirKind::Rehearsal(text_of(m)?)
+                        } else if let Some(m) = d.strip_prefix("tempo:") {
+                            // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
+                            let (words, bpm) = if m.starts_with('"') {
+                                let (words, rest) = quoted(m)?;
+                                (words, rest.strip_prefix(':'))
+                            } else {
+                                (String::new(), Some(m))
+                            };
+                            match bpm {
+                                Some(b) => DirKind::Tempo(words, Some(parse_bpm(b)?)),
+                                None => DirKind::Tempo(words, None),
+                            }
                         } else if let Some(f) = d.strip_prefix("fig:") {
                             let figs: Vec<String> = f.split('/').map(str::to_owned).collect();
                             for g in &figs {
@@ -1408,8 +1474,8 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                         } else {
                             bail!(
                                 "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
-                             \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped*, \\8va \\8vb \\15ma \
-                             \\15mb \\loco, \\fig:6/4)"
+                             \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped*, \
+                             \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)"
                             )
                         }
                     }
@@ -3234,15 +3300,8 @@ fn write(doc: &Doc) -> Result<String> {
             };
             if pi == 0 {
                 if let Some((words, bpm)) = tempo {
-                    let sound = bpm
-                        .map(|(_, q)| format!("<sound tempo=\"{}\"/>", trim_float(q)))
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        x,
-                        "      <direction placement=\"above\"><direction-type><words font-weight=\"bold\">{}</words></direction-type>{}{sound}</direction>",
-                        esc(&words),
-                        if p.staves > 1 { "<staff>1</staff>" } else { "" }
-                    );
+                    let staff = if p.staves > 1 { "<staff>1</staff>" } else { "" };
+                    x.push_str(&tempo_xml(&words, bpm, staff));
                 }
             }
             let voices: Vec<(&VoiceKey, &Vec<Item>)> =
@@ -3440,6 +3499,7 @@ fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>) {
                 let _ = writeln!(x, "      {h}");
             }
         }
+        DirKind::Tempo(words, bpm) => x.push_str(&tempo_xml(words, *bpm, &format!("{vo}{st}"))),
         DirKind::Rehearsal(m) => {
             let _ = writeln!(
                 x,
@@ -4989,6 +5049,20 @@ mod tests {
         let ev = readback::parse_events(&x).unwrap();
         let ps: Vec<u8> = ev.notes.iter().map(|n| n.pitch).collect();
         assert_eq!(ps, [60, 48, 84, 60]);
+    }
+
+    #[test]
+    fn a_printed_metronome_mark_and_a_tempo_inside_a_bar() {
+        // ours, for playing only: no mark; printed (`!`): the mark, dotted where the beat is
+        let x = ok("tempo \"Andante\" 4=72\nbar 1\nV: f4/2\nbar 2\ntempo \"Allegro\" 4.=60!\nV: f4/2\nbar 3\ntempo \"\" 2=50!\nV: f4/4 \\tempo:\"Più mosso\":8=96! f4\nP.1: d4/4 \\tempo:\"a tempo\" d4\n");
+        assert!(x.contains("<direction placement=\"above\"><direction-type><words font-weight=\"bold\">Andante</words></direction-type><sound tempo=\"72\"/></direction>"));
+        assert!(x.contains("<direction-type><words font-weight=\"bold\">Allegro</words></direction-type><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>60</per-minute></metronome></direction-type><sound tempo=\"90\"/>"));
+        // the number alone
+        assert!(x.contains("<direction placement=\"above\"><direction-type><metronome><beat-unit>half</beat-unit><per-minute>50</per-minute></metronome></direction-type><sound tempo=\"100\"/></direction>"));
+        // inside the bar, before its note
+        assert!(x.contains("<words font-weight=\"bold\">Più mosso</words></direction-type><direction-type><metronome><beat-unit>eighth</beat-unit><per-minute>96</per-minute></metronome></direction-type><voice>1</voice><sound tempo=\"48\"/></direction>"));
+        assert!(x.contains("<words font-weight=\"bold\">a tempo</words></direction-type><voice>1</voice><staff>1</staff></direction>"));
+        assert!(err("bar 1\nV: \\tempo:\"Lento\":x f4/2\n").contains("not like 4=72"));
     }
 
     #[test]

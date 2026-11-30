@@ -649,7 +649,9 @@ staff G.1 lines=6              # a staff not of five lines (`lines=1`); a tablat
                                # staff's strings from the lowest line up:
                                # `staff G.1 tuning=e2,a2,d3,g3,b3,e4`
 tempo "Andante con moto" 4=72  # the words as printed; the number is ours,
-                               # written as <sound tempo> only
+                               # written as <sound tempo> only. A number the
+                               # score prints takes `!`: `4=72!`, `4.=60!`
+                               # (the metronome mark; `tempo "" 2=50!` alone)
 
 bar 0 pickup                   # bars count up by one; 0 only for a pickup
                                # short: a bar shorter than its time; free: a
@@ -784,6 +786,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
+| `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up |
 | `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |
 | `\8va:voice` `\15ma:voice` `\8vb:voice` `\15mb:voice` | an ottava line over the notes of its own voice alone (the staff's other voice is as printed); that voice's next `\loco` closes it |
