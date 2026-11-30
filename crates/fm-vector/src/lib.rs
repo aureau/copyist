@@ -44,6 +44,7 @@ pub mod names;
 mod page;
 mod passing;
 mod read;
+mod repeats;
 mod shapes;
 mod shown;
 mod smufl;
