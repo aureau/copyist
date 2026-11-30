@@ -111,6 +111,10 @@ def requests(log, fmn, pdf, out):
             continue
         u = us[0]
         key, ott = state_before(lines, blk[0], staves)
+        # (a key that changes with this bar is said on a line of its own in the bar)
+        for l in lines[blk[0]:blk[1]]:
+            if l.startswith("key "):
+                key = l.strip()
         for st in staves:
             staves[st]["ottava"] = ott[st]
         n += 1
@@ -201,9 +205,8 @@ def judge(req, answer_path):
             for l in by[st]:
                 got += heads_of(l.split(":", 1)[1], s.get("ottava", 0))
         else:
-            for l in lines[blk[0] + 1:blk[1]]:
-                if ":" in l and "lyrics" not in l.split(":")[0] and base_of(l.split(":")[0]) == st:
-                    got += heads_of(l.split(":", 1)[1], s.get("ottava", 0))
+            # (left as read: it holds what was seen on it)
+            got += seen_heads(s["seen"])
     if sorted(got) != sorted(want):
         fmt = lambda ps: " ".join(f"{l}{o}" for l, o in sorted(ps))
         return None, f"its notes are not the noteheads seen on the part's staves: seen [{fmt(want)}], written [{fmt(got)}]"
