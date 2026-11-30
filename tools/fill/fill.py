@@ -161,8 +161,9 @@ def heads_of(tokens, ottava=0):
     Under an ottava line the .fmn has the pitches as they sound, the staff an octave off."""
     notes = []
     for t in re.findall(r'(?:gs?a?:)?<[^>]*>\S*|[_^]?"[^"]*"|\S+', tokens):
-        if t in OTTAVA:
-            ottava = OTTAVA[t]
+        if t in OTTAVA or (t.endswith(":voice") and t[:-6] in OTTAVA):
+            # (an ottava over this voice alone, `\8vb:voice`, is this line's all the same)
+            ottava = OTTAVA[t.removesuffix(":voice")]
             continue
         if t.startswith(("\\", '"', '^"', '_"')) or t == "}" or re.fullmatch(r"\d+:\d+\{", t):
             continue
