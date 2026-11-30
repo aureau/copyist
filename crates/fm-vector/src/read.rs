@@ -144,6 +144,8 @@ struct Carry {
     /// (a system's first bar, staff) -> the alterations in force on the staff's places at the end
     /// of the bar before it: what a tie into the system from a note not found carries.
     altered: BTreeMap<(i64, String), BTreeMap<i32, i32>>,
+    /// Every staff's bar as it stood and was read, for the bars that stand again (`repeats.rs`).
+    twins: crate::repeats::Twins,
 }
 
 /// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
@@ -273,6 +275,26 @@ fn bar_len(t: (i64, i64)) -> Q {
 /// `max_unread`: the share of the staves' bars that may be left unread, each as a bar's rest,
 /// before the PDF is refused for the first of them (0: any bar unread refuses it).
 pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
+    // twice, where the first pass left a bar unread that stands again in a bar it read
+    // (`repeats.rs`): the second reads such a bar as its twins were read
+    let twins = crate::repeats::Twins::default();
+    let first = read_pass(pages, max_unread, &twins);
+    if !twins.again() {
+        return first;
+    }
+    match (read_pass(pages, max_unread, &twins), first) {
+        (Ok(second), Ok(first)) if second.unread.len() > first.unread.len() => Ok(first),
+        (Ok(second), _) => Ok(second),
+        (Err(_), first) => first,
+    }
+}
+
+/// One pass of [`read`] over the pages.
+fn read_pass(
+    pages: &[Page],
+    max_unread: f64,
+    twins: &crate::repeats::Twins,
+) -> Result<Reading, Refusal> {
     let systems = layout::systems(pages);
     if systems.is_empty() {
         return Err(refuse("it has no staves drawn as lines: it is not a notation program's PDF (a scan, or a picture)"));
@@ -344,6 +366,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         next_bar: 1,
         partial: max_unread > 0.0,
         top: all_names.first().cloned().unwrap_or_default(),
+        twins: twins.clone(),
         ..Carry::default()
     };
     let mut staff_bars = 0;
@@ -575,6 +598,10 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             unread.push(u);
         }
     }
+    carry
+        .twins
+        .close(|bar, staff| unread.iter().any(|u| u.bar == bar && u.staff == staff));
+    notices.extend(carry.twins.said());
     if unread.len() as f64 > max_unread * staff_bars as f64 {
         return Err(Refusal {
             system: first_unread,
@@ -2499,6 +2526,16 @@ fn read_system(
 
     // the voices, and the bars as text
     let mut bars = Vec::new();
+    // (each staff's bar as it stands now: what a bar that stands again is known by)
+    let snaps: Vec<Vec<crate::repeats::Snap>> = (0..groups.len())
+        .map(|b| {
+            let of = |(i, evs): (usize, &Vec<Ev>)| {
+                let top = mine.get(i).map_or(0.0, |st| st.top());
+                crate::repeats::snap(evs, sp, top, len_of(i, b))
+            };
+            per_bar[b].iter().enumerate().map(of).collect()
+        })
+        .collect();
     // every bar's voices first: a tie is kept only where its voice's next note has its place
     let mut all_voices: Vec<BarVoices> = (0..groups.len())
         .map(|b| {
@@ -2839,9 +2876,15 @@ fn read_system(
     let judged_mid = crate::judge::stamps(&all_voices);
     // a staff's bar whose notes do not stand in the columns its starts say is misread: it is
     // timed again by the other staves' columns, or left unread
+    // (and a staff's bar not read that stands again in bars that were is read as they were,
+    // where the columns then say nothing against it: `repeats.rs`)
+    let mut twinned: BTreeMap<(usize, usize), i64> = BTreeMap::new();
     for (b, voices) in all_voices.iter_mut().enumerate() {
         let now: Vec<crate::times::Time> = times.at.iter().map(|t| t[b]).collect();
-        crate::columns::unread_misread_in(voices, sp, &crate::times::scales(&now));
+        let scales = crate::times::scales(&now);
+        let read =
+            crate::repeats::held_by_columns(&carry.twins, names, &snaps[b], voices, sp, &scales);
+        twinned.extend(read.into_iter().map(|(i, twin)| ((b, i), twin)));
     }
     // (a staff the columns left unread: a voice passing between it and the part's other staff)
     for b in 0..groups.len() {
@@ -3038,6 +3081,16 @@ fn read_system(
             };
             if b + 1 == nb {
                 tied_over.insert(name.clone(), crate::ties::over_the_end(&vs));
+            }
+            carry.twins.note(name, number, &snaps[b][i], &vs);
+            let listed = |u: &Unread| u.bar == number && u.staff == *name;
+            if let Some(twin) = twinned
+                .get(&(b, i))
+                .filter(|_| !carry.unread.iter().any(listed))
+            {
+                carry.twins.say(format!(
+                    "bar {number}, {name}: read as bar {twin}, where the same notes stand the same way"
+                ));
             }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());

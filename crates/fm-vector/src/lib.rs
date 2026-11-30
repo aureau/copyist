@@ -38,6 +38,7 @@ mod marks;
 mod page;
 mod passing;
 mod read;
+mod repeats;
 mod shapes;
 mod smufl;
 mod staff;
