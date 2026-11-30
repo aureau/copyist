@@ -25,6 +25,7 @@
 //! know, is refused.
 
 mod columns;
+mod doubt;
 mod frac;
 mod jumps;
 mod key;

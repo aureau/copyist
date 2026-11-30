@@ -152,6 +152,9 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
                         if moved.is_none() && own.is_some() {
                             continue;
                         }
+                        if moved.is_none() {
+                            crate::doubt::tie_dropped(&mut all[hands_over.0][st]);
+                        }
                         if let Ok(now) = &mut all[b][st] {
                             now[vi][k].tied.remove(&place);
                             if let Some(((_, _, wi, m), to)) = moved {

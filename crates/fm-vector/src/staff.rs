@@ -94,6 +94,8 @@ pub struct Ev {
     /// the number's middle, whether it is this staff's: in its band and by its notes, not out
     /// between two staves). `tuplets::unnumbered` gives them their notes where the bar needs it.
     pub loose: Vec<(u32, u32, f64, bool)>,
+    /// What the reader was unsure of when it read it (`doubt.rs`).
+    pub doubts: Vec<&'static str>,
 }
 
 impl Ev {
@@ -128,6 +130,7 @@ impl Ev {
             dots_shared: 0,
             dots_partial: false,
             loose: Vec::new(),
+            doubts: Vec::new(),
         }
     }
 
@@ -775,7 +778,14 @@ pub fn read_staff_bar(
             .iter()
             .any(|h| smufl::head(h.code) == Some(Q::int(2)))
     };
-    for c in out.iter_mut() {
+    // (a dot of a head far out on ledger lines may stand past the staff's band)
+    let dots_about: Vec<Glyph> = (pg.glyphs.iter())
+        .filter(|g| g.code == smufl::DOT && l < g.x0 && g.x0 < r)
+        .copied()
+        .collect();
+    let said = crate::doubt::dots_by_column(&out, &heads, &dots_about, sp);
+    let mut all_taken: Vec<(u64, u64)> = Vec::new();
+    for (ci, c) in out.iter_mut().enumerate() {
         let (right, ys) = match &c.rest {
             Rest::Printed(g) => (g.x1, vec![g.y]),
             _ => (c.right(), c.heads.iter().map(|h| h.y).collect()),
@@ -828,6 +838,15 @@ pub fn read_staff_bar(
             0 if c.is_note() => dots_past_unison(&c.heads, &heads, &inside, sp),
             n => n.min(2),
         };
+        // (notes set side by side at one start: what their one column of dots says)
+        all_taken.extend(its_dots.iter().map(|g| head_key(g)));
+        all_taken.extend(said[ci].taken.iter().copied());
+        c.doubts.extend(said[ci].doubt);
+        let dots = said[ci].dots.unwrap_or(dots);
+        if said[ci].dots.is_some() {
+            c.dots_partial = false;
+            dots_taken.last_mut().unwrap().clear();
+        }
         let (mut add, mut step) = (Q::ZERO, c.dur / Q::int(2));
         for _ in 0..dots {
             add += step;
@@ -839,6 +858,12 @@ pub fn read_staff_bar(
         }
     }
     mark_shared_dots(&mut out, &dots_taken, sp);
+    let others: Vec<Glyph> = (pg.glyphs.iter())
+        .filter(|g| smufl::head(g.code).is_some() && l - 4.0 * sp < g.x0 && g.x0 < r)
+        .filter(|g| !heads.iter().any(|h| head_key(h) == head_key(g)))
+        .copied()
+        .collect();
+    crate::doubt::unclaimed_dots(&mut out, &inside, &others, &all_taken, (top, bottom), sp);
     // an alternating tremolo: strokes between two neighbouring notes' stems (or whole notes'
     // heads), on neither, as long as most of the way between them; the two take half their written length each
     let on_stem: BTreeSet<usize> = out
@@ -944,7 +969,8 @@ pub fn read_staff_bar(
             let mine: Vec<usize> = (0..accs.len())
                 .filter(|&k| {
                     (accs[k].y - h.y).abs() < 0.3 * sp
-                        && h.x0 - accs[k].x1 >= 0.0
+                        // (set touching its head: a hair over it)
+                        && h.x0 - accs[k].x1 >= -0.1 * sp
                         && h.x0 - accs[k].x1 < 4.0 * sp
                 })
                 .collect();
@@ -963,6 +989,7 @@ pub fn read_staff_bar(
             }
         }
     }
+    crate::doubt::unclaimed_signs(&mut out, &accs, sp);
     if out.iter().any(|c| unison_on_one_stem(c, sp)) {
         return Err(Untaken::new("two heads at one place on one stem"));
     }
