@@ -530,6 +530,43 @@ fn ties_into(
     into
 }
 
+/// A curve starts by a head of a chord whose heads stand on both sides of the stem (a second in
+/// it): just after a head at its own height, though short of the chord's right edge.
+fn starts_by_a_head(x0: f64, cy: f64, heads: &[Glyph], sp: f64) -> bool {
+    heads.iter().any(|h| {
+        let d = x0 - h.x1;
+        (h.y - cy).abs() < 1.6 * sp && -1.2 * sp < d && d < 1.5 * sp
+    })
+}
+
+/// A curve ends by a head of such a chord: just before a head at its own height, though past
+/// the chord's left edge.
+fn ends_by_a_head(x1: f64, cy: f64, heads: &[Glyph], sp: f64) -> bool {
+    heads.iter().any(|h| {
+        let d = h.x0 - x1;
+        (h.y - cy).abs() < 1.6 * sp && -1.5 * sp < d && d < 0.8 * sp
+    })
+}
+
+/// The places a tie over the barline may land on in a staff's bar: those of the note each of its
+/// voices starts with (the voices are numbered bar by bar, so the tie may land in another), but
+/// for a note with an accidental of its own there.
+fn first_places(voices: &[Vec<Ev>]) -> BTreeSet<i32> {
+    let mut to = BTreeSet::new();
+    for v in voices {
+        let first = v.iter().find(|e| e.grace.is_none());
+        if let Some(n) = first.filter(|e| e.is_note()) {
+            to.extend(
+                n.places
+                    .iter()
+                    .copied()
+                    .filter(|p| n.accs.get(p).is_none_or(|a| a.1)),
+            );
+        }
+    }
+    to
+}
+
 /// The score's key at each bar of a system: the one most of its staves are in, the key before
 /// where none is known.
 fn common_keys(keys: &crate::key::Keys, before: i32) -> Vec<i32> {
@@ -1388,7 +1425,8 @@ fn read_system(
             .copied()
             .filter(|&t| {
                 let d = c.x0 - ev(t).right();
-                -1.2 * sp < d && d < 1.5 * sp && near_y(ev(t))
+                (-1.2 * sp < d && d < 1.5 * sp && near_y(ev(t)))
+                    || starts_by_a_head(c.x0, cy, &ev(t).heads, sp)
             })
             .collect();
         let a_x = a_all.iter().map(|&t| ev(t).x).fold(f64::MIN, f64::max);
@@ -1409,7 +1447,8 @@ fn read_system(
             .copied()
             .filter(|&t| {
                 let d = ev(t).left() - c.x1;
-                -1.5 * sp < d && d < 0.8 * sp && near_y(ev(t))
+                (-1.5 * sp < d && d < 0.8 * sp && near_y(ev(t)))
+                    || ends_by_a_head(c.x1, cy, &ev(t).heads, sp)
             })
             .collect();
         let b_x = b_all.iter().map(|&t| ev(t).x).fold(f64::MAX, f64::min);
@@ -2722,16 +2761,31 @@ fn untie_strays(all: &mut [BarVoices]) {
                 let next: BTreeSet<i32> = match &all[bb][st] {
                     Ok(vs) => {
                         let n = &vs[vi][kb];
-                        n.places
+                        let to: BTreeSet<i32> = n
+                            .places
                             .iter()
                             .copied()
                             .filter(|p| n.accs.get(p).is_none_or(|a| a.1))
-                            .collect()
+                            .collect();
+                        to
                     }
                     Err(_) => continue,
                 };
+                // (one over the barline may land in another voice there, where this voice's next
+                // note is at another place: the pitch goes with it)
+                let across = match &all[bb][st] {
+                    Ok(vs) if bb > ba => {
+                        let mut to = first_places(vs);
+                        to.retain(|p| !vs[vi][kb].places.contains(p));
+                        to
+                    }
+                    _ => BTreeSet::new(),
+                };
                 if let Ok(vs) = &mut all[ba][st] {
-                    vs[vi][ka].tied.retain(|p| next.contains(p));
+                    let e = &mut vs[vi][ka];
+                    e.tied_across = e.tied.difference(&next).copied().collect();
+                    e.tied_across.retain(|p| across.contains(p));
+                    e.tied.retain(|p| next.contains(p));
                 }
             }
         }
@@ -3183,5 +3237,50 @@ mod tests {
         assert_eq!(into, [(28, -1), (30, 0)].into_iter().collect());
         assert!(!ties.contains_key(&("P.1".to_string(), 2)));
         assert!(ties.contains_key(&("P.2".to_string(), 1)));
+    }
+
+    #[test]
+    fn a_tie_over_the_barline_into_another_voice_carries_its_pitch() {
+        let at = |x: f64, place: i32| {
+            let mut e = ev(x, Q::ONE, false);
+            e.places = vec![place];
+            e.place_of = vec![place];
+            e
+        };
+        // one voice, its last note (d5) tied; the next bar's upper voice starts on a4 and its
+        // lower on d5: no tie the upper voice can have, but the lower's d5 is the tied one
+        let mut last = at(10.0, 36);
+        last.tied.insert(36);
+        let mut all: Vec<BarVoices> = vec![
+            vec![Ok(vec![vec![at(0.0, 30), last]])],
+            vec![Ok(vec![vec![at(20.0, 33)], vec![at(20.0, 36)]])],
+        ];
+        untie_strays(&mut all);
+        let e = &all[0][0].as_ref().unwrap()[0][1];
+        assert!(e.tied.is_empty());
+        assert_eq!(e.tied_across.iter().copied().collect::<Vec<_>>(), vec![36]);
+        // where the lower voice's d5 has an accidental of its own, nothing is carried
+        let mut last = at(10.0, 36);
+        last.tied.insert(36);
+        let mut own = at(20.0, 36);
+        own.accs.insert(36, (1, false));
+        let mut all: Vec<BarVoices> = vec![
+            vec![Ok(vec![vec![last]])],
+            vec![Ok(vec![vec![at(20.0, 33)], vec![own]])],
+        ];
+        untie_strays(&mut all);
+        let e = &all[0][0].as_ref().unwrap()[0][0];
+        assert!(e.tied.is_empty() && e.tied_across.is_empty());
+    }
+
+    #[test]
+    fn a_tie_starts_by_its_own_head_of_a_chord_with_a_second() {
+        // heads on both sides of the stem: c4 at 0 to 1.2, d4 at 1.2 to 2.4; the c's tie starts
+        // just past its head, well short of the chord's right edge, 1.4 spaces under it
+        let heads = [glyph(0xE0A4, 0.0, 1.2, 10.0), glyph(0xE0A4, 1.2, 2.4, 9.5)];
+        assert!(starts_by_a_head(0.7, 11.4, &heads, 1.0));
+        assert!(!starts_by_a_head(0.7, 13.0, &heads, 1.0));
+        assert!(ends_by_a_head(0.9, 9.5, &heads, 1.0));
+        assert!(!ends_by_a_head(4.0, 9.5, &heads, 1.0));
     }
 }

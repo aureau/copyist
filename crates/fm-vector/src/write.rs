@@ -301,7 +301,8 @@ pub fn write_voice(
                         t.push_str(&format!("-head:{sh}"));
                     }
                 }
-                out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
+                let on = e.tied.iter().chain(&e.tied_across);
+                out_ties = on.map(|p| (*p, alts[p])).collect();
             }
         }
         for m in &e.marks {
