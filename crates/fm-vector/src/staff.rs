@@ -286,6 +286,42 @@ fn dot_of_nearer(
     nearer && !each_dotted
 }
 
+/// The dots of a note whose head another voice's head touches on the right at its height (two
+/// voices sounding one note, a quarter beside a half): its dots stand past that head, where
+/// the program prints that note's dots too, one over the other. So only dots printed twice at
+/// one place are counted: one printed once is the other note's alone.
+fn dots_past_unison(mine: &[Glyph], heads: &[Glyph], inside: &[Glyph], sp: f64) -> usize {
+    let beside = mine.iter().find_map(|h| {
+        heads
+            .iter()
+            .find(|o| (o.y - h.y).abs() < 0.2 * sp && (o.x0 - h.x1).abs() < 0.3 * sp)
+    });
+    let Some(o) = beside else {
+        return 0;
+    };
+    let dots: Vec<&Glyph> = inside
+        .iter()
+        .filter(|g| {
+            g.code == smufl::DOT
+                && 0.0 < g.x0 - o.x1
+                && g.x0 - o.x1 < 1.4 * sp
+                && (g.y - o.y).abs() < 0.8 * sp
+        })
+        .collect();
+    let twice = |g: &Glyph| {
+        dots.iter()
+            .filter(|d| (d.x0 - g.x0).abs() < 0.1 * sp && (d.y - g.y).abs() < 0.1 * sp)
+            .count()
+            >= 2
+    };
+    let places: BTreeSet<i64> = dots
+        .iter()
+        .filter(|g| twice(g))
+        .map(|g| (g.x0 / (0.3 * sp)).round() as i64)
+        .collect();
+    places.len().min(2)
+}
+
 /// A whole note set touching the right of another note's head at its place: two voices
 /// sounding one note (a program sets the second beside the first). It sounds with that one: its
 /// place.
@@ -298,6 +334,13 @@ fn unison_beside(out: &[Ev], h: &Glyph, sp: f64) -> Option<f64> {
                     .any(|o| (o.y - h.y).abs() < 0.2 * sp && (h.x0 - o.x1).abs() < 0.3 * sp)
         })
         .map(|c| c.x)
+}
+
+/// One head with a stem up from its right and a stem down from its left, both ending at it (a
+/// short stem to a near beam too): a note both voices sound. A neighbour's stem passing the
+/// head's edge runs on past it.
+fn shared_head(h: &Glyph, up: &VLine, down: &VLine, sp: f64) -> bool {
+    (up.y1 - h.y).abs() < 0.6 * sp && (down.y0 - h.y).abs() < 0.6 * sp
 }
 
 /// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
@@ -367,7 +410,8 @@ pub fn read_staff_bar(
         }
         match (up_s, down_s, best) {
             (Some(u), Some(d), _)
-                if h.y - stems[u].y0 > 2.5 * sp && stems[d].y1 - h.y > 2.5 * sp =>
+                if (h.y - stems[u].y0 > 2.5 * sp && stems[d].y1 - h.y > 2.5 * sp)
+                    || shared_head(h, &stems[u], &stems[d], sp) =>
             {
                 // one head, a stem up and a stem down: a note both voices sound
                 chords.entry(u).or_default().push((*h, Some(true)));
@@ -614,7 +658,10 @@ pub fn read_staff_bar(
                 merged.push(d);
             }
         }
-        let dots = merged.len().min(2);
+        let dots = match merged.len() {
+            0 if c.is_note() => dots_past_unison(&c.heads, &heads, &inside, sp),
+            n => n.min(2),
+        };
         let (mut add, mut step) = (Q::ZERO, c.dur / Q::int(2));
         for _ in 0..dots {
             add += step;
@@ -1570,6 +1617,11 @@ fn voices_with(
         events.iter().cloned().partition(|e| e.grace.is_some());
     let untimed = voices_untimed(timed.clone(), sp, bar_len, right, short)
         .or_else(|e| turned_tail(&timed, sp, bar_len, right, short).ok_or(e));
+    // a dotted small note is no grace note: a voice set small, in time of its own
+    let untimed = match graces.iter().any(|g| !g.dur.is_power_of_two()) {
+        true => Err(Untaken::new(TWO_VOICES)),
+        false => untimed,
+    };
     let first = untimed.and_then(|mut voices| {
         for g in graces.iter().cloned() {
             let gy = g.y();
@@ -2450,6 +2502,34 @@ mod tests {
         let mut e = Ev::new(vec![g], None, Some(up));
         e.dur = dur;
         e
+    }
+
+    #[test]
+    fn a_note_beside_its_unison_takes_the_dot_printed_twice_past_it() {
+        let glyph = |code: u32, x0: f64, x1: f64| Glyph {
+            code,
+            x0,
+            x1,
+            y: 10.0,
+            size: 4.0,
+        };
+        // a quarter's head, a half's head touching its right, and past it a dot
+        let quarter = glyph(0xE0A4, 0.0, 1.2);
+        let half = glyph(0xE0A3, 1.3, 2.5);
+        let dot = glyph(smufl::DOT, 3.0, 3.4);
+        let heads = [quarter, half];
+        // printed twice: one is the quarter's
+        assert_eq!(
+            dots_past_unison(&[quarter], &heads, &[quarter, half, dot, dot], 1.0),
+            1
+        );
+        // printed once: the half's alone
+        assert_eq!(
+            dots_past_unison(&[quarter], &heads, &[quarter, half, dot], 1.0),
+            0
+        );
+        // and no head beside the half: none
+        assert_eq!(dots_past_unison(&[half], &heads, &[dot, dot], 1.0), 0);
     }
 
     #[test]
