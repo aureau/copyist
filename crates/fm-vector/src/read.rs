@@ -141,6 +141,9 @@ struct Carry {
     unread: Vec<Unread>,
     /// Every staff's bar read so far, by number and staff: its place.
     places: BTreeMap<(i64, String), Place>,
+    /// (a system's first bar, staff) -> the alterations in force on the staff's places at the end
+    /// of the bar before it: what a tie into the system from a note not found carries.
+    altered: BTreeMap<(i64, String), BTreeMap<i32, i32>>,
 }
 
 /// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
@@ -169,6 +172,17 @@ fn opening_clef(gs: &[Glyph], st: &Staff, first_event: f64) -> Option<&'static s
         .filter_map(|g| Some((g.x0, clef_of(g, st)?)))
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|c| c.1)
+}
+
+/// The clefs before a system's first note or rest, in order, each with where it stands.
+fn clefs_before(gs: &[Glyph], st: &Staff, first_event: f64) -> Vec<(f64, &'static str)> {
+    let mut clefs: Vec<(f64, &'static str)> = gs
+        .iter()
+        .filter(|g| g.x0 < first_event)
+        .filter_map(|g| Some((g.x0, clef_of(g, st)?)))
+        .collect();
+    clefs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    clefs
 }
 
 pub(crate) fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
@@ -614,14 +628,23 @@ fn system_keys(
                 .unwrap_or(Some(carry.fifths))
         })
         .collect();
+    // (a clef changed at once stands after the staff's opening clef and its signature, which
+    // is set for the opening clef: up to that second clef the staff is in its first)
+    let openings: Vec<Vec<(f64, &'static str)>> = (staff_glyphs.iter().zip(staves))
+        .map(|(gs, st)| clefs_before(gs, st, first_event))
+        .collect();
     let clef_bottom = |i: usize, x: f64| {
         let run = &clef_runs[i];
-        smufl::clef_bottom(
+        let opening = match &openings[i][..] {
+            [first, second, ..] if x < second.0 => Some(first.1),
+            _ => None,
+        };
+        smufl::clef_bottom(opening.unwrap_or_else(|| {
             run.iter()
                 .rev()
                 .find(|(cx, _)| *cx < x)
-                .map_or(run[0].1, |c| c.1),
-        )
+                .map_or(run[0].1, |c| c.1)
+        }))
     };
     crate::key::keys(
         staff_glyphs,
@@ -1986,6 +2009,10 @@ fn read_system(
     let mut slurs_out: BTreeMap<String, u32> = BTreeMap::new();
     let mut slur_stems: BTreeMap<String, Option<bool>> = BTreeMap::new();
     let bot_last = mine.last().unwrap().bottom();
+    let mut curve_doubts: Vec<(usize, usize, usize, &'static str)> = Vec::new();
+    let mut ties_found: Vec<(String, i32, i32)> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut ties_failed: Vec<((usize, usize), (usize, usize), usize)> = Vec::new();
     for c in &pg.curves {
         if !(left - sp < c.x0
             && c.x0 < right + sp
@@ -2128,10 +2155,53 @@ fn read_system(
                     }
                 };
                 if is_tie {
+                    if let Some(bn) = bnext.filter(|bn| bn.0 > a.0) {
+                        curve_doubts.push((bn.0, si, bn.1, crate::doubt::TIE_ENDS));
+                    }
                     let place = ev(a).place_of[hk];
                     per_bar[a.0][si][a.1].tied.insert(place);
                     continue;
                 }
+            }
+        }
+        // (a flat curve that ends at a head and is no tie as read: was it one?)
+        if let Some(bn) = bnext.filter(|_| c.y1 - c.y0 < 1.5 * sp) {
+            let before = carry.altered.get(&(first_number, names[si].clone()));
+            let carried = |p: i32| {
+                (carry.ties.iter()).any(|((n, _), t)| *n == names[si] && t.contains_key(&p))
+            };
+            // (a tie into the system whose note the system before did not leave tied: its place
+            // as the bar before left it)
+            // (a tie's end lies by its head, at its height and before it: a slur's over it)
+            let by_head = |k: &usize| {
+                let h = &ev(bn).heads[*k];
+                (h.y - cy).abs() < 1.3 * sp && (c.x1 < h.x0 + 0.3 * sp || c.y1 - c.y0 < 0.8 * sp)
+            };
+            if c.x0 < first_event - sp {
+                let k = crate::doubt::ends_by(ev(bn), cy, sp).filter(by_head);
+                let p = k.map(|k| ev(bn).place_of[k]);
+                if let Some((p, a)) = p.and_then(|p| Some((p, *before?.get(&p)?))) {
+                    if !carried(p) {
+                        ties_found.push((names[si].clone(), p, a));
+                    }
+                }
+            }
+            let why = crate::doubt::of_curve(
+                (c.x0 < first_event - sp).then_some(&carried),
+                a.map(ev),
+                ev(bn),
+                cy,
+                sp,
+            );
+            curve_doubts.extend(why.map(|w| (bn.0, si, bn.1, w)));
+            // (from a chord with other notes tied: one of its ties was not read)
+            if let (Some(a), Some(crate::doubt::TIE_FAILED)) = (a, why) {
+                ties_failed.push((a, bn, si));
+            }
+            // (a tie's end by its head: its note's pitch is the note's before it)
+            let k = crate::doubt::ends_by(ev(bn), cy, sp).filter(by_head);
+            if k.is_some() && a.is_none_or(|a| a.0 < bn.0) {
+                curve_doubts.push((bn.0, si, bn.1, crate::doubt::TIE_ENDS));
             }
         }
         if c.x1 - c.x0 < 1.2 * sp {
@@ -2196,6 +2266,16 @@ fn read_system(
         }
         per_bar[lefts.0][si][lefts.1].slur_open += 1;
         per_bar[rights.0][si][rights.1].slur_close += 1;
+    }
+    for (b, i, k, why) in curve_doubts {
+        per_bar[b][i][k].doubts.push(why);
+    }
+    for (a, bn, i) in ties_failed {
+        if !per_bar[a.0][i][a.1].tied.is_empty() {
+            per_bar[bn.0][i][bn.1]
+                .doubts
+                .push(crate::doubt::TIE_PARTIAL);
+        }
     }
 
     // dynamics: on the nearest chord of the staff above them
@@ -2633,6 +2713,12 @@ fn read_system(
         dots_hidden_under_a_beam(voices, sp);
     }
     let mut ties = carry.ties.clone();
+    for (name, place, alter) in ties_found {
+        ties.entry((name, 1))
+            .or_default()
+            .entry(place)
+            .or_insert(alter);
+    }
     let mut tied_over: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
     let mut number = first_number;
     let nb = groups.len();
@@ -2646,9 +2732,27 @@ fn read_system(
             .map(|i| crate::key::known(keys.at[i][b], all_voices[b][i].clone()))
             .collect();
         let lost_with = lost_with_the_other_staff(&readable, &per_bar[b], names);
+        let mut bar_doubts = crate::doubt::of_bar(&per_bar[b], &readable, sp);
+        for (i, ds) in bar_doubts.iter_mut().enumerate() {
+            // (a tie into the bar from a bar that was not read)
+            let before = |u: &Unread| u.bar == number - 1 && u.staff == names[i];
+            let tied_in = |e: &&Ev| e.doubts.contains(&crate::doubt::TIE_ENDS);
+            let into: Vec<i32> = (per_bar[b][i].iter().filter(tied_in))
+                .flat_map(|e| e.places.iter().filter(|p| !e.accs.contains_key(p)).copied())
+                .collect();
+            if !into.is_empty() && carry.unread.iter().any(before) {
+                ds.push(crate::doubt::TIE_FROM_UNREAD);
+                // (and the bar not read has an accidental on the tied note's place)
+                let signed = |p: &i32| per_bar[b - 1][i].iter().any(|e| e.accs.contains_key(p));
+                if b > 0 && into.iter().any(signed) {
+                    ds.push(crate::doubt::TIE_FROM_UNREAD_SIGNED);
+                }
+            }
+        }
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
+            let v = crate::doubt::sure(&per_bar[b][i], &bar_doubts[i], v);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
                 true => v.and(Err(Untaken(format!(
@@ -2787,6 +2891,10 @@ fn read_system(
                     }
                 ));
                 ties.insert(key, tied_on);
+            }
+            if b + 1 == nb {
+                let left = crate::doubt::in_force(printed, &tied_in);
+                carry.altered.insert((number + 1, name.clone()), left);
             }
             staves.push((lines, vs.into_iter().next().unwrap_or_default()));
         }
@@ -4226,6 +4334,9 @@ mod tests {
         assert_eq!(opening_clef(&gs, &st, 12.0), Some("treble"));
         assert_eq!(opening_clef(&gs[..1], &st, 12.0), Some("bass"));
         assert_eq!(opening_clef(&gs[2..], &st, 12.0), None);
+        // (the signature between the two is set for the first)
+        let both = clefs_before(&gs, &st, 12.0);
+        assert_eq!((both[0].1, both[1].1, both.len()), ("bass", "treble", 2));
         // a C clef is the clef of the line it is set on
         assert_eq!(clef_of(&g(0xE05C, 1.0, 22.0), &st), Some("alto"));
         assert_eq!(clef_of(&g(0xE05C, 1.0, 21.0), &st), Some("tenor"));
