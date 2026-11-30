@@ -2540,9 +2540,6 @@ fn read_system(
         crate::columns::unread_misread_in(voices, sp, &crate::times::scales(&now));
     }
     crate::ties::settle(&mut all_voices, names);
-    for vs in all_voices.iter_mut().flatten().flatten() {
-        marks::hairpins_in_one_voice(vs);
-    }
     for voices in all_voices.iter_mut().flatten().flatten() {
         dots_hidden_under_a_beam(voices, sp);
     }

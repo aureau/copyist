@@ -779,16 +779,16 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
 | `\p` `\sf` `\fp` ... | a dynamic before the next note: any run of the letters `p m f s z r n` as printed (`\pppppp`, `\n`, `\sfzp`, `\sfffz`); one MusicXML has no element for is written as `<other-dynamics>` |
-| `\<` `\>` `\!` | a hairpin opens, closes |
+| `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
 | `^"dolce"` `_"cresc."` | words above, below |
-| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends; it is closed in the voice that opened it |
+| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
 | `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both |
-| `\ped` `\ped^` `\ped*` | the pedal down, changed, up |
+| `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |
 | `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |
 | `\8va:voice` `\15ma:voice` `\8vb:voice` `\15mb:voice` | an ottava line over the notes of its own voice alone (the staff's other voice is as printed); that voice's next `\loco` closes it |
 | `\fig:6/4` `\fig:#6/_` | figured bass: the figures top to bottom, `/` between, `_` an extender |
