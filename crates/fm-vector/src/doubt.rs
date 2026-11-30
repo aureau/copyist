@@ -23,6 +23,7 @@ pub const KEPT: &[&str] = &[
     SIGN_UNCLAIMED,
     DOTS_UNFIT,
     PAD_NUMBER,
+    PAD_SMALL,
     TIE_FROM_UNREAD_SIGNED,
 ];
 
@@ -276,9 +277,10 @@ pub const SMALL_APART: &str =
 /// Blank time in a bar with a tuplet's number that no notes were given to.
 pub const PAD_NUMBER: &str =
     "time the reader filled in, by a tuplet's number no notes were given to";
-/// Blank time in two places in a voice, in a bar with small notes read as grace notes.
+/// Blank time in two places in a voice, one of them between its notes, in a bar with small
+/// notes read as grace notes: they may be notes that take that time (another verse's rhythm).
 pub const PAD_SMALL: &str =
-    "time the reader filled in in two places, by small notes read as grace notes";
+    "time the reader filled in between a voice's notes, by small notes read as grace notes";
 /// One head two voices' stems share.
 pub const SHARED_HEAD: &str = "a head two stems share";
 /// A tuplet's number no notes were given to.
@@ -433,7 +435,7 @@ pub fn of_bar(
         if ds.contains(&PAD_ANY) && ds.contains(&NUMBER_LOOSE) {
             ds.push(PAD_NUMBER);
         }
-        if ds.contains(&PAD_TWICE) && ds.contains(&SMALL_GRACE) {
+        if ds.contains(&PAD_TWICE) && ds.contains(&PAD_INNER) && ds.contains(&SMALL_GRACE) {
             ds.push(PAD_SMALL);
         }
         ds.sort();
@@ -640,8 +642,32 @@ mod tests {
         let evs = vec![vec![a.clone()]];
         let padded = vec![Ok(vec![vec![a.clone(), Ev::spacer(Q::int(3), 150.0)]])];
         assert!(of_bar(&evs, &padded, SP)[0].contains(&PAD_NUMBER));
-        let full = vec![Ok(vec![vec![a]])];
+        let full = vec![Ok(vec![vec![a.clone()]])];
         assert!(!of_bar(&evs, &full, SP)[0].contains(&PAD_NUMBER));
+        // a small note read as a grace note, in a voice with blank time between its notes and
+        // after them: it may be a note that takes that time
+        let mut small = chord(120.0, &[20.0], true);
+        small.heads[0].size = 26.0;
+        small.grace = Some(false);
+        small.stem = Some(crate::page::VLine {
+            x: 132.0,
+            y0: -10.0,
+            y1: 20.0,
+            w: 1.0,
+        });
+        let b = chord(160.0, &[20.0], true);
+        let blank = || Ev::spacer(Q::ONE, 140.0);
+        let evs = vec![vec![a.clone(), small.clone(), b.clone()]];
+        let read = vec![Ok(vec![vec![
+            a.clone(),
+            small.clone(),
+            blank(),
+            b.clone(),
+            blank(),
+        ]])];
+        assert!(of_bar(&evs, &read, SP)[0].contains(&PAD_SMALL));
+        let once = vec![Ok(vec![vec![a, small, b, blank()]])];
+        assert!(!of_bar(&evs, &once, SP)[0].contains(&PAD_SMALL));
         assert_eq!(Ev::spacer(Q::ONE, 0.0).rest, Rest::Blank);
     }
 
