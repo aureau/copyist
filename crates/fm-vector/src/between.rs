@@ -354,6 +354,19 @@ struct Pick<'a> {
     ids: &'a [usize],
 }
 
+/// Whether a staff's bar has a note or rest of the tuplets taken, or the blank time one of
+/// their notes left on it (a note beamed with the other staff's and held by its bar): its
+/// reading before them no longer stands.
+fn touched(evs: &[Vec<Ev>; 2], pick: &Pick, s: usize) -> bool {
+    let of = |e: &Ev| e.tuplets.iter().any(|t| pick.ids.contains(&t.2));
+    evs[s].iter().any(of)
+        || evs[1 - s].iter().any(|m| {
+            of(m)
+                && m.on_staff.is_some()
+                && evs[s].iter().any(|e| e.rest == Rest::Blank && e.x == m.x)
+        })
+}
+
 /// Each staff read alone with the tuplets taken, every one of them a staff's own: voices that
 /// fill the bar with what is printed and stand in the columns. No time is made up in a voice
 /// with one of the tuplets; nor in any, where nothing printed shows one of them.
@@ -371,7 +384,7 @@ fn each_alone(two: &Two, evs: &[Vec<Ev>; 2], pick: &Pick) -> Option<[Vec<Vec<Ev>
     };
     let mut out: [Vec<Vec<Ev>>; 2] = [Vec::new(), Vec::new()];
     for s in 0..2 {
-        let touched = pick.groups.iter().any(|g| g.members[0].0 == s);
+        let touched = touched(evs, pick, s);
         out[s] = match (two.read[s], touched) {
             (Some(r), false) => r.to_vec(),
             _ => {
@@ -398,7 +411,7 @@ fn each_alone(two: &Two, evs: &[Vec<Ev>; 2], pick: &Pick) -> Option<[Vec<Vec<Ev>
 /// line's on the staff it has left: a voice with blank time is nothing but tuplets and blank.
 fn with_a_line(two: &Two, evs: &[Vec<Ev>; 2], pick: &Pick) -> Option<[Vec<Vec<Ev>>; 2]> {
     let again: [Option<Vec<Vec<Ev>>>; 2] = [0, 1].map(|s| {
-        let touched = (pick.groups.iter()).any(|g| g.members.iter().any(|m| m.0 == s));
+        let touched = touched(evs, pick, s);
         two.read[s].filter(|_| !touched).map(|r| r.to_vec())
     });
     if again.iter().all(|r| r.is_some()) {

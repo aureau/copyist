@@ -12,6 +12,8 @@ use crate::staff::{voices_of, Ev, Rest};
 
 /// A note stands in a column when no further from it than this, in spaces.
 const IN_COLUMN: f64 = 0.7;
+/// A tuplet's note, when no further from it than this.
+const IN_COLUMN_TUPLET: f64 = 0.4;
 /// What starts later stands at least this far right of what starts before it.
 const ON: f64 = 0.5;
 /// The same for two notes on one beam.
@@ -106,10 +108,17 @@ impl Search<'_> {
             }
             // (a note in a column of the other staves starts with it)
             if it.e.is_note() {
+                // (a tuplet's note stands close by the plain note it falls just before or
+                // after, a triplet's third eighth by a fourth sixteenth: in its column only
+                // where nearer)
+                let within = match it.e.tuplets.is_empty() {
+                    true => IN_COLUMN,
+                    false => IN_COLUMN_TUPLET,
+                };
                 let col = self
                     .others
                     .iter()
-                    .filter(|m| (m.x - it.x).abs() <= IN_COLUMN * self.sp)
+                    .filter(|m| (m.x - it.x).abs() <= within * self.sp)
                     .min_by(|a, b| (a.x - it.x).abs().total_cmp(&(b.x - it.x).abs()));
                 if col.is_some_and(|m| m.at != t) {
                     continue;
@@ -745,6 +754,13 @@ mod tests {
         assert_eq!(shape(line)[0], (third, true));
         assert_eq!(line[0].tuplets, vec![(3, 2, 7)]);
         assert_eq!(line.len(), 6);
+        // another staff's sixteenth at 1 3/4, close by the triplet's last eighth (at 1 2/3):
+        // the eighth is not in its column
+        let others = [mark(15.6, Q::new(7, 4))];
+        assert!(line_between(&pair(&upper, &lower, &others, 2)).is_some());
+        // nearer, it is, and would start with it
+        let others = [mark(15.3, Q::new(7, 4))];
+        assert!(line_between(&pair(&upper, &lower, &others, 2)).is_none());
     }
 
     #[test]

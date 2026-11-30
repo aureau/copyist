@@ -89,6 +89,18 @@ fn ratio_of(k: usize) -> Option<(u32, u32)> {
 /// read as a word too, and one between two staves by both): the staff's own, and with `far`
 /// those that may be another staff's (for a part's two staves read together).
 fn loose_numbers(evs: &[Ev], sp: f64, far: bool) -> Vec<(u32, u32, f64, bool)> {
+    numbers_over(evs, sp, far, false)
+}
+
+/// The staff's own numbers that grouped nothing and stand over a tuplet that has its number:
+/// another staff's, set between the two; or the number of another voice's tuplet at the same
+/// place (a quarter and an eighth under a bare 3, stems up, over three beamed eighths with
+/// their 3 below).
+fn spare_numbers(evs: &[Ev], sp: f64) -> Vec<(u32, u32, f64, bool)> {
+    numbers_over(evs, sp, false, true)
+}
+
+fn numbers_over(evs: &[Ev], sp: f64, far: bool, spare: bool) -> Vec<(u32, u32, f64, bool)> {
     let mut out: Vec<(u32, u32, f64, bool)> = Vec::new();
     // (nor one over a tuplet that has its number: another staff's, set between the two)
     let over_one = |cx: f64| {
@@ -108,7 +120,7 @@ fn loose_numbers(evs: &[Ev], sp: f64, far: bool) -> Vec<(u32, u32, f64, bool)> {
                 && !out
                     .iter()
                     .any(|o| o.0 == n.0 && (o.2 - n.2).abs() < 0.5 * sp)
-                && !over_one(n.2)
+                && over_one(n.2) == spare
             {
                 out.push(n);
             }
@@ -121,7 +133,10 @@ fn loose_numbers(evs: &[Ev], sp: f64, far: bool) -> Vec<(u32, u32, f64, bool)> {
 /// divides, the number over their middle. The best centred of them, one that keeps every beam
 /// whole before one that does not, and one of as many notes as the number says before another.
 fn by_number(evs: &[Ev], sp: f64, one: bool, out: &mut Vec<Cand>) {
-    for (k, (a, n, cx, own)) in loose_numbers(evs, sp, one).into_iter().enumerate() {
+    let loose = loose_numbers(evs, sp, one).into_iter().map(|n| (n, false));
+    let spare = spare_numbers(evs, sp).into_iter().map(|n| (n, true));
+    let spare = spare.filter(|_| !one);
+    for (k, ((a, n, cx, own), spare)) in loose.chain(spare).enumerate() {
         let mut best: Option<((bool, bool, f64), Vec<usize>)> = None;
         for lane in lanes(evs, one) {
             for s in 0..lane.len() {
@@ -164,7 +179,8 @@ fn by_number(evs: &[Ev], sp: f64, one: bool, out: &mut Vec<Cand>) {
                 members,
                 ratio: (a, n),
                 by: By::Number,
-                number: own.then_some(k),
+                // (a spare number is one no reading has to give notes to)
+                number: (own && !spare).then_some(k),
                 each: 0,
             });
         }
@@ -582,7 +598,14 @@ fn one_reading(
         (1 << cands.len()) - 1..(1 << cands.len())
     };
     let sp = bar.sp;
-    for (with_runs, split) in [(false, false), (false, true), (true, false), (true, true)] {
+    // set as an earlier tuplet was with no beam to show it (a quarter and an eighth): what
+    // any quarter before an eighth looks like
+    let unbeamed = |c: &Cand| {
+        c.by == By::Before && !(c.members.windows(2)).any(|w| beamed(&events[w[0]], &events[w[1]]))
+    };
+    let levels = [(false, false), (false, true), (true, false), (true, true)];
+    // (at each step, first without the groups set as an unbeamed tuplet was)
+    for ((with_runs, split), sure) in levels.into_iter().flat_map(|l| [(l, true), (l, false)]) {
         let mut found: Vec<(Vec<Ev>, Vec<Vec<Ev>>)> = Vec::new();
         let mut seen: Vec<Vec<(Q, Q)>> = Vec::new();
         for set in sets.clone() {
@@ -590,6 +613,9 @@ fn one_reading(
                 .filter(|&k| set & (1 << k) != 0)
                 .map(|k| &cands[k])
                 .collect();
+            if sure && pick.iter().any(|c| unbeamed(c)) {
+                continue;
+            }
             let runs = pick.iter().filter(|c| c.by == By::Columns).count();
             let used = pick.iter().filter(|c| c.number.is_some()).count();
             // (more than two runs only where the bar is nothing but tuplets: twelve eighths in
@@ -917,6 +943,66 @@ mod tests {
         }
         assert_eq!(shapes(&three).len(), 1);
         assert_eq!(shapes(&three)[0].2[0], (e, true));
+    }
+
+    #[test]
+    fn a_number_over_another_voice_s_tuplet_may_be_this_voice_s() {
+        let third = Q::new(1, 3);
+        // three beamed eighths, stems down, in the triplet their own 3 made; over them a
+        // quarter and an eighth, stems up, under a bare 3 of their own
+        let mut evs = vec![note(10.0, Q::ONE, true), note(16.0, half(), true)];
+        for x in [10.0, 13.0, 16.0] {
+            let mut e = note(x, third, false);
+            e.tuplets = vec![(3, 2, 77)];
+            e.beam_polys.insert(1);
+            evs.push(e);
+        }
+        evs[0].loose.push((3, 2, 13.6, true));
+        // it grouped nothing and stands over a tuplet that has its number: no reading has to
+        // give it notes, but the quarter and the eighth may be its
+        assert!(loose_numbers(&evs, 1.0, false).is_empty());
+        assert_eq!(spare_numbers(&evs, 1.0).len(), 1);
+        let mut cands = Vec::new();
+        by_number(&evs, 1.0, false, &mut cands);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].members, vec![0, 1]);
+        assert_eq!((cands[0].ratio, cands[0].number), ((3, 2), None));
+        // (not for a part's two staves read as one voice)
+        let mut cands = Vec::new();
+        by_number(&evs, 1.0, true, &mut cands);
+        assert!(cands.is_empty());
+    }
+
+    #[test]
+    fn a_beam_s_tuplet_is_taken_before_one_set_as_an_unbeamed_tuplet_was() {
+        let third = Q::new(1, 3);
+        // earlier on the staff: a quarter and an eighth under a 3, no beam
+        let mut before = vec![note(1.0, Q::new(2, 3), true), note(5.0, third, true)];
+        for e in before.iter_mut() {
+            e.tuplets = vec![(3, 2, 50)];
+        }
+        // a bar of two and a half quarters: three beamed eighths, a quarter and an eighth.
+        // Either the beam's three are a triplet or the quarter and the eighth are, as before:
+        // the beam shows its own
+        let mut evs = beamed_at(&[1.0, 4.0, 7.0], half(), 0);
+        evs.extend([note(10.0, Q::ONE, true), note(14.0, half(), true)]);
+        let (n, seen) = (names(), vec![Vec::new(); 3]);
+        let mut b = bar(&n, &seen, 2);
+        b.len = Q::new(5, 2);
+        let (read, _) = unnumbered(&evs, &before, &alone(3), &b).unwrap();
+        assert!(read[..3].iter().all(|e| e.dur == third));
+        assert!(read[3..].iter().all(|e| e.tuplets.is_empty()));
+        // with no beam on the three, the bar's two readings stand alike: none is taken
+        let mut loose = evs.clone();
+        for e in loose.iter_mut() {
+            e.beam_polys.clear();
+        }
+        let mut two = vec![note(1.0, Q::new(2, 3), true), note(5.0, third, true)];
+        two.extend([10.0, 13.0, 16.0].map(|x| note(x, third, true)));
+        for (k, e) in two.iter_mut().enumerate() {
+            e.tuplets = vec![(3, 2, if k < 2 { 50 } else { 51 })];
+        }
+        assert!(unnumbered(&loose, &two, &alone(3), &b).is_none());
     }
 
     fn names() -> Vec<String> {
