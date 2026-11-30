@@ -149,8 +149,13 @@ struct NoteEv {
     /// A glissando starts here, and one ends here.
     gliss_start: bool,
     gliss_stop: bool,
+    /// The numbers of the glissando that ends here and of the one that starts here.
+    gliss_nums: (u8, u8),
     /// Drawn on another staff of the part than its voice's (cross-staff).
     on_staff: Option<u8>,
+    /// The octaves an ottava line over it moved its pitches by: it is printed that much lower
+    /// (or higher) than it sounds.
+    ottava: i8,
     /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
     /// the pitch written).
     unpitched: bool,
@@ -175,6 +180,9 @@ struct NoteEv {
     /// Those of `tie_stop` a tie held over other notes (`~~`) lands on: the note is a new one
     /// in its voice's line, and takes a lyric token.
     held_stop: Vec<(char, i8, i8)>,
+    /// The pitches a grace note's tie lands on here. The note is still a new one (it takes its
+    /// syllable and its accidental as any other): only the tie's end is written on it.
+    grace_tie_stop: Vec<(char, i8, i8)>,
     lyrics: BTreeMap<u32, Lyric>,
     beams: Vec<BeamMark>,
     manual_beam: Option<u32>,
@@ -488,6 +496,11 @@ type DrumPlace = (char, i8, Option<&'static str>);
 type VerseKey = (String, u8, u8, u32);
 /// A pitch as a tie matches it: (step, alter, octave).
 type PitchKey = (char, i8, i8);
+/// A mark or a note where it is written: the bar (its place among the bars), the voice, and
+/// its place in the voice's line.
+type MarkId = (usize, VoiceKey, usize);
+/// What starts at one mark or note and ends at another (a slur, a hairpin, a line).
+type Span = (MarkId, MarkId);
 /// A bar's line of words: its tokens and its line in the text.
 type LyricLine = (Vec<String>, usize);
 /// Per verse: the note with the last syllable, and whether it goes on.
@@ -607,6 +620,8 @@ struct Doc {
     tempo: Option<Tempo>,
     bars: Vec<Bar>,
     notes: Vec<NoteEv>,
+    /// The numbers of the ottava lines' marks where not 1 ([`number_spans`]).
+    octave_numbers: BTreeMap<MarkId, u8>,
 }
 
 impl Doc {
@@ -646,6 +661,8 @@ pub fn compile(text: &str) -> Result<Compiled> {
     let mut warnings = Vec::new();
     check_and_place(&mut doc, &mut warnings)?;
     let musicxml = write(&doc)?;
+    #[cfg(test)]
+    tests::keep(text, &musicxml);
     let syllables = doc
         .notes
         .iter()
@@ -1377,8 +1394,8 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
     let mut items = Vec::new();
     let mut base: Option<(u32, u32)> = None;
     // the tuplets open, outermost first: (actual, normal, the next note is
-    // its first, its last note so far)
-    let mut tuplets: Vec<(u32, u32, bool, Option<usize>)> = Vec::new();
+    // its first, its last note so far, whether it holds anything yet)
+    let mut tuplets: Vec<(u32, u32, bool, Option<usize>, bool)> = Vec::new();
     // an alternating tremolo waiting for its second note
     let mut trem_open: Option<u8> = None;
     // the line's last note that takes time, and the after-grace notes written since it
@@ -1396,16 +1413,21 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             if a == 0 || n == 0 {
                 bail!("a tuplet's numbers are above 0 ({t})");
             }
-            tuplets.push((a, n, true, None));
+            tuplets.push((a, n, true, None, false));
             continue;
         }
         if t == "}" {
-            let (_, _, _, last) = tuplets
+            let (_, _, _, last, holds) = tuplets
                 .pop()
                 .ok_or_else(|| anyhow!("`}}` with no tuplet open"))?;
-            let last = last.ok_or_else(|| anyhow!("an empty tuplet"))?;
-            let level = tuplets.len();
-            notes[last].tuplets[level].3 = true;
+            if !holds {
+                bail!("an empty tuplet");
+            }
+            // (one of grace notes alone has no bracket to end)
+            if let Some(last) = last {
+                let level = tuplets.len();
+                notes[last].tuplets[level].3 = true;
+            }
             continue;
         }
         if let Some(d) = t.strip_prefix('\\') {
@@ -1603,7 +1625,9 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             tremolo: None,
             gliss_start: false,
             gliss_stop: false,
+            gliss_nums: (1, 1),
             on_staff: None,
+            ottava: 0,
             unpitched: false,
             grace,
             steal: 0,
@@ -1616,6 +1640,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             dur: Q::ZERO,
             onset: Q::ZERO,
             tie_stop: Vec::new(),
+            grace_tie_stop: Vec::new(),
             held_stop: Vec::new(),
             lyrics: BTreeMap::new(),
             beams: Vec::new(),
@@ -1870,10 +1895,17 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
         } else if ev.tremolo.is_some() {
             bail!("{t}: a grace note has no tremolo");
         }
+        // a tuplet's bracket starts and ends on what takes its time: a note, a rest, or time
+        // with nothing written (which MusicXML gets as a rest that is not printed, so that the
+        // tuplet is whole); a grace note is no end of it
+        let ends = ev.grace.is_none();
         for tp in tuplets.iter_mut() {
-            ev.tuplets.push((tp.0, tp.1, tp.2, false));
-            tp.2 = false;
-            tp.3 = Some(idx);
+            ev.tuplets.push((tp.0, tp.1, tp.2 && ends, false));
+            tp.4 = true;
+            if ends {
+                tp.2 = false;
+                tp.3 = Some(idx);
+            }
         }
         notes.push(ev);
         items.push(Item::Note(idx));
@@ -1890,7 +1922,50 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
     if in_manual.is_some() {
         bail!("a beam group is still open at the end of the line");
     }
+    join_split_tuplets(&items, notes);
     Ok(items)
+}
+
+/// A tuplet written as pieces around its grace notes (`3:2{ c5/8 } g:e5/16 3:2{ d5/8 e5 }`) is
+/// one tuplet: where a piece is short of its members (its notes are no whole number of the
+/// tuplet's units), a grace note follows it, and the next piece has its ratio, the
+/// two take one bracket. A piece left short is written as it is; a reading program then makes
+/// of it what it can.
+fn join_split_tuplets(items: &[Item], notes: &mut [NoteEv]) {
+    // whether notes worth `w` quarters as written fill `a` equal units of a note value
+    let whole = |w: Q, a: u32| {
+        let unit = Q::new(w.n, w.d * a as i64);
+        let power = |v: i64| v > 0 && v & (v - 1) == 0;
+        (unit.n == 1 && power(unit.d)) || (unit.d == 1 && power(unit.n))
+    };
+    // the piece just closed while short: its ratio, what it holds, its last note
+    let mut short: Option<(u32, u32, Q, usize)> = None;
+    let mut held = Q::ZERO;
+    // whether a grace note came after it
+    let mut graced = false;
+    for item in items {
+        let Item::Note(n) = item else { continue };
+        if notes[*n].grace.is_some() {
+            graced = short.is_some();
+            continue;
+        }
+        let &[(a, normal, first, last)] = notes[*n].tuplets.as_slice() else {
+            short = None;
+            continue;
+        };
+        if first {
+            held = Q::ZERO;
+            let joins = |s: &&(u32, u32, Q, usize)| graced && (s.0, s.1) == (a, normal);
+            if let Some((_, _, before, end)) = short.as_ref().filter(joins).copied() {
+                notes[end].tuplets[0].3 = false;
+                notes[*n].tuplets[0].2 = false;
+                held = before;
+            }
+        }
+        held = held.add(written(notes[*n].base, notes[*n].dots));
+        short = (last && !whole(held, a)).then_some((a, normal, held, *n));
+        graced = false;
+    }
 }
 
 /// The note value (and dots) that lasts `d`, if one does.
@@ -1936,10 +2011,17 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     let mut ties: BTreeMap<VoiceKey, Tied> = BTreeMap::new();
     // the ties held over the notes that follow (`~~`), each waiting for its pitch
     let mut held_ties: Vec<HeldTie> = Vec::new();
+    // the ties out of grace notes waiting for their note, per voice: (the grace note, its
+    // pitch); and those that found none
+    let mut grace_ties: BTreeMap<VoiceKey, Vec<(usize, PitchKey)>> = BTreeMap::new();
+    let mut loose_grace_ties: Vec<(usize, PitchKey)> = Vec::new();
     // the slurs open: per voice how many and its numbers (innermost last), per part the
     // numbers in use
     let mut slurs = Slurs::default();
     let mut wedges: Hairpins = BTreeMap::new();
+    // what starts at one mark and ends at another, to be numbered once all is paired
+    let mut wedge_pairs: Vec<Span> = Vec::new();
+    let mut dash_pairs: Vec<Span> = Vec::new();
     // the lines of dashes open, per voice: (number, above, from the bar numbered); and per
     // part the numbers in use
     let mut dashes: Dashes = BTreeMap::new();
@@ -2109,7 +2191,9 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         tremolo: None,
                         gliss_start: false,
                         gliss_stop: false,
+                        gliss_nums: (1, 1),
                         on_staff: None,
+                        ottava: 0,
                         unpitched: false,
                         grace: None,
                         steal: 0,
@@ -2122,6 +2206,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         dur: want,
                         onset: Q::ZERO,
                         tie_stop: Vec::new(),
+                        grace_tie_stop: Vec::new(),
                         held_stop: Vec::new(),
                         lyrics: BTreeMap::new(),
                         beams: Vec::new(),
@@ -2173,7 +2258,33 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         glisses.insert(vk.clone(), number);
                     }
                 }
-                // a grace note takes no part in ties, but its slurs count
+                // a grace note's own tie lands on its voice's next note of its pitch, up to
+                // the note it leads to; one that finds none there is not written
+                if let Kind::Pitches(ps) = &ev.kind {
+                    let has = |w: &PitchKey| ps.iter().any(|p| p.key() == *w);
+                    let (landed, waiting): (Vec<_>, Vec<_>) = grace_ties
+                        .remove(vk)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .partition(|(_, w)| has(w));
+                    ev.grace_tie_stop.extend(landed.iter().map(|(_, w)| *w));
+                    let grace = ev.grace.is_some();
+                    let own: Vec<(usize, PitchKey)> = ps
+                        .iter()
+                        .filter(|p| p.tie && grace)
+                        .map(|p| (*n, p.key()))
+                        .collect();
+                    if grace {
+                        grace_ties.insert(vk.clone(), waiting.into_iter().chain(own).collect());
+                    } else {
+                        loose_grace_ties.extend(waiting);
+                    }
+                } else if ev.kind != Kind::Space {
+                    loose_grace_ties.extend(grace_ties.remove(vk).unwrap_or_default());
+                }
+                let ev = &mut doc.notes[*n];
+                // a grace note takes no part in the ties of the notes around it, but its
+                // slurs count
                 let pend = if ev.grace.is_some() {
                     None
                 } else {
@@ -2251,8 +2362,8 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             }
         }
         pair_slurs(doc, bi, &mut slurs)?;
-        pair_hairpins(doc, bi, &mut wedges)?;
-        pair_dashes(doc, bi, &mut dashes, &mut dash_nums)?;
+        pair_hairpins(doc, bi, &mut wedges, &mut wedge_pairs)?;
+        pair_dashes(doc, bi, &mut dashes, &mut dash_nums, &mut dash_pairs)?;
         // a tie whose own voice has no note where it ends (the voice stops, or goes blank)
         // lands in another voice of its part
         let waiting: Vec<VoiceKey> = ties
@@ -2275,7 +2386,22 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
         place_stems(doc, bi);
         place_lyrics(doc, bi, &mut lyric_state, &mut verse_langs)?;
     }
-    let _ = warnings;
+    // a grace note's tie that lands on no note is left out (and said): a start with no end is
+    // not MusicXML
+    loose_grace_ties.extend(grace_ties.into_values().flatten());
+    for (n, w) in loose_grace_ties {
+        let ev = &mut doc.notes[n];
+        if let Kind::Pitches(ps) = &mut ev.kind {
+            for p in ps.iter_mut().filter(|p| p.key() == w) {
+                p.tie = false;
+            }
+        }
+        warnings.push(format!(
+            "line {}: the tie on the grace note {} lands on no note, and is left out",
+            ev.line,
+            pitch_name(w)
+        ));
+    }
     if let Some((vk, tied)) = ties.into_iter().next() {
         let (p, b) = (tied.pitches, tied.from_bar);
         bail!(
@@ -2299,13 +2425,13 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             );
         }
     }
-    for ((p, s, k), (w, b)) in wedges {
+    for ((p, s, k), (w, b, _)) in wedges {
         if w.is_some() {
             let nth = if k > 1 { k.to_string() } else { String::new() };
             bail!("a hairpin on {p}.{s} from bar {b} is never closed (\\!{nth})");
         }
     }
-    if let Some((vk, (_, _, b))) = dashes.into_iter().next() {
+    if let Some((vk, (_, _, b, _))) = dashes.into_iter().next() {
         bail!(
             "a line of dashes in {}.{}/{} from bar {b} is never closed (\\--)",
             vk.0,
@@ -2327,7 +2453,204 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     if let Some(((p, s, v), (_, b))) = voice_octaves.into_iter().find(|(_, (o, _))| *o != 0) {
         bail!("an ottava on {p}.{s}/{v} from bar {b} is never closed (\\loco)");
     }
+    number_spans(doc, &slurs.pairs, &wedge_pairs, &dash_pairs)
+}
+
+/// The numbers MusicXML tells apart a part's slurs, hairpins, lines of dashes, ottava lines
+/// and glissandos by. A reading program pairs each kind's starts and stops by number, some as
+/// they come in the file and some by time, and the two orders differ wherever a part has more
+/// than one voice: a voice's whole bar is written before the next voice's. So two of a kind
+/// take the same number only where both orders agree that one is over before the other starts.
+fn number_spans(
+    doc: &mut Doc,
+    slurs: &[(usize, usize)],
+    wedges: &[Span],
+    dashes: &[Span],
+) -> Result<()> {
+    // where each note is written, and the glissandos (each from its note to its voice's next)
+    let mut note_at: BTreeMap<usize, MarkId> = BTreeMap::new();
+    let mut gliss: Vec<Span> = Vec::new();
+    let mut gliss_from: BTreeMap<VoiceKey, MarkId> = BTreeMap::new();
+    for (bi, bar) in doc.bars.iter().enumerate() {
+        for (vk, items) in &bar.voices {
+            for (ii, item) in items.iter().enumerate() {
+                let Item::Note(n) = item else { continue };
+                let id = (bi, vk.clone(), ii);
+                if doc.notes[*n].gliss_stop {
+                    gliss.extend(gliss_from.remove(vk).map(|from| (from, id.clone())));
+                }
+                if doc.notes[*n].gliss_start {
+                    gliss_from.insert(vk.clone(), id.clone());
+                }
+                note_at.insert(*n, id);
+            }
+        }
+    }
+    let slur_spans: Vec<Span> = slurs
+        .iter()
+        .filter_map(|(a, z)| Some((note_at.get(a)?.clone(), note_at.get(z)?.clone())))
+        .collect();
+    let note_of = |doc: &Doc, id: &MarkId| match doc.bars[id.0].voices[&id.1][id.2] {
+        Item::Note(n) => Some(n),
+        Item::Dir(_) => None,
+    };
+    // slurs: each note's numbers anew
+    let numbers = numbers_for(doc, &slur_spans, "slurs")?;
+    for ev in doc.notes.iter_mut() {
+        ev.slur_start_nums.clear();
+        ev.slur_stop_nums.clear();
+    }
+    for ((from, to), k) in slur_spans.iter().zip(&numbers) {
+        if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
+            doc.notes[a].slur_start_nums.push(*k);
+            doc.notes[z].slur_stop_nums.push(*k);
+        }
+    }
+    let numbers = numbers_for(doc, &gliss, "glissandos")?;
+    for ((from, to), k) in gliss.iter().zip(&numbers) {
+        if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
+            doc.notes[a].gliss_nums.1 = *k;
+            doc.notes[z].gliss_nums.0 = *k;
+        }
+    }
+    // hairpins and lines of dashes: the number on each mark
+    let dir_at = |doc: &mut Doc, id: &MarkId, set: &mut dyn FnMut(&mut DirKind)| {
+        let item = doc.bars[id.0]
+            .voices
+            .get_mut(&id.1)
+            .and_then(|v| v.get_mut(id.2));
+        if let Some(Item::Dir(d)) = item {
+            set(&mut d.kind);
+        }
+    };
+    let numbers = numbers_for(doc, wedges, "hairpins")?;
+    for ((from, to), k) in wedges.iter().zip(&numbers) {
+        for id in [from, to] {
+            dir_at(doc, id, &mut |kind| {
+                if let DirKind::Wedge(_, n) = kind {
+                    *n = *k;
+                }
+            });
+        }
+    }
+    let numbers = numbers_for(doc, dashes, "lines of dashes")?;
+    for ((from, to), k) in dashes.iter().zip(&numbers) {
+        for id in [from, to] {
+            dir_at(doc, id, &mut |kind| match kind {
+                DirKind::Words {
+                    dashes: Some(n), ..
+                }
+                | DirKind::DashesStop(n, _) => *n = *k,
+                _ => {}
+            });
+        }
+    }
+    // ottava lines, paired again as `place_octaves` took them: a voice's own by its line, a
+    // staff's by time across its voices' lines
+    let mut lines: Vec<Span> = Vec::new();
+    let mut own: BTreeMap<VoiceKey, MarkId> = BTreeMap::new();
+    let mut staff: BTreeMap<(String, u8), MarkId> = BTreeMap::new();
+    for (bi, bar) in doc.bars.iter().enumerate() {
+        // per staff: (when, the mark, whether it opens a line)
+        type StaffMarks = Vec<(Q, MarkId, bool)>;
+        let mut marks: BTreeMap<(String, u8), StaffMarks> = BTreeMap::new();
+        for (vk, items) in &bar.voices {
+            for (ii, item) in items.iter().enumerate() {
+                let Item::Dir(d) = item else { continue };
+                let id = (bi, vk.clone(), ii);
+                let of_staff = marks.entry((vk.0.clone(), vk.1)).or_default();
+                match d.kind {
+                    DirKind::OctaveVoice(_) => {
+                        own.insert(vk.clone(), id);
+                    }
+                    DirKind::OctaveStop(_) => match own.remove(vk) {
+                        Some(from) => lines.push((from, id)),
+                        None => of_staff.push((d.at, id, false)),
+                    },
+                    DirKind::Octave(_) => of_staff.push((d.at, id, true)),
+                    _ => {}
+                }
+            }
+        }
+        for (st, mut marks) in marks {
+            marks.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+            for (_, id, starts) in marks {
+                if starts {
+                    staff.insert(st.clone(), id);
+                } else {
+                    lines.extend(staff.remove(&st).map(|from| (from, id)));
+                }
+            }
+        }
+    }
+    let numbers = numbers_for(doc, &lines, "ottava lines")?;
+    for ((from, to), k) in lines.into_iter().zip(numbers) {
+        if k != 1 {
+            doc.octave_numbers.insert(from, k);
+            doc.octave_numbers.insert(to, k);
+        }
+    }
     Ok(())
+}
+
+/// A number for each of `spans`, all of one kind: the lowest (1 to 16) that no span of its
+/// part has which is not over, both in time and as written, before this one starts or the
+/// other way round.
+fn numbers_for(doc: &Doc, spans: &[Span], what: &str) -> Result<Vec<u8>> {
+    // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
+    type Place = ((usize, Q), (usize, usize, usize));
+    let place = |id: &MarkId| -> Place {
+        let bar = &doc.bars[id.0];
+        let vi = bar.voices.keys().position(|k| *k == id.1).unwrap_or(0);
+        let at = match bar.voices.get(&id.1).and_then(|v| v.get(id.2)) {
+            Some(Item::Dir(d)) => d.at,
+            Some(Item::Note(n)) => doc.notes[*n].onset,
+            None => Q::ZERO,
+        };
+        ((id.0, at), (id.0, vi, id.2))
+    };
+    let placed: Vec<(Place, Place)> = spans.iter().map(|(a, z)| (place(a), place(z))).collect();
+    let no_later = |a: (usize, Q), b: (usize, Q)| a.0 < b.0 || a.0 == b.0 && a.1.le(b.1);
+    // `a` is over before `b` starts, by time and as written (on one note an end is written
+    // before a start)
+    let before = |a: &(Place, Place), b: &(Place, Place)| {
+        no_later(a.1 .0, b.0 .0)
+            && a.1 .1 <= b.0 .1
+            && a.1 .1 < b.1 .1
+            && a.0 .1 < b.0 .1.min(b.1 .1)
+    };
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (&placed[i].0, &placed[j].0);
+        (a.0 .0)
+            .cmp(&b.0 .0)
+            .then((a.0 .1.n * b.0 .1.d).cmp(&(b.0 .1.n * a.0 .1.d)))
+            .then(a.1.cmp(&b.1))
+    });
+    let mut numbers = vec![1u8; spans.len()];
+    // per part, the spans that may still stand in a later one's way
+    let mut live: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for i in order {
+        let part = spans[i].0 .1 .0.as_str();
+        let others = live.entry(part).or_default();
+        // (one that ended in an earlier bar is over, by time and as written)
+        others.retain(|&o| placed[o].1 .0 .0 >= placed[i].0 .0 .0);
+        let free = |k: u8| {
+            others
+                .iter()
+                .filter(|&&o| numbers[o] == k)
+                .all(|&o| before(&placed[o], &placed[i]) || before(&placed[i], &placed[o]))
+        };
+        let k = (1..=16u8).find(|&k| free(k)).ok_or_else(|| {
+            anyhow!(
+                "bar {}: more than 16 {what} open at once",
+                doc.bars[placed[i].0 .0 .0].number
+            )
+        })?;
+        numbers[i] = k;
+        others.push(i);
+    }
+    Ok(numbers)
 }
 
 /// Under a percussion clef a note has no pitch: it is written by its place on the staff, the
@@ -2396,6 +2719,10 @@ struct Slurs {
     /// Per part the numbers in use.
     used: BTreeMap<String, Vec<u8>>,
     opened: u64,
+    /// The note each slur opened started on, by its turn, and the slurs closed: the notes
+    /// they start and end on.
+    from: BTreeMap<u64, usize>,
+    pairs: Vec<(usize, usize)>,
 }
 
 /// A bar's slurs paired and numbered, by time across the part's voices' lines: `)` ends its
@@ -2443,11 +2770,14 @@ fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
                         doc.notes[n].line
                     );
                 };
-                let (k, _) = slurs
+                let (k, turn) = slurs
                     .nums
                     .get_mut(&from)
                     .and_then(|v| v.pop())
                     .expect("has one");
+                if let Some(start) = slurs.from.remove(&turn) {
+                    slurs.pairs.push((start, n));
+                }
                 slurs.open.entry(from.clone()).or_insert((0, number)).0 -= 1;
                 slurs
                     .used
@@ -2468,6 +2798,7 @@ fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
                     .ok_or_else(|| anyhow!("bar {number}: more than 16 slurs open at once"))?;
                 used.push(k);
                 slurs.opened += 1;
+                slurs.from.insert(slurs.opened, n);
                 slurs
                     .nums
                     .entry(vk.clone())
@@ -2480,10 +2811,12 @@ fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
     )
 }
 
-/// The hairpins open, by staff and number (1, or `\<2`'s): what kind, and from which bar.
-type Hairpins = BTreeMap<(String, u8, u8), (Option<&'static str>, i64)>;
-/// The lines of dashes open, by the voice that opened each: (number, above, from the bar).
-type Dashes = BTreeMap<VoiceKey, (u8, bool, i64)>;
+/// The hairpins open, by staff and number (1, or `\<2`'s): what kind, from which bar, and
+/// the mark that opened it.
+type Hairpins = BTreeMap<(String, u8, u8), (Option<&'static str>, i64, Option<MarkId>)>;
+/// The lines of dashes open, by the voice that opened each: (number, above, from the bar, the
+/// mark that opened it).
+type Dashes = BTreeMap<VoiceKey, (u8, bool, i64, MarkId)>;
 
 /// How a bar's marks that open and close something (hairpins, lines of dashes) are taken.
 #[derive(Clone, Copy, PartialEq)]
@@ -2566,36 +2899,49 @@ fn marks_of<T>(
 /// A bar's hairpins: each opens on its staff where none of its number is open and is closed
 /// by the staff's next `\!` of that number, whichever of the staff's voices' lines either is
 /// written on ([`by_line_or_by_time`]).
-fn pair_hairpins(doc: &Doc, bi: usize, wedges: &mut Hairpins) -> Result<()> {
-    by_line_or_by_time(wedges, |order, wedges| hairpins_in(order, doc, bi, wedges))
+fn pair_hairpins(doc: &Doc, bi: usize, wedges: &mut Hairpins, pairs: &mut Vec<Span>) -> Result<()> {
+    let mut state = (std::mem::take(wedges), std::mem::take(pairs));
+    let done = by_line_or_by_time(&mut state, |order, state| {
+        hairpins_in(order, doc, bi, state)
+    });
+    (*wedges, *pairs) = state;
+    done
 }
 
-fn hairpins_in(order: Order, doc: &Doc, bi: usize, wedges: &mut Hairpins) -> Result<()> {
+fn hairpins_in(
+    order: Order,
+    doc: &Doc,
+    bi: usize,
+    state: &mut (Hairpins, Vec<Span>),
+) -> Result<()> {
     let number = doc.bars[bi].number;
-    let marks = marks_of(doc, bi, |vk, _, d| match d.kind {
-        DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w)),
+    let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
+        DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w, (bi, vk.clone(), ii))),
         _ => None,
     });
-    let open = |m: &(String, u8, u8, &str), wedges: &Hairpins| {
+    let open = |m: &(String, u8, u8, &str, MarkId), state: &(Hairpins, Vec<Span>)| {
         let key = (m.0.clone(), m.1, m.2);
-        wedges.get(&key).is_some_and(|e| e.0.is_some())
+        state.0.get(&key).is_some_and(|e| e.0.is_some())
     };
     in_order(
         order,
         marks,
-        wedges,
-        |m, wedges| m.3 == "stop" && open(m, wedges),
-        |(part, staff, k, w), wedges| {
+        state,
+        |m, state| m.3 == "stop" && open(m, state),
+        |(part, staff, k, w, id), (wedges, pairs)| {
             // (a second hairpin at once on the staff is `\<2`, closed by `\!2`)
             let nth = if k > 1 { k.to_string() } else { String::new() };
             let e = wedges
                 .entry((part.clone(), staff, k))
-                .or_insert((None, number));
+                .or_insert((None, number, None));
             match (w, e.0) {
                 ("stop", None) => bail!("bar {number}: \\!{nth} closes no hairpin on {part}.{staff}"),
-                ("stop", Some(_)) => e.0 = None,
+                ("stop", Some(_)) => {
+                    e.0 = None;
+                    pairs.extend(e.2.take().map(|from| (from, id)));
+                }
                 (_, Some(_)) => bail!("bar {number}: a hairpin opens on {part}.{staff} while one from bar {} is open (close it with \\!{nth})", e.1),
-                (w, None) => *e = (Some(w), number),
+                (w, None) => *e = (Some(w), number, Some(id)),
             }
             Ok(())
         },
@@ -2611,6 +2957,7 @@ fn pair_dashes(
     bi: usize,
     dashes: &mut Dashes,
     dash_nums: &mut BTreeMap<String, Vec<u8>>,
+    pairs: &mut Vec<Span>,
 ) -> Result<()> {
     let mut state = (std::mem::take(dashes), std::mem::take(dash_nums));
     let number = doc.bars[bi].number;
@@ -2645,20 +2992,22 @@ fn pair_dashes(
                     above,
                     ..
                 } => {
-                    if let Some((_, _, from)) = dashes.get(&vk) {
+                    if let Some((_, _, from, _)) = dashes.get(&vk) {
                         bail!("bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
                     }
                     *n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
                         anyhow!("bar {number}: more than 16 lines of dashes open at once")
                     })?;
                     used.push(*n);
-                    dashes.insert(vk.clone(), (*n, *above, number));
+                    dashes.insert(vk.clone(), (*n, *above, number, (bi, vk.clone(), ii)));
                 }
                 DirKind::DashesStop(n, above) => {
-                    let Some((k, up, _)) = closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
+                    let Some((k, up, _, from)) =
+                        closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
                     else {
                         bail!("bar {number}: \\-- ends no line of dashes in {who}");
                     };
+                    pairs.push((from, (bi, vk.clone(), ii)));
                     (*n, *above) = (k, up);
                     used.retain(|u| *u != k);
                 }
@@ -2933,6 +3282,7 @@ fn place_octaves(
                             s = own;
                         }
                         if s != 0 {
+                            ev.ottava = s;
                             if let Kind::Pitches(ps) = &mut ev.kind {
                                 for p in ps {
                                     p.octave += s;
@@ -2994,7 +3344,15 @@ fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -> Result<()
     for (vk, items) in &doc.bars[bi].voices {
         for it in items {
             match it {
-                Item::Note(n) => by_staff.entry((vk.0.clone(), vk.1)).or_default().push(*n),
+                // (a note drawn on the part's other staff shows its accidental by that staff's
+                // notes, and they theirs by it)
+                Item::Note(n) => {
+                    let drawn_on = doc.notes[*n].on_staff.unwrap_or(vk.1);
+                    by_staff
+                        .entry((vk.0.clone(), drawn_on))
+                        .or_default()
+                        .push(*n);
+                }
                 Item::Dir(DirEv {
                     kind: DirKind::Key(f, _),
                     at,
@@ -3037,7 +3395,8 @@ fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -> Result<()
             let mut accs = Vec::new();
             let mut sets = Vec::new();
             for p in ps {
-                let line = (p.step, p.octave);
+                // the line or space it is printed on: under an ottava line, not where it sounds
+                let line = (p.step, p.octave - ev.ottava);
                 let now = state
                     .get(&line)
                     .copied()
@@ -3713,13 +4072,14 @@ fn write(doc: &Doc) -> Result<String> {
                 first = false;
                 prev_total = total;
                 let mut pos = Q::ZERO;
-                for it in items {
+                for (ii, it) in items.iter().enumerate() {
                     match it {
                         Item::Dir(d) => {
                             if d.at != pos {
                                 bail!("internal: a mark out of place");
                             }
-                            write_dir(&mut x, d, mv, staff);
+                            let number = doc.octave_numbers.get(&(bi, vk.clone(), ii));
+                            write_dir(&mut x, d, mv, staff, number.copied());
                         }
                         Item::Note(n) => {
                             let ev = &doc.notes[*n];
@@ -3815,7 +4175,7 @@ fn clef_xml(c: Clef, number: Option<u8>) -> String {
     )
 }
 
-fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>) {
+fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, number: Option<u8>) {
     let st = staff
         .map(|s| format!("<staff>{s}</staff>"))
         .unwrap_or_default();
@@ -3908,15 +4268,17 @@ fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>) {
             let ty = if *o > 0 { "down" } else { "up" };
             let size = if o.abs() == 2 { 15 } else { 8 };
             let pl = if *o > 0 { "above" } else { "below" };
+            let number = number_attr(number);
             let _ = writeln!(
                 x,
-                "      <direction placement=\"{pl}\"><direction-type><octave-shift type=\"{ty}\" size=\"{size}\"/></direction-type>{vo}{st}</direction>"
+                "      <direction placement=\"{pl}\"><direction-type><octave-shift type=\"{ty}\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
             );
         }
         DirKind::OctaveStop(size) => {
+            let number = number_attr(number);
             let _ = writeln!(
                 x,
-                "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"/></direction-type>{vo}{st}</direction>"
+                "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
             );
         }
         DirKind::Figures(fs) => {
@@ -4165,6 +4527,52 @@ fn harmony_xml(sym: &str, staff: Option<u8>) -> Result<String> {
     Ok(h)
 }
 
+/// A note's `<time-modification>`: its tuplets' ratios multiplied, and an alternating
+/// tremolo's halving.
+fn time_modification(ev: &NoteEv) -> String {
+    let (mut a, mut n) = ev
+        .tuplets
+        .iter()
+        .fold((1u32, 1u32), |(a, n), t| (a * t.0, n * t.1));
+    if matches!(ev.tremolo, Some((_, "start" | "stop"))) {
+        a *= 2;
+    }
+    let g = gcd(a as i64, n as i64).max(1) as u32;
+    (a, n) = (a / g, n / g);
+    if (a, n) == (1, 1) && ev.tuplets.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<time-modification><actual-notes>{a}</actual-notes><normal-notes>{n}</normal-notes></time-modification>"
+    )
+}
+
+/// The ends of the tuplets' brackets on a note: outer tuplets open first, inner ones close
+/// first; one of a single note opens and closes on it, in that order.
+fn tuplet_marks(ev: &NoteEv) -> String {
+    let mut no = String::new();
+    let nested = ev.tuplets.len() > 1;
+    for (lvl, &(a, n, first, _)) in ev.tuplets.iter().enumerate() {
+        if first && nested {
+            let _ = write!(
+                no,
+                "<tuplet type=\"start\" number=\"{}\" bracket=\"no\"><tuplet-actual><tuplet-number>{a}</tuplet-number></tuplet-actual><tuplet-normal><tuplet-number>{n}</tuplet-number></tuplet-normal></tuplet>",
+                lvl + 1
+            );
+        } else if first {
+            no.push_str("<tuplet type=\"start\" bracket=\"no\"/>");
+        }
+    }
+    for (lvl, &(_, _, _, last)) in ev.tuplets.iter().enumerate().rev() {
+        if last && nested {
+            let _ = write!(no, "<tuplet type=\"stop\" number=\"{}\"/>", lvl + 1);
+        } else if last {
+            no.push_str("<tuplet type=\"stop\"/>");
+        }
+    }
+    no
+}
+
 fn write_note(
     x: &mut String,
     ev: &NoteEv,
@@ -4191,6 +4599,26 @@ fn write_note(
         .map(|s| format!("<staff>{s}</staff>"))
         .unwrap_or_default();
     match &ev.kind {
+        // time with nothing written inside a tuplet: a rest that is not printed, which has
+        // the tuplet's ratio and may be an end of its bracket (a <forward> has neither, and a
+        // tuplet short of its members is read as another rhythm)
+        Kind::Space if !ev.tuplets.is_empty() => {
+            let marks = tuplet_marks(ev);
+            let notations = if marks.is_empty() {
+                String::new()
+            } else {
+                format!("<notations>{marks}</notations>")
+            };
+            let _ = writeln!(
+                x,
+                "      <note print-object=\"no\"><rest/><duration>{}</duration><voice>{mv}</voice><type>{}</type>{}{}{st}{notations}</note>",
+                dur(ev.dur),
+                type_name(ev.base),
+                "<dot/>".repeat(ev.dots as usize),
+                time_modification(ev)
+            );
+            return Ok(());
+        }
         Kind::Space => {
             let _ = writeln!(
                 x,
@@ -4253,7 +4681,10 @@ fn write_note(
             let _ = write!(s, "<duration>{}</duration>", dur(ev.dur));
         }
         let (tie_start, tie_stop) = match p {
-            Some(p) => (p.tie, ev.tie_stop.contains(&p.key())),
+            Some(p) => (
+                p.tie,
+                ev.tie_stop.contains(&p.key()) || ev.grace_tie_stop.contains(&p.key()),
+            ),
             None => (false, false),
         };
         if tie_stop {
@@ -4291,22 +4722,7 @@ fn write_note(
             let par = if *paren { " parentheses=\"yes\"" } else { "" };
             let _ = write!(s, "<accidental{par}>{name}</accidental>");
         }
-        // the tuplets' ratios multiplied, and an alternating tremolo's halving
-        let (mut a, mut n) = ev
-            .tuplets
-            .iter()
-            .fold((1u32, 1u32), |(a, n), t| (a * t.0, n * t.1));
-        if matches!(ev.tremolo, Some((_, "start" | "stop"))) {
-            a *= 2;
-        }
-        let g = gcd(a as i64, n as i64).max(1) as u32;
-        (a, n) = (a / g, n / g);
-        if (a, n) != (1, 1) || !ev.tuplets.is_empty() {
-            let _ = write!(
-                s,
-                "<time-modification><actual-notes>{a}</actual-notes><normal-notes>{n}</normal-notes></time-modification>"
-            );
-        }
+        s.push_str(&time_modification(ev));
         if let Some(stem) = ev.stem {
             if p.is_some() {
                 let _ = write!(s, "<stem>{stem}</stem>");
@@ -4345,37 +4761,19 @@ fn write_note(
             no.push_str("<tied type=\"let-ring\"/>");
         }
         if k == 0 {
-            let nested = ev.tuplets.len() > 1;
-            // inner tuplets close first, outer ones open first
-            for (lvl, &(a, n, _, last)) in ev.tuplets.iter().enumerate().rev() {
-                if last {
-                    if nested {
-                        let _ = write!(no, "<tuplet type=\"stop\" number=\"{}\"/>", lvl + 1);
-                    } else {
-                        no.push_str("<tuplet type=\"stop\"/>");
-                    }
-                    let _ = (a, n);
-                }
-            }
-            for (lvl, &(a, n, first, _)) in ev.tuplets.iter().enumerate() {
-                if first {
-                    if nested {
-                        let _ = write!(
-                            no,
-                            "<tuplet type=\"start\" number=\"{}\" bracket=\"no\"><tuplet-actual><tuplet-number>{a}</tuplet-number></tuplet-actual><tuplet-normal><tuplet-number>{n}</tuplet-number></tuplet-normal></tuplet>",
-                            lvl + 1
-                        );
-                    } else {
-                        no.push_str("<tuplet type=\"start\" bracket=\"no\"/>");
-                    }
-                }
-            }
+            no.push_str(&tuplet_marks(ev));
             if ev.gliss_stop {
-                no.push_str("<glissando type=\"stop\" number=\"1\"/>");
+                let _ = write!(
+                    no,
+                    "<glissando type=\"stop\" number=\"{}\"/>",
+                    ev.gliss_nums.0
+                );
             }
             if ev.gliss_start {
-                no.push_str(
-                    "<glissando type=\"start\" number=\"1\" line-type=\"wavy\">gliss.</glissando>",
+                let _ = write!(
+                    no,
+                    "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
+                    ev.gliss_nums.1
                 );
             }
             for n in &ev.slur_stop_nums {
@@ -4500,14 +4898,15 @@ fn write_note(
         }
         if k == 0 {
             for (verse, l) in &ev.lyrics {
-                // the verse's own language, else its part's
+                // the verse's own language, else its part's: said on each <text> (the schema has
+                // no language on <lyric>)
                 let lang = l
                     .lang
                     .as_deref()
                     .or(lang)
                     .map(|l| format!(" xml:lang=\"{}\"", esc(l)))
                     .unwrap_or_default();
-                let _ = write!(s, "<lyric number=\"{verse}\"{lang}>");
+                let _ = write!(s, "<lyric number=\"{verse}\">");
                 let parts: Vec<&str> = l.text.split('_').collect();
                 for (i, t) in parts.iter().enumerate() {
                     if i > 0 {
@@ -4516,7 +4915,7 @@ fn write_note(
                         let _ = write!(s, "<syllabic>{}</syllabic>", l.syllabic);
                     }
                     let t = t.replace(LYRIC_UNDERSCORE, "_");
-                    let _ = write!(s, "<text>{}</text>", esc(&t));
+                    let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
                 }
                 if l.extend {
                     s.push_str("<extend/>");
@@ -4540,6 +4939,24 @@ mod tests {
         compile(&format!("{HEAD}{body}"))
             .map(|c| c.musicxml)
             .unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    /// With `FMN_KEEP` naming a folder, every score the tests compile is kept there with its
+    /// MusicXML, for `tools/validate` to check (the structure, and the trip through MuseScore).
+    pub(super) fn keep(text: &str, musicxml: &str) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let Some(dir) = std::env::var_os("FMN_KEEP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", ".");
+        let k = N.fetch_add(1, Ordering::Relaxed);
+        let _ = std::fs::write(dir.join(format!("{name}.{k}.fmn")), text);
+        let _ = std::fs::write(dir.join(format!("{name}.{k}.musicxml")), musicxml);
     }
 
     fn err(body: &str) -> String {
@@ -4629,8 +5046,10 @@ mod tests {
         // printed c5 under 8va sounds c6; the line runs into the next bar
         let x = ok("bar 1\nV: R\nP.1: c5/4 \\8va c5\nP.2: R\nbar 2\nV: R\nP.1: c5/4 \\loco c5\nP.2: \\8vb c3/2 \\loco\n");
         assert!(x.contains("<octave-shift type=\"down\" size=\"8\"/>"));
-        assert!(x.contains("<octave-shift type=\"up\" size=\"8\"/>"));
+        // (the second line at once in the part takes a number of its own)
+        assert!(x.contains("<octave-shift type=\"up\" size=\"8\" number=\"2\"/>"));
         assert!(x.contains("<octave-shift type=\"stop\" size=\"8\"/>"));
+        assert!(x.contains("<octave-shift type=\"stop\" size=\"8\" number=\"2\"/>"));
         let ev = readback::parse_events(&x).unwrap();
         let mut top: Vec<(usize, u8)> = ev
             .notes
@@ -4718,8 +5137,8 @@ mod tests {
         assert_eq!(score.bars.len(), 1);
         let events = readback::parse_events(&x).unwrap();
         assert_eq!(events.parts, 2);
-        assert!(x.contains("<syllabic>begin</syllabic><text>sa</text>"));
-        assert!(x.contains("<syllabic>middle</syllabic><text>pe</text>"));
+        assert!(x.contains("<syllabic>begin</syllabic><text xml:lang=\"it\">sa</text>"));
+        assert!(x.contains("<syllabic>middle</syllabic><text xml:lang=\"it\">pe</text>"));
         assert!(x.contains("xml:lang=\"it\""));
         // in B flat a bf shows nothing
         assert!(!x.contains("<accidental>"));
@@ -4787,17 +5206,17 @@ mod tests {
     #[test]
     fn apostrophes_are_straight() {
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: s\u{2019}io l\u{02BC}ho ch'io nel\n");
-        assert!(x.contains("<text>s'io</text>"));
-        assert!(x.contains("<text>l'ho</text>"));
-        assert!(x.contains("<text>ch'io</text>"));
+        assert!(x.contains("<text xml:lang=\"it\">s'io</text>"));
+        assert!(x.contains("<text xml:lang=\"it\">l'ho</text>"));
+        assert!(x.contains("<text xml:lang=\"it\">ch'io</text>"));
         assert!(!x.contains('\u{2019}'));
     }
 
     #[test]
     fn melisma_and_elision() {
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è a- mor\nbar 2\nV: c5/8( d5) r/4\nV lyrics: Voi _\n");
-        assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
-        assert!(x.contains("<text>Voi</text><extend/>"));
+        assert!(x.contains("<text xml:lang=\"it\">sa</text><elision>\u{203F}</elision><text xml:lang=\"it\">è</text>"));
+        assert!(x.contains("<text xml:lang=\"it\">Voi</text><extend/>"));
     }
 
     #[test]
@@ -4805,15 +5224,18 @@ mod tests {
         // two words under one note, a literal underscore, asterisk, sharp and hyphen
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: to\\ the a\\_b \\* \\#1\nbar 2\nV: c5/4 d5\nV lyrics: x\\- y\\\\z-\nbar 3\nV: c5/2\nV lyrics: end\n");
         for text in ["to the", "a_b", "*", "#1", "x-", "y\\z"] {
-            assert!(x.contains(&format!("<text>{text}</text>")), "{text}: {x}");
+            assert!(
+                x.contains(&format!("<text xml:lang=\"it\">{text}</text>")),
+                "{text}: {x}"
+            );
         }
         assert!(!x.contains("<elision>"));
         // `x\-` ends its word, `y\\z-` goes on
-        assert!(x.contains("<syllabic>single</syllabic><text>x-</text>"));
-        assert!(x.contains("<syllabic>begin</syllabic><text>y\\z</text>"));
+        assert!(x.contains("<syllabic>single</syllabic><text xml:lang=\"it\">x-</text>"));
+        assert!(x.contains("<syllabic>begin</syllabic><text xml:lang=\"it\">y\\z</text>"));
         // without a backslash every token is as it was
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è * mor\n");
-        assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
+        assert!(x.contains("<text xml:lang=\"it\">sa</text><elision>\u{203F}</elision><text xml:lang=\"it\">è</text>"));
         assert_eq!(x.matches("<lyric ").count(), 3);
     }
 
@@ -5392,14 +5814,14 @@ mod tests {
         // the part's words are Italian; its second line of words is the English singing text
         let x = ok("bar 1\nV: f4/4 g4\nV lyrics: Voi che\nV lyrics2 lang=en: You who\nbar 2\nV: f4/2\nV lyrics: sa\nV lyrics2: know\n");
         assert!(x.contains(
-            "<lyric number=\"1\" xml:lang=\"it\"><syllabic>single</syllabic><text>Voi</text>"
+            "<lyric number=\"1\"><syllabic>single</syllabic><text xml:lang=\"it\">Voi</text>"
         ));
         assert!(x.contains(
-            "<lyric number=\"2\" xml:lang=\"en\"><syllabic>single</syllabic><text>You</text>"
+            "<lyric number=\"2\"><syllabic>single</syllabic><text xml:lang=\"en\">You</text>"
         ));
         // said once, it holds for the verse
         assert!(x.contains(
-            "<lyric number=\"2\" xml:lang=\"en\"><syllabic>single</syllabic><text>know</text>"
+            "<lyric number=\"2\"><syllabic>single</syllabic><text xml:lang=\"en\">know</text>"
         ));
         assert!(
             err("bar 1\nV: f4/2\nV lyrics2 language=en: You\n").contains("unknown lyrics option")
@@ -5509,9 +5931,10 @@ mod tests {
         // it fills the bar like any voice
         assert!(err("bar 1\nP.1: c5/2\nP.1/2: s/4 r/8\n").contains("P.1/2 lasts"));
         // blank time may be a tuplet's: a voice that enters on a triplet's second eighth
+        // (written as a rest that is not printed, so that the triplet is whole)
         let x = ok("bar 1\nP.1: c5/2\nP.1/2: 3:2{ s/8 g4/4 } f4/4\n");
         assert!(
-            x.contains("<forward><duration>1</duration><voice>2</voice><staff>1</staff></forward>"),
+            x.contains("<note print-object=\"no\"><rest/><duration>1</duration><voice>2</voice><type>eighth</type><time-modification>"),
             "{x}"
         );
     }
@@ -5633,6 +6056,199 @@ mod tests {
         assert!(x.contains("<words font-weight=\"bold\">Più mosso</words></direction-type><direction-type><metronome><beat-unit>eighth</beat-unit><per-minute>96</per-minute></metronome></direction-type><voice>1</voice><sound tempo=\"48\"/></direction>"));
         assert!(x.contains("<words font-weight=\"bold\">a tempo</words></direction-type><voice>1</voice><staff>1</staff></direction>"));
         assert!(err("bar 1\nV: \\tempo:\"Lento\":x f4/2\n").contains("not like 4=72"));
+    }
+
+    /// The marks of a kind in the order written: `(type, number)` of each `<TAG .../>`.
+    fn marks(x: &str, tag: &str) -> Vec<(String, String)> {
+        let attr = |el: &str, name: &str| {
+            let from = el.find(&format!("{name}=\"")).map(|i| i + name.len() + 2);
+            from.map(|i| el[i..i + el[i..].find('"').unwrap()].to_owned())
+        };
+        x.match_indices(&format!("<{tag} "))
+            .map(|(i, _)| &x[i..i + x[i..].find('>').unwrap()])
+            .map(|el| {
+                let number = attr(el, "number").unwrap_or_else(|| "1".into());
+                (attr(el, "type").unwrap_or_default(), number)
+            })
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_tuplet_starts_and_ends_on_a_note_or_a_rest() {
+        // one note alone: its bracket opens and then closes on it
+        let x = ok("bar 1\nV: 3:2{ c5/4 } 3:2{ d5/4 e5 }\n");
+        assert_eq!(
+            marks(&x, "tuplet"),
+            pairs(&[("start", "1"), ("stop", "1"), ("start", "1"), ("stop", "1")])
+        );
+        // time with nothing written in a tuplet is a rest not printed, so the tuplet is whole
+        // and its bracket has both ends; outside one it is time passed over
+        let x = ok("bar 1\nP.1: c5/2\nP.1/2: 3:2{ s/8 g4/4 } s/4\n");
+        assert_eq!(marks(&x, "tuplet"), pairs(&[("start", "1"), ("stop", "1")]));
+        assert!(x.contains("<note print-object=\"no\"><rest/><duration>1</duration><voice>2</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><staff>1</staff><notations><tuplet type=\"start\" bracket=\"no\"/></notations></note>"), "{x}");
+        assert_eq!(x.matches("<forward>").count(), 1);
+        let x = ok("bar 1\nP.1: c5/2\nP.1/2: 3:2{ f4/8 r s/16. s/32 } s/4\n");
+        assert_eq!(marks(&x, "tuplet"), pairs(&[("start", "1"), ("stop", "1")]));
+        assert!(x.contains("<voice>2</voice><type>16th</type><dot/><time-modification>"));
+        assert!(x.contains("<type>32nd</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><staff>1</staff><notations><tuplet type=\"stop\"/></notations></note>"));
+        assert_eq!(x.matches("print-object=\"no\"").count(), 2);
+        // a grace note is no end of a bracket
+        let x = ok("bar 1\nV: 3:2{ g:d5/16 c5/4 d5 e5 g:d5/16 }\n");
+        assert_eq!(marks(&x, "tuplet"), pairs(&[("start", "1"), ("stop", "1")]));
+        let grace = x.find("<grace/>").unwrap();
+        assert!(!x[grace..grace + x[grace..].find("</note>").unwrap()].contains("<tuplet"));
+        // nested: the outer opens first and closes last, on the same notes as the inner
+        let x = ok("bar 1\nV: 3:2{ 3:2{ c5/8 d5 e5 } f5/4 3:2{ g5/8 f5 s } }\n");
+        assert_eq!(
+            marks(&x, "tuplet"),
+            pairs(&[
+                ("start", "1"),
+                ("start", "2"),
+                ("stop", "2"),
+                ("start", "2"),
+                ("stop", "2"),
+                ("stop", "1")
+            ])
+        );
+        assert!(err("bar 1\nV: 3:2{ } c5/2\n").contains("an empty tuplet"));
+        // a triplet written as pieces around its grace notes is one triplet; a piece that is
+        // whole, or has another note after it, stays as written
+        let x =
+            ok("bar 1\nV: 3:2{ c5/8 } g:e5/16 3:2{ d5/8 } gs:f5/8 3:2{ e5/8 } 3:2{ c5/8 d5 e5 }\n");
+        assert_eq!(
+            marks(&x, "tuplet"),
+            pairs(&[("start", "1"), ("stop", "1"), ("start", "1"), ("stop", "1")])
+        );
+        let x = ok("bar 1\nV: 3:2{ c5/4 } g:e5/16 3:2{ d5/2 }\n");
+        assert_eq!(marks(&x, "tuplet"), pairs(&[("start", "1"), ("stop", "1")]));
+        let x = ok("bar 0 short\nV: 3:2{ c5/8 } d5/8 3:2{ d5/8 e5 }\n");
+        assert_eq!(marks(&x, "tuplet").len(), 4);
+    }
+
+    #[test]
+    fn a_grace_notes_tie_lands_on_its_note() {
+        // the tie ends on the note the grace note leads to, which is still sung and counted
+        let x = ok("bar 1\nV: gs:f4/8~ f4/2\nV lyrics: Voi\n");
+        assert_eq!(marks(&x, "tie"), pairs(&[("start", "1"), ("stop", "1")]));
+        assert_eq!(marks(&x, "tied"), pairs(&[("start", "1"), ("stop", "1")]));
+        assert!(x.contains("<text xml:lang=\"it\">Voi</text>"));
+        // over another grace note, onto a chord, and out of the bar before
+        let x = ok("bar 1\nP.1: g:ef4/16~ g:f4/16 <c4 ef4>/4 r g:d4/8~\nbar 2\nP.1: d4/2\n");
+        assert_eq!(
+            marks(&x, "tie"),
+            pairs(&[("start", "1"), ("stop", "1"), ("start", "1"), ("stop", "1")])
+        );
+        // one that lands on no note is left out, and said
+        let c = compile(&format!("{HEAD}bar 1\nV: g:g4/16~ f4/2\nV lyrics: Voi\n")).unwrap();
+        assert!(marks(&c.musicxml, "tie").is_empty() && marks(&c.musicxml, "tied").is_empty());
+        assert!(c.warnings[0].contains("the tie on the grace note g4 lands on no note"));
+        // a tie of the notes around a grace note still passes over it
+        let x = ok("bar 1\nV: f4/4~ g:g4/16 f4/4\nV lyrics: Voi\n");
+        assert_eq!(marks(&x, "tie"), pairs(&[("start", "1"), ("stop", "1")]));
+    }
+
+    #[test]
+    fn what_is_open_at_once_in_a_part_takes_a_number_of_its_own() {
+        // a hairpin on each staff of the piano at once; then one after the other on one staff
+        let x = ok("bar 1\nP.1: \\< c5/4 c5 \\!\nP.2: \\> c3/4 c3 \\!\nbar 2\nP.1: \\< c5/4 \\! \\> c5 \\!\n");
+        assert_eq!(
+            marks(&x, "wedge"),
+            pairs(&[
+                ("crescendo", "1"),
+                ("stop", "1"),
+                ("diminuendo", "2"),
+                ("stop", "2"),
+                ("crescendo", "1"),
+                ("stop", "1"),
+                ("diminuendo", "1"),
+                ("stop", "1")
+            ])
+        );
+        // two on one staff, each written in its own voice's line
+        let x = ok("bar 1\nP.1: \\< c5/4 c5 \\!\nP.1/2: \\> c4/4 c4 \\!\n");
+        assert_eq!(
+            marks(&x, "wedge"),
+            pairs(&[
+                ("crescendo", "1"),
+                ("stop", "1"),
+                ("diminuendo", "2"),
+                ("stop", "2")
+            ])
+        );
+        // one that ends in the second voice's line where the next starts in the first's: by
+        // time the first is over, as written it is not, so the next takes another number
+        let x = ok("bar 1\nP.1: \\< c5/4 \\> c5 \\!\nP.1/2: c4/4 \\! c4\n");
+        assert_eq!(
+            marks(&x, "wedge"),
+            pairs(&[
+                ("crescendo", "1"),
+                ("diminuendo", "2"),
+                ("stop", "2"),
+                ("stop", "1")
+            ])
+        );
+        // slurs: the left hand's ends on the beat where the right hand's starts, and the left
+        // hand is written after the right
+        let x = ok("bar 1\nP.1: c5/2\nP.2: c3/4( d3\nbar 2\nP.1: c5/4( d5)\nP.2: e3/2)\n");
+        assert_eq!(
+            marks(&x, "slur"),
+            pairs(&[("start", "1"), ("start", "2"), ("stop", "2"), ("stop", "1")])
+        );
+        // one after another in a voice, and a slur that ends where the next starts
+        let x = ok("bar 1\nV: c5/8( d5) e5( f5)(\nbar 2\nV: g5/2)\n");
+        assert!(marks(&x, "slur").iter().all(|m| m.1 == "1"));
+        // glissandos in two voices at once
+        let x = ok("bar 1\nP.1: c5/4-gliss c6\nP.1/2: c4/4-gliss e4\n");
+        assert_eq!(
+            marks(&x, "glissando"),
+            pairs(&[("start", "1"), ("stop", "1"), ("start", "2"), ("stop", "2")])
+        );
+        // lines of dashes and ottava lines likewise
+        let x =
+            ok("bar 1\nP.1: _\"cresc.\"-- c5/2 \\--\nP.2: _\"dim.\"-- \\8vb c3/2 \\-- \\loco\n");
+        assert_eq!(
+            marks(&x, "dashes"),
+            pairs(&[("start", "1"), ("stop", "1"), ("start", "2"), ("stop", "2")])
+        );
+        let x = ok("bar 1\nP.1: \\8va c5/2 \\loco\nP.2: \\8vb:voice c3/2 \\loco\nP.2/2: \\8vb:voice c2/2 \\loco\n");
+        assert_eq!(
+            marks(&x, "octave-shift"),
+            pairs(&[
+                ("down", "1"),
+                ("stop", "1"),
+                ("up", "2"),
+                ("stop", "2"),
+                ("up", "3"),
+                ("stop", "3")
+            ])
+        );
+    }
+
+    #[test]
+    fn accidentals_go_by_the_staff_and_the_line_a_note_is_printed_on() {
+        let naturals = |x: &str| x.matches("<accidental>natural</accidental>").count();
+        // in B flat: a B natural drawn on the lower staff, then one on its own staff: each
+        // staff shows its own; two on one staff show one
+        let x = ok("bar 1\nP.1: b3/4@2 b3/4\nP.2: R\n");
+        assert_eq!(naturals(&x), 2, "{x}");
+        let x = ok("bar 1\nP.1: b3/4 b3/4\nP.2: R\n");
+        assert_eq!(naturals(&x), 1);
+        // and the lower staff's own note after it needs none
+        let x = ok("bar 1\nP.1: b3/4@2 r\nP.2: r/4 b3\n");
+        assert_eq!(naturals(&x), 1);
+        // under an ottava line a C sharp printed in the third space, then with the line over a
+        // C printed there: a natural, though they sound an octave apart; and a C sharp printed
+        // an octave higher that sounds as the first did shows its own sharp
+        let x = ok("bar 1\nP.1: \\8va cs5/4 \\loco c5\nP.2: R\n");
+        assert_eq!(naturals(&x), 1, "{x}");
+        let x = ok("bar 1\nP.1: \\8va cs5/4 \\loco cs6\nP.2: R\n");
+        assert_eq!(x.matches("<accidental>sharp</accidental>").count(), 2);
     }
 
     #[test]

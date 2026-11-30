@@ -1,0 +1,54 @@
+# What the working set does not exercise: a part's own time and key, held ties, hairpins and
+# slurs across voices, an ottava over one voice, a free bar, notes left to ring, after-graces,
+# nested tuplets, cross-staff notes, long and short lengths, key changes inside a bar.
+title: Features
+part V "Voice" voice
+part P "Piano" piano
+part Cl "Clarinet in B♭" in=bf3 program=72 sound=wind.reed.clarinet
+
+key 0 major
+time 2/4
+key Cl 2 major
+key P.2 -3 major
+time P 6/8
+clef Cl treble8
+tempo "" 4.=60!
+
+bar 1
+V: c5/4 d5
+P.1: a2/8 e3 g3 cs4~~ g3~~ e3~
+P.1/2: s/4. \< e4/4.(
+P.2: \8va:voice c4/4. \loco c4
+P.2/2: c3/4.~ c3
+Cl: d5/8-doit e5-falloff fs5-scoop g5-plop
+
+bar 2
+V: \< c5/4 \! \> d5 \!
+P.1: <e3 g3 cs4>/2.) \!
+P.1/2: s/4. e4/4.
+P.2: 3:2{ c4/4 3:2{ d4/8 ef4 f4 } g4/4 } r/4
+Cl: d5/4~ d5/8 ga:e5/16 gsa:d5/16 r/8
+
+bar 3 free
+V: c5/4 d5 g5/0
+P.1: c5/4@2 d5 e5 f5 g5/0 s/2.
+P.2: c3/0 c3/1..
+Cl: d5/1... e5/2 f5/8
+
+bar 4
+time 3+2/8
+time P 3+2/8
+key 1 major
+key Cl 3 major
+V: c5/8-stress d5-unstress \key:-3:minor ef5-softaccent f5-spiccato g5-portato
+P.1: <c4 e4 g4>/8-lv \key:2 d4/16[ e4] fs4/8[ g4 a4]
+P.2: \clef:tenor c4/4. \clef:baritone c3/4
+Cl: d5/4. e5/4
+
+bar 5
+time none
+time P none
+V: c5/00
+P.1: c5/128 d5/256 e5/256 f5/64 g5/32 a5/16 b5/8 c6/4 c6/2 c6/1 c6/0
+P.2: R
+Cl: d5/0-invturn e5/1-delayedturn f5/1-shake

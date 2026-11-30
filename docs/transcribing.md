@@ -840,5 +840,41 @@ part from there on:
   piano's three quarters under a 2/4 voice's two). `readback` counts such a
   part's notes in the first part's quarters, so they sound together.
 
+- **Numbers.** MusicXML tells a part's slurs, hairpins, lines of dashes,
+  ottava lines and glissandos apart by number, and a reading program pairs
+  each kind's starts and stops by it, some in the order of the file and
+  some by time. The two orders differ wherever a part has two voices (a
+  voice's whole bar is written before the next voice's), so two of a kind
+  share a number only where both orders agree that one is over before the
+  other starts: the left hand's slur that ends on the beat where the right
+  hand's starts keeps its number to itself.
+- **Time with nothing written inside a tuplet** (`3:2{ s/8 g4/4 }`) is
+  written as a rest that is not printed (`print-object="no"`), so the tuplet
+  has all its members and its bracket both ends; outside a tuplet it is
+  `<forward>`. A grace note is no end of a bracket.
+- **A grace note's tie** (`gs:f4/8~ f4/2`) ends on its voice's next note
+  of its pitch, up to the note it leads to, which stays a note of its own (it
+  takes its syllable). One that finds no such note is left out, with a
+  warning.
+- **Accidentals** go by the staff a note is drawn on (`c4/8@2` counts with
+  the other staff's notes) and by the line it is printed on (under an ottava
+  line, not where it sounds).
+- **A verse's language** is said on each syllable's `<text xml:lang="it">`
+  (the schema has none on `<lyric>`).
+
+The MusicXML is checked three ways, none of them by `cargo test` unless asked
+(`tools/validate/README.md`): a structural check, the MusicXML 4.0 schema, and
+a round trip through MuseScore. What MuseScore's importer does not keep, though
+it is written rightly: a tie that passes over other notes (`~~`: the tie's
+start becomes a note left to ring), an accidental printed again in a bar
+where it already holds, a grace note after its note, a key change or a
+tempo's metronome mark inside a bar, a tuplet short of its members (a
+triplet written as two brackets around a grace note: it pads each with rests
+and the bar's later notes move), a part's own time (every part gets the
+longest bar), `time none`, a verse's language, a turn's accidental, strings
+and frets off a tablature staff, artificial harmonics, the segno and coda as
+signs (they come back as words), `<sound>` hints; and it gives nothing at all
+for a breath mark on a tuplet's last note at a bar's end.
+
 Where a score needs something the format cannot write, add it to
 `crates/fm-transcribe/src/lib.rs` with a test and its row here.
