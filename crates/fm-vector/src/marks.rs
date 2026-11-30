@@ -532,6 +532,8 @@ fn ottava_line(s: &Sys, g: &Glyph) -> Option<(f64, Option<bool>)> {
                     && lo * sp < g.y - h.y
                     && g.y - h.y < hi * sp
                     && h.w < 0.2 * sp
+                    // (a line that starts with a hook is a tuplet's bracket set by the mark)
+                    && !hooked(pg, h.x0, h.y, sp)
             })
             .filter_map(|h| {
                 let (end, gaps) = line_from(pg, h.x0 - 0.01, h.y, 0.3, 2.0 * sp)?;
@@ -1265,6 +1267,52 @@ mod tests {
         assert_eq!(marks_of(&bars[0][0]), ["\\8va|", "|", "\\loco|", "|"]);
         assert_eq!(marks_of(&bars[0][1]), ["|"]);
         assert!(open.ottava.is_empty());
+    }
+
+    #[test]
+    fn a_tuplet_s_bracket_by_an_ottava_mark_is_not_its_line() {
+        // an 8 over the staff, its line (one dashed stroke) level with its top and hooked down
+        // at 26; under the line a triplet's bracket, level with the mark's foot, starts just
+        // past the mark with a hook of its own and ends with one at 17
+        let h = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.1 };
+        let v = |x: f64, y0: f64, y1: f64| crate::page::VLine { x, y0, y1, w: 0.1 };
+        let eight = Glyph {
+            code: 0xE510,
+            x0: 10.0,
+            x1: 11.2,
+            y: 98.0,
+            size: 4.0,
+        };
+        let staves = piano_staves();
+        let pg = Page {
+            glyphs: vec![eight],
+            hlines: vec![
+                h(0.0, 60.0, 100.0),
+                h(11.5, 26.0, 96.4),
+                h(11.5, 13.5, 98.1),
+                h(15.0, 17.0, 98.1),
+            ],
+            vlines: vec![
+                v(26.0, 96.4, 97.4),
+                v(11.5, 98.1, 98.9),
+                v(17.0, 98.1, 98.9),
+            ],
+            ..Page::default()
+        };
+        let names = ["P.1".to_string(), "P.2".to_string()];
+        let sung = BTreeSet::new();
+        let s = Sys {
+            pg: &pg,
+            staves: &staves,
+            names: &names,
+            bars: &[(0.0, 30.0), (30.0, 60.0)],
+            sp: 1.0,
+            right: 60.0,
+            first_event: 5.0,
+            ceiling: 0.0,
+            sung: &sung,
+        };
+        assert_eq!(ottava_line(&s, &eight), Some((26.0, Some(false))));
     }
 
     #[test]

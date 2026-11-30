@@ -39,6 +39,7 @@ mod smufl;
 mod staff;
 mod ties;
 mod times;
+mod tuplets;
 mod words;
 mod write;
 

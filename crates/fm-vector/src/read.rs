@@ -12,7 +12,7 @@ use crate::marks;
 use crate::page::{Glyph, Page, Staff};
 use crate::smufl;
 use crate::staff::{read_staff_bar, voices_of, Ev, Res, Untaken};
-use crate::write::write_voice;
+use crate::write::write_voice_across;
 
 /// A PDF read whole.
 #[derive(Clone, Debug)]
@@ -1126,6 +1126,278 @@ fn band_floor(pg: &Page, last: &Staff, sp: f64) -> f64 {
     (last.bottom() + 6.0 * sp).min((last.bottom() + below) / 2.0)
 }
 
+/// What a staff's voices hold of a bar: its longest voice's time; none where it only rests
+/// through the bar.
+fn held_by(voices: &[Vec<Ev>]) -> Option<Q> {
+    voices
+        .iter()
+        .filter(|v| v.iter().any(|e| e.rest != crate::staff::Rest::Bar))
+        .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
+        .max()
+}
+
+/// A bar that may be short (a score's first or last), read so: where one staff's notes fill the
+/// whole bar, the bar is not short, and each staff read as shorter (some of its rests hidden) is
+/// read again as in any other bar: its voices fill the bar or it is left unread. Where the bar is
+/// short and the staves with notes agree how long it is (and one staff more, of notes or rests),
+/// a staff of rests alone that rests for less has rests hidden too: it rests through the bar.
+fn not_short_where_filled(voices: &mut BarVoices, evs: &[Vec<Ev>], sp: f64, len: Q, right: f64) {
+    let noted = |vs: &Vec<Vec<Ev>>| vs.iter().flatten().any(|e| e.is_note());
+    let lengths: BTreeSet<Q> = voices
+        .iter()
+        .filter_map(|v| v.as_ref().ok())
+        .filter(|vs| noted(vs))
+        .filter_map(|vs| held_by(vs))
+        .collect();
+    let Some(&longest) = lengths.iter().next_back() else {
+        return;
+    };
+    // (agreed: by every staff with notes, and by two staves at least)
+    let as_long =
+        |v: &Result<Vec<Vec<Ev>>, String>| v.as_ref().is_ok_and(|vs| held_by(vs) == Some(longest));
+    let agreed = lengths.len() == 1 && voices.iter().filter(|v| as_long(v)).count() >= 2;
+    for (v, ev) in voices.iter_mut().zip(evs) {
+        let shorter = v.as_ref().is_ok_and(|vs| {
+            held_by(vs).is_some_and(|h| h < longest) && (longest == len || !noted(vs))
+        });
+        if shorter && (longest == len || agreed) {
+            *v = voices_of(ev.clone(), sp, longest, Some(right), false).map_err(|e| e.0);
+        }
+    }
+}
+
+/// Whether a staff's voices were filled out with blank time (rests the program hid).
+fn padded(voices: &[Vec<Ev>]) -> bool {
+    let blank = |e: &Ev| e.rest == crate::staff::Rest::Blank;
+    voices.iter().flatten().any(blank)
+}
+
+/// A bar shorter than its time where some staff has two voices, one with rests hidden: the bar's
+/// length is what two staves at least, each a single line of notes and rests, both hold; and it
+/// is the bar's if every staff then reads as a whole bar of that length with nothing over. The
+/// staves' voices so read.
+fn short_as_its_lines_say(
+    evs: &[Vec<Ev>],
+    sp: f64,
+    len: Q,
+    right: f64,
+) -> Option<Vec<Vec<Vec<Ev>>>> {
+    let lines: Vec<Q> = evs
+        .iter()
+        .filter_map(|ev| voices_of(ev.clone(), sp, len, Some(right), true).ok())
+        .filter(|vs| vs.len() == 1 && vs[0].iter().any(|e| e.is_note()) && !padded(vs))
+        .filter_map(|vs| held_by(&vs))
+        .collect();
+    let short = *lines.first()?;
+    if lines.len() < 2 || lines.iter().any(|&l| l != short) || short >= len {
+        return None;
+    }
+    let read: Vec<Vec<Vec<Ev>>> = evs
+        .iter()
+        .map(|ev| voices_of(ev.clone(), sp, short, Some(right), false).ok())
+        .collect::<Option<_>>()?;
+    let whole = read.iter().all(|vs| held_by(vs).is_none_or(|h| h == short));
+    whole.then_some(read)
+}
+
+/// A note whose head another voice shares is printed without its dot by some programs (the
+/// other voice's note has none). Where such a note is beamed to the next note of its voice and
+/// the voice was given blank time between the two, half the note's length, the time is the
+/// note's dot: no rest hides inside a beam. So too where the blank time was put after the second
+/// note, and that note stands well right of what the staff's other voice has at the time it was
+/// given, and nowhere else than what it has half the first note's length later.
+fn dots_hidden_under_a_beam(voices: &mut [Vec<Ev>], sp: f64) {
+    let blank = |e: &Ev| e.rest == crate::staff::Rest::Blank;
+    let same = |a: &Glyph, b: &Glyph| a.x0 == b.x0 && a.y == b.y;
+    // where the other voices have something printed at a time
+    let others_at = |vs: &[Vec<Ev>], vi: usize, at: Q| -> Vec<f64> {
+        let mut xs = Vec::new();
+        for v in (vs.iter().enumerate()).filter(|(vj, _)| *vj != vi) {
+            let mut t = Q::ZERO;
+            for e in v.1 {
+                if t == at && !blank(e) && e.grace.is_none() {
+                    xs.push(e.x);
+                }
+                t += e.takes();
+            }
+        }
+        xs
+    };
+    for vi in 0..voices.len() {
+        let (mut k, mut t) = (0, Q::ZERO);
+        while k + 2 < voices[vi].len() {
+            let a = &voices[vi][k];
+            let half = a.dur / Q::int(2);
+            let dotless =
+                a.is_note() && a.grace.is_none() && a.tuplets.is_empty() && a.dur.is_power_of_two();
+            let shared = (voices.iter().enumerate())
+                .filter(|(vj, _)| *vj != vi)
+                .flat_map(|(_, v)| v.iter())
+                .any(|o| o.heads.iter().any(|h| a.heads.iter().any(|g| same(g, h))));
+            let beamed =
+                |b: &Ev| b.is_note() && a.beam_polys.intersection(&b.beam_polys).next().is_some();
+            let (m, n) = (&voices[vi][k + 1], &voices[vi][k + 2]);
+            // the note, blank time, the note beamed to it
+            let between = blank(m) && m.dur == half && beamed(n);
+            // the note, the note beamed to it, blank time: the second note's place says when
+            let after = beamed(m) && blank(n) && n.dur == half && {
+                let now = others_at(voices, vi, t + a.dur);
+                let then = others_at(voices, vi, t + a.dur + half);
+                now.iter().any(|x| m.x - x > 0.8 * sp)
+                    && then.iter().all(|x| (m.x - x).abs() < 0.8 * sp)
+            };
+            t += a.takes();
+            if dotless && shared && (between || after) {
+                voices[vi][k].dur += half;
+                voices[vi].remove(if between { k + 1 } else { k + 2 });
+                t += half;
+            }
+            k += 1;
+        }
+    }
+}
+
+/// A bar's rest standing for a staff's bar: one left unread, or with nothing in it.
+fn bar_rest(len: Q, x: f64) -> Ev {
+    let mut rest = Ev::spacer(len, x);
+    rest.rest = crate::staff::Rest::Bar;
+    rest
+}
+
+/// Staff `i`'s band of the page, top and bottom: halfway to the staves either side, and for a
+/// system's outer staves six spaces out or halfway to the system beside.
+fn staff_band(
+    pg: &Page,
+    mine: &[Staff],
+    i: usize,
+    sp: f64,
+    ceiling: f64,
+    floor: f64,
+) -> (f64, f64) {
+    let lo = if i == 0 {
+        first_staff_floor(mine[0].top(), sp, ceiling)
+    } else {
+        (mine[i - 1].bottom() + mine[i].top()) / 2.0
+    };
+    let hi = if i + 1 == mine.len() {
+        last_staff_ceiling(mine[i].bottom(), sp, floor).min(band_floor(pg, &mine[i], sp))
+    } else {
+        (mine[i].bottom() + mine[i + 1].top()) / 2.0
+    };
+    (lo, hi)
+}
+
+/// The heads out past a system's outer staff's band (`band` its limit, `dir` -1 above the staff's
+/// top line `edge`, 1 below its bottom line) that the staff's ledger lines reach, a line to each
+/// space all the way: they are the staff's however far out (a low bass note seven lines under),
+/// and are added to its glyphs with their accidentals and dots.
+fn past_band(
+    pg: &Page,
+    edge: f64,
+    dir: f64,
+    band: f64,
+    sides: (f64, f64),
+    sp: f64,
+    glyphs: &mut Vec<Glyph>,
+) {
+    let heads: Vec<Glyph> = pg
+        .glyphs
+        .iter()
+        .filter(|h| {
+            smufl::head(h.code).is_some()
+                && sides.0 <= h.x0
+                && h.x0 <= sides.1
+                && (h.y - band) * dir > 0.0
+                && (h.y - edge) * dir >= 3.0 * sp
+                && (h.y - edge) * dir < 16.0 * sp
+                && !other_systems_head(pg, h, edge, dir, sp)
+        })
+        .copied()
+        .collect();
+    for h in heads {
+        let goes = |g: &Glyph| {
+            let off = if g.code == smufl::DOT { 0.7 } else { 0.3 };
+            (g.y - h.y).abs() < off * sp
+                && g.x0 > h.x0 - 4.0 * sp
+                && g.x0 < h.x1 + 2.0 * sp
+                && (g.x0 == h.x0 && g.code == h.code
+                    || smufl::accidental(g.code).is_some()
+                    || g.code == smufl::DOT)
+        };
+        for g in pg.glyphs.iter().filter(|g| goes(g)) {
+            if !glyphs
+                .iter()
+                .any(|o| o.code == g.code && o.x0 == g.x0 && o.y == g.y)
+            {
+                glyphs.push(*g);
+            }
+        }
+    }
+}
+
+/// What stands in a staff's bar that was read as holding nothing, if anything does: a notehead
+/// or a rest in the staff's `band` between the bar's two `sides` that no other staff's bar
+/// (`theirs`) took, or a stem through the staff's lines that is none of theirs. A bar with any of
+/// these is not empty: something of it was passed over (a head out past the ledger lines, a rest
+/// far off the staff, a head of a shape not known).
+fn left_in_empty_bar(
+    pg: &Page,
+    staff: &Staff,
+    band: (f64, f64),
+    sides: (f64, f64),
+    sp: f64,
+    theirs: &[&Ev],
+) -> Option<&'static str> {
+    let (l, r) = sides;
+    // any notehead, note or rest of the music font, known or not
+    let of_a_note = |c: u32| {
+        smufl::head(c).is_some()
+            || smufl::rest(c).is_some()
+            || (0xE0A0..=0xE21F).contains(&c)
+            || (0xE4E0..=0xE4FF).contains(&c)
+    };
+    let taken = |g: &Glyph| {
+        theirs.iter().any(|e| {
+            e.heads.iter().any(|h| h.x0 == g.x0 && h.y == g.y)
+                || matches!(&e.rest, crate::staff::Rest::Printed(p) if p.x0 == g.x0 && p.y == g.y)
+        })
+    };
+    let inside = |g: &&Glyph| l < g.x0 && g.x0 < r && band.0 <= g.y && g.y <= band.1;
+    if pg
+        .glyphs
+        .iter()
+        .filter(inside)
+        .any(|g| of_a_note(g.code) && !taken(g))
+    {
+        return Some("a notehead or a rest stands in it");
+    }
+    let line_w = pg.barline_width(sp);
+    let stem = pg.vlines.iter().any(|v| {
+        l + 0.3 * sp < v.x
+            && v.x < r - 0.3 * sp
+            && v.w < line_w
+            && v.y1 - v.y0 > 1.2 * sp
+            && v.y0 < staff.bottom()
+            && v.y1 > staff.top()
+            && !pg.in_frame(v.x, (v.y0 + v.y1) / 2.0)
+            && !theirs
+                .iter()
+                .any(|e| e.stem.is_some_and(|s| s.x == v.x && s.y0 == v.y0))
+    });
+    stem.then_some("a stem stands in it")
+}
+
+/// An empty staff's bar, held so far as a bar's rest, made blank time of the bar's length
+/// (where the format has lengths for it).
+fn blank_if_bar_rest(voices: &mut [Vec<Ev>], len: Q) {
+    let [v] = voices else { return };
+    let [e] = &mut v[..] else { return };
+    if e.rest == crate::staff::Rest::Bar && crate::write::plain_lengths(len).is_ok() {
+        e.rest = crate::staff::Rest::Blank;
+        e.dur = len;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_system(
     pg: &Page,
@@ -1195,7 +1467,7 @@ fn read_system(
             }
             // the last ledger, or the staff's edge: the head on it or just past it
             let edge = from + dir * (k - 1) as f64 * sp;
-            (h.y - edge) * dir < 0.75 * sp
+            (h.y - edge) * dir < 0.75 * sp && ledgers_end_at_a_head(pg, h, edge, k, sp)
         };
         let gap = |h: &Glyph| above + 0.6 * sp < h.y && h.y < below - 0.6 * sp;
         let heads: Vec<(usize, Glyph)> = [i, i + 1]
@@ -1238,6 +1510,28 @@ fn read_system(
         }
     }
     above_system(pg, &mine[0], ceiling, &mut staff_glyphs[0]);
+    // a head out past an outer staff's band on ledger lines that reach it from the staff
+    let band = staff_band(pg, mine, 0, sp, ceiling, floor).0;
+    let sides = (left - 2.0 * sp, right + sp);
+    past_band(
+        pg,
+        mine[0].top(),
+        -1.0,
+        band,
+        sides,
+        sp,
+        &mut staff_glyphs[0],
+    );
+    let band = staff_band(pg, mine, last, sp, ceiling, floor).1;
+    past_band(
+        pg,
+        mine[last].bottom(),
+        1.0,
+        band,
+        sides,
+        sp,
+        &mut staff_glyphs[last],
+    );
     let first_event = staff_glyphs
         .iter()
         .flatten()
@@ -1465,6 +1759,14 @@ fn read_system(
     )?;
     let bar_times = &times.score;
     let len_of = |i: usize, b: usize| bar_len(times.at[i][b]);
+    // (each staff's own time where it is not the bar's: the unnumbered tuplets leave it be)
+    let own: Vec<Vec<Option<(i64, i64)>>> = (0..groups.len())
+        .map(|b| {
+            (times.at.iter())
+                .map(|t| Some(t[b]).filter(|t| *t != bar_times[b]))
+                .collect()
+        })
+        .collect();
     let first_number = if first_piece { 1 } else { carry.next_bar };
 
     // clefs changed inside the system: each staff's clef from where it stands on
@@ -1512,6 +1814,8 @@ fn read_system(
     // how many bars each bar stands for: a multi-bar rest's count, else one
     let mut rests_of: Vec<i64> = vec![1; groups.len()];
     let multis: Vec<Vec<(f64, f64)>> = mine.iter().map(|st| multi_rests(pg, st, sp)).collect();
+    // the staves' bars with nothing read in them, each with its left and right
+    let mut empties: BTreeMap<(usize, usize), (f64, f64)> = BTreeMap::new();
     for b in 0..groups.len() {
         let l = if b > 0 {
             edges[b]
@@ -1576,6 +1880,14 @@ fn read_system(
                     false => Ok(ev),
                 })
                 .map_err(bar_name);
+            // (whether it is empty is settled below, when the other staves' bars are read)
+            let ev = match ev {
+                Err(e) if e.0.ends_with("a staff with nothing on it") => {
+                    empties.insert((b, i), (l, r));
+                    Ok(vec![bar_rest(bar_len(bar_times[b]), l)])
+                }
+                ev => ev,
+            };
             match ev {
                 Ok(ev) => per_bar[b].push(ev),
                 Err(e) if carry.partial => {
@@ -1592,6 +1904,32 @@ fn read_system(
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    // a staff with nothing in a bar (its rest hidden: a piano's hands on one staff, a part that
+    // waits) has an empty bar, if nothing of its own was passed over there
+    for (&(b, i), &(l, r)) in empties.clone().iter() {
+        let band = staff_band(pg, mine, i, sp, ceiling, floor);
+        let others = (0..mine.len()).filter(|&j| j != i);
+        let theirs: Vec<&Ev> = others.flat_map(|j| per_bar[b][j].iter()).collect();
+        if let Some(what) = left_in_empty_bar(pg, &mine[i], band, (l, r), sp, &theirs) {
+            empties.remove(&(b, i));
+            let why = format!(
+                "bar {}, {}: a staff with nothing read on it ({what})",
+                first_number + b as i64,
+                names[i]
+            );
+            if !carry.partial {
+                return Err(Untaken(why));
+            }
+            carry.unread.push(Unread {
+                bar: first_number + b as i64,
+                staff: names[i].clone(),
+                why,
+                place: None,
+                beside: Vec::new(),
+            });
         }
     }
 
@@ -1931,6 +2269,28 @@ fn read_system(
                 .collect()
         })
         .collect();
+    // a first or last bar that a staff's notes fill is not short: a staff read as shorter there
+    // (its rests hidden) is read as any bar's
+    for b in 0..groups.len() {
+        if (first_piece && b == 0) || (last_piece && b == groups.len() - 1) {
+            let (len, right) = (bar_len(bar_times[b]), edges[b + 1]);
+            not_short_where_filled(&mut all_voices[b], &per_bar[b], sp, len, right);
+        }
+    }
+    // a staff whose notes beamed with the other staff's are read there
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        for i in 0..mine.len() {
+            if all_voices[b][i].is_err() {
+                let read = |evs| voices_of(evs, sp, len, Some(edges[b + 1]), may_be_short);
+                if let Some((evs, voices)) = without_the_notes_gone(&per_bar[b][i], read, len) {
+                    per_bar[b][i] = evs;
+                    all_voices[b][i] = Ok(voices);
+                }
+            }
+        }
+    }
     // a rest out between two staves of one part may be either's: where a staff's bar does not
     // add up, its rests in the gap go to the staff beside, if both then do
     let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
@@ -1977,31 +2337,36 @@ fn read_system(
             }
         }
     }
-    // tuplets marked once and then not ("simile"): where a staff's bar does not add up, its
-    // unmarked runs shaped like a tuplet seen before on the staff, in this system, take its ratio
+    // tuplets with no number where the reader looks for one: a bare number over notes no one
+    // beam joins, a beam of three, a run set as a tuplet marked before on the staff was
+    // ("simile"), or one the other staves' columns show
     for b in 0..groups.len() {
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
-        for i in 0..mine.len() {
-            if all_voices[b][i].is_ok() {
-                continue;
-            }
-            let len = len_of(i, b);
-            let before = carry.tupleted.get(&names[i]).cloned().unwrap_or_default();
-            let seen: Vec<&[Ev]> = std::iter::once(&before[..])
-                .chain((0..=b).map(|c| &per_bar[c][i][..]))
-                .collect();
-            if let Some((evs, voices)) = crate::staff::simile(
-                &per_bar[b][i],
-                &seen,
-                sp,
-                len,
-                Some(edges[b + 1]),
-                may_be_short,
-            ) {
-                per_bar[b][i] = evs;
-                all_voices[b][i] = Ok(voices);
-            }
+        if all_voices[b].iter().all(|v| v.is_ok()) {
+            continue;
         }
+        let len = bar_len(bar_times[b]);
+        let seen: Vec<Vec<Ev>> = (0..mine.len())
+            .map(|i| {
+                let before = carry.tupleted.get(&names[i]).into_iter().flatten();
+                let here = (0..=b).flat_map(|c| per_bar[c][i].iter());
+                before
+                    .chain(here)
+                    .filter(|e| !e.tuplets.is_empty())
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        let bar = crate::tuplets::Bar {
+            names,
+            own_time: &own[b],
+            seen: &seen,
+            sp,
+            len,
+            right: Some(edges[b + 1]),
+            short: may_be_short,
+        };
+        crate::tuplets::unnumbered_in_bar(&mut per_bar[b], &mut all_voices[b], &bar);
     }
     // a 2 over notes in simple time, after triplets, that says they are plain again
     for b in 0..groups.len() {
@@ -2021,6 +2386,42 @@ fn read_system(
             }
         }
     }
+    // a dot two voices' notes at one place share may be one's alone
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        for i in 0..mine.len() {
+            if all_voices[b][i].is_err() {
+                if let Some((evs, voices)) = crate::staff::dots_of_one_voice(
+                    &per_bar[b][i],
+                    sp,
+                    len,
+                    Some(edges[b + 1]),
+                    may_be_short,
+                ) {
+                    per_bar[b][i] = evs;
+                    all_voices[b][i] = Ok(voices);
+                }
+            }
+        }
+    }
+    // one figure passing between a part's two staves, one of which at least does not read alone
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        for i in 0..mine.len().saturating_sub(1) {
+            let j = i + 1;
+            if part(&names[i]) != part(&names[j])
+                || (all_voices[b][i].is_ok() && all_voices[b][j].is_ok())
+            {
+                continue;
+            }
+            let both = crate::staff::passed_between_staves(&per_bar[b][i], &per_bar[b][j], sp, len);
+            if let Some([upper, lower]) = both {
+                all_voices[b][i] = Ok(upper);
+                all_voices[b][j] = Ok(lower);
+            }
+        }
+    }
     // a bar shorter than its time with no new time signature printed (a 2/4 bar in 4/4): where
     // a staff's bar does not add up, the bar is short if every staff then fills one shorter
     // length, two of them at least, one with notes (a staff of printed rests alone holds them)
@@ -2030,9 +2431,10 @@ fn read_system(
             continue;
         }
         // a staff whose notes fill the whole bar says the bar is not short
+        // (one filled out with time that is not printed says nothing)
         let full = all_voices[b].iter().any(|v| {
             v.as_ref()
-                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()))
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()) && !padded(vs))
         });
         if full {
             continue;
@@ -2045,6 +2447,15 @@ fn read_system(
         let Ok(tried) = tried.into_iter().collect::<Res<Vec<_>>>() else {
             continue;
         };
+        // (where a staff was read as full only by time that is not printed, the short reading
+        // must need none)
+        let noted_ok = |v: &Result<Vec<Vec<Ev>>, String>| {
+            v.as_ref()
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()))
+        };
+        if all_voices[b].iter().any(noted_ok) && tried.iter().any(|vs| padded(vs)) {
+            continue;
+        }
         // each staff's length: its longest voice's, a bar's rest none (as a share of its own
         // time's bar: staves in different times agree in proportion)
         let lengths: Vec<Option<Q>> = tried
@@ -2086,6 +2497,13 @@ fn read_system(
             for (i, v) in tried.into_iter().enumerate() {
                 all_voices[b][i] = Ok(v);
             }
+        } else if let Some(read) = (own[b].iter().all(|t| t.is_none()))
+            // (staves each in its own time have no one length to fall short of)
+            .then(|| bar_len(bar_times[b]))
+            .and_then(|len| short_as_its_lines_say(&per_bar[b], sp, len, edges[b + 1]))
+        {
+            short_bars.insert(b);
+            all_voices[b] = read.into_iter().map(Ok).collect();
         }
     }
     for i in 0..mine.len() {
@@ -2109,6 +2527,9 @@ fn read_system(
     for vs in all_voices.iter_mut().flatten().flatten() {
         marks::hairpins_in_one_voice(vs);
     }
+    for voices in all_voices.iter_mut().flatten().flatten() {
+        dots_hidden_under_a_beam(voices, sp);
+    }
     let mut ties = carry.ties.clone();
     let mut tied_over: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
     let mut number = first_number;
@@ -2118,7 +2539,11 @@ fn read_system(
             (first_piece && b == 0) || (last_piece && b == nb - 1) || short_bars.contains(&b);
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
-        let lost_with = lost_with_the_other_staff(&all_voices[b], &per_bar[b], names);
+        // (a staff with no key known is not read either)
+        let readable: BarVoices = (0..all_voices[b].len())
+            .map(|i| crate::key::known(keys.at[i][b], all_voices[b][i].clone()))
+            .collect();
+        let lost_with = lost_with_the_other_staff(&readable, &per_bar[b], names);
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
@@ -2159,7 +2584,8 @@ fn read_system(
             .enumerate()
             .flat_map(|(i, vs)| vs.iter().map(move |v| (i, v)))
             .filter(|(_, v)| v.iter().all(|e| e.rest != crate::staff::Rest::Bar))
-            .map(|(i, v)| v.iter().map(|e| e.dur).sum::<Q>() / len_of(i, b))
+            // (a grace note takes no time of the bar)
+            .map(|(i, v)| v.iter().map(|e| e.takes()).sum::<Q>() / len_of(i, b))
             .max()
             .unwrap_or(Q::ONE);
         let len = Q::ONE;
@@ -2173,7 +2599,16 @@ fn read_system(
             }
         }
         let short = !pickup && may_be_short && held < len;
+        // an empty staff's bar is blank time, as long as the bar
+        for (i, vs) in voices_per_staff.iter_mut().enumerate() {
+            let listed = |u: &Unread| u.bar == number && u.staff == names[i];
+            if empties.contains_key(&(b, i)) && !carry.unread.iter().any(listed) {
+                let whole = len_of(i, b);
+                blank_if_bar_rest(vs, if pickup || short { held * whole } else { whole });
+            }
+        }
         let mut staves = Vec::new();
+        let printed_by_staff = printed_on_each_staff(&voices_per_staff, names);
         for (i, vs) in voices_per_staff.into_iter().enumerate() {
             let name = &names[i];
             let len = len_of(i, b);
@@ -2182,19 +2617,21 @@ fn read_system(
             } else {
                 Q::ONE
             };
-            let mut printed: Vec<(Q, i32, i32)> = Vec::new();
-            for v in &vs {
-                let mut t = Q::ZERO;
-                for e in v {
-                    printed.extend(e.accs.iter().map(|(&p, &(a, _))| (t, p, a)));
-                    t += e.takes();
-                }
-            }
-            printed.sort_by_key(|a| a.0);
+            let (printed, printed_on) = &printed_by_staff[i];
             // a bar the format cannot write (a length it has no note for) is left unread
             let unwritable = vs.iter().enumerate().find_map(|(vi, v)| {
                 let tied = ties.get(&(name.clone(), vi + 1));
-                write_voice(v, fifths, &printed, tied.unwrap_or(&BTreeMap::new()), beat).err()
+                let none = BTreeMap::new();
+                write_voice_across(
+                    v,
+                    fifths,
+                    printed,
+                    printed_on,
+                    tied.unwrap_or(&none),
+                    beat,
+                    None,
+                )
+                .err()
             });
             let vs = match unwritable {
                 Some(e) if carry.partial => {
@@ -2230,10 +2667,11 @@ fn read_system(
                     fifths,
                     say: voice == vi,
                 });
-                let (line, tied_on) = crate::write::write_voice_in(
+                let (line, tied_on) = write_voice_across(
                     v,
                     keys.at[i][b].unwrap_or(fifths),
-                    &printed,
+                    printed,
+                    printed_on,
                     &tied_in,
                     beat,
                     change,
@@ -2503,11 +2941,118 @@ fn cross_staff(per_bar: &mut [Vec<Vec<Ev>>], names: &[String]) {
                         moved.push(m);
                     }
                 }
+                stemmed_as_their_beam(&bar[home], &mut moved);
                 bar[home].extend(moved);
                 bar[home].sort_by(|p, q| p.x.total_cmp(&q.x));
             }
         }
     }
+}
+
+/// The accidentals printed in a bar, as (onset, place, alteration) in order of onset: for each
+/// staff, those on the staff itself, and those on each of its part's staves by number. A note
+/// drawn on its part's other staff (`Ev::on_staff`) is printed there, whichever staff's voice
+/// it is read in.
+#[allow(clippy::type_complexity)]
+fn printed_on_each_staff(
+    voices: &[Vec<Vec<Ev>>],
+    names: &[String],
+) -> Vec<(Vec<(Q, i32, i32)>, BTreeMap<u8, Vec<(Q, i32, i32)>>)> {
+    let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    let number = |n: &str| n.split('.').nth(1).and_then(|k| k.parse::<u8>().ok());
+    let mut on: Vec<Vec<(Q, i32, i32)>> = vec![Vec::new(); voices.len()];
+    for (i, vs) in voices.iter().enumerate() {
+        for v in vs {
+            let mut t = Q::ZERO;
+            for e in v {
+                let drawn = e
+                    .on_staff
+                    .and_then(|n| {
+                        let name = format!("{}.{n}", part(&names[i]));
+                        names.iter().take(voices.len()).position(|m| *m == name)
+                    })
+                    .unwrap_or(i);
+                on[drawn].extend(e.accs.iter().map(|(&p, &(a, _))| (t, p, a)));
+                t += e.takes();
+            }
+        }
+    }
+    for list in on.iter_mut() {
+        list.sort_by_key(|a| a.0);
+    }
+    (0..voices.len())
+        .map(|i| {
+            let others: BTreeMap<u8, Vec<(Q, i32, i32)>> = (0..voices.len())
+                .filter(|&j| j != i && part(&names[j]) == part(&names[i]))
+                .filter_map(|j| number(&names[j]).map(|n| (n, on[j].clone())))
+                .collect();
+            (on[i].clone(), others)
+        })
+        .collect()
+}
+
+/// Ledger lines run from a staff out to the furthest head of a chord and no further: a run of
+/// `k - 1` of them that ends at `edge` with no head of `h`'s chord there (staves a whole number
+/// of spaces apart: the other staff's ledger lines stand where this one's would) is not this
+/// staff's.
+fn ledgers_end_at_a_head(pg: &Page, h: &Glyph, edge: f64, k: usize, sp: f64) -> bool {
+    k == 1
+        || pg.glyphs.iter().any(|g| {
+            smufl::head(g.code).is_some()
+                && (g.x0 - h.x0).abs() < 1.5 * sp
+                && (g.y - edge).abs() < 0.75 * sp
+        })
+}
+
+/// Notes drawn on a part's other staff (`moved`), beamed with notes of this one (`home`): a
+/// beam between two staves has the lower staff's stems up to it and the upper's down, so their
+/// stems do not say their voice. They are of the voice of the notes they are beamed with, and
+/// are given those notes' stems' way where those agree (the stem kept at the head's same edge,
+/// so the note's column is where it was).
+fn stemmed_as_their_beam(home: &[Ev], moved: &mut [Ev]) {
+    for m in moved.iter_mut() {
+        let ways: BTreeSet<bool> = home
+            .iter()
+            .filter(|e| e.is_note() && !e.beam_polys.is_disjoint(&m.beam_polys))
+            .filter_map(|e| e.up)
+            .collect();
+        let (Some(&way), 1) = (ways.first(), ways.len()) else {
+            continue;
+        };
+        if m.up.is_some_and(|u| u != way) {
+            let w = m.heads.iter().map(|h| h.x1 - h.x0).fold(0.0, f64::max);
+            if let Some(s) = m.stem.as_mut() {
+                s.x += if way { w } else { -w };
+            }
+            m.up = Some(way);
+        }
+    }
+}
+
+/// A staff's bar some of whose notes are read on the part's other staff (`cross_staff`), which
+/// left blank time where they stand: where the bar does not read so, what is left of it read
+/// alone, if that fills it with nothing unseen (the notes taken away were another voice's
+/// passing through); with nothing left, the staff has the bar blank.
+fn without_the_notes_gone(
+    evs: &[Ev],
+    read: impl Fn(Vec<Ev>) -> Res<Vec<Vec<Ev>>>,
+    len: Q,
+) -> Option<(Vec<Ev>, Vec<Vec<Ev>>)> {
+    let blank = |e: &Ev| e.rest == crate::staff::Rest::Blank;
+    if !evs.iter().any(blank) {
+        return None;
+    }
+    let kept: Vec<Ev> = evs.iter().filter(|e| !blank(e)).cloned().collect();
+    if kept.is_empty() {
+        let all = vec![Ev::spacer(len, evs[0].x)];
+        return Some((all.clone(), vec![all]));
+    }
+    let voices = read(kept.clone()).ok()?;
+    // (with time unseen in what is left, the notes gone may have been its own voice's)
+    if voices.iter().flatten().any(blank) {
+        return None;
+    }
+    Some((kept, voices))
 }
 
 /// Takes out the tie that a compile error says finds no note in the next bar, where that bar is
@@ -4172,6 +4717,235 @@ mod tests {
     }
 
     #[test]
+    fn a_staff_with_nothing_in_its_bar_is_empty_unless_something_was_passed_over() {
+        // a staff at 100 to 104, its band 94 to 110, the bar from x 10 to 40
+        let st = staff(100.0);
+        let empty = |pg: &Page, theirs: &[&Ev]| {
+            left_in_empty_bar(pg, &st, (94.0, 110.0), (10.0, 40.0), 1.0, theirs)
+        };
+        assert_eq!(empty(&Page::default(), &[]), None);
+        // an accidental, a dynamic or a clef is no note; a head in the next bar is not here
+        let pg = Page {
+            glyphs: vec![
+                glyph(0xE262, 20.0, 21.0, 102.0),
+                glyph(0xE0A4, 50.0, 51.2, 102.0),
+            ],
+            ..Page::default()
+        };
+        assert_eq!(empty(&pg, &[]), None);
+        // a head no staff took (out past where the staff reads), or one of a shape not known
+        let low = glyph(0xE0A4, 20.0, 21.2, 109.5);
+        let pg = Page {
+            glyphs: vec![low],
+            ..Page::default()
+        };
+        assert!(empty(&pg, &[]).is_some());
+        let pg_odd = Page {
+            glyphs: vec![glyph(0xE0DB, 20.0, 21.2, 102.0)],
+            ..Page::default()
+        };
+        assert!(empty(&pg_odd, &[]).is_some());
+        // the same head read by the staff below (its ledger lines reach it) is that staff's
+        let stem = crate::page::VLine {
+            x: 21.2,
+            y0: 103.0,
+            y1: 109.5,
+            w: 0.05,
+        };
+        let theirs = Ev::new(vec![low], Some(stem), Some(true));
+        assert_eq!(empty(&pg, &[&theirs]), None);
+        // a stem through the staff's lines that is no other staff's note's
+        let pg = Page {
+            glyphs: vec![low],
+            vlines: vec![stem],
+            ..Page::default()
+        };
+        assert!(empty(&pg, &[]).is_some());
+        assert_eq!(empty(&pg, &[&theirs]), None);
+        // a rest hung far off the staff
+        let pg = Page {
+            glyphs: vec![glyph(0xE4E5, 20.0, 21.0, 109.0)],
+            ..Page::default()
+        };
+        assert!(empty(&pg, &[]).is_some());
+    }
+
+    #[test]
+    fn an_empty_staffs_bar_is_blank_time_of_the_bars_length() {
+        let mut voices = vec![vec![bar_rest(Q::int(4), 10.0)]];
+        // a pickup of a quarter: blank for a quarter
+        blank_if_bar_rest(&mut voices, Q::ONE);
+        assert_eq!(voices[0][0].rest, crate::staff::Rest::Blank);
+        assert_eq!(voices[0][0].dur, Q::ONE);
+        // a length with no notes to write it stays a bar's rest
+        let mut voices = vec![vec![bar_rest(Q::int(4), 10.0)]];
+        blank_if_bar_rest(&mut voices, Q::new(1, 3));
+        assert_eq!(voices[0][0].rest, crate::staff::Rest::Bar);
+    }
+
+    #[test]
+    fn a_head_past_the_band_on_the_staffs_ledger_lines_is_the_staffs() {
+        // a staff's bottom line at 104, its band to 108 (a system close below): a head on the
+        // seventh ledger line under it, a flat before it, and a head as far out with no lines
+        let ledger = |y: f64| crate::page::HLine {
+            x0: 19.5,
+            x1: 22.0,
+            y,
+            w: 0.1,
+        };
+        let low = glyph(0xE0A3, 20.0, 21.2, 111.0);
+        let flat = glyph(0xE260, 18.5, 19.4, 111.0);
+        let stray = glyph(0xE0A4, 40.0, 41.2, 111.0);
+        let pg = Page {
+            glyphs: vec![low, flat, stray],
+            hlines: (1..=7).map(|k| ledger(104.0 + k as f64)).collect(),
+            ..Page::default()
+        };
+        let mut glyphs = Vec::new();
+        past_band(&pg, 104.0, 1.0, 108.0, (0.0, 100.0), 1.0, &mut glyphs);
+        assert_eq!(glyphs.len(), 2);
+        assert!(glyphs.iter().any(|g| g.code == 0xE0A3));
+        assert!(glyphs.iter().any(|g| g.code == 0xE260));
+        // and none twice
+        past_band(&pg, 104.0, 1.0, 108.0, (0.0, 100.0), 1.0, &mut glyphs);
+        assert_eq!(glyphs.len(), 2);
+        // over the top staff the same
+        let mut glyphs = Vec::new();
+        past_band(&pg, 118.0, -1.0, 114.0, (0.0, 100.0), 1.0, &mut glyphs);
+        assert!(glyphs.is_empty());
+    }
+
+    fn note_at(x: f64, dur: Q, up: bool) -> Ev {
+        let mut e = Ev::new(vec![glyph(0xE0A4, x, x + 1.2, 10.0)], None, Some(up));
+        e.dur = dur;
+        e
+    }
+
+    fn rest_at(x: f64, dur: Q) -> Ev {
+        let mut e = Ev::new(Vec::new(), None, None);
+        e.rest = crate::staff::Rest::Printed(glyph(0xE4E5, x, x + 1.0, 10.0));
+        e.dur = dur;
+        e.x = x;
+        e
+    }
+
+    fn read_short(evs: &[Vec<Ev>], len: Q) -> BarVoices {
+        evs.iter()
+            .map(|ev| voices_of(ev.clone(), 1.0, len, Some(40.0), true).map_err(|e| e.0))
+            .collect()
+    }
+
+    #[test]
+    fn a_last_bar_one_staff_fills_is_not_short_for_the_others() {
+        // 4/4: the right hand's four quarters fill the bar; the left has a half rest at the
+        // third beat and nothing printed before it
+        let full: Vec<Ev> = (0..4)
+            .map(|k| note_at(10.0 * k as f64, Q::ONE, true))
+            .collect();
+        let evs = vec![full, vec![rest_at(20.0, Q::int(2))]];
+        let mut voices = read_short(&evs, Q::int(4));
+        assert_eq!(held_by(voices[1].as_ref().unwrap()), Some(Q::int(2)));
+        not_short_where_filled(&mut voices, &evs, 1.0, Q::int(4), 40.0);
+        // it rests through the bar
+        assert_eq!(held_by(voices[1].as_ref().unwrap()), None);
+        assert_eq!(held_by(voices[0].as_ref().unwrap()), Some(Q::int(4)));
+    }
+
+    #[test]
+    fn a_short_bars_staff_of_fewer_rests_rests_through_it() {
+        // a last bar of one quarter in 4/4: the voice's quarter rest, the left hand's eighth
+        // chord and eighth rest, and the right hand's eighth rest alone under the second eighth
+        let half = Q::new(1, 2);
+        let evs = vec![
+            vec![rest_at(0.0, Q::ONE)],
+            vec![rest_at(5.0, half)],
+            vec![note_at(0.0, half, false), rest_at(5.0, half)],
+        ];
+        let mut voices = read_short(&evs, Q::int(4));
+        not_short_where_filled(&mut voices, &evs, 1.0, Q::int(4), 40.0);
+        assert_eq!(held_by(voices[0].as_ref().unwrap()), Some(Q::ONE));
+        assert_eq!(held_by(voices[1].as_ref().unwrap()), None);
+        assert_eq!(held_by(voices[2].as_ref().unwrap()), Some(Q::ONE));
+        // with no second staff as long as the notes', nothing says which is right
+        let evs = vec![evs[1].clone(), evs[2].clone()];
+        let mut voices = read_short(&evs, Q::int(4));
+        not_short_where_filled(&mut voices, &evs, 1.0, Q::int(4), 40.0);
+        assert_eq!(held_by(voices[0].as_ref().unwrap()), Some(half));
+    }
+
+    #[test]
+    fn a_bar_two_single_lines_make_short_is_short_for_two_voices_too() {
+        // 3/4 with no 2/4 printed: the voice sings two quarters, the left hand plays a quarter
+        // and rests one, the right hand has a half note under two quarters
+        let line = vec![note_at(0.0, Q::ONE, true), note_at(10.0, Q::ONE, true)];
+        let left = vec![note_at(0.0, Q::ONE, false), rest_at(10.0, Q::ONE)];
+        let two = vec![
+            note_at(0.0, Q::int(2), false),
+            note_at(0.0, Q::ONE, true),
+            note_at(10.0, Q::ONE, true),
+        ];
+        let evs = vec![line.clone(), two.clone(), left];
+        let read = short_as_its_lines_say(&evs, 1.0, Q::int(3), 40.0).unwrap();
+        assert!(read.iter().all(|vs| held_by(vs) == Some(Q::int(2))));
+        assert_eq!(read[1].len(), 2);
+        // one line alone does not say so, nor do lines that fill the bar
+        assert!(short_as_its_lines_say(&[line.clone(), two], 1.0, Q::int(3), 40.0).is_none());
+        let evs = vec![line.clone(), line];
+        assert!(short_as_its_lines_say(&evs, 1.0, Q::int(2), 40.0).is_none());
+    }
+
+    #[test]
+    fn a_shared_heads_dot_is_the_blank_time_under_its_beam() {
+        let (e8, s16) = (Q::new(1, 2), Q::new(1, 4));
+        let beamed = |x: f64, y: f64, dur: Q, up: bool, beam: usize| {
+            let mut e = Ev::new(vec![glyph(0xE0A4, x, x + 1.2, y)], None, Some(up));
+            e.dur = dur;
+            e.beam_polys.insert(beam);
+            e
+        };
+        // one head at x 0 for both voices: a sixteenth of the lower (beam 1), an eighth of the
+        // upper, beamed (beam 2) to a sixteenth at x 9, three sixteenths on; no dot is printed
+        let lower = vec![
+            beamed(0.0, 10.0, s16, false, 1),
+            beamed(3.0, 12.0, s16, false, 1),
+            beamed(6.0, 13.0, s16, false, 1),
+            beamed(9.0, 14.0, s16, false, 1),
+        ];
+        let upper = |gap_first: bool| {
+            let (a, b) = (
+                beamed(0.0, 10.0, e8, true, 2),
+                beamed(9.0, 8.0, s16, true, 2),
+            );
+            match gap_first {
+                true => vec![a, Ev::spacer(s16, 8.9), b],
+                false => vec![a, b, Ev::spacer(s16, 9.1)],
+            }
+        };
+        // blank time between the two beamed notes: the first's dot
+        let mut voices = vec![upper(true), lower.clone()];
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 2);
+        assert_eq!(voices[0][0].dur, Q::new(3, 4));
+        // blank time after the second, which stands over the lower voice's fourth sixteenth and
+        // three spaces right of its third: the dot again
+        let mut voices = vec![upper(false), lower.clone()];
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 2);
+        assert_eq!(voices[0][0].dur, Q::new(3, 4));
+        // set over the third sixteenth, it is where it was read, and a rest is hidden after it
+        let mut voices = vec![upper(false), lower.clone()];
+        voices[0][1].x = 6.0;
+        voices[0][1].heads[0].x0 = 6.0;
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 3);
+        // a head of its own (not the other voice's too) has its dot printed if it has one
+        let mut voices = vec![upper(true), lower];
+        voices[0][0].heads[0].y = 6.0;
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 3);
+    }
+
+    #[test]
     fn a_tie_starts_by_its_own_head_of_a_chord_with_a_second() {
         // heads on both sides of the stem: c4 at 0 to 1.2, d4 at 1.2 to 2.4; the c's tie starts
         // just past its head, well short of the chord's right edge, 1.4 spaces under it
@@ -4180,5 +4954,97 @@ mod tests {
         assert!(!starts_by_a_head(0.7, 13.0, &heads, 1.0));
         assert!(ends_by_a_head(0.9, 9.5, &heads, 1.0));
         assert!(!ends_by_a_head(4.0, 9.5, &heads, 1.0));
+    }
+
+    #[test]
+    fn a_note_beamed_from_the_other_staff_is_stemmed_as_its_beam_s_notes() {
+        let mut home = ev(0.0, Q::new(1, 2), false);
+        home.up = Some(false);
+        home.beam_polys.insert(3);
+        let mut moved = ev(4.0, Q::new(1, 2), false);
+        moved.stem = Some(crate::page::VLine {
+            x: 5.2,
+            y0: 0.0,
+            y1: 12.0,
+            w: 0.1,
+        });
+        moved.beam_polys.insert(3);
+        moved.on_staff = Some(2);
+        let mut all = vec![moved.clone()];
+        stemmed_as_their_beam(std::slice::from_ref(&home), &mut all);
+        assert_eq!(all[0].up, Some(false));
+        // (its column where it was: the head's left edge)
+        let column = crate::columns::column_x;
+        assert!((column(&all[0]) - column(&moved)).abs() < 1e-9);
+        // beamed with notes stemmed both ways, it keeps its own
+        let mut other = home.clone();
+        other.up = Some(true);
+        let mut all = vec![moved];
+        stemmed_as_their_beam(&[home, other], &mut all);
+        assert_eq!(all[0].up, Some(true));
+    }
+
+    #[test]
+    fn a_staff_whose_beamed_notes_are_read_on_the_other_is_read_without_them() {
+        let alone = |evs: Vec<Ev>| -> Res<Vec<Vec<Ev>>> { Ok(vec![evs]) };
+        let evs = vec![
+            ev(0.0, Q::int(2), false),
+            Ev::spacer(Q::new(1, 2), 1.0),
+            ev(4.0, Q::int(2), false),
+        ];
+        let (kept, voices) = without_the_notes_gone(&evs, alone, Q::int(4)).unwrap();
+        assert_eq!((kept.len(), voices[0].len()), (2, 2));
+        // nothing of its own: the bar blank
+        let gone = vec![Ev::spacer(Q::new(1, 2), 1.0), Ev::spacer(Q::new(1, 2), 3.0)];
+        let (kept, _) = without_the_notes_gone(&gone, alone, Q::int(4)).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].dur, Q::int(4));
+        // what is left read only with time unseen: not told
+        let padded = |mut evs: Vec<Ev>| -> Res<Vec<Vec<Ev>>> {
+            evs.push(Ev::spacer(Q::ONE, 9.0));
+            Ok(vec![evs])
+        };
+        assert!(without_the_notes_gone(&evs, padded, Q::int(4)).is_none());
+        // and a staff none of whose notes went has nothing to leave out
+        assert!(without_the_notes_gone(&evs[..1], alone, Q::int(4)).is_none());
+    }
+
+    #[test]
+    fn ledger_lines_that_run_on_past_a_chord_are_the_other_staff_s() {
+        let pg = Page {
+            glyphs: vec![glyph(0xE0A4, 5.0, 6.2, 13.0)],
+            ..Page::default()
+        };
+        let h = pg.glyphs[0];
+        // three ledger lines down to the head at 13
+        assert!(ledgers_end_at_a_head(&pg, &h, 13.0, 4, 1.0));
+        // from the other side they would run on two lines past it, to 11
+        assert!(!ledgers_end_at_a_head(&pg, &h, 11.0, 3, 1.0));
+        // a head by the staff's edge with no ledger line
+        assert!(ledgers_end_at_a_head(&pg, &h, 20.0, 1, 1.0));
+    }
+
+    #[test]
+    fn an_accidental_holds_on_the_staff_it_is_printed_on() {
+        let names = ["V".to_string(), "P.1".to_string(), "P.2".to_string()];
+        // the upper staff's voice: a sharp on a note drawn on the lower staff, then a flat
+        let mut drawn_below = ev(0.0, Q::ONE, false);
+        drawn_below.accs.insert(30, (1, false));
+        drawn_below.on_staff = Some(2);
+        let mut own = ev(4.0, Q::ONE, false);
+        own.accs.insert(32, (-1, false));
+        let mut lower = ev(0.0, Q::ONE, false);
+        lower.accs.insert(20, (1, false));
+        let voices = vec![
+            vec![Vec::new()],
+            vec![vec![drawn_below, own]],
+            vec![vec![lower]],
+        ];
+        let by_staff = printed_on_each_staff(&voices, &names);
+        assert_eq!(by_staff[1].0, vec![(Q::ONE, 32, -1)]);
+        assert_eq!(by_staff[2].0, vec![(Q::ZERO, 30, 1), (Q::ZERO, 20, 1)]);
+        assert_eq!(by_staff[1].1[&2], by_staff[2].0);
+        assert_eq!(by_staff[2].1[&1], by_staff[1].0);
+        assert!(by_staff[0].1.is_empty());
     }
 }
