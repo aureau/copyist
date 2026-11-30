@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jumps::{ending_numbers, jump_named, phrases};
-use crate::page::{Glyph, Page, Staff};
+use crate::page::{Glyph, HLine, Page, Staff};
+use crate::smufl;
 use crate::staff::{Ev, Rest};
 use crate::words::{words_of, Word};
 
@@ -304,22 +305,42 @@ fn ottavas(s: &Sys, bars: &mut Bars, open: &mut Open) {
         0xE510, 0xE511, 0xE512, 0xE513, 0xE514, 0xE515, 0xE516, 0xE51C, 0xE51D,
     ];
     let mut here: BTreeSet<usize> = BTreeSet::new();
-    let mut gs: Vec<&Glyph> = glyphs_of(s, &codes).collect();
+    // (a mark under the low notes of the last staff may stand far under it)
+    let (lo, hi) = ((s.top() - 10.0 * sp).max(s.ceiling), s.bottom() + 12.0 * sp);
+    let (l, r) = (s.bars[0].0 - 3.0 * sp, s.right + sp);
+    let mut gs: Vec<&Glyph> =
+        s.pg.glyphs
+            .iter()
+            .filter(|g| codes.contains(&g.code) && lo < g.y && g.y < hi && l < g.x0 && g.x0 < r)
+            .collect();
     gs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
     // one mark a line: an "8" and its "va" are one
     gs.dedup_by(|b, a| (b.x0 - a.x1) < 0.5 * sp && (b.y - a.y).abs() < sp);
     for g in gs {
         let fifteen = matches!(g.code, 0xE514 | 0xE515 | 0xE516 | 0xE51D);
+        let line = ottava_line(s, g);
         // below its staff (or marked bassa) it sounds lower
         let bassa = matches!(g.code, 0xE512 | 0xE513 | 0xE516 | 0xE51C | 0xE51D)
-            || s.staves
-                .iter()
-                .any(|st| g.y > st.bottom() && g.y < st.bottom() + 6.0 * sp)
-                && !s
-                    .staves
-                    .iter()
-                    .any(|st| g.y < st.top() && g.y > st.top() - 6.0 * sp);
-        if !bassa && above_reach(s, g) {
+            || match line.and_then(|l| l.1) {
+                _ if matches!(g.code, 0xE511 | 0xE515) => false,
+                Some(low) => low,
+                None => {
+                    s.staves
+                        .iter()
+                        .any(|st| g.y > st.bottom() && g.y < st.bottom() + 6.0 * sp)
+                        && !s
+                            .staves
+                            .iter()
+                            .any(|st| g.y < st.top() && g.y > st.top() - 6.0 * sp)
+                        || g.y > s.bottom()
+                }
+            };
+        // one under the system above's last staff, or over the system below's first, is theirs
+        let known_low = line.and_then(|l| l.1) == Some(true);
+        if (!bassa && (above_reach(s, g) || g.y > s.bottom()))
+            || (bassa && g.y < s.top())
+            || (!known_low && g.y > s.bottom() + 8.0 * sp)
+        {
             continue;
         }
         let i = if bassa {
@@ -339,21 +360,21 @@ fn ottavas(s: &Sys, bars: &mut Bars, open: &mut Open) {
             (true, false) => "\\15ma",
             (true, true) => "\\15mb",
         };
-        let end =
-            line_from(s.pg, g.x1, g.y - 0.4 * sp, 1.2 * sp, 2.0 * sp).map_or(g.x1, |(e, _)| e);
+        let end = line.map_or(g.x1, |l| l.0);
         let runs_on = g.x0 < s.first_event && open.ottava.contains(name);
         if !runs_on {
             if open.ottava.contains(name) {
                 put(bars, s, i, g.x0, "\\loco".into());
             }
-            put(bars, s, i, g.x0, tok.into());
+            put_from(bars, s, i, g.x0, tok.into());
         }
         here.insert(i);
         if end > s.right - sp {
             open.ottava.insert(name.clone());
         } else {
-            // the line ends over its last note: the music after it is as printed
-            put(bars, s, i, end + 0.8 * sp + 0.01, "\\loco".into());
+            // the line ends over its last note or just past it: the music after it is as
+            // printed (a note that starts where the line's hook stands is after it)
+            put(bars, s, i, end + 0.4 * sp + 0.01, "\\loco".into());
             open.ottava.remove(name);
         }
     }
@@ -361,6 +382,90 @@ fn ottavas(s: &Sys, bars: &mut Bars, open: &mut Open) {
         if !here.contains(&i) && open.ottava.remove(&s.names[i]) {
             put_first(bars, i, "\\loco".into());
         }
+    }
+}
+
+/// An ottava mark's own line: the level pieces (dashes) that start just after the mark, and
+/// never a staff's line or a ledger line that only passes near it. Its end, and whether it is
+/// one under the notes (the line level with the mark's foot) or over them (level with its top),
+/// when it is clearly either.
+fn ottava_line(s: &Sys, g: &Glyph) -> Option<(f64, Option<bool>)> {
+    let (pg, sp) = (s.pg, s.sp);
+    let run = |lo: f64, hi: f64, sure: bool| {
+        pg.hlines
+            .iter()
+            .filter(|h| {
+                g.x1 - 0.3 * sp < h.x0
+                    && h.x0 < g.x1 + 2.0 * sp
+                    && lo * sp < g.y - h.y
+                    && g.y - h.y < hi * sp
+                    && h.w < 0.2 * sp
+            })
+            .filter_map(|h| {
+                let (end, gaps) = line_from(pg, h.x0 - 0.01, h.y, 0.3, 2.0 * sp)?;
+                // an ottava's line: dashes, a hook at its end, or on into the next system
+                let its_own = gaps.len() >= 2 || end > s.right - sp || hooked(pg, end, h.y, sp);
+                (its_own || (!sure && !is_ledger(s, h))).then_some((h.x0, end))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|l| l.1)
+    };
+    // at the mark's top, at its foot, or (a font that sets it otherwise) anywhere beside it
+    match (run(1.25, 1.85, true), run(-0.25, 0.35, true)) {
+        (Some(end), None) => Some((end, Some(false))),
+        (None, Some(end)) => Some((end, Some(true))),
+        _ => Some((run(-0.8, 1.6, false)?, None)),
+    }
+}
+
+/// Whether a level line ending at (x, y) ends in a hook: a short upright stroke from its end.
+fn hooked(pg: &Page, x: f64, y: f64, sp: f64) -> bool {
+    pg.vlines.iter().any(|v| {
+        (v.x - x).abs() < 0.15 * sp
+            && v.y1 - v.y0 < 2.0 * sp
+            && ((v.y0 - y).abs() < 0.2 * sp || (v.y1 - y).abs() < 0.2 * sp)
+    })
+}
+
+/// Whether a short level line is a ledger line: where a line of one of the system's staves
+/// would be were there more of them, with a notehead within its ends.
+fn is_ledger(s: &Sys, h: &HLine) -> bool {
+    let sp = s.sp;
+    let on_a_line = s.staves.iter().any(|st| {
+        let k = (h.y - st.top()) / st.sp();
+        (k - k.round()).abs() < 0.06 && (k < -0.5 || k > 4.5) && -8.5 < k && k < 12.5
+    });
+    on_a_line
+        && h.x1 - h.x0 < 3.5 * sp
+        && s.pg.glyphs.iter().any(|g| {
+            smufl::head(g.code).is_some()
+                && h.x0 - 0.05 * sp < g.x0
+                && g.x1 < h.x1 + 0.05 * sp
+                && (g.y - h.y).abs() < 8.0 * sp
+        })
+}
+
+/// Put an ottava's start on staff `i`: before the first note or rest in x's bar that reaches
+/// past x (a chord's head set left of its stem, beside the others, starts before the mark set
+/// over it), else after the bar's last.
+fn put_from(bars: &mut Bars, s: &Sys, i: usize, x: f64, tok: String) {
+    let b = s.bar_at(x);
+    let reach = |e: &Ev| {
+        if e.heads.is_empty() {
+            e.x + 1.2 * s.sp
+        } else {
+            e.right()
+        }
+    };
+    let evs = &mut bars[b][i];
+    if let Some(e) = evs
+        .iter_mut()
+        .filter(|e| e.rest != Rest::Blank && e.grace.is_none())
+        .find(|e| reach(e) > x + 0.3 * s.sp)
+    {
+        e.before.push(tok);
+    } else if let Some(e) = evs.iter_mut().rev().find(|e| e.grace.is_none()) {
+        e.after.push(tok);
     }
 }
 
@@ -835,5 +940,172 @@ mod tests {
         };
         assert!(above_reach(&s, &eight(91.0)));
         assert!(!above_reach(&s, &eight(98.0)));
+    }
+
+    fn piano_staves() -> [Staff; 2] {
+        let staff = |top: f64| Staff {
+            lines: [top, top + 1.0, top + 2.0, top + 3.0, top + 4.0],
+            left: 0.0,
+            right: 60.0,
+            breaks: Vec::new(),
+        };
+        [staff(100.0), staff(112.0)]
+    }
+
+    fn notes_at(xs: &[f64], y: f64) -> Vec<Ev> {
+        xs.iter()
+            .map(|&x| {
+                let head = Glyph {
+                    code: 0xE0A4,
+                    x0: x,
+                    x1: x + 1.2,
+                    y,
+                    size: 4.0,
+                };
+                Ev::new(vec![head], None, None)
+            })
+            .collect()
+    }
+
+    fn marks_of(evs: &[Ev]) -> Vec<String> {
+        evs.iter()
+            .map(|e| format!("{}|{}", e.before.join(" "), e.after.join(" ")))
+            .collect()
+    }
+
+    #[test]
+    fn an_ottava_s_line_is_its_dashes_to_the_hook_not_the_staff_s_line_near_it() {
+        // an 8 a space over the top staff, its line level with its top, hooked down at 20.6;
+        // the staff's own top line passes two spaces under it, and a ledger line beside it
+        let h = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.1 };
+        let v = |x: f64, y0: f64, y1: f64| crate::page::VLine { x, y0, y1, w: 0.1 };
+        let eight = Glyph {
+            code: 0xE510,
+            x0: 10.0,
+            x1: 11.2,
+            y: 98.0,
+            size: 4.0,
+        };
+        let staves = piano_staves();
+        let pg = Page {
+            glyphs: vec![eight],
+            hlines: vec![
+                h(0.0, 60.0, 100.0),
+                h(11.7, 13.0, 96.45),
+                h(14.0, 15.3, 96.45),
+                h(16.3, 17.6, 96.45),
+                h(18.6, 20.6, 96.45),
+                h(11.4, 13.4, 99.0),
+            ],
+            vlines: vec![v(20.6, 96.45, 97.5)],
+            ..Page::default()
+        };
+        let names = ["P.1".to_string(), "P.2".to_string()];
+        let sung = BTreeSet::new();
+        let s = Sys {
+            pg: &pg,
+            staves: &staves,
+            names: &names,
+            bars: &[(0.0, 30.0), (30.0, 60.0)],
+            sp: 1.0,
+            right: 60.0,
+            first_event: 5.0,
+            ceiling: 0.0,
+            sung: &sung,
+        };
+        assert_eq!(ottava_line(&s, &eight), Some((20.6, Some(false))));
+        // its notes: the first is set left of the mark (a chord's head beside the others), the
+        // third starts where the hook stands and is after the line
+        let mut bars: Bars = vec![
+            vec![
+                notes_at(&[8.8, 15.0, 20.5, 25.0], 99.0),
+                notes_at(&[9.0], 114.0),
+            ],
+            vec![notes_at(&[35.0], 101.0), notes_at(&[35.0], 114.0)],
+        ];
+        let beside = bars[0][0][0].heads[0];
+        bars[0][0][0].heads.push(Glyph {
+            x0: 10.0,
+            x1: 11.2,
+            ..beside
+        });
+        let mut open = Open::default();
+        ottavas(&s, &mut bars, &mut open);
+        assert_eq!(marks_of(&bars[0][0]), ["\\8va|", "|", "\\loco|", "|"]);
+        assert_eq!(marks_of(&bars[0][1]), ["|"]);
+        assert!(open.ottava.is_empty());
+    }
+
+    #[test]
+    fn an_ottava_s_line_level_with_its_foot_is_one_under_the_notes() {
+        // an 8 nine spaces under the last staff (its notes on ledger lines), its line at its
+        // foot running to the system's end: the staff's, an octave down, and on into the next
+        let h = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.1 };
+        let eight = Glyph {
+            code: 0xE510,
+            x0: 10.0,
+            x1: 11.2,
+            y: 125.0,
+            size: 4.0,
+        };
+        let staves = piano_staves();
+        let mut hlines = vec![h(0.0, 60.0, 116.0)];
+        let mut x = 11.7;
+        while x < 60.0 {
+            hlines.push(h(x, (x + 1.3).min(60.0), 124.95));
+            x += 2.3;
+        }
+        let pg = Page {
+            glyphs: vec![eight],
+            hlines,
+            ..Page::default()
+        };
+        let names = ["P.1".to_string(), "P.2".to_string()];
+        let sung = BTreeSet::new();
+        let s = Sys {
+            pg: &pg,
+            staves: &staves,
+            names: &names,
+            bars: &[(0.0, 60.0)],
+            sp: 1.0,
+            right: 60.0,
+            first_event: 5.0,
+            ceiling: 0.0,
+            sung: &sung,
+        };
+        let (end, low) = ottava_line(&s, &eight).unwrap();
+        assert!(end > 59.0);
+        assert_eq!(low, Some(true));
+        let mut bars: Bars = vec![vec![
+            notes_at(&[10.0, 30.0], 101.0),
+            notes_at(&[10.0, 30.0], 120.0),
+        ]];
+        let mut open = Open::default();
+        ottavas(&s, &mut bars, &mut open);
+        assert_eq!(marks_of(&bars[0][0]), ["|", "|"]);
+        assert_eq!(marks_of(&bars[0][1]), ["\\8vb|", "|"]);
+        assert!(open.ottava.contains("P.2"));
+        // the same mark over the system below's first staff is not that system's
+        let below = [Staff {
+            lines: [130.0, 131.0, 132.0, 133.0, 134.0],
+            left: 0.0,
+            right: 60.0,
+            breaks: Vec::new(),
+        }];
+        let names = ["V".to_string()];
+        let s = Sys {
+            pg: &pg,
+            staves: &below,
+            names: &names,
+            bars: &[(0.0, 60.0)],
+            sp: 1.0,
+            right: 60.0,
+            first_event: 5.0,
+            ceiling: 116.0,
+            sung: &sung,
+        };
+        let mut bars: Bars = vec![vec![notes_at(&[10.0, 30.0], 131.0)]];
+        ottavas(&s, &mut bars, &mut Open::default());
+        assert_eq!(marks_of(&bars[0][0]), ["|", "|"]);
     }
 }
