@@ -1387,6 +1387,47 @@ fn left_in_empty_bar(
     stem.then_some("a stem stands in it")
 }
 
+/// Whether nothing of a note is printed on a staff where a voice of it was read as having
+/// blank time: no beam that is none of the bar's notes', and no accidental standing clear of
+/// the note after it. (A beam or a sharp with no note under it is a note that was not read.)
+fn nothing_where_blank(
+    pg: &Page,
+    staff: &Staff,
+    voice: &[Ev],
+    sides: (f64, f64),
+    sp: f64,
+    theirs: &[&Ev],
+) -> bool {
+    let (top, bottom) = (staff.top() - 3.0 * sp, staff.bottom() + 3.0 * sp);
+    let blank = |e: &Ev| e.rest == crate::staff::Rest::Blank;
+    (0..voice.len()).filter(|&k| blank(&voice[k])).all(|k| {
+        let before = voice[..k]
+            .iter()
+            .rev()
+            .find(|e| !blank(e) && e.grace.is_none());
+        let after = voice[k + 1..].iter().find(|e| !blank(e));
+        let x0 = before.map_or(sides.0, |e| e.x + 1.5 * sp);
+        let x1 = after.map_or(sides.1, |e| e.x);
+        let beam = pg.polys.iter().enumerate().any(|(n, poly)| {
+            let xs = poly.iter().map(|p| p.0);
+            let (lo, hi) = xs.fold((f64::MAX, f64::MIN), |a, x| (a.0.min(x), a.1.max(x)));
+            let y = poly.iter().map(|p| p.1).sum::<f64>() / poly.len().max(1) as f64;
+            lo.max(x0) + 0.5 * sp < hi.min(x1)
+                && top < y
+                && y < bottom
+                && !theirs.iter().any(|e| e.beam_polys.contains(&n))
+        });
+        let sign = pg.glyphs.iter().any(|g| {
+            smufl::accidental(g.code).is_some()
+                && x0 < g.x0
+                && g.x1 < x1 - 4.5 * sp
+                && top < g.y
+                && g.y < bottom
+        });
+        !beam && !sign
+    })
+}
+
 /// An empty staff's bar, held so far as a bar's rest, made blank time of the bar's length
 /// (where the format has lengths for it).
 fn blank_if_bar_rest(voices: &mut [Vec<Ev>], len: Q) {
@@ -2388,9 +2429,9 @@ fn read_system(
     }
     // a dot two voices' notes at one place share may be one's alone
     for b in 0..groups.len() {
-        let len = bar_len(bar_times[b]);
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
         for i in 0..mine.len() {
+            let len = len_of(i, b);
             if all_voices[b][i].is_err() {
                 if let Some((evs, voices)) = crate::staff::dots_of_one_voice(
                     &per_bar[b][i],
@@ -2419,6 +2460,54 @@ fn read_system(
             if let Some([upper, lower]) = both {
                 all_voices[b][i] = Ok(upper);
                 all_voices[b][j] = Ok(lower);
+            }
+        }
+    }
+    // a voice passing between a part's two staves beside their own voices
+    for b in 0..groups.len() {
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        // (a first or last bar only where a staff's notes fill it: it is then not short)
+        let full = all_voices[b].iter().any(|v| {
+            v.as_ref()
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()) && !padded(vs))
+        });
+        if !may_be_short || full {
+            let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
+            let (len, right) = (&lens, Some(edges[b + 1]));
+            crate::passing::between_staves(&per_bar[b], &mut all_voices[b], names, sp, len, right);
+        }
+    }
+    // a staff's one voice whose rests the program hid, timed by the other staves' columns,
+    // where nothing printed in its bar was passed over
+    for b in 0..groups.len() {
+        let full = all_voices[b].iter().any(|v| {
+            v.as_ref()
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()) && !padded(vs))
+        });
+        // (the bar's length is sure where a staff's notes fill it)
+        if !full {
+            continue;
+        }
+        for i in 0..mine.len() {
+            if all_voices[b][i].is_ok() || own[b][i].is_some() {
+                continue;
+            }
+            let others: Vec<crate::columns::Mark> = (0..mine.len())
+                .filter(|&j| j != i)
+                .filter_map(|j| all_voices[b][j].as_ref().ok())
+                .flat_map(|vs| crate::columns::columns(&crate::columns::marks(vs)))
+                .collect();
+            let len = bar_len(bar_times[b]);
+            let Some(vs) = crate::passing::hidden_rests(&per_bar[b][i], &others, sp, len) else {
+                continue;
+            };
+            let band = staff_band(pg, mine, i, sp, ceiling, floor);
+            let sides = (if b > 0 { edges[b] } else { opening_end }, edges[b + 1]);
+            let theirs: Vec<&Ev> = per_bar[b].iter().flatten().collect();
+            if left_in_empty_bar(pg, &mine[i], band, sides, sp, &theirs).is_none()
+                && nothing_where_blank(pg, &mine[i], &vs[0], sides, sp, &theirs)
+            {
+                all_voices[b][i] = Ok(vs);
             }
         }
     }
@@ -2522,6 +2611,19 @@ fn read_system(
     for (b, voices) in all_voices.iter_mut().enumerate() {
         let now: Vec<crate::times::Time> = times.at.iter().map(|t| t[b]).collect();
         crate::columns::unread_misread_in(voices, sp, &crate::times::scales(&now));
+    }
+    // (a staff the columns left unread: a voice passing between it and the part's other staff)
+    for b in 0..groups.len() {
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        let misread = |v: &Result<Vec<Vec<Ev>>, String>| {
+            v.as_ref()
+                .is_err_and(|e| e.starts_with(crate::columns::MISREAD))
+        };
+        if !may_be_short && all_voices[b].iter().any(misread) {
+            let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
+            let (len, right) = (&lens, Some(edges[b + 1]));
+            crate::passing::between_staves(&per_bar[b], &mut all_voices[b], names, sp, len, right);
+        }
     }
     crate::ties::settle(&mut all_voices, names);
     for vs in all_voices.iter_mut().flatten().flatten() {

@@ -33,6 +33,7 @@ mod legacy;
 mod lyrics;
 mod marks;
 mod page;
+mod passing;
 mod read;
 mod shapes;
 mod smufl;
