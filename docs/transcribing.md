@@ -635,14 +635,27 @@ composer: W. A. Mozart         #       arranger source rights transcriber
 part V "Cherubino" voice lang=it      # a sung part: program 54, voice.vocals
 part P "Piano" piano                  # two staves, program 1
 # other options: staves=N program=N (MusicXML's 1-based) sound=voice.soprano
+#   drums (unpitched percussion: channel 10, a percussion clef)
+#   in=bf3 (a transposing part: the note that sounds where c4 is written)
 
 key -2 major                   # fifths, flats negative; major or minor
-time 2/4
-clef V treble                  # treble treble8 bass alto tenor soprano mezzo
+time 2/4                       # or `time common`, `time cut` (the signs C and cut
+                               # C), `time 3+2/8`, `time none` (none printed)
+key P.2 0 major                # a part's own (`key Cl -1 major`) or a staff's
+time P 6/8                     # a part's own, or a staff's (`time P.2 6/8`)
+clef V treble                  # the clefs are listed below
+drum D f4 36 "Bass Drum"       # a percussion staff's place, its MIDI note, its name
+staff G.1 lines=6              # a staff not of five lines (`lines=1`); a tablature
+                               # staff's strings from the lowest line up:
+                               # `staff G.1 tuning=e2,a2,d3,g3,b3,e4`
 tempo "Andante con moto" 4=72  # the words as printed; the number is ours,
-                               # written as <sound tempo> only
+                               # written as <sound tempo> only. A number the
+                               # score prints takes `!`: `4=72!`, `4.=60!`
+                               # (the metronome mark; `tempo "" 2=50!` alone)
 
 bar 0 pickup                   # bars count up by one; 0 only for a pickup
+                               # short: a bar shorter than its time; free: a
+                               # bar of no fixed length (a cadenza)
 V: f4/8
 V lyrics: Voi
 P.1: r/8
@@ -672,19 +685,87 @@ the third pass goes on to `ending 3`. As played: after a D.S. or D.C. the
 repeats are not taken again (the last ending of each is), up to the coda,
 whose own repeats are.
 
+**A key or a time of a part's own.** `key -2 major` and `time 2/4` are the
+whole score's. A transposing part, a staff printed with no signature beside
+staves with three flats, a piano in 6/8 under a voice in 2/4: `key P -3
+major`, `key P.2 0 major`, `time P 6/8`, `time P.2 6/8` give a part (`P`) or
+one staff (`P.2`) its own, in the header or in a bar, and it holds until that
+part's or staff's next. The score's own line in a later bar is every
+staff's again (what a part had of its own ends there), so a part that
+keeps its own says it again in that bar; within one bar (and in the
+header) the score's line is taken first, whatever the order written. Each
+staff's accidentals go by its own key. Each voice must fill its own time's
+bar: under `time 2/4` and `time P 6/8` the voice's bars hold two quarters
+and the piano's three, and MusicXML gets each part's `<time>` in its own
+`<attributes>` (a staff's as `<time number="2">`, a key likewise). In a
+pickup, a `short` or a `free` bar the voices under one time must agree with
+each other; a staff with no line rests as long as they do, or where its
+time has no voice, as long as the others in proportion (an eighth of 2/4 is
+a dotted eighth of 6/8). The names of a part's own key or time start with a
+letter (`P`, `Cl`), which is how the line is told from the score's.
+
+**No time, and a time printed as a sum.** `time 3+2/8` is written as
+printed (`<beats>3+2</beats>`) and its bars hold five eighths. Under `time
+none` (no time printed and none kept: chant, an unmeasured prelude) every
+bar is as a `free` bar: its voices agree with each other and it holds what
+they hold; MusicXML gets `<senza-misura/>`. A part or a staff may be so on
+its own (`time P none`): it lasts as long as the others.
+
+**A transposing part** is written as printed, in its own key (`key Cl 2
+major` beside `key 0 major`), and says what it sounds: `part Cl "Clarinet
+in B♭" in=bf3` (a written c4 sounds bf3; a horn in F `in=f3`, a guitar
+`in=c3`, a piccolo `in=c5`). MusicXML gets `<transpose>`, and `readback`
+gives the notes where they sound.
+
+**Percussion.** Under a percussion clef (a `drums` part's own, or `clef D.1
+percussion`, or `\clef:percussion` from there on) a note has no pitch: it
+is written by its place on the staff, the one a treble clef would give the
+pitch written (`e4` on the bottom line, `c5` in the third space), as
+MusicXML's `<unpitched>`, and shows no accidental. `-head:x` and the other
+heads say what is printed. Which drum a place is, the header says a place
+at a time, with its MIDI note and its name: `drum D f4 36 "Bass Drum"`,
+`drum D c5 38 "Snare"`; each is an instrument of the part in MusicXML and
+the notes on its place name it (a place with no `drum` line is left to the
+reading program's own drum map). Two drums on one place told apart by
+their heads say the head: `drum D g5:x 42 "Hi-hat"` is the notes written
+`-head:x` there, beside `drum D g5 49 "Cymbal"` for any other.
+
+**Clefs**, as a staff's (`clef P.2 bass`, in the header or a bar) and as a
+change in a bar (`\clef:bass`):
+
+| Name | Clef |
+| --- | --- |
+| `treble` `bass` `alto` `tenor` | the G clef, the F clef, the C clef on the middle line and on the fourth |
+| `treble8` `treble15` `treble8va` `treble15ma` | a G clef with an 8 or a 15 under it (an octave, two octaves down), over it (up) |
+| `bass8` `bass15` `bass8va` `bass15ma` | an F clef with an 8 or a 15 under it, over it |
+| `french` | a G clef on the bottom line (the French violin clef) |
+| `soprano` `mezzo` `baritoneC` | a C clef on the first line, the second, the fifth |
+| `baritone` `subbass` | an F clef on the middle line, on the top line |
+| `percussion` `tab` | the percussion clef (its notes are places, not pitches: below); a tablature staff's (its notes are written as pitches, with `-string` and `-fret`) |
+
 **A line of music** is `PART[.STAFF][/VOICE]: tokens`. Every voice line
-must fill the bar (a pickup's or a `short` bar's voices must agree with
-each other); a staff with no line rests the bar.
+must fill the bar (a pickup's, a `short` or a `free` bar's voices must agree
+with each other); a staff with no line rests the bar. `bar 12 free` is a
+bar of no fixed length (a cadenza, a bar printed longer than its time): it
+holds what its voices hold, and MusicXML's measure simply holds that.
 
 | Token | Means |
 | --- | --- |
-| `bf4/8` | a pitch: letter, accidentals (`s` sharp, `f` flat, doubled for double, `n` natural), octave (`c4` is middle C), then `/` and the duration (1 2 4 8 16 32 64, dots after). **Pitches are absolute**: in B flat a B flat is written `bf4` every time; `b4` is a B natural, and the compiler prints the accidental. The duration carries on to the next note until another is written; a line's first note must give one |
+| `bf4/8` | a pitch: letter, accidentals (`s` sharp, `f` flat, doubled for double, `n` natural), octave (`c4` is middle C), then `/` and the duration (1 2 4 8 16 32 64 128 256; `0` a double whole note, `00` a long, `000` a maxima; dots after, as many as printed: `c5/1...`). **Pitches are absolute**: in B flat a B flat is written `bf4` every time; `b4` is a B natural, and the compiler prints the accidental. The duration carries on to the next note until another is written; a line's first note must give one |
 | `<bf3 d4 f4>/4` | a chord |
 | `r/4` `R` `s/8` | a rest; the whole bar's rest; time with nothing written (a voice that enters later) |
-| `~` | tie (after the duration: the whole note or chord; after a pitch inside a chord: that pitch) |
+| `~` | tie (after the duration: the whole note or chord; after a pitch inside a chord: that pitch). It lands on the voice's next note; where that is not of its pitch (or is a rest, or the voice stops or goes blank with `s`), on the note of that pitch that starts where the tied note ends in another voice of the part, on its staff or the part's other |
 | `(` `)` | slur start, end (after the duration) |
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
+| `-fermatabelow` `-shortfermata` `-longfermata` | a fermata under the note; the angled one; the square one |
+| `-caesura` `-spiccato` `-portato` `-stress` `-unstress` `-softaccent` `-scoop` `-plop` `-doit` `-falloff` | more articulations (`-portato`: dots under a slur, MusicXML's detached-legato) |
+| `-invturn` `-delayedturn` `-shake` `-schleifer` `-haydn` | more ornaments |
+| `-upbow` `-downbow` `-open` `-stopped` `-snap` `-thumb` | a string part's marks: the bowings, an open string (o), stopped (+), a snap pizzicato, thumb position |
+| `-harm` | a natural harmonic (the small circle over the note) |
+| `<d4 g4>/4-aharm` | an artificial harmonic, written as its chord: the stopped note, then the note touched (drawn as a diamond), then the sounding note if it is printed too |
+| `-string2` `-fret3` | the string and the fret; a chord's one a note, low to high: `-string432`, `-fret0,2,2` |
+| `-doubletongue` `-tripletongue` `-heel` `-toe` | a wind player's and an organist's marks |
 | `-turnsharp` `-turnflat` `-turnnatural`; `-sharpturn` `-flatturn` `-naturalturn` | a turn with an accidental printed under it (its lower note) or over it (its upper) |
 | `bf4!` `bf4?` | an accidental shown even where not needed, plain or in parentheses (a cautionary) |
 | `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed), before the note it leads to |
@@ -696,19 +777,27 @@ each other); a staff with no line rests the bar.
 | `-head:x` | the notehead's shape: `x` `diamond` `triangle` `slash` `square` `cross` `circlex` |
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
-| `\p` `\sf` `\fp` ... | a dynamic before the next note |
+| `\p` `\sf` `\fp` ... | a dynamic before the next note: any run of the letters `p m f s z r n` as printed (`\pppppp`, `\n`, `\sfzp`, `\sfffz`); one MusicXML has no element for is written as `<other-dynamics>` |
 | `\<` `\>` `\!` | a hairpin opens, closes |
+| `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
 | `^"dolce"` `_"cresc."` | words above, below |
+| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends; it is closed in the voice that opened it |
 | `\clef:bass` | a clef change in the bar |
+| `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
+| `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up |
-| `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes |
+| `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |
+| `\8va:voice` `\15ma:voice` `\8vb:voice` `\15mb:voice` | an ottava line over the notes of its own voice alone (the staff's other voice is as printed); that voice's next `\loco` closes it |
 | `\fig:6/4` `\fig:#6/_` | figured bass: the figures top to bottom, `/` between, `_` an extender |
 
 **A line of words** is `PART[.STAFF][/VOICE] lyrics[N]: tokens`, one token
 per sung note of that voice in the bar (a note reached by a tie, a grace
-note and a rest take none):
+note and a rest take none). The words are in the part's language
+(`lang=it`); a verse in another (a singing translation under the original)
+says so once, `V lyrics2 lang=en: ...`, and it holds for that verse of the
+part from there on:
 
 | Token | Means |
 | --- | --- |
@@ -721,10 +810,12 @@ note and a rest take none):
 ## What the compiler decides
 
 - **Accidentals** come from the key and the bar so far, per staff across
-  its voices; a note tied over shows none; a new bar starts from the key.
+  its voices (the staff's own key where it has one); a note tied over shows
+  none; a new bar starts from the key. A key change inside a bar (`\key:2`)
+  says every line anew: what the bar had altered before it is forgotten.
 - **Beams** go by the beat: within a quarter in x/4 and x/2 time, a
-  dotted quarter in 6/8, 9/8 and 12/8; rests break them, as does a note
-  crossing the group. `[` `]` overrides. Grace notes beam among
+  dotted quarter in 6/8, 9/8 and 12/8 (each voice by its own part's or
+  staff's time); rests break them, as does a note crossing the group. `[` `]` overrides. Grace notes beam among
   themselves. A chord's beams are on its first note only (Verovio drops
   the rest of a bar otherwise, verovio#4560).
 - **Stems** are left to the engraver, except where a staff has two voices
@@ -737,7 +828,14 @@ note and a rest take none):
   credits; the source, the rights and the transcriber go into
   `<identification>`.
 
-What it does not do yet (add it to `crates/fm-transcribe/src/lib.rs` with a
-test when a score needs it): harmonics,
-bowings and other string marks, lines of words (`cresc. - - -`), and
-lyrics in more than one language at once.
+- **An ottava over one voice** (`\8va:voice`) moves that voice's notes
+  alone, and its `<octave-shift>` names the voice. MusicXML has no stronger
+  way to say whose the line is: a program that takes every ottava for the
+  whole staff's will draw the other voice an octave off, though each note's
+  pitch is right.
+- **A part's own time** makes its bars its own length in MusicXML (a 6/8
+  piano's three quarters under a 2/4 voice's two). `readback` counts such a
+  part's notes in the first part's quarters, so they sound together.
+
+Where a score needs something the format cannot write, add it to
+`crates/fm-transcribe/src/lib.rs` with a test and its row here.
