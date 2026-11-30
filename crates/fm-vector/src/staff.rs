@@ -597,6 +597,10 @@ pub fn read_staff_bar(
             if !(s.y0 - 0.6 * sp <= h.y && h.y <= s.y1 + 0.6 * sp) {
                 continue;
             }
+            // (set close, a head may touch the stem of the note beside it)
+            if crate::stems::of_another(h, s, &heads, &stems, sp) {
+                continue;
+            }
             if (s.x - x1).abs() < 0.25 * sp && s.y0 < h.y - 0.3 * sp {
                 best = Some((si, Some(true))); // up: from the head's right
                 up_s = Some(si);

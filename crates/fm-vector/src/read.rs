@@ -1802,14 +1802,7 @@ fn read_system(
         .filter(|g| smufl::accidental(g.code).is_some() && g.x0 < first_event && g.y < bot0 + sp)
         .collect();
     before.sort_by(|a, b| a.x0.total_cmp(&b.x0));
-    let beside_note = |g: &Glyph| {
-        g0.iter().any(|h| {
-            smufl::head(h.code).is_some()
-                && 0.0 < h.x0 - g.x1
-                && h.x0 - g.x1 < 3.0 * sp
-                && (h.y - g.y).abs() < 0.3 * sp
-        })
-    };
+    let beside_note = |g: &Glyph| crate::key::beside_note(g, g0, 3.0, sp);
     let mut sig: Vec<&Glyph> = Vec::new();
     for g in before {
         let gap = sig.last().map(|p| g.x0 - p.x0);

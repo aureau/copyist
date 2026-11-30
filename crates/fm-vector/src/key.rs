@@ -154,14 +154,7 @@ pub(crate) fn signature(gs: &[Glyph], lo: f64, hi: f64, staff: &Staff, clef_bott
         }
         run.push(g);
     }
-    let beside_note = |g: &Glyph| {
-        gs.iter().any(|h| {
-            smufl::head(h.code).is_some()
-                && -0.5 * sp < h.x0 - g.x1
-                && h.x0 - g.x1 < 4.0 * sp
-                && (h.y - g.y).abs() < 0.3 * sp
-        })
-    };
+    let beside_note = |g: &Glyph| beside_note(g, gs, 4.0, sp);
     let placed: Vec<(i32, i32)> = run
         .iter()
         .map(|g| {
@@ -173,10 +166,60 @@ pub(crate) fn signature(gs: &[Glyph], lo: f64, hi: f64, staff: &Staff, clef_bott
     Found {
         fifths: (n > 0).then_some(fifths),
         naturals,
-        unclear: run[n..].iter().any(|g| !beside_note(g)),
+        unclear: run[n..]
+            .iter()
+            .any(|g| !beside_note(g) && !stacked_before(g, gs, sp)),
         beside: n > 0 && run[..n].iter().all(|g| beside_note(g)),
         glyphs: run[..n].iter().map(|g| **g).collect(),
     }
+}
+
+/// Whether a head at the accidental `g`'s height stands just after it, within `reach` staff
+/// spaces; a wide accidental (as some fonts draw a sharp) may touch its head, or lap over its
+/// edge.
+pub(crate) fn beside_note(g: &Glyph, gs: &[Glyph], reach: f64, sp: f64) -> bool {
+    gs.iter().any(|h| {
+        smufl::head(h.code).is_some()
+            && -0.5 * sp < h.x0 - g.x1
+            && h.x0 - g.x1 < reach * sp
+            && (h.y - g.y).abs() < 0.3 * sp
+    })
+}
+
+/// Whether the accidental `g` is one of a chord's, stacked in columns before its heads: from it
+/// to a head at its height, accidentals and heads stand edge to edge, each starting within half
+/// a staff space of where the ones before end.
+fn stacked_before(g: &Glyph, gs: &[Glyph], sp: f64) -> bool {
+    let mut after: Vec<&Glyph> = gs
+        .iter()
+        .filter(|c| {
+            (smufl::accidental(c.code).is_some() || smufl::head(c.code).is_some()) && c.x0 > g.x0
+        })
+        .collect();
+    after.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let mut reach = g.x1;
+    for c in after {
+        if c.x0 > reach + 0.5 * sp {
+            break;
+        }
+        if smufl::head(c.code).is_some() && (c.y - g.y).abs() < 0.3 * sp && c.x0 > g.x1 - 0.5 * sp {
+            return true;
+        }
+        reach = reach.max(c.x1);
+    }
+    false
+}
+
+/// The key of a staff whose key the system before could not make out, at a system's start where
+/// it prints none: the one known key of the other staves that print none there either (in a
+/// score that sets its signatures again at each system, or one where the staves keep theirs
+/// unprinted alike); `None` where there is no such key, or more than one.
+fn unprinted_like(starts: &[Found], carried: &[Option<i32>], i: usize) -> Option<i32> {
+    let mut like = (0..starts.len())
+        .filter(|&j| j != i && starts[j].fifths.is_none() && !starts[j].unclear)
+        .filter_map(|j| carried[j]);
+    let k = like.next()?;
+    like.all(|o| o == k).then_some(k)
 }
 
 /// Every staff's key through a system.
@@ -292,6 +335,8 @@ pub(crate) fn keys(
             f.fifths
         } else if first || reprints {
             Some(0)
+        } else if carried[i].is_none() && f.fifths.is_none() {
+            unprinted_like(&starts, carried, i)
         } else {
             carried[i]
         };
@@ -795,6 +840,96 @@ mod tests {
         assert!(known(None, Ok(vec![vec![note.clone()]])).is_err());
         assert!(known(Some(0), Ok(vec![vec![note]])).is_ok());
         assert!(known(None, Ok(vec![vec![]])).is_ok());
+    }
+
+    #[test]
+    fn a_wide_sharp_touching_its_head_is_beside_it() {
+        // a sharp whose right edge laps a little over the head's left (as Petaluma sets it)
+        let sharp = Glyph {
+            x1: 1.6,
+            ..on(SHARP, 0.0, 1)
+        };
+        let gs = [sharp, on(HEAD, 1.5, 1)];
+        assert!(beside_note(&sharp, &gs, 3.0, 1.0));
+        // (not a head at another height, nor one far on)
+        assert!(!beside_note(&sharp, &[on(HEAD, 1.5, 3)], 3.0, 1.0));
+        assert!(!beside_note(&sharp, &[on(HEAD, 5.0, 1)], 3.0, 1.0));
+    }
+
+    #[test]
+    fn a_chords_accidentals_stacked_after_the_clef_are_its_own() {
+        let st = [staff(0.0)];
+        // four sharps edge to edge, the first more than four spaces before the chord's heads,
+        // on d4 f4 a4 c5: no signature's order, and each at a head's height
+        let ups = [-1, 1, 3, 5];
+        let mut gs: Vec<Glyph> = (ups.iter().enumerate())
+            .map(|(k, &u)| on(SHARP, 2.0 + 1.3 * k as f64, u))
+            .collect();
+        gs.extend(ups.iter().map(|&u| on(HEAD, 7.2, u)));
+        let f = signature(&gs, -2.0, 7.2, &st[0], TREBLE);
+        assert_eq!((f.fifths, f.unclear), (None, false));
+        let k = keys(
+            &[gs],
+            &st,
+            7.2,
+            &[0.0, 90.0],
+            &treble,
+            &[Some(0)],
+            false,
+            false,
+        );
+        assert_eq!(k.at, vec![vec![Some(0)]]);
+        // (with no heads at their heights they are still accidentals it cannot make out)
+        let lone: Vec<Glyph> = (ups.iter().enumerate())
+            .map(|(k, &u)| on(SHARP, 2.0 + 1.3 * k as f64, u))
+            .chain([on(HEAD, 7.2, 0)])
+            .collect();
+        assert!(signature(&lone, -2.0, 7.2, &st[0], TREBLE).unclear);
+    }
+
+    #[test]
+    fn a_key_not_made_out_is_the_others_where_a_later_system_prints_none() {
+        let st = [staff(0.0), staff(10.0)];
+        let gs = vec![vec![on(HEAD, 8.0, 0)], vec![glyph(HEAD, 8.0, 14.0)]];
+        let k = keys(
+            &gs,
+            &st,
+            8.0,
+            &[0.0, 90.0],
+            &treble,
+            &[None, Some(0)],
+            false,
+            false,
+        );
+        assert_eq!(k.at, vec![vec![Some(0)], vec![Some(0)]]);
+        // (where no other staff's key is known either, it stays unknown)
+        let k = keys(
+            &gs,
+            &st,
+            8.0,
+            &[0.0, 90.0],
+            &treble,
+            &[None, None],
+            false,
+            false,
+        );
+        assert_eq!(k.at, vec![vec![None], vec![None]]);
+        // (and a later system that prints one is in it)
+        let signed = vec![
+            vec![on(SHARP, 3.0, 8), on(HEAD, 8.0, 0)],
+            vec![glyph(HEAD, 8.0, 14.0)],
+        ];
+        let k = keys(
+            &signed,
+            &st,
+            8.0,
+            &[0.0, 90.0],
+            &treble,
+            &[None, Some(0)],
+            false,
+            false,
+        );
+        assert_eq!(k.at[0], vec![Some(1)]);
     }
 
     #[test]
