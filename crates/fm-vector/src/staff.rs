@@ -785,6 +785,7 @@ fn place_tuplets(
             });
         }
     }
+    nums.retain(|n| !by_frame(pg, n, sp));
     // each number's notes; the widest group first (an outer tuplet holds the inner)
     let mut groups: Vec<Group> = Vec::new();
     // notes whose voice is not the one their stem says (turned in a tuplet of the other's)
@@ -819,6 +820,13 @@ fn place_tuplets(
                 })
             })
             .collect();
+        if beam.is_none() && hooked_away(pg, &n, staff, (span.0 + 1.2 * sp, span.1 - 0.1 * sp), sp)
+        {
+            continue;
+        }
+        if beam.is_none() {
+            members = beamed_out_of(out, &members, span);
+        }
         // two voices under it: the notes whose stems point to the number
         let ups = members.iter().filter(|&&i| out[i].up == Some(true)).count();
         let downs = members
@@ -933,7 +941,9 @@ fn place_tuplets(
                     })
             })
             .sum();
-        if members.len() < 2 || !(shown / Q::int(ratio.0 as i64)).is_power_of_two() {
+        // (one note alone may be a tuplet in a bracket of its own, not on a beam)
+        let few = members.len() < 2 && (group_beam[g].is_some() || !out[members[0]].is_note());
+        if few || !(shown / Q::int(ratio.0 as i64)).is_power_of_two() {
             keep[g] = false;
         }
     }
@@ -1072,6 +1082,9 @@ fn tuplet_span(
         // (its notes' heads start inside it: the next note's, just past its end, is not one)
         return Some(((a - 1.2 * sp, b + 0.1 * sp), None));
     }
+    if let Some((a, b)) = hooked_bracket(pg, n, sp) {
+        return Some(((a - 1.2 * sp, b + 0.1 * sp), None));
+    }
     // the beam it stands on: the notes the beam nearest it joins
     let dist = |b: usize| -> f64 {
         let p = &pg.polys[b];
@@ -1143,6 +1156,102 @@ fn tuplet_span(
         ),
         Some(beam),
     ))
+}
+
+/// A bracket's notes less those at its ends beamed only to notes outside it: a head just
+/// past the bracket's end (or before its start) that begins (or ends) the next group's beam.
+fn beamed_out_of(out: &[Ev], members: &[usize], span: (f64, f64)) -> Vec<usize> {
+    let inside = |j: usize| span.0 <= out[j].x && out[j].x <= span.1;
+    members
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let mates: Vec<usize> = (0..out.len())
+                .filter(|&j| {
+                    j != i
+                        && out[j]
+                            .beam_polys
+                            .iter()
+                            .any(|b| out[i].beam_polys.contains(b))
+                })
+                .collect();
+            mates.is_empty() || mates.iter().any(|&j| inside(j))
+        })
+        .collect()
+}
+
+/// A bracket out between two staves whose hooks turn away from this staff (up, over it; down,
+/// under it): it is the other staff's notes' bracket.
+fn hooked_away(pg: &Page, n: &Number, staff: &Staff, ends: (f64, f64), sp: f64) -> bool {
+    let over = n.y < staff.top();
+    if !over && n.y < staff.bottom() {
+        return false;
+    }
+    // the bracket's line ends: where its hooks meet it
+    let line_ends: Vec<(f64, f64)> = pg
+        .hlines
+        .iter()
+        .flat_map(|h| [(h.x0, h.y), (h.x1, h.y)])
+        .chain(pg.diagonals.iter().flat_map(|d| [(d.0, d.1), (d.2, d.3)]))
+        .filter(|e| (e.1 - n.y).abs() < 1.5 * sp)
+        .collect();
+    // each hook's end at the bracket: its bottom (the hook turned up) or its top
+    let turned: Vec<bool> = pg
+        .vlines
+        .iter()
+        .filter(|v| {
+            ((v.x - ends.0).abs() < 0.3 * sp || (v.x - ends.1).abs() < 0.3 * sp)
+                && (0.3 * sp..1.6 * sp).contains(&(v.y1 - v.y0))
+        })
+        .filter_map(|v| {
+            let meets = |y: f64| {
+                line_ends
+                    .iter()
+                    .any(|e| (e.0 - v.x).abs() < 0.3 * sp && (e.1 - y).abs() < 0.3 * sp)
+                    || (line_ends.is_empty() && (y - n.y).abs() < 0.4 * sp)
+            };
+            match (meets(v.y0), meets(v.y1)) {
+                (false, true) => Some(true),
+                (true, false) => Some(false),
+                _ => None,
+            }
+        })
+        .collect();
+    !turned.is_empty() && turned.iter().all(|&up| up == over)
+}
+
+/// A guitar chord frame's fret number: beside its top left corner, no tuplet's.
+fn by_frame(pg: &Page, n: &Number, sp: f64) -> bool {
+    pg.frames.iter().any(|f| {
+        n.x1 > f.0 - 1.5 * sp && n.x0 < f.0 + 0.3 * sp && n.y > f.1 - 1.5 * sp && n.y < f.3
+    })
+}
+
+/// A bracket too short for its lines to show: only its hooks, one each side of its number and
+/// close to it, their ends level with its middle (a tuplet over one or two notes).
+fn hooked_bracket(pg: &Page, n: &Number, sp: f64) -> Option<(f64, f64)> {
+    let hooks: Vec<&VLine> = pg
+        .vlines
+        .iter()
+        .filter(|v| {
+            let len = v.y1 - v.y0;
+            (0.4 * sp..1.6 * sp).contains(&len)
+                && v.w < 0.3 * sp
+                && !pg.in_frame(v.x, (v.y0 + v.y1) / 2.0)
+                && ((v.y0 - n.y).abs() < 0.4 * sp || (v.y1 - n.y).abs() < 0.4 * sp)
+        })
+        .collect();
+    // both hooks turned the same way (from the number toward the notes)
+    let down = |v: &VLine| (v.y0 - n.y).abs() < (v.y1 - n.y).abs();
+    let left = hooks
+        .iter()
+        .filter(|v| v.x < n.x0 + 0.1 * sp && v.x > n.x0 - 1.5 * sp)
+        .max_by(|a, b| a.x.total_cmp(&b.x))?;
+    let right = hooks
+        .iter()
+        .filter(|v| v.x > n.x1 - 0.1 * sp && v.x < n.x1 + 1.5 * sp && down(v) == down(left))
+        .min_by(|a, b| a.x.total_cmp(&b.x))?;
+    Some((left.x, right.x))
 }
 
 fn total(evs: &[Ev]) -> Q {
@@ -2135,5 +2244,141 @@ mod tests {
         let mut apart = bar.clone();
         apart[4].beam_polys = BTreeSet::from([2]);
         assert!(simile(&apart, &[&apart[..]], 1.0, Q::int(2), Some(16.0), false).is_none());
+    }
+
+    fn three_at(x: f64, y: f64) -> Glyph {
+        Glyph {
+            code: 0xE883,
+            x0: x,
+            x1: x + 1.0,
+            y,
+            size: 1.0,
+        }
+    }
+
+    fn hook(x: f64, y0: f64, y1: f64) -> VLine {
+        VLine { x, y0, y1, w: 0.1 }
+    }
+
+    #[test]
+    fn a_bracket_of_hooks_alone_makes_its_one_note_a_tuplet() {
+        // a dotted quarter under a 3 with only the bracket's hooks drawn either side of it, then
+        // a quarter after it, outside
+        let three = three_at(13.5, 17.5);
+        let pg = Page {
+            width: 600.0,
+            glyphs: vec![three],
+            vlines: vec![hook(13.0, 17.0, 17.8), hook(15.0, 17.0, 17.8)],
+            ..Page::default()
+        };
+        let mut out = vec![
+            note(13.3, 22.0, Q::new(3, 2), true),
+            note(18.0, 22.0, Q::ONE, true),
+        ];
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert_eq!(out[0].dur, Q::ONE);
+        assert_eq!(out[0].tuplets.len(), 1);
+        assert_eq!(out[1].dur, Q::ONE);
+        assert!(out[1].tuplets.is_empty());
+    }
+
+    #[test]
+    fn a_note_past_a_bracket_s_end_beamed_on_is_the_next_group_s() {
+        // three eighths under a bracketed 3; the next group's first head starts just inside the
+        // bracket's end, beamed to notes past it
+        let three = three_at(13.5, 17.5);
+        let pg = Page {
+            width: 600.0,
+            glyphs: vec![three],
+            hlines: vec![
+                HLine {
+                    x0: 6.0,
+                    x1: 13.0,
+                    y: 17.0,
+                    w: 0.1,
+                },
+                HLine {
+                    x0: 15.0,
+                    x1: 19.0,
+                    y: 17.0,
+                    w: 0.1,
+                },
+            ],
+            ..Page::default()
+        };
+        let half = Q::new(1, 2);
+        let mut out: Vec<Ev> = [7.0, 11.0, 15.0, 18.9, 22.0, 25.0]
+            .iter()
+            .enumerate()
+            .map(|(k, &x)| {
+                let mut e = note(x, 22.0, half, true);
+                e.beam_polys.insert(usize::from(k >= 3));
+                e
+            })
+            .collect();
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert!(out[..3].iter().all(|e| e.dur == Q::new(1, 3)));
+        assert!(out[3..]
+            .iter()
+            .all(|e| e.dur == half && e.tuplets.is_empty()));
+    }
+
+    #[test]
+    fn a_chord_frame_s_fret_number_is_no_tuplet() {
+        let pg = Page {
+            width: 600.0,
+            frames: vec![(10.0, 5.0, 16.0, 9.0)],
+            ..Page::default()
+        };
+        let num = |x0: f64, y: f64| Number {
+            text: "4".into(),
+            x0,
+            x1: x0 + 1.0,
+            y,
+            borrowed: false,
+        };
+        assert!(by_frame(&pg, &num(9.0, 5.5), 1.0));
+        assert!(!by_frame(&pg, &num(20.0, 5.5), 1.0));
+        assert!(!by_frame(&pg, &num(9.0, 12.0), 1.0));
+    }
+
+    #[test]
+    fn a_bracket_hooked_away_from_the_staff_is_the_other_staff_s() {
+        // a bracket over the staff at 20: hooked up, it holds notes above; hooked down, these
+        let lines = vec![
+            HLine {
+                x0: 5.0,
+                x1: 13.0,
+                y: 17.0,
+                w: 0.1,
+            },
+            HLine {
+                x0: 15.0,
+                x1: 19.0,
+                y: 17.0,
+                w: 0.1,
+            },
+        ];
+        let n = Number {
+            text: "3".into(),
+            x0: 13.5,
+            x1: 14.5,
+            y: 17.0,
+            borrowed: false,
+        };
+        let up = Page {
+            width: 600.0,
+            hlines: lines.clone(),
+            vlines: vec![hook(5.0, 16.2, 17.0), hook(19.0, 16.2, 17.0)],
+            ..Page::default()
+        };
+        let down = Page {
+            width: 600.0,
+            hlines: lines,
+            vlines: vec![hook(5.0, 17.0, 17.8), hook(19.0, 17.0, 17.8)],
+            ..Page::default()
+        };
+        assert!(hooked_away(&up, &n, &staff_at_20(), (5.0, 19.0), 1.0));
+        assert!(!hooked_away(&down, &n, &staff_at_20(), (5.0, 19.0), 1.0));
     }
 }

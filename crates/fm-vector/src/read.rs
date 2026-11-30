@@ -632,6 +632,7 @@ fn read_system(
             staff_glyphs[to].extend(moved);
         }
     }
+    above_system(pg, &mine[0], ceiling, &mut staff_glyphs[0]);
     let first_event = staff_glyphs
         .iter()
         .flatten()
@@ -1381,7 +1382,7 @@ fn read_system(
     }
     // a bar shorter than its time with no new time signature printed (a 2/4 bar in 4/4): where
     // a staff's bar does not add up, the bar is short if every staff then fills one shorter
-    // length, two of them at least with notes
+    // length, two of them at least, one with notes (a staff of printed rests alone holds them)
     let mut short_bars: BTreeSet<usize> = BTreeSet::new();
     for b in 0..groups.len() {
         let len = bar_len(bar_times[b]);
@@ -1411,6 +1412,7 @@ fn read_system(
                     .filter(|v| v.iter().any(|e| e.is_note()))
                     .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
                     .max()
+                    .or_else(|| rests_held(vs))
             })
             .collect();
         // a staff's voices sound together from the bar's start: two read one after the other
@@ -1425,7 +1427,12 @@ fn read_system(
             starts.iter().all(|&x| x - lo < 2.0 * sp)
         });
         let held: Vec<Q> = lengths.iter().flatten().copied().collect();
+        let noted = tried
+            .iter()
+            .filter(|vs| vs.iter().flatten().any(|e| e.is_note()))
+            .count();
         if together
+            && noted >= 1
             && held.len() >= 2
             && held
                 .iter()
@@ -2138,6 +2145,67 @@ fn unpair(done: &mut String, text: &mut String, msg: &str) -> Option<String> {
 /// A bar's voices, staff by staff, or why a staff's could not be timed.
 type BarVoices = Vec<Result<Vec<Vec<Ev>>, String>>;
 
+/// Whether ledger lines from a staff's edge at `from`, going `dir` (1 down, -1 up), reach a
+/// head: it is on the last of them or just past it.
+fn ledgers_reach(pg: &Page, h: &Glyph, from: f64, dir: f64, sp: f64) -> bool {
+    let mut k = 1;
+    while pg.hlines.iter().any(|l| {
+        (l.y - (from + dir * k as f64 * sp)).abs() < 0.15 * sp
+            && l.x0 <= h.x0 + 0.3 * sp
+            && l.x1 >= h.x1 - 0.3 * sp
+            && l.x1 - l.x0 < 4.0 * sp
+    }) {
+        k += 1;
+    }
+    (h.y - (from + dir * (k - 1) as f64 * sp)) * dir < 0.75 * sp
+}
+
+/// Notes over a system's first staff that are the system above's: low notes of its last staff
+/// (at `ceiling`), on ledger lines hanging from it that do not reach this staff. They are left
+/// out with their dots and accidentals.
+fn above_system(pg: &Page, staff: &Staff, ceiling: f64, glyphs: &mut Vec<Glyph>) {
+    let sp = staff.sp();
+    let top = staff.top();
+    if ceiling <= 0.0 {
+        return;
+    }
+    let theirs: Vec<Glyph> = glyphs
+        .iter()
+        .filter(|h| {
+            smufl::head(h.code).is_some()
+                && h.y < top - 0.6 * sp
+                && h.y > ceiling + 0.6 * sp
+                && ledgers_reach(pg, h, ceiling, 1.0, sp)
+                && !ledgers_reach(pg, h, top, -1.0, sp)
+        })
+        .copied()
+        .collect();
+    glyphs.retain(|g| {
+        !theirs.iter().any(|h| {
+            let off = if g.code == smufl::DOT { 0.7 } else { 0.3 };
+            (g.y - h.y).abs() < off * sp
+                && g.x0 > h.x0 - 4.0 * sp
+                && g.x0 < h.x1 + 2.0 * sp
+                && (g.x0 == h.x0 && g.code == h.code
+                    || smufl::accidental(g.code).is_some()
+                    || g.code == smufl::DOT)
+        })
+    });
+}
+
+/// A staff of printed rests alone (a half rest in a short bar): what they hold, its longest
+/// voice's; none where a rest stands for the whole bar or time is unprinted.
+fn rests_held(vs: &[Vec<Ev>]) -> Option<Q> {
+    let printed = |e: &Ev| matches!(e.rest, crate::staff::Rest::Printed(_));
+    (!vs.is_empty() && vs.iter().flatten().all(printed))
+        .then(|| {
+            vs.iter()
+                .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
+                .max()
+        })
+        .flatten()
+}
+
 /// Ties drawn to a note of another voice (two voices on a staff): a tie whose voice's next note,
 /// in the bar or the next, does not have its place is not this voice's, and is dropped. So is one
 /// to a note with an accidental of its own there: the pitch changes, and the curve is a slur's.
@@ -2364,5 +2432,67 @@ mod tests {
         );
         // a tie from further back is not the new system's to take out
         assert!(!unties_last(&mut done, msg, 33, &all));
+    }
+
+    fn printed_rest(x: f64, dur: Q) -> Ev {
+        let g = Glyph {
+            code: 0xE4E4,
+            x0: x,
+            x1: x + 1.0,
+            y: 2.0,
+            size: 1.0,
+        };
+        let mut e = Ev::new(Vec::new(), None, None);
+        e.rest = crate::staff::Rest::Printed(g);
+        e.dur = dur;
+        e
+    }
+
+    #[test]
+    fn a_staff_of_printed_rests_holds_their_length() {
+        // a half rest alone says the bar is two beats long; a bar's rest says nothing
+        assert_eq!(
+            rests_held(&[vec![printed_rest(5.0, Q::int(2))]]),
+            Some(Q::int(2))
+        );
+        let mut bar = printed_rest(5.0, Q::int(4));
+        bar.rest = crate::staff::Rest::Bar;
+        assert_eq!(rests_held(&[vec![bar]]), None);
+    }
+
+    #[test]
+    fn a_low_note_of_the_system_above_is_not_this_one_s() {
+        // the system above's last staff ends at 100; this one's first begins at 108. A dotted
+        // head on the second ledger line under the one above is its; a head over this staff,
+        // with no ledgers, is this one's
+        let ledger = |y: f64| crate::page::HLine {
+            x0: 9.7,
+            x1: 11.5,
+            y,
+            w: 0.1,
+        };
+        let head = |x: f64, y: f64| Glyph {
+            code: 0xE0A4,
+            x0: x,
+            x1: x + 1.2,
+            y,
+            size: 4.0,
+        };
+        let dot = Glyph {
+            code: smufl::DOT,
+            x0: 11.6,
+            x1: 11.9,
+            y: 101.8,
+            size: 4.0,
+        };
+        let pg = Page {
+            width: 600.0,
+            hlines: vec![ledger(101.0), ledger(102.0)],
+            ..Page::default()
+        };
+        let mut glyphs = vec![head(10.0, 102.0), dot, head(20.0, 107.0)];
+        above_system(&pg, &staff(108.0), 100.0, &mut glyphs);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].x0, 20.0);
     }
 }
