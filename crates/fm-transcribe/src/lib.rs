@@ -82,6 +82,9 @@ struct Pitch {
     /// `!` forces the accidental, `?` shows it in parentheses.
     force: Option<bool>,
     tie: bool,
+    /// The tie is held over the notes that follow (`~~`): it lands on the part's next note of
+    /// its pitch, not on its voice's next note.
+    held: bool,
 }
 
 impl Pitch {
@@ -169,6 +172,9 @@ struct NoteEv {
     onset: Q,
     /// The note continues a tie from the note before.
     tie_stop: Vec<(char, i8, i8)>,
+    /// Those of `tie_stop` a tie held over other notes (`~~`) lands on: the note is a new one
+    /// in its voice's line, and takes a lyric token.
+    held_stop: Vec<(char, i8, i8)>,
     lyrics: BTreeMap<u32, Lyric>,
     beams: Vec<BeamMark>,
     manual_beam: Option<u32>,
@@ -1138,7 +1144,7 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
                         _ => bail!("unknown lyrics option {w:?} (lang=en)"),
                     }
                 }
-                let tokens = body.split_whitespace().map(str::to_owned).collect();
+                let tokens = lyric_tokens(body);
                 if b.lyrics
                     .insert((part, staff, voice, n), (tokens, ln))
                     .is_some()
@@ -1240,10 +1246,13 @@ fn parse_pitch(s: &str) -> Result<Pitch> {
     }
     let mut force = None;
     let mut tie = false;
+    let mut held = false;
     for c in cs {
         match c {
             '!' => force = Some(false),
             '?' => force = Some(true),
+            // (`~~`: the tie is held over the notes that follow)
+            '~' if tie => held = true,
             '~' => tie = true,
             _ => bail!("{s:?}: unexpected {c:?} after the pitch"),
         }
@@ -1254,6 +1263,7 @@ fn parse_pitch(s: &str) -> Result<Pitch> {
         octave: digits.parse()?,
         force,
         tie,
+        held,
     })
 }
 
@@ -1309,6 +1319,8 @@ const MARKS: &[(&str, &str)] = &[
     ("plop", "plop"),
     ("doit", "doit"),
     ("falloff", "falloff"),
+    // a tie that lands on no note (laissez vibrer)
+    ("lv", "let-ring"),
     // ornaments
     ("invturn", "inverted-turn"),
     ("delayedturn", "delayed-turn"),
@@ -1604,6 +1616,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             dur: Q::ZERO,
             onset: Q::ZERO,
             tie_stop: Vec::new(),
+            held_stop: Vec::new(),
             lyrics: BTreeMap::new(),
             beams: Vec::new(),
             manual_beam: in_manual,
@@ -1616,14 +1629,17 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
         let mut ends_manual = false;
         while !cs.is_empty() {
             if let Some(r) = cs.strip_prefix('~') {
+                // (`~~`: held over the notes that follow, to the part's next note of the pitch)
+                let held = r.starts_with('~');
                 if let Kind::Pitches(ps) = &mut ev.kind {
                     for p in ps {
                         p.tie = true;
+                        p.held |= held;
                     }
                 } else {
                     bail!("{t}: a rest cannot be tied");
                 }
-                cs = r;
+                cs = r.strip_prefix('~').unwrap_or(r);
             } else if let Some(r) = cs.strip_prefix('(') {
                 ev.slur_starts += 1;
                 cs = r;
@@ -1773,6 +1789,9 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                         if w == "harm" && pitches == 0 {
                             bail!("{t}: a rest has no harmonic");
                         }
+                        if w == "lv" && pitches == 0 {
+                            bail!("{t}: a rest does not ring on");
+                        }
                         if w == "aharm" && !(2..=3).contains(&pitches) {
                             bail!(
                                 "{t}: an artificial harmonic is a chord of the stopped note and the one touched (and the one that sounds)"
@@ -1915,15 +1934,15 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     let mut key = Held::new(doc.key.0, &fifths_of(&doc.own_keys));
     // pending ties per voice: pitches tied out of the last note
     let mut ties: BTreeMap<VoiceKey, Tied> = BTreeMap::new();
-    let mut slurs: BTreeMap<VoiceKey, (i64, i64)> = BTreeMap::new();
-    // per voice the numbers of its open slurs (innermost last), per part
-    // the numbers in use
-    let mut slur_nums: BTreeMap<VoiceKey, Vec<u8>> = BTreeMap::new();
-    let mut part_nums: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut wedges: BTreeMap<(String, u8, u8), (Option<&'static str>, i64)> = BTreeMap::new();
+    // the ties held over the notes that follow (`~~`), each waiting for its pitch
+    let mut held_ties: Vec<HeldTie> = Vec::new();
+    // the slurs open: per voice how many and its numbers (innermost last), per part the
+    // numbers in use
+    let mut slurs = Slurs::default();
+    let mut wedges: Hairpins = BTreeMap::new();
     // the lines of dashes open, per voice: (number, above, from the bar numbered); and per
     // part the numbers in use
-    let mut dashes: BTreeMap<VoiceKey, (u8, bool, i64)> = BTreeMap::new();
+    let mut dashes: Dashes = BTreeMap::new();
     let mut dash_nums: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     // the language each verse of a part is in, once a lyrics line has said one
     let mut verse_langs: BTreeMap<(String, u32), String> = BTreeMap::new();
@@ -2103,6 +2122,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         dur: want,
                         onset: Q::ZERO,
                         tie_stop: Vec::new(),
+                        held_stop: Vec::new(),
                         lyrics: BTreeMap::new(),
                         beams: Vec::new(),
                         manual_beam: None,
@@ -2195,14 +2215,29 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 }
                 let ev = &mut doc.notes[*n];
                 if let Kind::Pitches(ps) = &ev.kind {
-                    let out: Vec<_> = ps.iter().filter(|p| p.tie).map(|p| p.key()).collect();
+                    let tied = |held: bool| -> Vec<PitchKey> {
+                        let ps = ps.iter().filter(|p| p.tie && p.held == held);
+                        ps.map(|p| p.key()).collect()
+                    };
+                    let out = tied(false);
+                    let end = ev.onset.add(ev.dur);
+                    let ends = if Some(end) == total {
+                        (bi + 1, Q::ZERO)
+                    } else {
+                        (bi, end)
+                    };
+                    // a tie held over what follows waits for the part's next note of its pitch
+                    for pitch in tied(true).into_iter().filter(|_| ev.grace.is_none()) {
+                        held_ties.push(HeldTie {
+                            from: vk.clone(),
+                            note: *n,
+                            pitch,
+                            from_bar: number,
+                            from_bi: bi,
+                            ends,
+                        });
+                    }
                     if !out.is_empty() && ev.grace.is_none() {
-                        let end = ev.onset.add(ev.dur);
-                        let ends = if Some(end) == total {
-                            (bi + 1, Q::ZERO)
-                        } else {
-                            (bi, end)
-                        };
                         ties.insert(
                             vk.clone(),
                             Tied {
@@ -2213,85 +2248,11 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         );
                     }
                 }
-                let s = slurs.entry(vk.clone()).or_insert((0, number));
-                s.0 -= ev.slur_stops as i64;
-                if s.0 < 0 {
-                    bail!(
-                        "bar {number}, line {}: a slur ends that never began",
-                        ev.line
-                    );
-                }
-                if ev.slur_starts > 0 && s.0 == 0 {
-                    s.1 = number;
-                }
-                s.0 += ev.slur_starts as i64;
-                let open = slur_nums.entry(vk.clone()).or_default();
-                let used = part_nums.entry(vk.0.clone()).or_default();
-                for _ in 0..ev.slur_stops {
-                    let n = open.pop().expect("checked above");
-                    used.retain(|&u| u != n);
-                    ev.slur_stop_nums.push(n);
-                }
-                for _ in 0..ev.slur_starts {
-                    let n = (1..=16u8)
-                        .find(|k| !used.contains(k))
-                        .ok_or_else(|| anyhow!("bar {number}: more than 16 slurs open at once"))?;
-                    used.push(n);
-                    open.push(n);
-                    ev.slur_start_nums.push(n);
-                }
-            }
-            for item in &items {
-                if let Item::Dir(DirEv {
-                    kind: DirKind::Wedge(w, k),
-                    ..
-                }) = item
-                {
-                    // (a second hairpin at once on the staff is `\<2`, closed by `\!2`)
-                    let nth = if *k > 1 { k.to_string() } else { String::new() };
-                    let e = wedges
-                        .entry((vk.0.clone(), vk.1, *k))
-                        .or_insert((None, number));
-                    match (*w, e.0) {
-                        ("stop", None) => bail!("bar {number}: \\!{nth} closes no hairpin on {}.{}", vk.0, vk.1),
-                        ("stop", Some(_)) => e.0 = None,
-                        (_, Some(_)) => bail!("bar {number}: a hairpin opens on {}.{} while one from bar {} is open (close it with \\!{nth})", vk.0, vk.1, e.1),
-                        (w, None) => *e = (Some(w), number),
-                    }
-                }
-            }
-            // lines of dashes: each closed in the voice that opened it, numbered apart from
-            // the others open in the part
-            let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
-            for item in doc.bars[bi].voices.get_mut(vk).into_iter().flatten() {
-                let Item::Dir(d) = item else { continue };
-                let used = dash_nums.entry(vk.0.clone()).or_default();
-                match &mut d.kind {
-                    DirKind::Words {
-                        dashes: Some(n),
-                        above,
-                        ..
-                    } => {
-                        if let Some((_, _, from)) = dashes.get(vk) {
-                            bail!("bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
-                        }
-                        *n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
-                            anyhow!("bar {number}: more than 16 lines of dashes open at once")
-                        })?;
-                        used.push(*n);
-                        dashes.insert(vk.clone(), (*n, *above, number));
-                    }
-                    DirKind::DashesStop(n, above) => {
-                        let Some((k, up, _)) = dashes.remove(vk) else {
-                            bail!("bar {number}: \\-- ends no line of dashes in {who}");
-                        };
-                        (*n, *above) = (k, up);
-                        used.retain(|u| *u != k);
-                    }
-                    _ => {}
-                }
             }
         }
+        pair_slurs(doc, bi, &mut slurs)?;
+        pair_hairpins(doc, bi, &mut wedges)?;
+        pair_dashes(doc, bi, &mut dashes, &mut dash_nums)?;
         // a tie whose own voice has no note where it ends (the voice stops, or goes blank)
         // lands in another voice of its part
         let waiting: Vec<VoiceKey> = ties
@@ -2308,6 +2269,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 ties.insert(vk, tied);
             }
         }
+        land_held_ties(doc, bi, &mut held_ties)?;
         place_accidentals(doc, bi, &mut key)?;
         place_beams(doc, bi, &time);
         place_stems(doc, bi);
@@ -2324,7 +2286,10 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             vk.2
         );
     }
-    for (vk, (open, b)) in slurs {
+    if let Some(h) = held_ties.first() {
+        bail!("{}", h.never_lands());
+    }
+    for (vk, (open, b)) in slurs.open {
         if open > 0 {
             bail!(
                 "a slur in {}.{}/{} from bar {b} never ends",
@@ -2418,6 +2383,370 @@ struct Tied {
     pitches: Vec<PitchKey>,
     from_bar: i64,
     ends: (usize, Q),
+}
+
+/// The slurs open as a bar starts.
+#[derive(Clone, Default)]
+struct Slurs {
+    /// Per voice: how many it has open, and the bar its outermost is from.
+    open: BTreeMap<VoiceKey, (i64, i64)>,
+    /// Per voice the numbers of its open slurs, innermost last, each with its turn among all
+    /// the slurs opened (the reader pairs a part's slurs by number).
+    nums: BTreeMap<VoiceKey, Vec<(u8, u64)>>,
+    /// Per part the numbers in use.
+    used: BTreeMap<String, Vec<u8>>,
+    opened: u64,
+}
+
+/// A bar's slurs paired and numbered, by time across the part's voices' lines: `)` ends its
+/// own voice's innermost open slur, and with none open there (a slur that starts in one voice
+/// and ends in another) the one opened last in another voice of its part, its own staff's
+/// before the other's. Slurs open at once in a part take numbers of their own. (Every bar whose
+/// slurs pair a voice's line at a time, as they were taken before, pairs so too.)
+fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
+    let number = doc.bars[bi].number;
+    // each note with a slur's mark: (when, its voice's place, (voice, note, ends, starts))
+    let mut marks = Vec::new();
+    for (vi, (vk, items)) in doc.bars[bi].voices.iter().enumerate() {
+        for item in items {
+            let Item::Note(n) = item else { continue };
+            let ev = &doc.notes[*n];
+            if ev.slur_stops + ev.slur_starts > 0 {
+                let mark = (vk.clone(), *n, ev.slur_stops, ev.slur_starts);
+                marks.push((ev.onset, vi, mark));
+            }
+        }
+    }
+    in_order(
+        Order::ByTime,
+        marks,
+        slurs,
+        |m, _| m.2 > 0,
+        |(vk, n, stops, starts), slurs| {
+            for _ in 0..stops {
+                // its own voice's innermost, else the one opened last in another voice of the
+                // part (its staff's first)
+                let has = |k: &VoiceKey| slurs.nums.get(k).is_some_and(|v| !v.is_empty());
+                let other = || {
+                    let others = slurs
+                        .nums
+                        .iter()
+                        .filter(|(k, v)| k.0 == vk.0 && !v.is_empty());
+                    others
+                        .max_by_key(|(k, v)| (k.1 == vk.1, v.last().map(|s| s.1)))
+                        .map(|(k, _)| k.clone())
+                };
+                let from = if has(&vk) { Some(vk.clone()) } else { other() };
+                let Some(from) = from else {
+                    bail!(
+                        "bar {number}, line {}: a slur ends that never began",
+                        doc.notes[n].line
+                    );
+                };
+                let (k, _) = slurs
+                    .nums
+                    .get_mut(&from)
+                    .and_then(|v| v.pop())
+                    .expect("has one");
+                slurs.open.entry(from.clone()).or_insert((0, number)).0 -= 1;
+                slurs
+                    .used
+                    .entry(vk.0.clone())
+                    .or_default()
+                    .retain(|&u| u != k);
+                doc.notes[n].slur_stop_nums.push(k);
+            }
+            let s = slurs.open.entry(vk.clone()).or_insert((0, number));
+            if starts > 0 && s.0 == 0 {
+                s.1 = number;
+            }
+            s.0 += starts as i64;
+            for _ in 0..starts {
+                let used = slurs.used.entry(vk.0.clone()).or_default();
+                let k = (1..=16u8)
+                    .find(|k| !used.contains(k))
+                    .ok_or_else(|| anyhow!("bar {number}: more than 16 slurs open at once"))?;
+                used.push(k);
+                slurs.opened += 1;
+                slurs
+                    .nums
+                    .entry(vk.clone())
+                    .or_default()
+                    .push((k, slurs.opened));
+                doc.notes[n].slur_start_nums.push(k);
+            }
+            Ok(())
+        },
+    )
+}
+
+/// The hairpins open, by staff and number (1, or `\<2`'s): what kind, and from which bar.
+type Hairpins = BTreeMap<(String, u8, u8), (Option<&'static str>, i64)>;
+/// The lines of dashes open, by the voice that opened each: (number, above, from the bar).
+type Dashes = BTreeMap<VoiceKey, (u8, bool, i64)>;
+
+/// How a bar's marks that open and close something (hairpins, lines of dashes) are taken.
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    /// A voice's line at a time, as written: how they were always taken, and still are where
+    /// that pairs them.
+    ByLine,
+    /// By time, across the voices' lines they are written on. At one moment a voice's own
+    /// marks keep the order written, and of several voices' the one that closes something
+    /// open goes first.
+    ByTime,
+}
+
+/// A bar's marks applied in `order`. `marks` is (when, the voice's place among the bar's
+/// voices, the mark), a voice after another and each voice's in the order written; `closes`
+/// says whether a mark closes something open.
+fn in_order<T, S>(
+    order: Order,
+    mut marks: Vec<(Q, usize, T)>,
+    state: &mut S,
+    closes: impl Fn(&T, &S) -> bool,
+    mut apply: impl FnMut(T, &mut S) -> Result<()>,
+) -> Result<()> {
+    if order == Order::ByLine {
+        return marks.into_iter().try_for_each(|m| apply(m.2, state));
+    }
+    marks.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+    while !marks.is_empty() {
+        let now = marks.iter().take_while(|m| m.0 == marks[0].0).count();
+        // each voice's first mark at this moment
+        let firsts = (0..now).filter(|&i| !marks[..i].iter().any(|m| m.1 == marks[i].1));
+        let pick = firsts
+            .into_iter()
+            .find(|&i| closes(&marks[i].2, state))
+            .unwrap_or(0);
+        apply(marks.remove(pick).2, state)?;
+    }
+    Ok(())
+}
+
+/// `pair` run a voice's line at a time, as it always was; where that refuses the bar, by time
+/// across the voices' lines, and where that refuses it too, the first refusal stands. So what
+/// compiled before compiles as it did, and a staff's marks may also be written on whichever of
+/// its voices' lines each stands by.
+fn by_line_or_by_time<S: Clone>(
+    state: &mut S,
+    mut pair: impl FnMut(Order, &mut S) -> Result<()>,
+) -> Result<()> {
+    let mut by_line = state.clone();
+    let refused = match pair(Order::ByLine, &mut by_line) {
+        Ok(()) => {
+            *state = by_line;
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    let mut by_time = state.clone();
+    pair(Order::ByTime, &mut by_time).map_err(|_| refused)?;
+    *state = by_time;
+    Ok(())
+}
+
+/// The marks of a bar that `pick` chooses, as [`in_order`] takes them.
+fn marks_of<T>(
+    doc: &Doc,
+    bi: usize,
+    pick: impl Fn(&VoiceKey, usize, &DirEv) -> Option<T>,
+) -> Vec<(Q, usize, T)> {
+    let mut out = Vec::new();
+    for (vi, (vk, items)) in doc.bars[bi].voices.iter().enumerate() {
+        for (ii, item) in items.iter().enumerate() {
+            if let Item::Dir(d) = item {
+                out.extend(pick(vk, ii, d).map(|t| (d.at, vi, t)));
+            }
+        }
+    }
+    out
+}
+
+/// A bar's hairpins: each opens on its staff where none of its number is open and is closed
+/// by the staff's next `\!` of that number, whichever of the staff's voices' lines either is
+/// written on ([`by_line_or_by_time`]).
+fn pair_hairpins(doc: &Doc, bi: usize, wedges: &mut Hairpins) -> Result<()> {
+    by_line_or_by_time(wedges, |order, wedges| hairpins_in(order, doc, bi, wedges))
+}
+
+fn hairpins_in(order: Order, doc: &Doc, bi: usize, wedges: &mut Hairpins) -> Result<()> {
+    let number = doc.bars[bi].number;
+    let marks = marks_of(doc, bi, |vk, _, d| match d.kind {
+        DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w)),
+        _ => None,
+    });
+    let open = |m: &(String, u8, u8, &str), wedges: &Hairpins| {
+        let key = (m.0.clone(), m.1, m.2);
+        wedges.get(&key).is_some_and(|e| e.0.is_some())
+    };
+    in_order(
+        order,
+        marks,
+        wedges,
+        |m, wedges| m.3 == "stop" && open(m, wedges),
+        |(part, staff, k, w), wedges| {
+            // (a second hairpin at once on the staff is `\<2`, closed by `\!2`)
+            let nth = if k > 1 { k.to_string() } else { String::new() };
+            let e = wedges
+                .entry((part.clone(), staff, k))
+                .or_insert((None, number));
+            match (w, e.0) {
+                ("stop", None) => bail!("bar {number}: \\!{nth} closes no hairpin on {part}.{staff}"),
+                ("stop", Some(_)) => e.0 = None,
+                (_, Some(_)) => bail!("bar {number}: a hairpin opens on {part}.{staff} while one from bar {} is open (close it with \\!{nth})", e.1),
+                (w, None) => *e = (Some(w), number),
+            }
+            Ok(())
+        },
+    )
+}
+
+/// A bar's lines of dashes, in time order: each opens in its voice (one at a time there) and
+/// is numbered apart from the others open in the part at that time; `\--` closes its own
+/// voice's line, or where that has none open, one another voice of its staff opened. (Every bar
+/// whose lines pair a voice's line at a time, as they were taken before, pairs so too.)
+fn pair_dashes(
+    doc: &mut Doc,
+    bi: usize,
+    dashes: &mut Dashes,
+    dash_nums: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let mut state = (std::mem::take(dashes), std::mem::take(dash_nums));
+    let number = doc.bars[bi].number;
+    let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
+        DirKind::Words {
+            dashes: Some(_), ..
+        } => Some((vk.clone(), ii, false)),
+        DirKind::DashesStop(..) => Some((vk.clone(), ii, true)),
+        _ => None,
+    });
+    // the voice whose line a `\--` in `vk` closes
+    let closed_by = |vk: &VoiceKey, dashes: &Dashes| -> Option<VoiceKey> {
+        let staff = |k: &&VoiceKey| k.0 == vk.0 && k.1 == vk.1;
+        let own = dashes.contains_key(vk).then(|| vk.clone());
+        own.or_else(|| dashes.keys().find(staff).cloned())
+    };
+    let done = in_order(
+        Order::ByTime,
+        marks,
+        &mut state,
+        |m, state| m.2 && closed_by(&m.0, &state.0).is_some(),
+        |(vk, ii, _), (dashes, dash_nums)| {
+            let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
+            let used = dash_nums.entry(vk.0.clone()).or_default();
+            let Some(Item::Dir(d)) = doc.bars[bi].voices.get_mut(&vk).and_then(|v| v.get_mut(ii))
+            else {
+                return Ok(());
+            };
+            match &mut d.kind {
+                DirKind::Words {
+                    dashes: Some(n),
+                    above,
+                    ..
+                } => {
+                    if let Some((_, _, from)) = dashes.get(&vk) {
+                        bail!("bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
+                    }
+                    *n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
+                        anyhow!("bar {number}: more than 16 lines of dashes open at once")
+                    })?;
+                    used.push(*n);
+                    dashes.insert(vk.clone(), (*n, *above, number));
+                }
+                DirKind::DashesStop(n, above) => {
+                    let Some((k, up, _)) = closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
+                    else {
+                        bail!("bar {number}: \\-- ends no line of dashes in {who}");
+                    };
+                    (*n, *above) = (k, up);
+                    used.retain(|u| *u != k);
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    );
+    (*dashes, *dash_nums) = state;
+    done
+}
+
+/// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch, the
+/// bar it is from, and where its note stops sounding.
+#[derive(Debug, Clone)]
+struct HeldTie {
+    from: VoiceKey,
+    note: usize,
+    pitch: PitchKey,
+    from_bar: i64,
+    from_bi: usize,
+    ends: (usize, Q),
+}
+
+impl HeldTie {
+    fn never_lands(&self) -> String {
+        format!(
+            "a tie on {} in {}.{}/{} from bar {} never lands",
+            pitch_name(self.pitch),
+            self.from.0,
+            self.from.1,
+            self.from.2,
+            self.from_bar
+        )
+    }
+}
+
+/// The ties held over what follows (`~~`) that land in bar `bi`: each on the part's next note
+/// of its pitch that starts where its own note ends or later, in its own bar or the next (the
+/// earliest; of several at once its own voice's, then its own staff's). One with no such note
+/// by the end of the next bar lands nowhere.
+fn land_held_ties(doc: &mut Doc, bi: usize, held: &mut Vec<HeldTie>) -> Result<()> {
+    let mut waiting = Vec::new();
+    for h in std::mem::take(held) {
+        // (in its own bar from where its note ends; in the next from the start)
+        let from = match h.ends.0 == bi {
+            true => Some(h.ends.1),
+            false => (h.ends.0 < bi || h.from_bi < bi).then_some(Q::ZERO),
+        };
+        let mut found: Option<(Q, (bool, bool), usize)> = None;
+        for (vk, items) in doc.bars[bi]
+            .voices
+            .iter()
+            .filter(|(vk, _)| vk.0 == h.from.0)
+        {
+            for it in items {
+                let Item::Note(n) = it else { continue };
+                let ev = &doc.notes[*n];
+                let has =
+                    matches!(&ev.kind, Kind::Pitches(ps) if ps.iter().any(|p| p.key() == h.pitch));
+                if !has
+                    || ev.grace.is_some()
+                    || *n == h.note
+                    || !from.is_some_and(|f| f.le(ev.onset))
+                {
+                    continue;
+                }
+                let far = (*vk != h.from, vk.1 != h.from.1);
+                let nearer = found
+                    .is_none_or(|(at, was, _)| ev.onset.lt(at) || (ev.onset == at && far < was));
+                if nearer {
+                    found = Some((ev.onset, far, *n));
+                }
+            }
+        }
+        match found {
+            Some((_, _, n)) => {
+                if !doc.notes[n].tie_stop.contains(&h.pitch) {
+                    doc.notes[n].tie_stop.push(h.pitch);
+                    doc.notes[n].held_stop.push(h.pitch);
+                }
+            }
+            None if h.from_bi < bi => bail!("{}", h.never_lands()),
+            None => waiting.push(h),
+        }
+    }
+    *held = waiting;
+    Ok(())
 }
 
 /// A tie whose own voice does not go on with its pitch: the note of that pitch that starts
@@ -2632,6 +2961,7 @@ fn pitch_name(k: (char, i8, i8)) -> String {
         octave: k.2,
         force: None,
         tie: false,
+        held: false,
     }
     .name()
 }
@@ -2923,7 +3253,11 @@ fn place_lyrics(
                 ev.grace.is_none()
                     && match &ev.kind {
                         // sung unless every pitch only continues a tie
-                        Kind::Pitches(ps) => ps.iter().any(|p| !ev.tie_stop.contains(&p.key())),
+                        // (a note reached by ties alone takes none; one a held tie lands on
+                        // does)
+                        Kind::Pitches(ps) => ps.iter().any(|p| {
+                            !ev.tie_stop.contains(&p.key()) || ev.held_stop.contains(&p.key())
+                        }),
                         _ => false,
                     }
             })
@@ -2961,8 +3295,7 @@ fn place_lyrics(
                 }
                 "*" => {}
                 _ => {
-                    let cont = tok.ends_with('-');
-                    let text = tok.trim_end_matches('-');
+                    let (text, cont) = lyric_text(tok);
                     if text.is_empty() {
                         bail!("bar {number}, line {ln}: a lyric token {tok:?} has no letters");
                     }
@@ -2975,7 +3308,7 @@ fn place_lyrics(
                     doc.notes[n].lyrics.insert(
                         verse,
                         Lyric {
-                            text: straight_apostrophes(text),
+                            text: straight_apostrophes(&text),
                             syllabic,
                             extend: false,
                             lang: langs.get(&(part.clone(), verse)).cloned(),
@@ -2993,6 +3326,59 @@ fn place_lyrics(
 /// the modifier letter apostrophe (`s’io`, what an OCR or a model copying
 /// it writes) become `'`, so a transcription spells them one way whatever
 /// it was read from.
+/// A line of words as its tokens: apart at spaces, but for a space with a backslash before it
+/// (`to\ the`: two words under one note).
+fn lyric_tokens(body: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut escaped = false;
+    for c in body.chars() {
+        if c.is_whitespace() && !escaped {
+            out.push(String::new());
+        } else if let Some(t) = out.last_mut() {
+            t.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out.retain(|t| !t.is_empty());
+    out
+}
+
+/// A literal `_` inside a syllable's text (written `\_`), kept apart from the `_` that joins two
+/// syllables on one note until the text is written.
+const LYRIC_UNDERSCORE: &str = "\u{E000}";
+
+/// A lyric token's text, and whether its word goes on (a `-` at its end). A backslash takes the
+/// character after it as it stands: `\ ` a space, `\_` `\*` `\#` `\-` `\\` the marks the format
+/// reads otherwise.
+fn lyric_text(tok: &str) -> (String, bool) {
+    let mut text = String::new();
+    // (the hyphens at its end that are the format's, not the text's)
+    let mut hyphens = 0;
+    let mut cs = tok.chars();
+    while let Some(c) = cs.next() {
+        match (c, cs.clone().next()) {
+            ('\\', Some(next)) => {
+                cs.next();
+                match next {
+                    '_' => text.push_str(LYRIC_UNDERSCORE),
+                    c => text.push(c),
+                }
+                hyphens = 0;
+            }
+            ('-', _) => {
+                text.push('-');
+                hyphens += 1;
+            }
+            _ => {
+                text.push(c);
+                hyphens = 0;
+            }
+        }
+    }
+    text.truncate(text.len() - hyphens);
+    (text, hyphens > 0)
+}
+
 fn straight_apostrophes(s: &str) -> String {
     s.replace(['\u{2019}', '\u{02BC}'], "'")
 }
@@ -3954,6 +4340,10 @@ fn write_note(
         if tie_start {
             no.push_str("<tied type=\"start\"/>");
         }
+        // (left to ring: a tie's curve from each of its notes, landing on none)
+        if p.is_some() && ev.articulations.iter().any(|a| a == "let-ring") {
+            no.push_str("<tied type=\"let-ring\"/>");
+        }
         if k == 0 {
             let nested = ev.tuplets.len() > 1;
             // inner tuplets close first, outer ones open first
@@ -4125,7 +4515,8 @@ fn write_note(
                     } else {
                         let _ = write!(s, "<syllabic>{}</syllabic>", l.syllabic);
                     }
-                    let _ = write!(s, "<text>{}</text>", esc(t));
+                    let t = t.replace(LYRIC_UNDERSCORE, "_");
+                    let _ = write!(s, "<text>{}</text>", esc(&t));
                 }
                 if l.extend {
                     s.push_str("<extend/>");
@@ -4407,6 +4798,39 @@ mod tests {
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è a- mor\nbar 2\nV: c5/8( d5) r/4\nV lyrics: Voi _\n");
         assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
         assert!(x.contains("<text>Voi</text><extend/>"));
+    }
+
+    #[test]
+    fn a_syllable_holds_the_marks_the_format_reads_after_a_backslash() {
+        // two words under one note, a literal underscore, asterisk, sharp and hyphen
+        let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: to\\ the a\\_b \\* \\#1\nbar 2\nV: c5/4 d5\nV lyrics: x\\- y\\\\z-\nbar 3\nV: c5/2\nV lyrics: end\n");
+        for text in ["to the", "a_b", "*", "#1", "x-", "y\\z"] {
+            assert!(x.contains(&format!("<text>{text}</text>")), "{text}: {x}");
+        }
+        assert!(!x.contains("<elision>"));
+        // `x\-` ends its word, `y\\z-` goes on
+        assert!(x.contains("<syllabic>single</syllabic><text>x-</text>"));
+        assert!(x.contains("<syllabic>begin</syllabic><text>y\\z</text>"));
+        // without a backslash every token is as it was
+        let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è * mor\n");
+        assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
+        assert_eq!(x.matches("<lyric ").count(), 3);
+    }
+
+    #[test]
+    fn a_note_left_to_ring() {
+        // a tie's curve after a note that lands on no other (laissez vibrer): as MuseScore
+        // writes it, `<tied type="let-ring"/>` with no `<tie>`, on each note of a chord
+        let x = ok("bar 1\nP.1: c5/4-lv <d4 f4>/4-lv\nP.2: R\n");
+        assert_eq!(
+            x.matches("<notations><tied type=\"let-ring\"/></notations>")
+                .count(),
+            3
+        );
+        assert!(!x.contains("<tie "));
+        // the bar after is free of it: nothing is tied over, and the note after rings anew
+        ok("bar 1\nP.1: c5/2-lv\nP.2: R\nbar 2\nP.1: d5/2\nP.2: R\n");
+        assert!(err("bar 1\nP.1: r/2-lv\n").contains("a rest does not ring on"));
     }
 
     #[test]
@@ -4788,6 +5212,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tie_held_over_the_notes_that_follow() {
+        // an arpeggio whose notes are each held into the next bar's chord: every tie starts on
+        // its note and stops on the chord's note of its pitch, which shows no accidental
+        let x = ok("bar 1\ntime 3/4\nkey 0 major\nP.1: R\nP.2: a2/8 e3 g3 cs4~~ g3~~ e3~\nbar 2\nP.1: R\nP.2: <e3 g3 cs4>/2.\n");
+        let ties = |x: &str, ty: &str| x.matches(&format!("<tied type=\"{ty}\"/>")).count();
+        assert_eq!((ties(&x, "start"), ties(&x, "stop")), (3, 3));
+        let m2 = x.split("<measure number=\"2\">").nth(2).unwrap();
+        for step in ["E", "G", "C"] {
+            let alter = if step == "C" { "<alter>1</alter>" } else { "" };
+            let landed = format!("<pitch><step>{step}</step>{alter}<octave>{}</octave></pitch><duration>6</duration><tie type=\"stop\"/>", if step == "C" { 4 } else { 3 });
+            assert!(m2.contains(&landed), "{step}: {m2}");
+        }
+        assert_eq!(x.matches("<accidental>sharp</accidental>").count(), 1);
+        // the earlier g3 is not tied (it has no mark), and the first g3~~ does not land on a
+        // note that starts before its own ends
+        assert!(x.contains(
+            "<pitch><step>G</step><octave>3</octave></pitch><duration>1</duration><voice>5</voice>"
+        ));
+        // inside a chord, a pitch at a time; into another voice or staff of the part, in the
+        // same bar; the nearest note of the pitch is the one
+        let x = ok(
+            "bar 1\ntime 3/4\nkey 0 major\nP.1: r/4 c4/4 c4/4\nP.2: <c3 c4~~>/8 e3 g3 e3 g3 e3\n",
+        );
+        assert_eq!((ties(&x, "start"), ties(&x, "stop")), (1, 1));
+        assert!(x.contains("<duration>2</duration><tie type=\"stop\"/><voice>1</voice>"));
+        // a sung note it lands on is a new note of its line: it takes a token, and may have a
+        // syllable of its own
+        let x = ok(
+            "bar 1\ntime 3/4\nkey 0 major\nV: c5/4~~ d5 c5\nV lyrics: la _ la\nP.1: R\nP.2: R\n",
+        );
+        let sung = "<tie type=\"stop\"/><voice>1</voice><type>quarter</type><notations><tied type=\"stop\"/></notations><lyric number=\"1\"";
+        assert!(x.contains(sung), "{x}");
+        // one that lands nowhere by the end of the next bar is refused
+        let e = err("bar 1\ntime 3/4\nkey 0 major\nP.1: R\nP.2: e3/4~~ g3 c4\nbar 2\nP.1: R\nP.2: g3/2.\nbar 3\nP.1: R\nP.2: e3/2.\n");
+        assert!(
+            e.contains("a tie on e3 in P.2/1 from bar 1 never lands"),
+            "{e}"
+        );
+        let e = err("bar 1\ntime 3/4\nkey 0 major\nP.1: R\nP.2: e3/4 g3 c4~~\n");
+        assert!(
+            e.contains("a tie on c4 in P.2/1 from bar 1 never lands"),
+            "{e}"
+        );
+        // nor does it land on a note sounding before its own has ended
+        let e = err("bar 1\ntime 3/4\nkey 0 major\nP.1: c4/2.\nP.2: e3/4 g3 c4~~\n");
+        assert!(e.contains("never lands"), "{e}");
+    }
+
+    #[test]
     fn an_ottava_over_one_voice_of_a_staff() {
         // the upper voice under 8va, the lower as printed; the line runs into the next bar
         let x = ok("bar 1\nP.1: \\8va:voice c5/4 c5\nP.1/2: c4/4 c4\nbar 2\nP.1: c5/4 \\loco c5\nP.1/2: c4/2\n");
@@ -4944,6 +5417,103 @@ mod tests {
         // as before, one number cannot open twice
         assert!(err("bar 1\nP.1: \\< c5/4 \\> c5 \\!\n")
             .contains("a hairpin opens on P.1 while one from bar 1 is open"));
+    }
+
+    #[test]
+    fn a_staffs_hairpins_and_dashes_pair_in_time_order_across_its_voices() {
+        // opened on the second voice's line, closed later on the first's: one staff's hairpin
+        let x = ok("bar 1\nP.1: c5/4 c5 \\!\nP.1/2: \\< c4/4 c4\n");
+        let wedge =
+            |ty: &str, v: u8| format!("<wedge type=\"{ty}\"/></direction-type><voice>{v}</voice>");
+        assert!(x.contains(&wedge("crescendo", 2)) && x.contains(&wedge("stop", 1)));
+        // at one moment the mark that closes goes before the one that opens, whichever line
+        // each is on; on one line they keep the order written
+        ok("bar 1\nP.1: \\< c5/4 \\> c5 \\!\nP.1/2: c4/4 \\! c4\n");
+        ok("bar 1\nP.1: \\< c5/4 c5\nP.1/2: c4/4 c4 \\!\nbar 2\nP.1: c5/4 c5 \\!\nP.1/2: \\> c4/4 c4\n");
+        // one closed before it opens is refused as ever, and so is a second opened over it
+        assert!(err("bar 1\nP.1: c5/4 \\! c5\nP.1/2: c4/4 c4 \\< \\!\n")
+            .contains("bar 1: \\! closes no hairpin on P.1"));
+        assert!(
+            err("bar 1\nP.1: c5/4 \\< c5\nP.1/2: \\< c4/4 c4 \\! \\!\n").contains(
+                "bar 1: a hairpin opens on P.1 while one from bar 1 is open (close it with \\!)"
+            )
+        );
+        // (and lines that pair each taken on its own do so still: two hairpins at once, one
+        // on each voice's line, though a second at once is rightly `\<2`)
+        ok("bar 1\nP.1: \\< c5/4 c5 \\!\nP.1/2: \\> c4/4 c4 \\!\n");
+        // the other staff's are its own
+        assert!(err("bar 1\nP.1: \\< c5/2\nP.2: c3/2 \\!\n").contains("closes no hairpin on P.2"));
+        // a line of dashes: `\--` ends its own voice's, or with none open there the staff's
+        let x = ok("bar 1\nP.1: c5/4 c5 \\--\nP.1/2: _\"cresc.\"-- c4/4 c4\n");
+        assert!(
+            x.contains("<dashes type=\"start\" number=\"1\"/></direction-type><voice>2</voice>")
+        );
+        assert!(x.contains("<dashes type=\"stop\" number=\"1\"/></direction-type><voice>1</voice>"));
+        let x = ok("bar 1\nP.1: ^\"rit.\"-- c5/4 c5 \\--\nP.1/2: _\"cresc.\"-- c4/4 c4 \\--\n");
+        assert_eq!(x.matches("<direction placement=\"above\"><direction-type><dashes type=\"stop\" number=\"1\"/>").count(), 1);
+        assert_eq!(x.matches("<direction placement=\"below\"><direction-type><dashes type=\"stop\" number=\"2\"/>").count(), 1);
+        assert!(err("bar 1\nP.1: c5/2 \\--\nP.2: _\"cresc.\"-- c3/2\n")
+            .contains("\\-- ends no line of dashes in P.1/1"));
+        // an ottava line is its staff's in the same way (and a pedal mark pairs with none)
+        ok("bar 1\nP.1: c5/4 c5 \\loco\nP.1/2: \\8va c4/4 c4\nP.2: \\ped* c3/2 \\ped\n");
+    }
+
+    #[test]
+    fn a_slur_starts_in_one_voice_and_ends_in_another() {
+        let slur = |ty: &str, n: u8, v: u8| {
+            format!("<voice>{v}</voice><type>quarter</type><stem>{}</stem><staff>1</staff><notations><slur type=\"{ty}\" number=\"{n}\"/>", if v == 1 { "up" } else { "down" })
+        };
+        // from the second voice's first note to the first voice's second, in one bar
+        let x = ok("bar 1\nP.1: c5/4 d5)\nP.1/2: g4/4( f4\n");
+        assert!(
+            x.contains(&slur("start", 1, 2)) && x.contains(&slur("stop", 1, 1)),
+            "{x}"
+        );
+        // over the barline, from the staff's one voice into the second of the two it then has;
+        // and into the part's other staff
+        let x = ok(
+            "bar 1\nP.1: c5/4( d5\nP.2: c3/4( d3\nbar 2\nP.1: e5/2\nP.1/2: c4/4) c4\nP.2: c3/2)\n",
+        );
+        assert_eq!(x.matches("<slur type=\"start\"").count(), 2);
+        assert!(x.contains("<voice>2</voice><type>quarter</type><stem>down</stem><staff>1</staff><notations><slur type=\"stop\" number=\"1\"/>"), "{x}");
+        assert!(err("bar 1\nP.1: c5/4( d5\nP.2: c3/4 d3\nbar 2\nP.1: e5/2\nP.2: c3/2)\nbar 3\nP.1: R\nP.2: c3/2)\n")
+            .contains("bar 3, line 15: a slur ends that never began"));
+        ok("bar 1\nP.1: c5/2\nP.2: c3/4( d3\nbar 2\nP.1: e5/2)\nP.2: R\n");
+        // its own voice's first: two slurs open, each ended in its voice
+        let x = ok("bar 1\nP.1: c5/4( d5)\nP.1/2: g4/4( f4)\n");
+        assert!(x.contains(&slur("start", 1, 1)) && x.contains(&slur("start", 2, 2)));
+        // one that ends before any begins, or begins and never ends, is refused as ever
+        assert!(
+            err("bar 1\nP.1: c5/4) d5\nP.1/2: g4/4 f4(\nbar 2\nP.1: c5/2)\n")
+                .contains("bar 1, line 8: a slur ends that never began")
+        );
+        assert!(err("bar 1\nP.1: c5/4( d5\nP.1/2: g4/4( f4)\n")
+            .contains("a slur in P.1/1 from bar 1 never ends"));
+        // another part's slur is not this part's to end
+        assert!(err("bar 1\nV: c5/4( d5\nP.1: c5/4 d5)\n").contains("a slur ends that never began"));
+    }
+
+    #[test]
+    fn a_voice_of_rests_alone() {
+        // a second voice that holds only rests, the first of them hidden (time with nothing
+        // written, then the rests as printed), beside a voice of notes; and one alone on its
+        // staff under the other staff's notes
+        let x = ok("bar 1\nP.1: c5/8 d5 e5 f5\nP.1/2: s/4 r/16 r/16 r/8\nP.2: s/4 r/4\n");
+        let p = part(&x, 2);
+        let second = "<backup><duration>8</duration></backup>\n      <forward><duration>4</duration><voice>2</voice><staff>1</staff></forward>\n      <note><rest/><duration>1</duration><voice>2</voice><type>16th</type><staff>1</staff></note>\n      <note><rest/><duration>1</duration><voice>2</voice><type>16th</type><staff>1</staff></note>\n      <note><rest/><duration>2</duration><voice>2</voice><type>eighth</type><staff>1</staff></note>";
+        assert!(p.contains(second), "{p}");
+        assert!(p.contains("<forward><duration>4</duration><voice>5</voice><staff>2</staff></forward>\n      <note><rest/><duration>4</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>"), "{p}");
+        // (the notes' stems are left to the engraver beside it: only two voices of notes set
+        // them)
+        assert!(!p.contains("<stem>"));
+        // it fills the bar like any voice
+        assert!(err("bar 1\nP.1: c5/2\nP.1/2: s/4 r/8\n").contains("P.1/2 lasts"));
+        // blank time may be a tuplet's: a voice that enters on a triplet's second eighth
+        let x = ok("bar 1\nP.1: c5/2\nP.1/2: 3:2{ s/8 g4/4 } f4/4\n");
+        assert!(
+            x.contains("<forward><duration>1</duration><voice>2</voice><staff>1</staff></forward>"),
+            "{x}"
+        );
     }
 
     #[test]

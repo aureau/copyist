@@ -293,13 +293,18 @@ pub fn align(syls: &[Syl], notes_x: &[f64], sp: f64) -> Vec<Option<usize>> {
     res
 }
 
-/// A syllable as a token: no spaces, no marks the format reads.
+/// A syllable as a token, as printed: a space inside it and the marks the format reads (`_`,
+/// `*`, `#`, a backslash) each after a backslash (`to\ the`, `\*`).
 pub fn clean(t: &str) -> String {
-    let s: String = t
-        .chars()
-        .map(|c| if c == '’' || c == '‘' { '\'' } else { c })
-        .filter(|c| !c.is_whitespace() && *c != '*' && *c != '_' && *c != '#')
-        .collect();
+    let mut s = String::new();
+    for c in t.trim().chars() {
+        match c {
+            '’' | '‘' => s.push('\''),
+            c if c.is_whitespace() => s.push_str("\\ "),
+            '*' | '_' | '#' | '\\' => s.extend(['\\', c]),
+            c => s.push(c),
+        }
+    }
     if s.is_empty() {
         "?".into()
     } else {
@@ -319,6 +324,20 @@ mod tests {
             base: 100.0,
             size: 10.0,
         }
+    }
+
+    #[test]
+    fn a_syllable_keeps_the_marks_the_format_reads_after_a_backslash() {
+        assert_eq!(clean("to the"), "to\\ the");
+        assert_eq!(clean(" *"), "\\*");
+        assert_eq!(clean("a_b#"), "a\\_b\\#");
+        assert_eq!(clean("l’a"), "l'a");
+        assert_eq!(clean(" "), "?");
+        // and the compiler gives each back as printed
+        let fmn = "part V \"V\" voice\nkey 0 major\ntime 2/4\nbar 1\nV: c5/4 d5\nV lyrics: ";
+        let line = format!("{fmn}{} {}\n", clean("to the"), clean("a_b#"));
+        let xml = fm_transcribe::compile(&line).unwrap().musicxml;
+        assert!(xml.contains("<text>to the</text>") && xml.contains("<text>a_b#</text>"));
     }
 
     #[test]

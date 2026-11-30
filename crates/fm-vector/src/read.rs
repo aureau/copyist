@@ -454,8 +454,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         };
         // a curve run off the system before that its next system does not take up as a tie (no
         // note there at its place) was a slur's or a mark's: the tie goes
-        // and a slur or tie that pairs with nothing (a curve misread, or one the format cannot
-        // carry from voice to voice) is taken out, and said
+        // and a slur or tie that pairs with nothing (a curve misread) is taken out, and said
         let mut tries = 0;
         let first = read.last_bar - read.bars.len() as i64 + 1;
         let mut notes_text = notes_text;
@@ -674,6 +673,48 @@ fn ties_into(
     }
     ties.retain(|(name, voice), _| name != staff || *voice <= voices);
     into
+}
+
+/// Whether a curve between two heads at one height (its left edge and its top and bottom; `from`
+/// the head it leaves) ends by them, as a tie does: its nearer edge, where its two ends are, is
+/// within 0.8 of a staff space of the heads' middle (a slur over the same two notes stands
+/// further off its heads); it starts at its head, not by a later note; and where it starts over
+/// or under the head it is clear of it. A tie that passes over later notes of its voice is taken
+/// only from such a curve (`ties::settle`).
+fn curve_ends_by((x0, y0, y1): (f64, f64, f64), from: &Glyph, sp: f64) -> bool {
+    let off = (y0 - from.y).abs().min((y1 - from.y).abs());
+    let after = x0 - from.x1;
+    off < 0.8 * sp && after < 0.5 * sp && (after > -0.1 * sp || off > 0.5 * sp)
+}
+
+/// Whether a curve's right end is at a head: just before it, or over its left part.
+fn ends_at(x1: f64, h: &Glyph, sp: f64) -> bool {
+    let d = h.x0 - x1;
+    -1.5 * sp < d && d < 0.8 * sp
+}
+
+/// Whether a curve (its left and right edges, its top and bottom) is a tie that leaves a note
+/// and lands on none, the note left to ring: it starts as a tie does by one of the note's heads
+/// ([`curve_ends_by`]), is flat and of the two staff spaces such a tie is drawn at (a tie to a
+/// note is as long as the way there, a slur rises or falls with its notes), and no head stands
+/// at its height where it ends (`lands`). Not a small note's: its slur to the note it leads to
+/// is as short.
+fn rings_on(
+    (x0, x1, y0, y1): (f64, f64, f64, f64),
+    e: &Ev,
+    lands: &dyn Fn(&Glyph) -> bool,
+    sp: f64,
+) -> bool {
+    let cy = (y0 + y1) / 2.0;
+    let head = (e.heads.iter()).min_by(|p, q| (p.y - cy).abs().total_cmp(&(q.y - cy).abs()));
+    let Some(head) = head.filter(|_| e.grace.is_none()) else {
+        return false;
+    };
+    let (wide, high) = ((x1 - x0) / sp, (y1 - y0) / sp);
+    curve_ends_by((x0, y0, y1), head, sp)
+        && (1.95..2.05).contains(&wide)
+        && high < 0.65
+        && !lands(head)
 }
 
 /// A curve starts by a head of a chord whose heads stand on both sides of the stem (a second in
@@ -2104,6 +2145,23 @@ fn read_system(
             .copied()
             .filter(|&t| ev(t).x < b_x + 1.0 * sp)
             .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+        // a tie that lands on no note (laissez vibrer): the note is left to ring (`-lv`)
+        if let Some(a) = a {
+            let later = notes.iter().any(|&u| ev(u).x > ev(a).x + 0.5 * sp);
+            let lands = |h: &Glyph| {
+                (notes.iter().filter(|&&u| u != a))
+                    .flat_map(|&u| ev(u).heads.iter())
+                    .any(|o| (o.y - h.y).abs() < 0.2 * sp && ends_at(c.x1, o, sp))
+            };
+            let within = c.x1 < right - 2.0 * sp && later;
+            if within && rings_on((c.x0, c.x1, c.y0, c.y1), ev(a), &lands, sp) {
+                let marks = &mut per_bar[a.0][si][a.1].marks;
+                if !marks.contains(&"-lv") {
+                    marks.push("-lv");
+                }
+                continue;
+            }
+        }
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
             // one running off the system's end is a tie only if it is flat and passes over no
@@ -2159,6 +2217,10 @@ fn read_system(
                         curve_doubts.push((bn.0, si, bn.1, crate::doubt::TIE_ENDS));
                     }
                     let place = ev(a).place_of[hk];
+                    // (its ends lie by the heads, as a tie's do: a slur's stand off them)
+                    if curve_ends_by((c.x0, c.y0, c.y1), ha, sp) {
+                        per_bar[a.0][si][a.1].tie_close.insert(place);
+                    }
                     per_bar[a.0][si][a.1].tied.insert(place);
                     continue;
                 }
@@ -2591,6 +2653,14 @@ fn read_system(
             }
         }
     }
+    // a voice of rests alone, as printed, beside one that fills the bar
+    for (b, voices) in all_voices.iter_mut().enumerate() {
+        for (i, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.is_err()) {
+            if let Some(read) = crate::staff::rests_apart(&per_bar[b][i], sp, len_of(i, b), false) {
+                *v = Ok(read);
+            }
+        }
+    }
     // a bar shorter than its time with no new time signature printed (a 2/4 bar in 4/4): where
     // a staff's bar does not add up, the bar is short if every staff then fills one shorter
     // length, two of them at least, one with notes (a staff of printed rests alone holds them)
@@ -2706,9 +2776,6 @@ fn read_system(
         }
     }
     crate::ties::settle(&mut all_voices, names);
-    for vs in all_voices.iter_mut().flatten().flatten() {
-        marks::hairpins_in_one_voice(vs);
-    }
     for voices in all_voices.iter_mut().flatten().flatten() {
         dots_hidden_under_a_beam(voices, sp);
     }
@@ -2719,6 +2786,8 @@ fn read_system(
             .entry(place)
             .or_insert(alter);
     }
+    // the pitches the ties held over what follows (`~~`) carry out of the bar before, by staff
+    let mut held_over: BTreeMap<String, BTreeMap<i32, i32>> = BTreeMap::new();
     let mut tied_over: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
     let mut number = first_number;
     let nb = groups.len();
@@ -2864,6 +2933,7 @@ fn read_system(
             }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());
+            let held_in = held_over.remove(name).unwrap_or_default();
             // a key signature inside the bar: from the note after it on, in each voice
             let change = keys.mid[i][b].map(|(x, k)| (crate::write::key_change_at(&vs, x), k));
             for (vi, v) in vs.iter().enumerate() {
@@ -2873,15 +2943,17 @@ fn read_system(
                     fifths,
                     say: voice == vi,
                 });
-                let (line, tied_on) = write_voice_across(
+                let (line, tied_on, held_on) = crate::write::write_voice_held(
                     v,
                     keys.at[i][b].unwrap_or(fifths),
                     printed,
                     printed_on,
                     &tied_in,
+                    &held_in,
                     beat,
                     change,
                 )?;
+                held_over.entry(name.clone()).or_default().extend(held_on);
                 lines.push(format!(
                     "{name}{}: {line}",
                     if vi == 0 {
@@ -3826,22 +3898,24 @@ fn untie_in(line: &str, pitch: Option<&str>) -> Option<String> {
             continue;
         }
         let mut t = tok.to_string();
+        // (a tie held over what follows is `~~`: both go, or stay, together)
+        let run = |t: &str, k: usize| t[k..].chars().take_while(|c| *c == '~').count();
         match pitch {
             None => t = t.replace('~', ""),
             Some(p) => {
                 if let Some(w) = whole {
                     // the chord's tie: its other pitches keep theirs
-                    t.replace_range(w..w + 1, "");
+                    let mark = "~".repeat(run(&t, w));
+                    t.replace_range(w..w + mark.len(), "");
                     for q in pitches.iter().rev().filter(|q| q.1 != p && !q.2) {
-                        t.insert(q.0 + q.1.len(), '~');
+                        t.insert_str(q.0 + q.1.len(), &mark);
                     }
                 } else if let Some(q) = pitches.iter().find(|q| q.1 == p && q.2) {
                     // (its tie after the mark of a printed accidental: `bf2!~`)
                     let k = q.0 + q.1.len();
                     let k = k + t[k..].chars().take_while(|c| "!?".contains(*c)).count();
-                    if t[k..].starts_with('~') {
-                        t.replace_range(k..k + 1, "");
-                    }
+                    let n = run(&t, k);
+                    t.replace_range(k..k + n, "");
                 }
             }
         }
@@ -4136,6 +4210,53 @@ mod tests {
             right: 100.0,
             breaks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_short_flat_tie_that_reaches_no_head_leaves_its_note_to_ring() {
+        let head = |x: f64, y: f64| Glyph {
+            code: 0xE0A4,
+            x0: x,
+            x1: x + 1.2,
+            y,
+            size: 4.0,
+        };
+        let note = Ev::new(vec![head(10.0, 20.0)], None, Some(true));
+        let nothing = |_: &Glyph| false;
+        // two spaces long from the head's middle, 0.73 under it and 0.54 deep
+        let curve = (10.6, 12.6, 20.73, 21.27);
+        assert!(rings_on(curve, &note, &nothing, 1.0));
+        // one that reaches a head at its height is a tie to it; a longer one, or one that
+        // rises, is a slur; a small note's is its slur to its note
+        assert!(!rings_on(curve, &note, &|_| true, 1.0));
+        assert!(!rings_on((10.6, 14.0, 20.73, 21.27), &note, &nothing, 1.0));
+        assert!(!rings_on((10.6, 12.6, 19.9, 21.27), &note, &nothing, 1.0));
+        let mut small = note.clone();
+        small.grace = Some(false);
+        assert!(!rings_on(curve, &small, &nothing, 1.0));
+        // where the curve ends: just before a head, or over its left part
+        assert!(ends_at(12.6, &head(12.9, 20.0), 1.0) && !ends_at(12.6, &head(14.5, 20.0), 1.0));
+    }
+
+    #[test]
+    fn a_ties_curve_ends_by_its_heads_and_a_slurs_stands_off_them() {
+        // a head 1.2 wide at x 10, y 20 (a staff space of 1)
+        let head = Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y: 20.0,
+            size: 4.0,
+        };
+        // a tie over the head: from its middle, 0.73 above; one inside a chord: from just
+        // after the head, at its height
+        assert!(curve_ends_by((10.6, 18.3, 19.27), &head, 1.0));
+        assert!(curve_ends_by((11.4, 19.9, 20.6), &head, 1.0));
+        // a slur stands 0.9 off; a curve that starts by the next note is not this head's; one
+        // drawn through the head is no tie
+        assert!(!curve_ends_by((10.6, 17.5, 19.1), &head, 1.0));
+        assert!(!curve_ends_by((12.4, 18.3, 19.27), &head, 1.0));
+        assert!(!curve_ends_by((10.6, 18.7, 19.98), &head, 1.0));
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {

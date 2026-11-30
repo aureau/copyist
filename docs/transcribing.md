@@ -753,9 +753,11 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | --- | --- |
 | `bf4/8` | a pitch: letter, accidentals (`s` sharp, `f` flat, doubled for double, `n` natural), octave (`c4` is middle C), then `/` and the duration (1 2 4 8 16 32 64 128 256; `0` a double whole note, `00` a long, `000` a maxima; dots after, as many as printed: `c5/1...`). **Pitches are absolute**: in B flat a B flat is written `bf4` every time; `b4` is a B natural, and the compiler prints the accidental. The duration carries on to the next note until another is written; a line's first note must give one |
 | `<bf3 d4 f4>/4` | a chord |
-| `r/4` `R` `s/8` | a rest; the whole bar's rest; time with nothing written (a voice that enters later) |
+| `r/4` `R` `s/8` | a rest; the whole bar's rest; time with nothing written (a voice that enters later, a rest the print hides). A voice may hold rests alone, beside another's notes: `P.2/2: s/4 r/16 r/16 r/8` |
 | `~` | tie (after the duration: the whole note or chord; after a pitch inside a chord: that pitch). It lands on the voice's next note; where that is not of its pitch (or is a rest, or the voice stops or goes blank with `s`), on the note of that pitch that starts where the tied note ends in another voice of the part, on its staff or the part's other |
-| `(` `)` | slur start, end (after the duration) |
+| `~~` | a tie held over the notes that follow (an arpeggio whose notes are each held into the chord after it: `a2/8 e3 g3 cs4~~ g3~~ e3~`, then `<e3 g3 cs4>/2.`). It lands on the part's next note of its pitch that starts where the tied note ends or later, in this bar or the next, whatever its voice has between: the earliest such note, and of several at once its own voice's, then its own staff's. Written where `~` is: after the duration, or after a pitch inside a chord (`<c3 c4~~>/8`). The note it lands on shows no accidental, as with `~`, but is a new note of its voice's line: sung, it takes a lyric token (`_` or `*` where no syllable is printed under it). One with no note to land on by the end of the next bar is refused |
+| `-lv` | a tie's curve after the note that lands on no note (laissez vibrer: left to ring), a chord's on each of its notes; MusicXML's `<tied type="let-ring"/>` |
+| `(` `)` | slur start, end (after the duration). `)` ends its own voice's innermost open slur; with none open in its voice, the one opened last in another voice of its part (its own staff's before the other's), so a slur may start in one voice and end in another (`P.1/2: e4/4( f4`, `P.1: c5/4 d5)`) |
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
 | `-fermatabelow` `-shortfermata` `-longfermata` | a fermata under the note; the angled one; the square one |
@@ -778,16 +780,16 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
 | `\p` `\sf` `\fp` ... | a dynamic before the next note: any run of the letters `p m f s z r n` as printed (`\pppppp`, `\n`, `\sfzp`, `\sfffz`); one MusicXML has no element for is written as `<other-dynamics>` |
-| `\<` `\>` `\!` | a hairpin opens, closes |
+| `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
 | `^"dolce"` `_"cresc."` | words above, below |
-| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends; it is closed in the voice that opened it |
+| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
 | `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both |
-| `\ped` `\ped^` `\ped*` | the pedal down, changed, up |
+| `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |
 | `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |
 | `\8va:voice` `\15ma:voice` `\8vb:voice` `\15mb:voice` | an ottava line over the notes of its own voice alone (the staff's other voice is as printed); that voice's next `\loco` closes it |
 | `\fig:6/4` `\fig:#6/_` | figured bass: the figures top to bottom, `/` between, `_` an extender |
@@ -806,6 +808,7 @@ part from there on:
 | `sa_è` | two syllables on one note (an elision, ‿) |
 | `_` | the syllable before is held over this note (a melisma: the line after the word, or the hyphens inside one) |
 | `*` | nothing on this note |
+| `to\ the` `a\_b` `\*` `\#1` `x\-` `\\` | a backslash takes the character after it as it stands: a space inside a syllable (two words under one note), and the marks read otherwise: an underscore, an asterisk, a sharp after a space (else a comment's start), a hyphen at a syllable's end that is its own, a backslash |
 
 ## What the compiler decides
 

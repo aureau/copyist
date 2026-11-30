@@ -58,6 +58,13 @@ pub struct Ev {
     /// Staff places a tie lands on, from a note before it in whichever voice (`ties::settle`):
     /// a note reached by ties alone takes no syllable.
     pub landed: BTreeSet<i32>,
+    /// Those of `tied` held over the notes that follow (`~~`): the tie lands on the staff's next
+    /// note at the place, not on its voice's next note (`ties::settle`).
+    pub held: BTreeSet<i32>,
+    /// Those of `landed` a held tie lands on: the note takes the pitch the tie carries.
+    pub held_in: BTreeSet<i32>,
+    /// Those of `tied` whose curve ends by its heads, as a tie's does and a slur's does not.
+    pub tie_close: BTreeSet<i32>,
     pub marks: Vec<&'static str>,
     pub dynamic: Option<String>,
     pub slur_open: u32,
@@ -111,6 +118,9 @@ impl Ev {
             beam_polys: BTreeSet::new(),
             tied: BTreeSet::new(),
             landed: BTreeSet::new(),
+            held: BTreeSet::new(),
+            held_in: BTreeSet::new(),
+            tie_close: BTreeSet::new(),
             marks: Vec::new(),
             dynamic: None,
             slur_open: 0,
@@ -2117,7 +2127,8 @@ fn voices_by_a_full_one(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Opti
                     v.0.push(Ev::spacer(bar_len - v.1, x));
                 }
             }
-            // (a voice of rests alone is no voice; the format has four)
+            // (a voice of rests alone is not looked for here, where the rests are given out to
+            // fill the voices: `rests_apart` reads a printed one; a staff has four voices)
             let noted = voices.iter().all(|v| v.0.iter().any(|e| e.is_note()));
             if !fits || !noted || voices.len() > 3 {
                 continue;
@@ -2526,7 +2537,7 @@ fn voices_untimed(
             }
         }
         if v1.iter().all(|e| !e.is_note()) || v2.iter().all(|e| !e.is_note()) {
-            continue; // a voice of rests alone is no voice
+            continue; // a voice of rests alone is not this search's (`rests_apart`)
         }
         match fill_two(v1, v2, sp, bar_len, right, short) {
             Ok(v) => {
@@ -2648,6 +2659,108 @@ fn moved_where_silent(voices: &[Vec<Ev>], moved: &[&Ev]) -> bool {
         }
     }
     true
+}
+
+/// A voice of rests alone, where that is what is printed: some of the bar's printed rests stand
+/// in the columns of notes or rests that, without them, are one voice filling the bar. Those
+/// rests are a second voice (the format writes it: `s/4 r/16 r/16 r/8`), each starting with the
+/// note or rest of the first voice it stands under or over, or where the rest apart before it
+/// ends (and then standing where the first voice's columns have that moment); the time before,
+/// between and after them is blank. Read so only where one choice of rests does this; not in a
+/// bar that may be short, nor with small notes or lengths that are not sure. No rest is made
+/// up: a voice of rests the reader would invent to fill a bar is not this. (Tried last, where
+/// a staff's bar reads no other way: a rest under a staff's first note may be the voice's that
+/// passes to the part's other staff.)
+pub fn rests_apart(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Vec<Vec<Ev>>> {
+    let unsure = |e: &Ev| {
+        e.grace.is_some()
+            || matches!(e.rest, Rest::Blank | Rest::Bar)
+            || e.dots_shared > 0
+            || e.dots_partial
+    };
+    if short || events.iter().any(unsure) || !events.iter().any(|e| e.is_note()) {
+        return None;
+    }
+    let mut evs = events.to_vec();
+    evs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let rests: Vec<usize> = (0..evs.len()).filter(|&i| !evs[i].is_note()).collect();
+    if rests.is_empty() || rests.len() > 8 {
+        return None;
+    }
+    let one_column = |a: &Ev, b: &Ev| (a.x - b.x).abs() < 0.5 * sp;
+    // each reading found: where its rests apart start and what they last, and its voices
+    type Apart = (Vec<(Q, Q)>, Vec<Vec<Ev>>);
+    let mut found: Vec<Apart> = Vec::new();
+    for mask in 1..1u32 << rests.len() {
+        let apart: Vec<usize> = (0..rests.len())
+            .filter(|k| mask >> k & 1 == 1)
+            .map(|k| rests[k])
+            .collect();
+        let main: Vec<usize> = (0..evs.len()).filter(|i| !apart.contains(i)).collect();
+        // the first voice: one after another, each in a column of its own, filling the bar
+        let mut starts: Vec<Q> = Vec::new();
+        let mut t = Q::ZERO;
+        for &i in &main {
+            starts.push(t);
+            t += evs[i].takes();
+        }
+        let beside = main.windows(2).any(|w| one_column(&evs[w[0]], &evs[w[1]]));
+        if t != bar_len || beside || !main.iter().any(|&i| evs[i].is_note()) {
+            continue;
+        }
+        // the rests apart, each where its column says, or after the one before it
+        let mut voice: Vec<Ev> = Vec::new();
+        let mut placed: Vec<(Q, Q)> = Vec::new();
+        let mut end = Q::ZERO;
+        let mut fits = true;
+        for &i in &apart {
+            let e = &evs[i];
+            let under = (0..main.len()).find(|&k| one_column(&evs[main[k]], e));
+            let at = match under {
+                Some(k) => starts[k],
+                // (one in no column of the first voice's follows the rest apart before it,
+                // and stands between the columns around that moment)
+                None if !voice.is_empty()
+                    && (0..main.len()).all(|k| {
+                        let x = evs[main[k]].x;
+                        starts[k] != end && (starts[k] < end) == (x < e.x)
+                    }) =>
+                {
+                    end
+                }
+                None => {
+                    fits = false;
+                    break;
+                }
+            };
+            if at < end || (at > end && !gap_writable(at - end)) {
+                fits = false;
+                break;
+            }
+            if at > end {
+                voice.push(Ev::spacer(at - end, e.x - 0.01));
+            }
+            voice.push(e.clone());
+            placed.push((at, e.takes()));
+            end = at + e.takes();
+        }
+        if !fits || end > bar_len || (end < bar_len && !gap_writable(bar_len - end)) {
+            continue;
+        }
+        if end < bar_len {
+            let x = voice.last().map_or(0.0, |e| e.x + 0.01);
+            voice.push(Ev::spacer(bar_len - end, x));
+        }
+        // (two rests of one length in one column are either's: one reading)
+        if !found.iter().any(|f| f.0 == placed) {
+            let first = main.iter().map(|&i| evs[i].clone()).collect();
+            found.push((placed, vec![first, voice]));
+        }
+    }
+    match found.len() {
+        1 => found.pop().map(|f| f.1),
+        _ => None,
+    }
 }
 
 /// Time a voice may be left blank before its next note: lengths a rest could be written in (no
@@ -3213,6 +3326,67 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(total(&v[1]), Q::int(2));
         assert_eq!(v[1].last().unwrap().rest, Rest::Blank);
+    }
+
+    #[test]
+    fn rests_that_stand_in_another_voices_columns_are_a_voice_of_rests_alone() {
+        let r = |x: f64, dur: Q| {
+            let mut e = Ev::new(Vec::new(), None, None);
+            e.rest = Rest::Printed(Glyph {
+                code: 0xE4E5,
+                x0: x,
+                x1: x + 1.0,
+                y: 2.0,
+                size: 1.0,
+            });
+            (e.dur, e.x) = (dur, x);
+            e
+        };
+        let sixteenth = Q::new(1, 4);
+        // 2/4: eight sixteenths, and under the fifth a sixteenth rest, then another under the
+        // sixth and an eighth rest under the seventh: a hidden quarter rest, then those
+        let notes: Vec<Ev> = (0..8)
+            .map(|k| note(4.0 * k as f64, 0.0, sixteenth, true))
+            .collect();
+        let mut evs = notes.clone();
+        evs.extend([
+            r(16.0, sixteenth),
+            r(20.0, sixteenth),
+            r(24.0, Q::new(1, 2)),
+        ]);
+        let voices = rests_apart(&evs, 1.0, Q::int(2), false).unwrap();
+        assert_eq!(voices.len(), 2);
+        assert!(voices[0].iter().all(|e| e.is_note()) && voices[0].len() == 8);
+        let lower: Vec<(bool, Q)> = (voices[1].iter())
+            .map(|e| (e.rest == Rest::Blank, e.dur))
+            .collect();
+        let want = [
+            (true, Q::ONE),
+            (false, sixteenth),
+            (false, sixteenth),
+            (false, Q::new(1, 2)),
+        ];
+        assert_eq!(lower, want);
+        // a rest the first voice needs is its own: a dotted quarter, an eighth and two eighth
+        // rests in 6/8, with a third eighth rest under the first note
+        let evs = vec![
+            note(0.0, 0.0, Q::new(3, 2), false),
+            r(0.2, Q::new(1, 2)),
+            note(8.0, 0.0, Q::new(1, 2), false),
+            r(12.0, Q::new(1, 2)),
+            r(16.0, Q::new(1, 2)),
+        ];
+        let voices = rests_apart(&evs, 1.0, Q::int(3), false).unwrap();
+        assert_eq!((voices[0].len(), voices[1].len()), (4, 2));
+        assert!(voices[1][1].rest == Rest::Blank && voices[1][1].dur == Q::new(5, 2));
+        // no rest is made up, and none is set apart that stands in no column of the notes':
+        // a bar a quarter short stays unread, and so does one with a rest between two columns
+        assert!(rests_apart(&notes[..6], 1.0, Q::int(2), false).is_none());
+        let mut between = notes.clone();
+        between.push(r(18.0, sixteenth));
+        assert!(rests_apart(&between, 1.0, Q::int(2), false).is_none());
+        // nor in a bar that may be short
+        assert!(rests_apart(&evs, 1.0, Q::int(3), true).is_none());
     }
 
     fn rest(x: f64, y: f64, dur: Q) -> Ev {

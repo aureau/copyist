@@ -241,9 +241,34 @@ pub fn write_voice_across(
     beat: Q,
     change: Option<KeyChange>,
 ) -> Res<(String, BTreeMap<i32, i32>)> {
+    let none = BTreeMap::new();
+    let (line, ties, _) = write_voice_held(
+        events, fifths, printed, printed_on, ties_in, &none, beat, change,
+    )?;
+    Ok((line, ties))
+}
+
+/// The pitches ties carry on, as {place: alteration}.
+pub type Carried = BTreeMap<i32, i32>;
+
+/// [`write_voice_across`], with the ties held over the notes that follow them (`~~`, `Ev::held`):
+/// `held_in` is the pitch each carries from the bar before, by place, for the note it lands on
+/// (`Ev::held_in`); the third thing given back is what this voice's carry on.
+#[allow(clippy::too_many_arguments)]
+pub fn write_voice_held(
+    events: &[Ev],
+    fifths: i32,
+    printed: &[(Q, i32, i32)],
+    printed_on: &BTreeMap<u8, Vec<(Q, i32, i32)>>,
+    ties_in: &BTreeMap<i32, i32>,
+    held_in: &BTreeMap<i32, i32>,
+    beat: Q,
+    change: Option<KeyChange>,
+) -> Res<(String, Carried, Carried)> {
     let mut said = change.is_none_or(|c| !c.say);
     let mut toks: Vec<String> = Vec::new();
     let mut out_ties = BTreeMap::new();
+    let mut held_out = BTreeMap::new();
     // the beams by the notes that take time; a grace note's are its own
     let timed: Vec<usize> = (0..events.len())
         .filter(|&i| events[i].grace.is_none())
@@ -342,13 +367,19 @@ pub fn write_voice_across(
                     } else if let Some(&alt) = out_ties.get(&place) {
                         // tied from the voice's note before: its pitch
                         (alt, "")
+                    } else if let Some(&alt) =
+                        held_in.get(&place).filter(|_| e.held_in.contains(&place))
+                    {
+                        // a tie held over from the bar before lands here: its pitch
+                        (alt, "")
                     } else {
                         (so_far(place, true), "")
                     };
                     alts.insert(place, alt);
                     let mut nm = pitch_name(place, alt) + mark;
-                    if e.places.len() > 1 && e.tied.contains(&place) && e.tied != places {
-                        nm.push('~');
+                    // (a chord's ties a pitch at a time where they are not all alike)
+                    if e.places.len() > 1 && e.tied.contains(&place) && !tied_alike(e) {
+                        nm.push_str(if e.held.contains(&place) { "~~" } else { "~" });
                     }
                     names.push(nm);
                 }
@@ -359,8 +390,8 @@ pub fn write_voice_across(
                 }
                 t.push('/');
                 t.push_str(&dur_token(e.written())?);
-                if !e.tied.is_empty() && e.tied.is_superset(&places) {
-                    t.push('~');
+                if !e.tied.is_empty() && e.tied.is_superset(&places) && tied_alike(e) {
+                    t.push_str(if e.held.is_empty() { "~" } else { "~~" });
                 }
                 if let Some(st) = e.on_staff {
                     t.push_str(&format!("@{st}"));
@@ -398,7 +429,10 @@ pub fn write_voice_across(
                         t.push_str(&format!("-head:{sh}"));
                     }
                 }
-                out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
+                // (a tie held over what follows is not the next note's: `held_out`)
+                let plain = e.tied.iter().filter(|p| !e.held.contains(p));
+                out_ties = plain.map(|p| (*p, alts[p])).collect();
+                held_out.extend(e.held.iter().map(|p| (*p, alts[p])));
             }
         }
         for m in &e.marks {
@@ -416,7 +450,14 @@ pub fn write_voice_across(
     if let Some(c) = change.filter(|_| !said) {
         toks.push(format!("\\key:{}", c.fifths));
     }
-    Ok((toks.join(" "), out_ties))
+    Ok((toks.join(" "), out_ties, held_out))
+}
+
+/// Whether a note's ties are written once after its length: every place of it tied, and all of
+/// them plain (`~`) or all held over what follows (`~~`).
+fn tied_alike(e: &Ev) -> bool {
+    let all = |s: &BTreeSet<i32>| e.places.iter().all(|p| s.contains(p));
+    all(&e.tied) && (all(&e.held) || !e.places.iter().any(|p| e.held.contains(p)))
 }
 
 #[cfg(test)]

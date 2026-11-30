@@ -5,6 +5,11 @@
 //! kept where it has such a note to land on, moved to the note of the other voice that shares
 //! its head where only that one has, and dropped where neither has (the curve was a slur's).
 //! The note a tie lands on is marked (`Ev::landed`): it takes no syllable.
+//!
+//! A tie that passes over later notes of its own voice (an arpeggio whose notes are each held
+//! into the chord that follows) is written `~~`: it lands on the staff's next note at its place,
+//! in its bar or the next (`Ev::held`, and `Ev::held_in` on the note it lands on, which takes
+//! the pitch it carries).
 
 use std::collections::BTreeSet;
 
@@ -79,6 +84,7 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
         found.first().copied()
     };
     let mut lands: Vec<(At, i32)> = Vec::new();
+    let mut holds: Vec<(At, At, i32)> = Vec::new();
     for b in 0..all.len() {
         for st in 0..staves {
             let Some(vs) = voices(all, b, st) else {
@@ -152,6 +158,17 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
                         if moved.is_none() && own.is_some() {
                             continue;
                         }
+                        // held over the notes that follow, to the staff's next note at its place
+                        let ends = (b, on[k] + e.takes());
+                        // (only a curve that ends by its heads: a slur over notes that
+                        // come back to their first pitch does not)
+                        let held = (moved.is_none() && e.tie_close.contains(&place))
+                            .then(|| held_landing(all, st, ends, place, me))
+                            .flatten();
+                        if let Some(to) = held {
+                            holds.push((me, to, place));
+                            continue;
+                        }
                         if moved.is_none() {
                             crate::doubt::tie_dropped(&mut all[hands_over.0][st]);
                         }
@@ -172,12 +189,59 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
             vs[vi][k].landed.insert(place);
         }
     }
+    for (from, to, place) in holds {
+        if let Ok(vs) = &mut all[from.0][from.1] {
+            vs[from.2][from.3].held.insert(place);
+        }
+        if let Ok(vs) = &mut all[to.0][to.1] {
+            vs[to.2][to.3].landed.insert(place);
+            vs[to.2][to.3].held_in.insert(place);
+        }
+    }
+}
+
+/// Where a tie that passes over the notes after it lands: the staff's next note at its place
+/// (in whichever voice; the tied note's own first) that starts where the tied note ends or
+/// later, in its bar or anywhere in the next. None where the first note there has an accidental
+/// of its own (another pitch: the curve was a slur's), or there is none.
+fn held_landing(
+    all: &[BarVoices],
+    st: usize,
+    (b, end): (usize, Q),
+    place: i32,
+    not: At,
+) -> Option<At> {
+    for c in [b, b + 1] {
+        let Some(Ok(vs)) = all.get(c).and_then(|bar| bar.get(st)) else {
+            return None;
+        };
+        // the notes at the place from there on: (onset, another voice's, where)
+        let mut at: Vec<(Q, bool, At)> = Vec::new();
+        for (vi, v) in vs.iter().enumerate() {
+            for (k, (e, on)) in v.iter().zip(onsets(v)).enumerate() {
+                let here = e.is_note() && e.grace.is_none() && e.places.contains(&place);
+                if here && (c > b || on >= end) && (c, st, vi, k) != not {
+                    at.push((on, vi != not.2, (c, st, vi, k)));
+                }
+            }
+        }
+        let Some(first) = at.iter().map(|a| a.0).min() else {
+            continue;
+        };
+        at.retain(|a| a.0 == first);
+        at.sort_by_key(|a| a.1);
+        let takes_it = |a: &(Q, bool, At)| takes(&vs[a.2 .2][a.2 .3], place);
+        return at.iter().all(takes_it).then(|| at[0].2);
+    }
+    None
 }
 
 /// Whether a note is reached by ties alone: every one of its places has a tie landing on it
 /// (`carried`: the places tied over from the system before, for a system's first note).
 pub fn tied_into(e: &Ev, carried: &BTreeSet<i32>) -> bool {
-    !e.places.is_empty() && (e.places.iter()).all(|p| e.landed.contains(p) || carried.contains(p))
+    // (a note a held tie lands on is a new note of its voice's line, and takes its token)
+    let landed = |p: &i32| e.landed.contains(p) && !e.held_in.contains(p);
+    !e.places.is_empty() && (e.places.iter()).all(|p| landed(p) || carried.contains(p))
 }
 
 /// The places tied over a bar's end: those of each voice's last note, where a note ends it.
@@ -211,6 +275,7 @@ mod tests {
 
     fn tied(mut e: Ev) -> Ev {
         e.tied = e.places.iter().copied().collect();
+        e.tie_close = e.tied.clone();
         e
     }
 
@@ -252,6 +317,65 @@ mod tests {
     }
 
     #[test]
+    fn a_tie_held_over_the_notes_that_follow_lands_on_the_next_note_at_its_place() {
+        // an arpeggio a2 e3 g3 c4 g3 e3, its last three notes each tied into the next bar's
+        // chord: the last note's tie is a plain one, the two before it are held over
+        let eighth = Q::new(1, 2);
+        let arp = |places: [i32; 6], tied_from: usize| -> Vec<Ev> {
+            let note = |(i, p): (usize, &i32)| {
+                let e = note(10.0 * i as f64, *p, eighth);
+                if i >= tied_from {
+                    tied(e)
+                } else {
+                    e
+                }
+            };
+            places.iter().enumerate().map(note).collect()
+        };
+        let chord = |accidental: bool| {
+            let mut e = note(70.0, 23, Q::int(3));
+            e.places = vec![23, 25, 28];
+            e.place_of = vec![23, 25, 28];
+            if accidental {
+                e.accs.insert(28, (0, false));
+            }
+            e
+        };
+        let mut all: Vec<BarVoices> = vec![
+            vec![Ok(vec![arp([19, 23, 25, 28, 25, 23], 3)])],
+            vec![Ok(vec![vec![chord(false)]])],
+        ];
+        settle(&mut all, &names()[..1]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        let held = |k: usize| v[k].held.iter().copied().collect::<Vec<i32>>();
+        assert_eq!((held(3), held(4), held(5)), (vec![28], vec![25], vec![]));
+        assert!(v[5].tied.contains(&23) && v[2].tied.is_empty());
+        let to = &all[1][0].as_ref().unwrap()[0][0];
+        assert_eq!(to.held_in, [25, 28].into_iter().collect());
+        // (for the words it is a note like any other: it takes a token)
+        assert!(to.landed.contains(&23) && !tied_into(to, &BTreeSet::new()));
+        // where the chord's note has an accidental of its own, that curve was no tie
+        let mut all: Vec<BarVoices> = vec![
+            vec![Ok(vec![arp([19, 23, 25, 28, 25, 23], 3)])],
+            vec![Ok(vec![vec![chord(true)]])],
+        ];
+        settle(&mut all, &names()[..1]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        assert!(v[3].tied.is_empty() && v[3].held.is_empty());
+        assert_eq!(v[4].held, [25].into_iter().collect());
+        // it lands on the first note at its place and no later one: a note of the place
+        // between, with another tie's or none, is where it stops
+        let mut all: Vec<BarVoices> = vec![
+            vec![Ok(vec![arp([28, 23, 25, 28, 25, 23], 0)])],
+            vec![Ok(vec![vec![chord(false)]])],
+        ];
+        settle(&mut all, &names()[..1]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        assert!(v[0].held.contains(&28) && v[3].landed.contains(&28));
+        assert!(v[3].held.contains(&28));
+    }
+
+    #[test]
     fn no_tie_lands_on_a_head_two_voices_share_under_an_accidental() {
         // the next bar's two voices share a head with a natural, read on the upper voice's note
         let mut upper = note(20.0, 28, Q::ONE);
@@ -283,7 +407,8 @@ mod tests {
     #[test]
     fn a_tie_inside_a_bar_lands_where_its_note_ends() {
         // the lower voice's c4 quarter is tied; its own next note is e4, and the upper voice has
-        // a c4 on the second quarter: the tie lands there. A c4 a quarter later would not do
+        // a c4 on the second quarter: the tie lands there. To a c4 half a quarter later it is
+        // held over (`~~`)
         let upper = |x: f64, rest: Q| {
             let mut blank = Ev::spacer(rest, 0.0);
             blank.rest = crate::staff::Rest::Blank;
@@ -302,7 +427,8 @@ mod tests {
             vec![Ok(vec![vec![note(30.0, 30, Q::int(2))]])],
         ];
         settle(&mut all, &names()[..1]);
-        assert!(all[0][0].as_ref().unwrap()[1][0].tied.is_empty());
+        let vs = all[0][0].as_ref().unwrap();
+        assert!(vs[1][0].held.contains(&28) && vs[0][1].held_in.contains(&28));
     }
 
     #[test]
