@@ -174,6 +174,17 @@ fn opening_clef(gs: &[Glyph], st: &Staff, first_event: f64) -> Option<&'static s
         .map(|c| c.1)
 }
 
+/// The clefs before a system's first note or rest, in order, each with where it stands.
+fn clefs_before(gs: &[Glyph], st: &Staff, first_event: f64) -> Vec<(f64, &'static str)> {
+    let mut clefs: Vec<(f64, &'static str)> = gs
+        .iter()
+        .filter(|g| g.x0 < first_event)
+        .filter_map(|g| Some((g.x0, clef_of(g, st)?)))
+        .collect();
+    clefs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    clefs
+}
+
 pub(crate) fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
     if ts.iter().any(|g| g.code == smufl::COMMON) {
         return Ok((4, 4));
@@ -617,14 +628,23 @@ fn system_keys(
                 .unwrap_or(Some(carry.fifths))
         })
         .collect();
+    // (a clef changed at once stands after the staff's opening clef and its signature, which
+    // is set for the opening clef: up to that second clef the staff is in its first)
+    let openings: Vec<Vec<(f64, &'static str)>> = (staff_glyphs.iter().zip(staves))
+        .map(|(gs, st)| clefs_before(gs, st, first_event))
+        .collect();
     let clef_bottom = |i: usize, x: f64| {
         let run = &clef_runs[i];
-        smufl::clef_bottom(
+        let opening = match &openings[i][..] {
+            [first, second, ..] if x < second.0 => Some(first.1),
+            _ => None,
+        };
+        smufl::clef_bottom(opening.unwrap_or_else(|| {
             run.iter()
                 .rev()
                 .find(|(cx, _)| *cx < x)
-                .map_or(run[0].1, |c| c.1),
-        )
+                .map_or(run[0].1, |c| c.1)
+        }))
     };
     crate::key::keys(
         staff_glyphs,
@@ -4212,6 +4232,9 @@ mod tests {
         assert_eq!(opening_clef(&gs, &st, 12.0), Some("treble"));
         assert_eq!(opening_clef(&gs[..1], &st, 12.0), Some("bass"));
         assert_eq!(opening_clef(&gs[2..], &st, 12.0), None);
+        // (the signature between the two is set for the first)
+        let both = clefs_before(&gs, &st, 12.0);
+        assert_eq!((both[0].1, both[1].1, both.len()), ("bass", "treble", 2));
         // a C clef is the clef of the line it is set on
         assert_eq!(clef_of(&g(0xE05C, 1.0, 22.0), &st), Some("alto"));
         assert_eq!(clef_of(&g(0xE05C, 1.0, 21.0), &st), Some("tenor"));

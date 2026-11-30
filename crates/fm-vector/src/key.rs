@@ -18,8 +18,11 @@ fn order(sharps: bool, clef_bottom: i32) -> [i32; 7] {
         2 => 0,
         3 => -1,
         4 => -2,
-        _ if sharps => return [2, 6, 3, 7, 4, 8, 5],
-        _ => 1,
+        1 if sharps => return [2, 6, 3, 7, 4, 8, 5],
+        1 => 1,
+        // (another clef: the treble's letters, a step lower for each step its bottom line is
+        // higher; the octave is the engraver's)
+        b => 2 - b,
     };
     (if sharps { SHARPS } else { FLATS }).map(|p| p + shift)
 }
@@ -67,9 +70,18 @@ impl Found {
     }
 }
 
-/// `places` are some in a row of `order`, from its `from`th.
-fn in_order(places: &[i32], order: &[i32; 7], from: usize) -> bool {
-    from + places.len() <= 7 && places.iter().zip(&order[from..]).all(|(a, b)| a == b)
+/// `places` are some in a row of `order`, from its `from`th. Under a clef whose signatures'
+/// heights are not known here (`by_letter`: a soprano, mezzo-soprano or baritone clef), each
+/// on the same letter as the order's, in whichever octave the engraver set it.
+fn in_order(places: &[i32], order: &[i32; 7], from: usize, by_letter: bool) -> bool {
+    let same = |a: &i32, b: &i32| a == b || (by_letter && (a - b).rem_euclid(7) == 0);
+    from + places.len() <= 7 && places.iter().zip(&order[from..]).all(|(a, b)| same(a, b))
+}
+
+/// Whether the clef whose bottom line is the place `clef_bottom` is one whose signatures are
+/// told by their letters alone (`in_order`): not the treble, alto, bass or tenor clef.
+fn by_letter(clef_bottom: i32) -> bool {
+    !matches!(clef_bottom.rem_euclid(7), 1..=4)
 }
 
 /// How many of `run`'s accidentals (each its alteration and its place on the staff), from its
@@ -78,6 +90,7 @@ fn in_order(places: &[i32], order: &[i32; 7], from: usize) -> bool {
 /// and of sharps (flats negative).
 fn valid_prefix(run: &[(i32, i32)], clef_bottom: i32) -> (usize, usize, i32) {
     let (sharps, flats) = (order(true, clef_bottom), order(false, clef_bottom));
+    let loose = by_letter(clef_bottom);
     let mut best = (0, 0, 0);
     for n in 1..=run.len() {
         let part = &run[..n];
@@ -85,12 +98,14 @@ fn valid_prefix(run: &[(i32, i32)], clef_bottom: i32) -> (usize, usize, i32) {
         let naturals: Vec<i32> = part[..nat].iter().map(|a| a.1).collect();
         let rest: Vec<i32> = part[nat..].iter().map(|a| a.1).collect();
         let naturals_ok = nat == 0
-            || (0..7).any(|k| in_order(&naturals, &sharps, k) || in_order(&naturals, &flats, k));
+            || (0..7).any(|k| {
+                in_order(&naturals, &sharps, k, loose) || in_order(&naturals, &flats, k, loose)
+            });
         let alt = part.get(nat).map_or(0, |a| a.0);
         let rest_ok = part[nat..].iter().all(|a| a.0 == alt)
             && match alt {
-                1 => in_order(&rest, &sharps, 0),
-                -1 => in_order(&rest, &flats, 0),
+                1 => in_order(&rest, &sharps, 0, loose),
+                -1 => in_order(&rest, &flats, 0, loose),
                 _ => rest.is_empty(),
             };
         if naturals_ok && rest_ok {
@@ -756,6 +771,21 @@ mod tests {
             false,
         );
         assert_eq!(k.at, vec![vec![Some(0)]]);
+    }
+
+    #[test]
+    fn a_signature_under_a_soprano_clef_is_told_by_its_letters() {
+        // the bottom line is c4: a sharp on f (the second space, or an octave up) is one sharp,
+        // then one on c; a sharp on g first is no signature
+        let c4 = crate::smufl::clef_bottom("soprano");
+        assert_eq!(valid_prefix(&[(1, 3)], c4), (1, 0, 1));
+        assert_eq!(valid_prefix(&[(1, 10), (1, 7)], c4), (2, 0, 2));
+        assert_eq!(valid_prefix(&[(1, 4)], c4), (0, 0, 0));
+        assert_eq!(valid_prefix(&[(-1, 6), (-1, 2)], c4), (2, 0, -2));
+        // (a treble clef's are told by their places: f5, not f4)
+        let e4 = crate::smufl::clef_bottom("treble");
+        assert_eq!(valid_prefix(&[(1, 8)], e4), (1, 0, 1));
+        assert_eq!(valid_prefix(&[(1, 1)], e4), (0, 0, 0));
     }
 
     #[test]
