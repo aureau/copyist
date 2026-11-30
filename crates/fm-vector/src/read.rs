@@ -669,6 +669,19 @@ fn first_staff_floor(top: f64, sp: f64, ceiling: f64) -> f64 {
     }
 }
 
+/// The foot of a system's last staff's band: 6 spaces under it, or halfway to the next staff
+/// down the page when that is nearer (a system set close above the next one: a note over the
+/// next system's top staff is that staff's).
+fn band_floor(pg: &Page, last: &Staff, sp: f64) -> f64 {
+    let below = pg
+        .staves()
+        .iter()
+        .map(|s| s.top())
+        .filter(|&t| t > last.bottom() + 0.5 * sp)
+        .fold(f64::MAX, f64::min);
+    (last.bottom() + 6.0 * sp).min((last.bottom() + below) / 2.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_system(
     pg: &Page,
@@ -696,7 +709,7 @@ fn read_system(
                 (mine[i - 1].bottom() + mine[i].top()) / 2.0
             };
             let hi = if i + 1 == mine.len() {
-                last_staff_ceiling(mine[i].bottom(), sp, floor)
+                last_staff_ceiling(mine[i].bottom(), sp, floor).min(band_floor(pg, &mine[i], sp))
             } else {
                 (mine[i].bottom() + mine[i + 1].top()) / 2.0
             };
@@ -1200,11 +1213,18 @@ fn read_system(
             })
             .collect();
         let a_x = a_all.iter().map(|&t| ev(t).x).fold(f64::MIN, f64::max);
+        // (of two at one height, two voices' unison set side by side: the one it starts by)
         let a = a_all
             .iter()
             .copied()
             .filter(|&t| ev(t).x > a_x - 1.0 * sp)
-            .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+            .min_by(|&p, &q| {
+                dy(p).total_cmp(&dy(q)).then(
+                    (c.x0 - ev(p).right())
+                        .abs()
+                        .total_cmp(&(c.x0 - ev(q).right()).abs()),
+                )
+            });
         let b_all: Vec<(usize, usize)> = notes
             .iter()
             .copied()
@@ -1255,7 +1275,12 @@ fn read_system(
                             && u != a
                             && ev(u).heads.iter().any(|h| (h.y - hy).abs() < 0.2 * sp)
                     })
-                    .min_by(|&p, &q| (p.0, ev(p).x).partial_cmp(&(q.0, ev(q).x)).unwrap());
+                    .min_by(|&p, &q| {
+                        (p.0, ev(p).x)
+                            .partial_cmp(&(q.0, ev(q).x))
+                            .unwrap()
+                            .then((Some(p) != bnext).cmp(&(Some(q) != bnext)))
+                    });
                 let is_tie = match bnext {
                     None => true,
                     Some(bn) => {
@@ -2510,6 +2535,33 @@ mod tests {
             "a slur in Q.1/1 from bar 9 never ends"
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_system_set_close_over_the_next_ends_its_band_halfway() {
+        // staves at 10 and 24 (a space apart): the first's band would reach 6 under its foot (20),
+        // past the next one's top; it stops halfway (19)
+        let line = |y: f64| crate::page::HLine {
+            x0: 0.0,
+            x1: 90.0,
+            y,
+            w: 0.1,
+        };
+        let pg = Page {
+            width: 100.0,
+            hlines: [10.0, 24.0]
+                .iter()
+                .flat_map(|&t| (0..5).map(move |k| line(t + k as f64)))
+                .collect(),
+            ..Page::default()
+        };
+        assert_eq!(band_floor(&pg, &staff(10.0), 1.0), 19.0);
+        // alone on its page: six spaces
+        let alone = Page {
+            hlines: pg.hlines[..5].to_vec(),
+            ..pg.clone()
+        };
+        assert_eq!(band_floor(&alone, &staff(10.0), 1.0), 20.0);
     }
 
     #[test]
