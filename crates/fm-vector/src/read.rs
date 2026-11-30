@@ -43,6 +43,10 @@ pub struct Unread {
     /// Where the bar is and what was seen in it, for whoever reads it instead (a person, or a
     /// reader of its picture). None where the bar was lost before its place was known.
     pub place: Option<Place>,
+    /// The same bar on the part's other staves (a piano's other hand), read or not, by staff: a
+    /// note set between two staves, or beamed from one to the other, may have been given to
+    /// either.
+    pub beside: Vec<(String, Place)>,
 }
 
 /// A staff's bar on its page, and the notes and rests seen in it. Their pitches are sure (a
@@ -545,6 +549,13 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
     }
     for u in unread.iter_mut() {
         u.place = carry.places.get(&(u.bar, u.staff.clone())).cloned();
+        let part = |s: &str| s.split('.').next().unwrap_or(s).to_string();
+        u.beside = carry
+            .places
+            .range((u.bar, String::new())..(u.bar + 1, String::new()))
+            .filter(|((_, st), _)| *st != u.staff && part(st) == part(&u.staff))
+            .map(|((_, st), p)| (st.clone(), p.clone()))
+            .collect();
     }
     for u in &unread {
         notices.push(format!("not read, left as a rest: {}", u.why));
@@ -1500,6 +1511,7 @@ fn read_system(
                         staff: names[i].clone(),
                         why: e.0,
                         place: None,
+                        beside: Vec::new(),
                     });
                     let mut rest = Ev::spacer(bar_len(bar_times[b]), l);
                     rest.rest = crate::staff::Rest::Bar;
@@ -2056,6 +2068,7 @@ fn read_system(
                         staff: names[i].clone(),
                         why: e.0,
                         place: None,
+                        beside: Vec::new(),
                     });
                     let mut rest = Ev::spacer(len, edges[b]);
                     rest.rest = crate::staff::Rest::Bar;
@@ -2116,6 +2129,7 @@ fn read_system(
                         staff: name.clone(),
                         why: format!("bar {number}, {name}: {}", e.0),
                         place: None,
+                        beside: Vec::new(),
                     });
                     let mut rest = Ev::spacer(len, edges[b]);
                     rest.rest = crate::staff::Rest::Bar;
@@ -2561,6 +2575,7 @@ fn blank_bar(text: &mut String, msg: &str) -> Option<Unread> {
         staff,
         why: format!("bar {number}, {}: {}", part_staff, &msg[at + 1..]),
         place: None,
+        beside: Vec::new(),
     })
 }
 
@@ -2608,6 +2623,7 @@ fn blank_named(done: &mut String, text: &mut String, msg: &str) -> Option<Vec<Un
                     why: format!("bar {bar}, {name}: {why}"),
                     staff: name,
                     place: None,
+                    beside: Vec::new(),
                 });
             }
         }
@@ -2761,6 +2777,7 @@ fn without_lines_or_bars(
                 why: format!("bar {bar}, {name}: under an ottava line that pairs with no other"),
                 staff: name,
                 place: None,
+                beside: Vec::new(),
             });
         }
     }

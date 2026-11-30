@@ -57,6 +57,17 @@ fn main() {
                         p.seen.join("; ")
                     )
                 });
+                // (then the part's other staves in that bar: staff|y0|y1|seen, ` || ` between)
+                let beside: Vec<String> = u
+                    .beside
+                    .iter()
+                    .map(|(st, p)| format!("{st}|{:.1}|{:.1}|{}", p.y0, p.y1, p.seen.join("; ")))
+                    .collect();
+                let place = if place.is_empty() {
+                    place
+                } else {
+                    format!("{place}\t{}", beside.join(" || "))
+                };
                 println!("unread\t{}\t{}\t{}{place}", u.bar, u.staff, u.why);
             }
             for n in r.notices {

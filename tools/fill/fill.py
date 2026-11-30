@@ -3,15 +3,16 @@
 The reader (fm-vector) leaves a staff's bar it cannot time as a bar's rest and says where it is and
 what it saw in it: every notehead's pitch, which is sure, and each note's length by its head, flags,
 beams and dots. What it could not make out is how the notes share the bar (voices, hidden rests,
-tuplets). A reader of pictures (a person, or a model) can: it is shown the bar cut from the PDF
-with what the reader saw, and writes the staff's line or lines of .fmn. The answer is kept only if
-it holds up: the score compiles with it (every voice fills the bar), and its notes are the
-noteheads the reader saw, pitch for pitch. Else the bar stays a rest.
+tuplets), and sometimes which of a part's two staves a note between them is on. A reader of
+pictures (a person, or a model) can: it is shown the bar cut from the PDF, across the part's staves,
+with what the reader saw, and writes the lines of .fmn. The answer is kept only if it holds up: the
+score compiles with it (every voice fills the bar), and its notes across the part's staves are the
+noteheads the reader saw there, pitch for pitch. Else the bar stays a rest.
 
   fill.py requests READING.log READING.fmn SCORE.pdf DIR
-        one request per unread staff's bar into DIR: NNN.json (the bar, its staff, the time and key,
-        what was seen, the bar as read on its other staves) and NNN.png (the bar, with the bars
-        beside it and the staves above and below)
+        one request per part's bar with an unread staff into DIR: NNN.json (the bar, the part's
+        staves and which are unread, the time and key, what was seen on each, the bar as read) and
+        NNN.png (the bar across the part's staves, with the bars beside it)
   fill.py try DIR/NNN.json ANSWER.txt
         would this answer be kept? Prints ACCEPTED, or REFUSED and why.
   fill.py apply READING.fmn DIR OUT.fmn [OUT.musicxml]
@@ -21,7 +22,8 @@ The reading's log is what `read_pdf` printed (its `unread` lines). Needs pdftopp
 pictures and the `compile` example of fm-transcribe built (cargo build --release --examples);
 COMPILE names it if it is elsewhere.
 
-An answer is the staff's voice lines for that bar as they would stand in the .fmn, e.g.
+An answer is the voice lines of that bar as they would stand in the .fmn, for every unread staff
+of the part, and for a staff that was read too if a note must move from or to it:
 
     P.1: c5/4 d5 e5/2
     P.1/2: g4/1
@@ -31,7 +33,7 @@ import json, os, re, subprocess, sys, tempfile
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = ".exe" if os.name == "nt" else ""
 COMPILE = os.environ.get("COMPILE", os.path.join(REPO, "target", "release", "examples", "compile" + EXE))
-STEPS = "cdefgab"
+OTTAVA = {"\\8va": 1, "\\8vb": -1, "\\15ma": 2, "\\15mb": -2, "\\loco": 0}
 
 
 def unread_of(log):
@@ -42,15 +44,18 @@ def unread_of(log):
         p = l.rstrip("\n").split("\t")
         if len(p) < 11:
             continue  # no place: lost before it was known
+        beside = {}
+        for b in (p[11].split(" || ") if len(p) > 11 and p[11] else []):
+            st, y0, y1, seen = b.split("|", 3)
+            beside[st] = {"y0": float(y0), "y1": float(y1), "seen": [s for s in seen.split("; ") if s]}
         out.append({"bar": p[1], "staff": p[2], "why": re.sub(r"^bar -?\d+, [\w.]+: ", "", p[3]),
                     "page": int(p[4]), "x0": float(p[5]), "x1": float(p[6]), "y0": float(p[7]), "y1": float(p[8]),
-                    "time": p[9], "seen": [s for s in p[10].split("; ") if s]})
+                    "time": p[9], "seen": [s for s in p[10].split("; ") if s], "beside": beside})
     return out
 
 
-def bar_block(text, bar):
+def bar_block(lines, bar):
     """(start, end) of the lines of bar `bar` in the .fmn, its `bar` line included."""
-    lines = text.split("\n")
     a = b = None
     for i, l in enumerate(lines):
         if l.startswith("bar "):
@@ -64,137 +69,158 @@ def bar_block(text, bar):
     return a, (b if b is not None else len(lines))
 
 
-def key_at(text, bar):
-    """The last `key` line at or before the bar."""
-    key = None
-    for l in text.split("\n"):
+def base_of(label):
+    """The staff of a line's label (`P.1`, `P.1/2`, `V lyrics`)."""
+    return label.split()[0].split("/")[0]
+
+
+def state_before(lines, upto, staves):
+    """The key in force, and each staff's ottava (octaves up) at the bar's start."""
+    key, ott = None, {s: 0 for s in staves}
+    for l in lines[:upto]:
         if l.startswith("key "):
             key = l.strip()
-        if l.startswith("bar ") and l.split()[1] == bar:
-            # (a key line inside the bar's block follows its `bar` line)
-            continue
-    lines = text.split("\n")
-    blk = bar_block(text, bar)
-    key = None
-    for l in lines[:blk[1]] if blk else lines:
-        if l.startswith("key "):
-            key = l.strip()
-    return key
+        elif ":" in l and not l.startswith(("bar ", "part ", "title", "composer")):
+            st = base_of(l.split(":")[0])
+            if st in ott:
+                for t in l.split(":", 1)[1].split():
+                    if t in OTTAVA:
+                        ott[st] = OTTAVA[t]
+    return key, ott
 
 
 def requests(log, fmn, pdf, out):
     os.makedirs(out, exist_ok=True)
-    text = open(fmn, encoding="utf-8").read()
-    n = 0
+    lines = open(fmn, encoding="utf-8").read().split("\n")
+    by_bar = {}
     for u in unread_of(log):
-        blk = bar_block(text, u["bar"])
-        if blk is None or not u["seen"]:
+        part = u["staff"].split(".")[0]
+        by_bar.setdefault((u["bar"], part), []).append(u)
+    n = 0
+    for (bar, part), us in by_bar.items():
+        blk = bar_block(lines, bar)
+        if blk is None:
             continue
-        lines = text.split("\n")
+        staves = {}
+        for u in us:
+            staves[u["staff"]] = {"unread": True, "why": u["why"], "seen": u["seen"], "y0": u["y0"], "y1": u["y1"]}
+        for u in us:
+            for st, b in u["beside"].items():
+                staves.setdefault(st, {"unread": False, "seen": b["seen"], "y0": b["y0"], "y1": b["y1"]})
+        if not any(s["seen"] for s in staves.values()):
+            continue
+        u = us[0]
+        key, ott = state_before(lines, blk[0], staves)
+        for st in staves:
+            staves[st]["ottava"] = ott[st]
         n += 1
         name = f"{n:03}"
         sp = (u["y1"] - u["y0"]) / 4
+        top = min(s["y0"] for s in staves.values())
+        bottom = max(s["y1"] for s in staves.values())
         w = u["x1"] - u["x0"]
         r = max(110, min(300, 900 * 72 / max(w, 40)))
         k = r / 72
-        pad_x, pad_y = 0.35 * w + 3 * sp, 9 * sp
+        pad_x, pad_y = 0.35 * w + 3 * sp, 10 * sp
         subprocess.run(["pdftoppm", "-png", "-r", f"{r:.0f}", "-singlefile", "-f", str(u["page"]), "-l", str(u["page"]),
-                        "-x", str(max(0, int((u["x0"] - pad_x) * k))), "-y", str(max(0, int((u["y0"] - pad_y) * k))),
-                        "-W", str(int((w + 2 * pad_x) * k)), "-H", str(int((u["y1"] - u["y0"] + 2 * pad_y) * k)),
+                        "-x", str(max(0, int((u["x0"] - pad_x) * k))), "-y", str(max(0, int((top - pad_y) * k))),
+                        "-W", str(int((w + 2 * pad_x) * k)), "-H", str(int((bottom - top + 2 * pad_y) * k)),
                         pdf, os.path.join(out, name)], check=True)
-        req = dict(u)
-        req.update({
-            "reading": os.path.abspath(fmn),
-            "image": os.path.abspath(os.path.join(out, name + ".png")),
-            "key": key_at(text, u["bar"]),
-            "bar_as_read": lines[blk[0]:blk[1]],
-        })
+        req = {"bar": bar, "part": part, "time": u["time"], "key": key,
+               "staves": {st: staves[st] for st in sorted(staves)},
+               "bar_as_read": lines[blk[0]:blk[1]],
+               "reading": os.path.abspath(fmn),
+               "image": os.path.abspath(os.path.join(out, name + ".png"))}
         json.dump(req, open(os.path.join(out, name + ".json"), "w", encoding="utf-8"), indent=1)
     print("requests:", n)
 
 
-def mine(label, staff):
-    """Whether a line's label (`P.1`, `P.1/2`, `V lyrics`) is of the staff."""
-    base = label.split()[0].split("/")[0]
-    return base == staff
-
-
-def spliced(text, bar, staff, answer):
-    blk = bar_block(text, bar)
-    if blk is None:
-        return None, "the bar is not in the reading"
-    lines = text.split("\n")
-    out, placed = [], False
-    for i, l in enumerate(lines):
-        if blk[0] < i < blk[1] and ":" in l and mine(l.split(":")[0], staff):
-            if not placed:
-                out.extend(answer)
-                placed = True
-            continue
-        out.append(l)
-    if not placed:
-        return None, "the staff has no line in that bar"
-    return "\n".join(out), None
-
-
-def answer_lines(path, staff):
-    """The answer's voice lines of the staff, or why it is not one."""
-    lines = [l.strip() for l in open(path, encoding="utf-8").read().split("\n") if l.strip() and not l.strip().startswith(("#", "```"))]
+def answer_lines(path, req):
+    """The answer's voice lines by staff, or why it is not one."""
+    lines = [l.strip() for l in open(path, encoding="utf-8").read().split("\n")
+             if l.strip() and not l.strip().startswith(("#", "```"))]
     if not lines:
         return None, "no lines"
+    by = {}
     for l in lines:
-        if ":" not in l or not mine(l.split(":")[0], staff) or "lyrics" in l.split(":")[0]:
-            return None, f"a line that is not a voice of {staff}: {l[:60]}"
-    return lines, None
+        if ":" not in l or "lyrics" in l.split(":")[0] or base_of(l.split(":")[0]) not in req["staves"]:
+            return None, f"a line that is not a voice of {' or '.join(req['staves'])}: {l[:60]}"
+        by.setdefault(base_of(l.split(":")[0]), []).append(l)
+    for st, s in req["staves"].items():
+        if s["unread"] and st not in by:
+            return None, f"no line for {st}, which is to be read"
+    return by, None
 
 
-def heads_of(tokens):
-    """The noteheads a voice line's tokens write: [(letter, octave)], grace notes apart."""
-    notes, graces = [], []
+def heads_of(tokens, ottava=0):
+    """The noteheads a voice line's tokens write, as they stand on the staff: [(letter, octave)].
+    Under an ottava line the .fmn has the pitches as they sound, the staff an octave off."""
+    notes = []
     for t in re.findall(r'(?:gs?a?:)?<[^>]*>\S*|[_^]?"[^"]*"|\S+', tokens):
+        if t in OTTAVA:
+            ottava = OTTAVA[t]
+            continue
         if t.startswith(("\\", '"', '^"', '_"')) or t == "}" or re.fullmatch(r"\d+:\d+\{", t):
             continue
-        g = re.match(r"gs?a?:", t)
-        body = t[g.end():] if g else t
+        body = re.sub(r"^gs?a?:", "", t)
         m = re.match(r"<([^>]*)>|([a-g])(?:ss|ff|s|f|n)?(-?\d)", body)
         if not m:
             continue
         ps = re.findall(r"([a-g])(?:ss|ff|s|f|n)?(-?\d)", m.group(1) if m.group(1) is not None else body[:m.end()])
-        (graces if g else notes).extend((l, int(o)) for l, o in ps)
-    return notes, graces
+        notes.extend((l, int(o) - ottava) for l, o in ps)
+    return notes
 
 
 def seen_heads(seen):
-    notes, graces = [], []
+    notes = []
     for s in seen:
         what = s.split(": ", 1)[1]
         if what.startswith(("rest", "a bar's rest")):
             continue
-        names = what.split(" stem ")[0].split(" no stem")[0].split()
-        ps = [(n[0], int(n[1:])) for n in names if re.fullmatch(r"[a-g]-?\d", n)]
-        (graces if ", small" in what else notes).extend(ps)
-    return notes, graces
+        names = re.split(r" stem | no stem", what)[0].split()
+        notes.extend((n[0], int(n[1:])) for n in names if re.fullmatch(r"[a-g]-?\d", n))
+    return notes
 
 
 def judge(req, answer_path):
     """(the reading with the answer in place, None) or (None, why not)."""
-    lines, why = answer_lines(answer_path, req["staff"])
-    if lines is None:
+    by, why = answer_lines(answer_path, req)
+    if by is None:
         return None, why
-    got_n, got_g = [], []
-    for l in lines:
-        n, g = heads_of(l.split(":", 1)[1])
-        got_n += n
-        got_g += g
-    want_n, want_g = seen_heads(req["seen"])
-    # small notes may be grace notes or cue notes: counted with the others
-    if sorted(got_n + got_g) != sorted(want_n + want_g):
-        fmt = lambda ps: " ".join(f"{l}{o}" for l, o in sorted(ps))
-        return None, f"its notes are not the noteheads seen: seen [{fmt(want_n + want_g)}], written [{fmt(got_n + got_g)}]"
     text = open(req["reading"], encoding="utf-8").read()
-    new, why = spliced(text, req["bar"], req["staff"], lines)
-    if new is None:
-        return None, why
+    lines = text.split("\n")
+    blk = bar_block(lines, req["bar"])
+    if blk is None:
+        return None, "the bar is not in the reading"
+    # the part's noteheads in the bar: what was seen on every staff of it against what the answer
+    # writes, with the staves it leaves alone as they were read
+    want, got = [], []
+    for st, s in req["staves"].items():
+        want += seen_heads(s["seen"])
+        if st in by:
+            for l in by[st]:
+                got += heads_of(l.split(":", 1)[1], s.get("ottava", 0))
+        else:
+            for l in lines[blk[0] + 1:blk[1]]:
+                if ":" in l and "lyrics" not in l.split(":")[0] and base_of(l.split(":")[0]) == st:
+                    got += heads_of(l.split(":", 1)[1], s.get("ottava", 0))
+    if sorted(got) != sorted(want):
+        fmt = lambda ps: " ".join(f"{l}{o}" for l, o in sorted(ps))
+        return None, f"its notes are not the noteheads seen on the part's staves: seen [{fmt(want)}], written [{fmt(got)}]"
+    out, placed = [], set()
+    for i, l in enumerate(lines):
+        st = base_of(l.split(":")[0]) if ":" in l and blk[0] < i < blk[1] else None
+        if st in by:
+            if "lyrics" in l.split(":")[0]:
+                out.append(l)
+            elif st not in placed:
+                out.extend(by[st])
+                placed.add(st)
+            continue
+        out.append(l)
+    if placed != set(by):
+        return None, "a staff with no line in that bar"
+    new = "\n".join(out)
     with tempfile.NamedTemporaryFile("w", suffix=".fmn", delete=False, encoding="utf-8") as f:
         f.write(new)
     try:
@@ -222,12 +248,15 @@ def apply(fmn, reqs, out_fmn, out_xml=None):
         req["reading"] = tmp
         new, why = judge(req, ans)
         os.unlink(tmp)
+        staves = [st for st, s in req["staves"].items() if s["unread"]]
         if new is not None:
             text = new
-            kept.append((req["bar"], req["staff"]))
-            print(f"kept\t{req['bar']}\t{req['staff']}")
+            for st in staves:
+                kept.append((req["bar"], st))
+                print(f"kept\t{req['bar']}\t{st}")
         else:
-            print(f"left\t{req['bar']}\t{req['staff']}\t{why}")
+            for st in staves:
+                print(f"left\t{req['bar']}\t{st}\t{why}")
     open(out_fmn, "w", encoding="utf-8").write(text)
     if out_xml:
         subprocess.run([COMPILE, out_fmn, out_xml], check=True, capture_output=True)
@@ -235,7 +264,7 @@ def apply(fmn, reqs, out_fmn, out_xml=None):
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1]
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "requests":
         requests(*sys.argv[2:6])
     elif cmd == "try":
