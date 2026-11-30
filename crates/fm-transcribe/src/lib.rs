@@ -1338,9 +1338,23 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
         let pickup = doc.bars[bi].pickup;
         let short = doc.bars[bi].short;
         let mut lengths: Vec<(VoiceKey, Q)> = Vec::new();
+        // the voices that rest the whole bar (R), by their rest
+        let mut resting: Vec<(VoiceKey, usize)> = Vec::new();
         let keys: Vec<VoiceKey> = doc.bars[bi].voices.keys().cloned().collect();
         for vk in &keys {
             let items = doc.bars[bi].voices.get_mut(vk).unwrap();
+            let rests: Vec<usize> = items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Note(n) => Some(*n),
+                    Item::Dir(_) => None,
+                })
+                .collect();
+            if let [n] = rests[..] {
+                if doc.notes[n].kind == Kind::BarRest {
+                    resting.push((vk.clone(), n));
+                }
+            }
             let mut pos = Q::ZERO;
             let mut pending_dirs: Vec<usize> = Vec::new();
             for (ii, item) in items.iter_mut().enumerate() {
@@ -1376,12 +1390,27 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             let _ = pending_dirs;
             lengths.push((vk.clone(), pos));
         }
-        // every voice the same length, and the bar's
+        // every voice the same length, and the bar's. In a pickup or a short bar that is the
+        // length of the voices with notes: a voice resting the bar rests that long
+        let rests_bar = |vk: &VoiceKey| resting.iter().any(|r| r.0 == *vk);
         let want = if pickup || short {
-            lengths.first().map(|l| l.1).unwrap_or(bar_len)
+            lengths
+                .iter()
+                .find(|l| !rests_bar(&l.0))
+                .or(lengths.first())
+                .map(|l| l.1)
+                .unwrap_or(bar_len)
         } else {
             bar_len
         };
+        if pickup || short {
+            for (vk, n) in &resting {
+                doc.notes[*n].dur = want;
+                if let Some(l) = lengths.iter_mut().find(|l| l.0 == *vk) {
+                    l.1 = want;
+                }
+            }
+        }
         for (vk, len) in &lengths {
             if *len != want {
                 let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
@@ -3314,6 +3343,14 @@ mod tests {
         assert!(x.contains("<grace slash=\"yes\" steal-time-previous=\"12\"/>"));
         assert!(err("bar 1\nV: ga:c5/16 c5/2\n").contains("follows a note"));
         assert!(err("bar 1\nV: r/4 ga:c5/16 c5/4\n").contains("follows a note"));
+    }
+
+    #[test]
+    fn a_bar_s_rest_in_a_pickup_lasts_as_long_as_its_other_voices() {
+        let x = ok("bar 0 pickup\nV: c5/8\nP.1: R\nP.2: c3/8\nbar 1\nV: c5/2\nP.1: R\nP.2: R\n");
+        // the pickup is an eighth long in every voice, the rest's too
+        assert!(x.contains("<rest measure=\"yes\"/><duration>"));
+        assert!(err("bar 0 pickup\nV: c5/8\nP.1: c4/4\nP.2: R\n").contains("other voices"));
     }
 
     #[test]

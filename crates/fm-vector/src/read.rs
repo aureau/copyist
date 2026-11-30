@@ -27,6 +27,19 @@ pub struct Reading {
     pub syllables: usize,
     /// What was read only in part, said for the person (words left off a bar, ...).
     pub notices: Vec<String>,
+    /// The staves' bars that could not be read: each is written as a bar's rest, for a person
+    /// (or another reader) to fill in.
+    pub unread: Vec<Unread>,
+}
+
+/// A staff's bar that could not be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unread {
+    /// The bar's number as written in the score read.
+    pub bar: i64,
+    /// The staff, as the score names it (`P.2`).
+    pub staff: String,
+    pub why: String,
 }
 
 /// Why a PDF, or one of its systems, could not be read from its vectors.
@@ -83,6 +96,10 @@ struct Carry {
     /// staff -> the notes of tuplets read on it in the systems before (the last few): an unmarked
     /// run shaped like one is that tuplet again ("simile").
     tupleted: BTreeMap<String, Vec<Ev>>,
+    /// Whether a staff's bar that cannot be read is left as a rest (and listed here) or refuses
+    /// the PDF.
+    partial: bool,
+    unread: Vec<Unread>,
 }
 
 fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
@@ -147,7 +164,10 @@ fn bar_len(t: (i64, i64)) -> Q {
 }
 
 /// Read a PDF's pages whole, or say why not.
-pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
+///
+/// `max_unread`: the share of the staves' bars that may be left unread, each as a bar's rest,
+/// before the PDF is refused for the first of them (0: any bar unread refuses it).
+pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
     let systems = layout::systems(pages);
     if systems.is_empty() {
         return Err(refuse("it has no staves drawn as lines: it is not a notation program's PDF (a scan, or a picture)"));
@@ -216,8 +236,12 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
     let mut carry = Carry {
         time: (4, 4),
         next_bar: 1,
+        partial: max_unread > 0.0,
         ..Carry::default()
     };
+    let mut staff_bars = 0;
+    // the system (and its page) of the first bar left unread
+    let mut first_unread: Option<(usize, usize)> = None;
     let mut done = String::new();
     let mut notices = Vec::new();
     let mut total_bars = 0;
@@ -321,8 +345,11 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
         let mut tries = 0;
         let first = read.last_bar - read.bars.len() as i64 + 1;
         let mut notes_text = notes_text;
+        // (and, reading in part, lines that pair with nothing are left out a system at a time,
+        // and a staff's bar the compiler will not have is left as a rest)
+        let mut blanked: Vec<Unread> = Vec::new();
         while let Err(e) = check(&done, &notes_text) {
-            if tries >= 24 {
+            if tries >= 48 {
                 break;
             }
             tries += 1;
@@ -330,9 +357,24 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             if unties_last(&mut done, &e, first, &all) {
                 continue;
             }
-            match unpair(&mut done, &mut notes_text, &e) {
-                Some(what) => notices.push(format!("left out: {what}")),
-                None => break,
+            // (lines the mender does not settle in a few tries go out a system at a time)
+            let stuck =
+                carry.partial && tries > 6 && (e.contains("hairpin") || e.contains("ottava"));
+            if let Some(what) = stuck
+                .then(|| without_lines(&mut done, &mut notes_text, &e))
+                .flatten()
+            {
+                notices.push(format!("left out: {what} (system {})", si + 1));
+            } else if let Some(what) = unpair(&mut done, &mut notes_text, &e) {
+                notices.push(format!("left out: {what}"));
+            } else if !carry.partial {
+                break;
+            } else if let Some(what) = without_lines(&mut done, &mut notes_text, &e) {
+                notices.push(format!("left out: {what} (system {})", si + 1));
+            } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < 8) {
+                blanked.push(u);
+            } else {
+                break;
             }
         }
         check(&done, &notes_text).map_err(|e| {
@@ -361,7 +403,12 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             let mut tries = 0;
             while let Err(e) = check(&done, &with) {
                 tries += 1;
-                if tries > 24 || unpair(&mut done, &mut with, &e).is_none() {
+                let mended = tries <= 48
+                    && (unpair(&mut done, &mut with, &e).is_some()
+                        || (carry.partial
+                            && (without_lines(&mut done, &mut with, &e).is_some()
+                                || blank_bar(&mut with, &e).is_some())));
+                if !mended {
                     break;
                 }
             }
@@ -374,10 +421,35 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
                 )),
             }
         }
+        carry.unread.append(&mut blanked);
         done.push('\n');
         done.push_str(&text);
         total_bars += read.bars.len();
+        staff_bars += read.bars.len() * names.len();
+        if first_unread.is_none() && !carry.unread.is_empty() {
+            first_unread = Some((si + 1, sys.page + 1));
+        }
         read.commit(&mut carry, &names);
+    }
+    let mut unread: Vec<Unread> = Vec::new();
+    for u in std::mem::take(&mut carry.unread) {
+        if !unread.iter().any(|o| o.bar == u.bar && o.staff == u.staff) {
+            unread.push(u);
+        }
+    }
+    if unread.len() as f64 > max_unread * staff_bars as f64 {
+        return Err(Refusal {
+            system: first_unread,
+            why: format!(
+                "{} (and {} more of its {} staves' bars)",
+                unread[0].why,
+                unread.len() - 1,
+                staff_bars
+            ),
+        });
+    }
+    for u in &unread {
+        notices.push(format!("not read, left as a rest: {}", u.why));
     }
     let compiled = fm_transcribe::compile(&done)
         .map_err(|e| refuse(format!("the score as read does not compile: {e:#}")))?;
@@ -389,6 +461,7 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
         notes: compiled.notes,
         syllables: compiled.syllables,
         notices,
+        unread,
     })
 }
 
@@ -572,26 +645,36 @@ fn without_duplets(evs: &[Ev]) -> Option<Vec<Ev>> {
     )
 }
 
-/// Barlines drawn as thin as the stems: lines of several staves that run from the top staff's
-/// top line to the last staff's bottom line, end to end (a stem ends where its notes are).
+/// Barlines drawn as thin as the stems: at one place across the system, lines that each run from
+/// a staff's top line to a staff's bottom line, end to end, and between them cross every staff
+/// (one line through the system, or one for the voice's staff and one for the piano's two). A
+/// stem ends where its notes are. The system's last barline, at its staves' right end, must be
+/// among them: where it is not, these are not its barlines.
 fn full_height_lines(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64) -> Vec<f64> {
-    let (Some(first), Some(last)) = (staves.first(), staves.last()) else {
-        return Vec::new();
-    };
-    if staves.len() < 2 {
-        return Vec::new();
+    let near = 0.15 * sp;
+    let at_top = |y: f64| staves.iter().any(|s| (s.top() - y).abs() <= near);
+    let at_bottom = |y: f64| staves.iter().any(|s| (s.bottom() - y).abs() <= near);
+    let mut by_x: BTreeMap<i64, Vec<&crate::page::VLine>> = BTreeMap::new();
+    for v in pg.vlines.iter().filter(|v| {
+        at_top(v.y0) && at_bottom(v.y1) && left - 0.2 * sp <= v.x && v.x <= right + 0.2 * sp
+    }) {
+        by_x.entry((v.x * 10.0).round() as i64).or_default().push(v);
     }
-    let (top, bottom) = (first.top(), last.bottom());
-    pg.vlines
-        .iter()
-        .filter(|v| {
-            (v.y0 - top).abs() <= 0.4 * sp
-                && (v.y1 - bottom).abs() <= 0.4 * sp
-                && left - 0.2 * sp <= v.x
-                && v.x <= right + 0.2 * sp
+    let xs: Vec<f64> = by_x
+        .into_iter()
+        .filter(|(_, vs)| {
+            staves.iter().all(|s| {
+                vs.iter()
+                    .any(|v| v.y0 <= s.top() + near && s.bottom() - near <= v.y1)
+            })
         })
-        .map(|v| (v.x * 10.0).round() / 10.0)
-        .collect()
+        .map(|(x, _)| x as f64 / 10.0)
+        .collect();
+    if xs.iter().any(|x| (x - right).abs() <= 0.5 * sp) {
+        xs
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether a glyph is a notehead well out past a staff's outer line `edge` (`dir` -1 above, 1
@@ -1110,11 +1193,25 @@ fn read_system(
                 ))
             };
             let ev = read_staff_bar(pg, &staff_glyphs[i], st, l, r, sp, &clef_runs[i])
-                .map_err(bar_name)?;
-            if ev.is_empty() {
-                return Err(bar_name(Untaken::new("a staff with nothing on it")));
+                .and_then(|ev| match ev.is_empty() {
+                    true => Err(Untaken::new("a staff with nothing on it")),
+                    false => Ok(ev),
+                })
+                .map_err(bar_name);
+            match ev {
+                Ok(ev) => per_bar[b].push(ev),
+                Err(e) if carry.partial => {
+                    carry.unread.push(Unread {
+                        bar: first_number + b as i64,
+                        staff: names[i].clone(),
+                        why: e.0,
+                    });
+                    let mut rest = Ev::spacer(bar_len(bar_times[b]), l);
+                    rest.rest = crate::staff::Rest::Bar;
+                    per_bar[b].push(vec![rest]);
+                }
+                Err(e) => return Err(e),
             }
-            per_bar[b].push(ev);
         }
     }
 
@@ -1628,7 +1725,21 @@ fn read_system(
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
-            let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)))?;
+            let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
+            let v = match v {
+                Ok(v) => v,
+                Err(e) if carry.partial => {
+                    carry.unread.push(Unread {
+                        bar: number,
+                        staff: names[i].clone(),
+                        why: e.0,
+                    });
+                    let mut rest = Ev::spacer(len, edges[b]);
+                    rest.rest = crate::staff::Rest::Bar;
+                    vec![vec![rest]]
+                }
+                Err(e) => return Err(e),
+            };
             voices_per_staff.push(v);
         }
         let held: Q = voices_per_staff
@@ -1982,6 +2093,117 @@ fn line_spans(s: &str) -> Vec<(usize, usize)> {
         at += l.len();
     }
     out
+}
+
+/// A system's hairpins, or its ottava lines, taken out where the compiler says one of them
+/// pairs with nothing and nothing nearer mends it; from the bar the message names in the text
+/// before, where this system has none. What was taken out, for the notice.
+fn without_lines(done: &mut String, text: &mut String, msg: &str) -> Option<&'static str> {
+    let (what, marks): (_, &[&str]) = if msg.contains("hairpin") {
+        ("its hairpins", &["\\<", "\\>", "\\!"])
+    } else if msg.contains("ottava") {
+        (
+            "its ottava lines",
+            &["\\8va", "\\8vb", "\\15ma", "\\15mb", "\\loco"],
+        )
+    } else {
+        return None;
+    };
+    // (a mark is a token of its own on a voice's line)
+    let strip = |s: &mut String, from_bar: Option<&str>| -> bool {
+        let mut out = String::with_capacity(s.len());
+        let mut cut = false;
+        let mut on = from_bar.is_none();
+        for line in s.split_inclusive('\n') {
+            if let Some(n) = line.strip_prefix("bar ") {
+                if Some(n.split_whitespace().next().unwrap_or("")) == from_bar {
+                    on = true;
+                }
+            }
+            if !on || !line.contains('\\') {
+                out.push_str(line);
+                continue;
+            }
+            let body = line.trim_end_matches(['\n', '\r']);
+            // (not inside quoted words)
+            let mut quoted = false;
+            let kept: Vec<&str> = body
+                .split(' ')
+                .filter(|t| {
+                    let is = !quoted && marks.contains(t);
+                    if t.matches('"').count() % 2 == 1 {
+                        quoted = !quoted;
+                    }
+                    cut |= is;
+                    !is
+                })
+                .collect();
+            out.push_str(&kept.join(" "));
+            out.push_str(&line[body.len()..]);
+        }
+        *s = out;
+        cut
+    };
+    if strip(text, None) {
+        return Some(what);
+    }
+    let from: String = msg
+        .split("from bar ")
+        .nth(1)?
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    strip(done, Some(&from)).then_some(what)
+}
+
+/// The staff's bar the compiler will not have (a voice of it longer or shorter than the bar),
+/// left as a bar's rest: its first voice's line rests, its other voices' and its words' lines go.
+fn blank_bar(text: &mut String, msg: &str) -> Option<Unread> {
+    // "bar 12 (line 40): P.1/2 lasts ...", "bar 12: V.1/1 lasts ..."
+    let at = msg.find(" lasts ")?;
+    let voice = msg[..at].rsplit(' ').next()?;
+    let (part_staff, _) = voice.rsplit_once('/')?;
+    let (part, staff) = part_staff.rsplit_once('.')?;
+    let bar: String = msg[..at]
+        .rsplit("bar ")
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    let number: i64 = bar.parse().ok()?;
+    let mut out = String::with_capacity(text.len());
+    let mut in_bar = false;
+    let mut rested = false;
+    let mut name = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(n) = line.strip_prefix("bar ") {
+            in_bar = n.split_whitespace().next() == Some(bar.as_str());
+            out.push_str(line);
+            continue;
+        }
+        let Some((label, _)) = line.split_once(':').filter(|_| in_bar) else {
+            out.push_str(line);
+            continue;
+        };
+        // "P.1", "P.1/2", "P.1 lyrics", "V/2 lyrics[2]"
+        let voice_label = label.split_whitespace().next().unwrap_or("");
+        let base = voice_label.split('/').next().unwrap_or("");
+        let mine = base == part_staff || (staff == "1" && base == part);
+        if !mine {
+            out.push_str(line);
+        } else if !rested && !label.contains("lyrics") {
+            rested = true;
+            name = Some(base.to_string());
+            out.push_str(&format!("{base}: R\n"));
+        }
+    }
+    let staff = name?;
+    *text = out;
+    Some(Unread {
+        bar: number,
+        staff,
+        why: format!("bar {number}, {}: {}", part_staff, &msg[at + 1..]),
+    })
 }
 
 /// The span of the line of voice `voice` (as the compiler names it: `P.1/2`) in bar `bar`.
@@ -2547,6 +2769,48 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_the_compiler_will_not_have_is_left_as_a_rest() {
+        let mut text =
+            "bar 4\nV: c5/4 d5 e5\nV lyrics: la la la\nP.1: c4/1\nP.1/2: e3/2 g3\nP.2: c3/1\nbar 5\nP.1: d4/1\n"
+                .to_string();
+        let msg = "bar 4 (line 9): P.1/2 lasts 3 quarter(s), the bar 4 quarter(s) (4/4)";
+        let u = blank_bar(&mut text, msg).unwrap();
+        assert_eq!((u.bar, u.staff.as_str()), (4, "P.1"));
+        assert_eq!(
+            text,
+            "bar 4\nV: c5/4 d5 e5\nV lyrics: la la la\nP.1: R\nP.2: c3/1\nbar 5\nP.1: d4/1\n"
+        );
+        // a part of one staff, its words with it
+        let msg = "bar 4: V.1/1 lasts 3 quarter(s), other voices 4 quarter(s)";
+        let u = blank_bar(&mut text, msg).unwrap();
+        assert_eq!((u.bar, u.staff.as_str()), (4, "V"));
+        assert!(text.starts_with("bar 4\nV: R\nP.1: R\n"));
+        assert!(blank_bar(&mut text, "bar 9: a slur ends that never began").is_none());
+    }
+
+    #[test]
+    fn hairpins_that_pair_with_nothing_are_left_out_of_their_system() {
+        let mut done = "bar 1\nP.1: \\< c4/1\n".to_string();
+        let mut text = "bar 2\nP.1: c4/2 \\> d4/2 \\!\nP.2: ^\"a \\< b\" c3/1\n".to_string();
+        let msg = "bar 2: a hairpin opens on P.1 while one from bar 1 is open (close it with \\!)";
+        assert_eq!(
+            without_lines(&mut done, &mut text, msg),
+            Some("its hairpins")
+        );
+        // (words are left as they are)
+        assert_eq!(text, "bar 2\nP.1: c4/2 d4/2\nP.2: ^\"a \\< b\" c3/1\n");
+        // none in this system: from the bar named, in the text before
+        let msg = "a hairpin on P.1 from bar 1 is never closed (\\!)";
+        assert_eq!(
+            without_lines(&mut done, &mut text, msg),
+            Some("its hairpins")
+        );
+        assert_eq!(done, "bar 1\nP.1: c4/1\n");
+        assert!(without_lines(&mut done, &mut text, msg).is_none());
+        assert!(without_lines(&mut done, &mut text, "bar 2: a slur ends").is_none());
+    }
+
+    #[test]
     fn a_multi_bar_rest_is_a_thick_bar_on_the_middle_line() {
         let pg = Page {
             polys: vec![
@@ -2692,16 +2956,30 @@ mod tests {
 
     #[test]
     fn thin_barlines_are_the_lines_from_the_top_staff_to_the_bottom() {
-        // a piano's two staves at 10 and 20; a stem ends where its notes are
+        // a piano's two staves at 10 and 20, ending at 100; a stem ends where its notes are
         let v = |x: f64, y0: f64, y1: f64| crate::page::VLine { x, y0, y1, w: 0.1 };
-        let pg = Page {
-            vlines: vec![v(30.0, 10.0, 24.0), v(40.0, 8.0, 13.5), v(50.0, 12.0, 24.0)],
+        let mut pg = Page {
+            vlines: vec![
+                v(30.0, 10.0, 24.0),
+                v(40.0, 8.0, 13.5),
+                v(50.0, 12.0, 24.0),
+                v(100.0, 10.0, 24.0),
+            ],
             ..Page::default()
         };
         let staves = [staff(10.0), staff(20.0)];
-        assert_eq!(full_height_lines(&pg, &staves, 1.0, 0.0, 100.0), vec![30.0]);
-        // one staff alone: its stems may be as tall
-        assert!(full_height_lines(&pg, &staves[..1], 1.0, 0.0, 100.0).is_empty());
+        assert_eq!(
+            full_height_lines(&pg, &staves, 1.0, 0.0, 100.0),
+            vec![30.0, 100.0]
+        );
+        // a line for each staff at one place is a barline too (a voice's staff over a piano's)
+        pg.vlines.extend([v(70.0, 10.0, 14.0), v(70.0, 20.0, 24.0)]);
+        assert_eq!(
+            full_height_lines(&pg, &staves, 1.0, 0.0, 100.0),
+            vec![30.0, 70.0, 100.0]
+        );
+        // with no line at the staves' end, these are not the barlines
+        assert!(full_height_lines(&pg, &staves, 1.0, 0.0, 90.0).is_empty());
     }
 
     fn ev(x: f64, dur: Q, grace: bool) -> Ev {

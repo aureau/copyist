@@ -11,6 +11,7 @@ use hayro_interpret::{
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
 };
 
+use crate::legacy::{self, Decoding, Family, Role};
 use crate::smufl;
 
 /// A music font's glyph: its code point, left edge, right edge, origin height (a notehead's
@@ -116,13 +117,164 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
         );
         let mut dev = Collect::default();
         interpret_page(page, &mut ctx, &mut dev);
-        out.push(dev.into_page(w as f64));
+        out.push((dev, w as f64));
     }
-    Ok(out)
+    // what each font is, from all the pages
+    let fonts = font_roles(out.iter().map(|(d, _)| d));
+    Ok(out
+        .into_iter()
+        .map(|(mut dev, w)| {
+            dev.sort_glyphs(&fonts);
+            dev.into_page(w)
+        })
+        .collect())
+}
+
+/// A glyph as drawn, before its font is known for a music font or one of words.
+struct Drawn {
+    /// The font's key (`TYPE1` and the size, or `TYPE3`, where the PDF library has none).
+    font: u128,
+    code: u32,
+    chars: Vec<char>,
+    x0: f64,
+    /// The right edge of its outline, and of its advance.
+    x1_ink: f64,
+    x1_adv: Option<f64>,
+    y: f64,
+    size: f64,
+    run: usize,
+    /// Its outline's height, in ems.
+    high: f64,
+}
+
+/// The fonts with no key of their own: a Type 3 font's glyphs, and (plus four times the size) a
+/// Type 1 font's.
+const TYPE3: u128 = 1;
+const TYPE1: u128 = 1 << 16;
+
+/// A font's part and how its glyphs name their bytes.
+type Fonts = HashMap<u128, (Role, Decoding)>;
+
+/// The legacy music fonts among the fonts drawn with (`legacy.rs`): by name, or, for a font with
+/// no name to go by, by what it sets.
+fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
+    let mut by_font: HashMap<u128, Vec<&Drawn>> = HashMap::new();
+    let mut names: HashMap<u128, &str> = HashMap::new();
+    for d in devs {
+        for g in &d.drawn {
+            by_font.entry(g.font).or_default().push(g);
+        }
+        for (k, n) in &d.font_names {
+            names.insert(*k, n);
+        }
+    }
+    let mut out = Fonts::new();
+    // a PDF with SMuFL noteheads is read as SMuFL
+    let smufl = by_font.values().flatten().any(|g| {
+        g.chars
+            .first()
+            .is_some_and(|&c| (0xE0A2..=0xE0A4).contains(&(c as u32)))
+    });
+    if smufl {
+        return out;
+    }
+    let heads = |gs: &[&Drawn], d: Decoding| {
+        gs.iter()
+            .filter(|g| {
+                let uni = g.chars.first().map_or(0, |&c| c as u32);
+                d.byte(g.code, uni).is_some_and(legacy::is_head) && g.high < 0.5
+            })
+            .count()
+    };
+    // the music fonts first: their decoding is the companions' too
+    let mut doc_decoding = None;
+    for (&key, gs) in &by_font {
+        if key == TYPE3 {
+            continue;
+        }
+        let named = names.get(&key).and_then(|n| legacy::role_by_name(n));
+        let (best, n) = legacy::DECODINGS
+            .iter()
+            .map(|&d| (d, heads(gs, d)))
+            .max_by_key(|&(_, n)| n)
+            .unwrap();
+        let family = match named {
+            Some(Role::Main(f)) => Some(f),
+            Some(_) => None,
+            // no name: a font a good part of whose glyphs are noteheads. Doremi's where a tall
+            // G is its treble clef
+            None => (n >= 8 && n * 8 >= gs.len()).then(|| {
+                let doremi = gs.iter().any(|g| {
+                    let uni = g.chars.first().map_or(0, |&c| c as u32);
+                    best.byte(g.code, uni) == Some(0x47) && g.high > 1.0
+                });
+                if doremi {
+                    Family::Doremi
+                } else {
+                    Family::Either
+                }
+            }),
+        };
+        if let Some(f) = family {
+            if n > 0 {
+                out.insert(key, (Role::Main(f), best));
+                doc_decoding = Some(best);
+            }
+        }
+    }
+    let Some(decoding) = doc_decoding else {
+        return out;
+    };
+    for (&key, gs) in &by_font {
+        if key == TYPE3 || out.contains_key(&key) {
+            continue;
+        }
+        let private = gs
+            .iter()
+            .filter(|g| {
+                g.chars
+                    .first()
+                    .is_some_and(|&c| (0xF000..=0xF0FF).contains(&(c as u32)))
+            })
+            .count();
+        let d = if private * 2 > gs.len() {
+            Decoding::Private
+        } else {
+            decoding
+        };
+        let role = match names.get(&key).and_then(|n| legacy::role_by_name(n)) {
+            // (a second copy of the music font, with a few glyphs and no noteheads)
+            Some(r) => Some(r),
+            // no name: a symbol font beside the music font. Opus Special where it sets the dots
+            // and small heads, else Opus Text
+            None if private * 2 > gs.len() => {
+                let byte = |g: &&Drawn| d.byte(g.code, g.chars.first().map_or(0, |&c| c as u32));
+                let special = gs
+                    .iter()
+                    .filter(|g| {
+                        matches!(byte(g), Some(0xAA | 0x99 | 0x7B | 0x7D))
+                            || (matches!(byte(g), Some(0x65 | 0x66 | 0x45 | 0x46)) && g.high < 0.4)
+                    })
+                    .count();
+                Some(if special * 2 > gs.len() {
+                    Role::Special
+                } else {
+                    Role::Marks
+                })
+            }
+            None => None,
+        };
+        if let Some(r) = role {
+            out.insert(key, (r, d));
+        }
+    }
+    out
 }
 
 #[derive(Default)]
 struct Collect {
+    drawn: Vec<Drawn>,
+    font_names: HashMap<u128, String>,
     glyphs: Vec<Glyph>,
     letters: Vec<Letter>,
     hlines: Vec<HLine>,
@@ -139,6 +291,78 @@ fn scale_of(t: &Affine) -> f64 {
 }
 
 impl Collect {
+    /// Every glyph drawn, as a music glyph or as letters, by its font.
+    fn sort_glyphs(&mut self, fonts: &Fonts) {
+        let mut dots: Vec<Glyph> = Vec::new();
+        for g in std::mem::take(&mut self.drawn) {
+            let Some(&c) = g.chars.first() else { continue };
+            let Some(&(role, decoding)) = fonts.get(&g.font) else {
+                if smufl::is_music(c as u32) {
+                    self.glyphs.push(Glyph {
+                        code: c as u32,
+                        x0: g.x0,
+                        x1: g.x1_ink,
+                        y: g.y,
+                        size: g.size,
+                    });
+                } else {
+                    let x1 = g.x1_adv.unwrap_or(g.x0 + 0.5 * g.size);
+                    for ch in g.chars {
+                        self.letters.push(Letter {
+                            ch,
+                            x0: g.x0,
+                            x1,
+                            base: g.y,
+                            size: g.size,
+                            run: g.run,
+                        });
+                    }
+                }
+                continue;
+            };
+            // a legacy music font's glyph, as SMuFL's; what the reader has no use for is dropped
+            let Some(byte) = decoding.byte(g.code, c as u32) else {
+                continue;
+            };
+            let tall = g.high > 0.4;
+            let sym = match role {
+                Role::Main(f) => legacy::main_glyph(f, byte, tall),
+                Role::Special => legacy::special_glyph(byte, tall),
+                Role::Marks => legacy::marks_glyph(byte, tall),
+                Role::Unread => None,
+            };
+            let Some(sym) = sym else { continue };
+            let glyph = Glyph {
+                code: sym.code,
+                x0: g.x0,
+                x1: g.x1_ink,
+                y: g.y - sym.rise * g.size,
+                size: g.size * sym.scale,
+            };
+            if sym.code == legacy::DOT_BY_PLACE {
+                dots.push(glyph);
+            } else {
+                self.glyphs.push(glyph);
+            }
+        }
+        // a dot is an augmentation dot just right of a notehead, a rest or another such dot, at
+        // its height or half a space off it; else a staccato dot
+        dots.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        for mut d in dots {
+            let sp = d.size / 4.0;
+            let beside = self.glyphs.iter().any(|g| {
+                (smufl::head(g.code).is_some()
+                    || smufl::rest(g.code).is_some()
+                    || g.code == smufl::DOT)
+                    && d.x0 > g.x1 - 0.2 * sp
+                    && d.x0 < g.x1 + 1.6 * sp
+                    && (d.y - g.y).abs() < 0.8 * sp
+            });
+            d.code = if beside { smufl::DOT } else { 0xE4A2 };
+            self.glyphs.push(d);
+        }
+    }
+
     fn into_page(self, width: f64) -> Page {
         let mut counts: HashMap<i64, usize> = HashMap::new();
         for g in self.glyphs.iter().filter(|g| smufl::head(g.code).is_some()) {
@@ -355,41 +579,49 @@ impl<'a> Device<'a> for Collect {
                 Some(BfString::String(s)) => s.chars().collect(),
                 None => continue,
             };
-            let Some(&c) = chars.first() else { continue };
+            if chars.is_empty() {
+                continue;
+            }
             let o = t * Point::ZERO;
             // the glyph space is a thousandth of the font size
             let size = scale_of(&t) * 1000.0;
-            let advance = match &**g {
-                PdfGlyph::Outline(og) => og.advance_width().map(f64::from),
-                PdfGlyph::Type3(t3) => t3.advance_width().map(f64::from),
-            };
-            if smufl::is_music(c as u32) {
-                let x1 = match &**g {
-                    PdfGlyph::Outline(og) => (t * og.outline()).bounding_box().x1,
-                    _ => advance.map(|a| (t * Point::new(a, 0.0)).x).unwrap_or(o.x),
-                };
-                self.glyphs.push(Glyph {
-                    code: c as u32,
-                    x0: o.x,
-                    x1,
-                    y: o.y,
-                    size,
-                });
-            } else {
-                let x1 = advance
-                    .map(|a| (t * Point::new(a, 0.0)).x)
-                    .unwrap_or(o.x + 0.5 * size);
-                for ch in chars {
-                    self.letters.push(Letter {
-                        ch,
-                        x0: o.x,
-                        x1,
-                        base: o.y,
-                        size,
-                        run: self.runs,
-                    });
+            let (font, advance, ink) = match &**g {
+                PdfGlyph::Outline(og) => {
+                    // (a Type 1 font has no key to be had: its glyphs of one size stand for one
+                    // font, which a music font's are)
+                    let font = og
+                        .font_data()
+                        .map_or(TYPE1 + (size * 4.0).round() as u128, |d| {
+                            self.font_names
+                                .entry(d.cache_key)
+                                .or_insert_with(|| d.postscript_name.unwrap_or_default());
+                            d.cache_key
+                        });
+                    (
+                        font,
+                        og.advance_width().map(f64::from),
+                        Some(og.outline().bounding_box()),
+                    )
                 }
-            }
+                PdfGlyph::Type3(t3) => (TYPE3, t3.advance_width().map(f64::from), None),
+            };
+            let x1_adv = advance.map(|a| (t * Point::new(a, 0.0)).x);
+            let x1_ink = match ink {
+                Some(b) => (t * Point::new(b.x1, 0.0)).x,
+                None => x1_adv.unwrap_or(o.x),
+            };
+            self.drawn.push(Drawn {
+                font,
+                code: g.char_code(),
+                chars,
+                x0: o.x,
+                x1_ink,
+                x1_adv,
+                y: o.y,
+                size,
+                run: self.runs,
+                high: ink.map_or(0.0, |b| b.height() / 1000.0),
+            });
         }
     }
 

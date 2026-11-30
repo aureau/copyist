@@ -24,6 +24,7 @@
 mod frac;
 mod jumps;
 mod layout;
+mod legacy;
 mod lyrics;
 mod marks;
 mod page;
@@ -33,12 +34,19 @@ mod staff;
 mod words;
 mod write;
 
-pub use read::{Reading, Refusal};
+pub use read::{Reading, Refusal, Unread};
 
-/// Read a PDF's bytes into a score, or say why it cannot be read.
+/// Read a PDF's bytes into a score, or say why it cannot be read. A staff's bar it cannot read
+/// is left as a bar's rest and listed in [`Reading::unread`], while those are no more than an
+/// eighth of the staves' bars; past that the PDF is refused for the first of them.
 pub fn read_pdf(bytes: &[u8]) -> Result<Reading, Refusal> {
+    read_pdf_leaving(bytes, 0.125)
+}
+
+/// [`read_pdf`], leaving up to `max_unread` of the staves' bars unread (0: none; 1: any number).
+pub fn read_pdf_leaving(bytes: &[u8], max_unread: f64) -> Result<Reading, Refusal> {
     let pages = page::read_pages(bytes).map_err(|why| Refusal { system: None, why })?;
-    read::read(&pages)
+    read::read(&pages, max_unread)
 }
 
 /// Whether a PDF looks like a notation program's own: music-font glyphs on its pages, as text.

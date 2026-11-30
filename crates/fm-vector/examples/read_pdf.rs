@@ -16,20 +16,35 @@ fn main() {
         return;
     }
     let t = std::time::Instant::now();
-    match fm_vector::read_pdf(&bytes) {
+    // FMV_UNREAD: the share of the staves' bars that may be left unread (0 to 1)
+    let leaving = std::env::var("FMV_UNREAD")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok());
+    let read = match leaving {
+        Some(share) => fm_vector::read_pdf_leaving(&bytes, share),
+        None => fm_vector::read_pdf(&bytes),
+    };
+    match read {
         Ok(r) => {
             std::fs::write(&a[2], &r.fmn).expect("writing the .fmn");
             if let Some(x) = a.get(3) {
                 std::fs::write(x, &r.musicxml).expect("writing the MusicXML");
             }
             println!(
-                "read in {:?}: {} systems, {} bars, {} notes, {} syllables",
+                "read in {:?}: {} systems, {} bars, {} notes, {} syllables{}",
                 t.elapsed(),
                 r.systems,
                 r.bars,
                 r.notes,
-                r.syllables
+                r.syllables,
+                match r.unread.len() {
+                    0 => String::new(),
+                    n => format!(", {n} staves' bars not read"),
+                }
             );
+            for u in &r.unread {
+                println!("unread\t{}\t{}\t{}", u.bar, u.staff, u.why);
+            }
             for n in r.notices {
                 println!("notice: {n}");
             }
