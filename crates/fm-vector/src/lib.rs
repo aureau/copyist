@@ -32,6 +32,7 @@ mod jumps;
 mod key;
 mod layout;
 mod legacy;
+mod longbars;
 mod lyrics;
 mod marks;
 mod page;

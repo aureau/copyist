@@ -144,6 +144,8 @@ struct Carry {
     /// (a system's first bar, staff) -> the alterations in force on the staff's places at the end
     /// of the bar before it: what a tie into the system from a note not found carries.
     altered: BTreeMap<(i64, String), BTreeMap<i32, i32>>,
+    /// The bars that run on over a system's end (`longbars.rs`).
+    runs: crate::longbars::RunsOn,
 }
 
 /// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
@@ -569,6 +571,13 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         }
         read.commit(&mut carry, &names);
     }
+    // (no barline in any system: they were not found, and the score is not one long bar)
+    if carry.runs.barred == 0 {
+        return Err(Refusal {
+            system: Some((1, systems[0].page + 1)),
+            why: crate::longbars::NO_BARLINES.to_string(),
+        });
+    }
     let mut unread: Vec<Unread> = Vec::new();
     for u in std::mem::take(&mut carry.unread) {
         if !unread.iter().any(|o| o.bar == u.bar && o.staff == u.staff) {
@@ -586,6 +595,10 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             ),
         });
     }
+    // a bar that ran on over a system's end, read a piece to each system, is one bar
+    let compiles = |text: &str| fm_transcribe::compile(text).is_ok();
+    let places = &mut carry.places;
+    total_bars -= crate::longbars::join(&mut done, &mut carry.runs, &mut unread, places, compiles);
     for u in unread.iter_mut() {
         u.place = carry.places.get(&(u.bar, u.staff.clone())).cloned();
         let part = |s: &str| s.split('.').next().unwrap_or(s).to_string();
@@ -796,6 +809,8 @@ struct BarRead {
     number: i64,
     pickup: bool,
     short: bool,
+    /// A piece of a bar that runs on over a system's end, longer than its time's bar.
+    free: bool,
     time: (i64, i64),
     /// Each staff's own time; and the signs they are printed as, the score's and each staff's.
     times: Vec<(i64, i64)>,
@@ -832,6 +847,9 @@ impl SystemRead {
             }
             if bar.short {
                 head.push_str(" short");
+            }
+            if bar.free {
+                head.push_str(" free");
             }
             if b == 0 {
                 head.push_str(" system");
@@ -1705,12 +1723,19 @@ fn read_system(
             k += 1;
         }
     }
-    if groups.is_empty() {
-        return Err(Untaken::new("no barlines found through its top staff"));
+    // (a system with no barline at all is a piece of a bar that runs on over its end)
+    let continues = carry.runs.open;
+    if !crate::longbars::all_one_piece(&mut carry.runs, groups.len(), &staff_glyphs)
+        && groups.is_empty()
+    {
+        return Err(Untaken::new(crate::longbars::NO_BARLINES));
     }
-    if let Some(end) = open_end(&staff_glyphs, &groups, right, sp) {
-        groups.push(vec![end]);
+    carry.runs.open = match groups.is_empty() {
+        true => Some(right),
+        false => open_end(&staff_glyphs, &groups, right, sp),
     }
+    .map(|end| groups.push(vec![end]))
+    .is_some();
     let mut edges = vec![left];
     edges.extend(groups.iter().map(|g| g[0]));
     let mut styles: Vec<(Option<&'static str>, Option<&'static str>)> = Vec::new();
@@ -1881,6 +1906,9 @@ fn read_system(
         })
         .collect();
     let first_number = if first_piece { 1 } else { carry.next_bar };
+    if continues {
+        carry.runs.joins.push(first_number);
+    }
 
     // clefs changed inside the system: each staff's clef from where it stands on
     let mut clef_runs: Vec<Vec<(f64, &'static str)>> = Vec::new();
@@ -2824,6 +2852,13 @@ fn read_system(
             all_voices[b] = read.into_iter().map(Ok).collect();
         }
     }
+    // a piece of a bar that runs on over a system's end holds what its staves agree it holds
+    for b in crate::longbars::pieces(continues, carry.runs.open, groups.len()) {
+        let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
+        let (read, evs) = (&mut all_voices[b], &per_bar[b]);
+        crate::longbars::as_its_staves_agree(read, evs, sp, &lens, edges[b + 1]);
+        short_bars.insert(b);
+    }
     for i in 0..mine.len() {
         let kept = carry.tupleted.entry(names[i].clone()).or_default();
         kept.extend(
@@ -2903,6 +2938,19 @@ fn read_system(
             let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
             let v = crate::doubt::sure(&per_bar[b][i], &bar_doubts[i], v);
+            // (a piece that goes on with the bar before the system's end)
+            let v = match continues && b == 0 {
+                true => crate::longbars::sure(
+                    &per_bar[b][i],
+                    carry.altered.get(&(number, names[i].clone())),
+                    &(ties.iter().filter(|((n, _), _)| *n == names[i]))
+                        .flat_map(|(_, t)| t.keys().copied())
+                        .collect(),
+                    keys.at[i][b].unwrap_or(fifths),
+                    v,
+                ),
+                false => v,
+            };
             let v = rests_only(&per_bar[b][i], v, len, edges[b]);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
@@ -3064,10 +3112,14 @@ fn read_system(
             };
             carry.places.insert((number, name.clone()), place);
         }
+        let whole = bar_len(bar_times[b]);
+        carry.runs.lens.insert(number, (held * whole, whole));
         bars.push(BarRead {
             number,
             pickup,
             short,
+            free: held > len
+                && crate::longbars::pieces(continues, carry.runs.open, nb).contains(&b),
             time: bar_times[b],
             times: times.at.iter().map(|t| t[b]).collect(),
             time_sign: times.score_signs[b],
@@ -4808,6 +4860,7 @@ mod tests {
             number: 3,
             pickup: false,
             short: false,
+            free: false,
             time: (4, 4),
             times: vec![(4, 4)],
             time_sign: None,
@@ -4864,6 +4917,7 @@ mod tests {
             number,
             pickup: false,
             short: false,
+            free: false,
             time,
             times: vec![time, (6, 8), (6, 8)],
             time_sign: None,
