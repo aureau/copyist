@@ -1931,11 +1931,9 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     let mut ties: BTreeMap<VoiceKey, Tied> = BTreeMap::new();
     // the ties held over the notes that follow (`~~`), each waiting for its pitch
     let mut held_ties: Vec<HeldTie> = Vec::new();
-    let mut slurs: BTreeMap<VoiceKey, (i64, i64)> = BTreeMap::new();
-    // per voice the numbers of its open slurs (innermost last), per part
-    // the numbers in use
-    let mut slur_nums: BTreeMap<VoiceKey, Vec<u8>> = BTreeMap::new();
-    let mut part_nums: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // the slurs open: per voice how many and its numbers (innermost last), per part the
+    // numbers in use
+    let mut slurs = Slurs::default();
     let mut wedges: Hairpins = BTreeMap::new();
     // the lines of dashes open, per voice: (number, above, from the bar numbered); and per
     // part the numbers in use
@@ -2245,35 +2243,9 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         );
                     }
                 }
-                let s = slurs.entry(vk.clone()).or_insert((0, number));
-                s.0 -= ev.slur_stops as i64;
-                if s.0 < 0 {
-                    bail!(
-                        "bar {number}, line {}: a slur ends that never began",
-                        ev.line
-                    );
-                }
-                if ev.slur_starts > 0 && s.0 == 0 {
-                    s.1 = number;
-                }
-                s.0 += ev.slur_starts as i64;
-                let open = slur_nums.entry(vk.clone()).or_default();
-                let used = part_nums.entry(vk.0.clone()).or_default();
-                for _ in 0..ev.slur_stops {
-                    let n = open.pop().expect("checked above");
-                    used.retain(|&u| u != n);
-                    ev.slur_stop_nums.push(n);
-                }
-                for _ in 0..ev.slur_starts {
-                    let n = (1..=16u8)
-                        .find(|k| !used.contains(k))
-                        .ok_or_else(|| anyhow!("bar {number}: more than 16 slurs open at once"))?;
-                    used.push(n);
-                    open.push(n);
-                    ev.slur_start_nums.push(n);
-                }
             }
         }
+        pair_slurs(doc, bi, &mut slurs)?;
         pair_hairpins(doc, bi, &mut wedges)?;
         pair_dashes(doc, bi, &mut dashes, &mut dash_nums)?;
         // a tie whose own voice has no note where it ends (the voice stops, or goes blank)
@@ -2312,7 +2284,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     if let Some(h) = held_ties.first() {
         bail!("{}", h.never_lands());
     }
-    for (vk, (open, b)) in slurs {
+    for (vk, (open, b)) in slurs.open {
         if open > 0 {
             bail!(
                 "a slur in {}.{}/{} from bar {b} never ends",
@@ -2406,6 +2378,101 @@ struct Tied {
     pitches: Vec<PitchKey>,
     from_bar: i64,
     ends: (usize, Q),
+}
+
+/// The slurs open as a bar starts.
+#[derive(Clone, Default)]
+struct Slurs {
+    /// Per voice: how many it has open, and the bar its outermost is from.
+    open: BTreeMap<VoiceKey, (i64, i64)>,
+    /// Per voice the numbers of its open slurs, innermost last, each with its turn among all
+    /// the slurs opened (the reader pairs a part's slurs by number).
+    nums: BTreeMap<VoiceKey, Vec<(u8, u64)>>,
+    /// Per part the numbers in use.
+    used: BTreeMap<String, Vec<u8>>,
+    opened: u64,
+}
+
+/// A bar's slurs paired and numbered, by time across the part's voices' lines: `)` ends its
+/// own voice's innermost open slur, and with none open there (a slur that starts in one voice
+/// and ends in another) the one opened last in another voice of its part, its own staff's
+/// before the other's. Slurs open at once in a part take numbers of their own. (Every bar whose
+/// slurs pair a voice's line at a time, as they were taken before, pairs so too.)
+fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
+    let number = doc.bars[bi].number;
+    // each note with a slur's mark: (when, its voice's place, (voice, note, ends, starts))
+    let mut marks = Vec::new();
+    for (vi, (vk, items)) in doc.bars[bi].voices.iter().enumerate() {
+        for item in items {
+            let Item::Note(n) = item else { continue };
+            let ev = &doc.notes[*n];
+            if ev.slur_stops + ev.slur_starts > 0 {
+                let mark = (vk.clone(), *n, ev.slur_stops, ev.slur_starts);
+                marks.push((ev.onset, vi, mark));
+            }
+        }
+    }
+    in_order(
+        Order::ByTime,
+        marks,
+        slurs,
+        |m, _| m.2 > 0,
+        |(vk, n, stops, starts), slurs| {
+            for _ in 0..stops {
+                // its own voice's innermost, else the one opened last in another voice of the
+                // part (its staff's first)
+                let has = |k: &VoiceKey| slurs.nums.get(k).is_some_and(|v| !v.is_empty());
+                let other = || {
+                    let others = slurs
+                        .nums
+                        .iter()
+                        .filter(|(k, v)| k.0 == vk.0 && !v.is_empty());
+                    others
+                        .max_by_key(|(k, v)| (k.1 == vk.1, v.last().map(|s| s.1)))
+                        .map(|(k, _)| k.clone())
+                };
+                let from = if has(&vk) { Some(vk.clone()) } else { other() };
+                let Some(from) = from else {
+                    bail!(
+                        "bar {number}, line {}: a slur ends that never began",
+                        doc.notes[n].line
+                    );
+                };
+                let (k, _) = slurs
+                    .nums
+                    .get_mut(&from)
+                    .and_then(|v| v.pop())
+                    .expect("has one");
+                slurs.open.entry(from.clone()).or_insert((0, number)).0 -= 1;
+                slurs
+                    .used
+                    .entry(vk.0.clone())
+                    .or_default()
+                    .retain(|&u| u != k);
+                doc.notes[n].slur_stop_nums.push(k);
+            }
+            let s = slurs.open.entry(vk.clone()).or_insert((0, number));
+            if starts > 0 && s.0 == 0 {
+                s.1 = number;
+            }
+            s.0 += starts as i64;
+            for _ in 0..starts {
+                let used = slurs.used.entry(vk.0.clone()).or_default();
+                let k = (1..=16u8)
+                    .find(|k| !used.contains(k))
+                    .ok_or_else(|| anyhow!("bar {number}: more than 16 slurs open at once"))?;
+                used.push(k);
+                slurs.opened += 1;
+                slurs
+                    .nums
+                    .entry(vk.clone())
+                    .or_default()
+                    .push((k, slurs.opened));
+                doc.notes[n].slur_start_nums.push(k);
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The hairpins open, by staff and number (1, or `\<2`'s): what kind, and from which bar.
@@ -5294,6 +5361,58 @@ mod tests {
             .contains("\\-- ends no line of dashes in P.1/1"));
         // an ottava line is its staff's in the same way (and a pedal mark pairs with none)
         ok("bar 1\nP.1: c5/4 c5 \\loco\nP.1/2: \\8va c4/4 c4\nP.2: \\ped* c3/2 \\ped\n");
+    }
+
+    #[test]
+    fn a_slur_starts_in_one_voice_and_ends_in_another() {
+        let slur = |ty: &str, n: u8, v: u8| {
+            format!("<voice>{v}</voice><type>quarter</type><stem>{}</stem><staff>1</staff><notations><slur type=\"{ty}\" number=\"{n}\"/>", if v == 1 { "up" } else { "down" })
+        };
+        // from the second voice's first note to the first voice's second, in one bar
+        let x = ok("bar 1\nP.1: c5/4 d5)\nP.1/2: g4/4( f4\n");
+        assert!(
+            x.contains(&slur("start", 1, 2)) && x.contains(&slur("stop", 1, 1)),
+            "{x}"
+        );
+        // over the barline, from the staff's one voice into the second of the two it then has;
+        // and into the part's other staff
+        let x = ok(
+            "bar 1\nP.1: c5/4( d5\nP.2: c3/4( d3\nbar 2\nP.1: e5/2\nP.1/2: c4/4) c4\nP.2: c3/2)\n",
+        );
+        assert_eq!(x.matches("<slur type=\"start\"").count(), 2);
+        assert!(x.contains("<voice>2</voice><type>quarter</type><stem>down</stem><staff>1</staff><notations><slur type=\"stop\" number=\"1\"/>"), "{x}");
+        assert!(err("bar 1\nP.1: c5/4( d5\nP.2: c3/4 d3\nbar 2\nP.1: e5/2\nP.2: c3/2)\nbar 3\nP.1: R\nP.2: c3/2)\n")
+            .contains("bar 3, line 15: a slur ends that never began"));
+        ok("bar 1\nP.1: c5/2\nP.2: c3/4( d3\nbar 2\nP.1: e5/2)\nP.2: R\n");
+        // its own voice's first: two slurs open, each ended in its voice
+        let x = ok("bar 1\nP.1: c5/4( d5)\nP.1/2: g4/4( f4)\n");
+        assert!(x.contains(&slur("start", 1, 1)) && x.contains(&slur("start", 2, 2)));
+        // one that ends before any begins, or begins and never ends, is refused as ever
+        assert!(
+            err("bar 1\nP.1: c5/4) d5\nP.1/2: g4/4 f4(\nbar 2\nP.1: c5/2)\n")
+                .contains("bar 1, line 8: a slur ends that never began")
+        );
+        assert!(err("bar 1\nP.1: c5/4( d5\nP.1/2: g4/4( f4)\n")
+            .contains("a slur in P.1/1 from bar 1 never ends"));
+        // another part's slur is not this part's to end
+        assert!(err("bar 1\nV: c5/4( d5\nP.1: c5/4 d5)\n").contains("a slur ends that never began"));
+    }
+
+    #[test]
+    fn a_voice_of_rests_alone() {
+        // a second voice that holds only rests, the first of them hidden (time with nothing
+        // written, then the rests as printed), beside a voice of notes; and one alone on its
+        // staff under the other staff's notes
+        let x = ok("bar 1\nP.1: c5/8 d5 e5 f5\nP.1/2: s/4 r/16 r/16 r/8\nP.2: s/4 r/4\n");
+        let p = part(&x, 2);
+        let second = "<backup><duration>8</duration></backup>\n      <forward><duration>4</duration><voice>2</voice><staff>1</staff></forward>\n      <note><rest/><duration>1</duration><voice>2</voice><type>16th</type><staff>1</staff></note>\n      <note><rest/><duration>1</duration><voice>2</voice><type>16th</type><staff>1</staff></note>\n      <note><rest/><duration>2</duration><voice>2</voice><type>eighth</type><staff>1</staff></note>";
+        assert!(p.contains(second), "{p}");
+        assert!(p.contains("<forward><duration>4</duration><voice>5</voice><staff>2</staff></forward>\n      <note><rest/><duration>4</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>"), "{p}");
+        // (the notes' stems are left to the engraver beside it: only two voices of notes set
+        // them)
+        assert!(!p.contains("<stem>"));
+        // it fills the bar like any voice
+        assert!(err("bar 1\nP.1: c5/2\nP.1/2: s/4 r/8\n").contains("P.1/2 lasts"));
     }
 
     #[test]
