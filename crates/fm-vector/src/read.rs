@@ -1500,6 +1500,79 @@ fn nothing_where_blank(
     })
 }
 
+/// Whether a notehead or a rest of the music font stands in a staff's `band` between the bar's
+/// `sides` that none of the bar's events (`theirs`) took: a note the solver was not given. (An
+/// augmentation dot is no note's head: a solved bar's dotted notes have them.)
+fn head_passed_over(pg: &Page, band: (f64, f64), sides: (f64, f64), theirs: &[&Ev]) -> bool {
+    let of_a_note = |c: u32| {
+        c != 0xE1E7
+            && (smufl::head(c).is_some()
+                || smufl::rest(c).is_some()
+                || (0xE0A0..=0xE21F).contains(&c)
+                || (0xE4E0..=0xE4FF).contains(&c))
+    };
+    let taken = |g: &Glyph| {
+        theirs.iter().any(|e| {
+            e.heads.iter().any(|h| h.x0 == g.x0 && h.y == g.y)
+                || matches!(&e.rest, crate::staff::Rest::Printed(p) if p.x0 == g.x0 && p.y == g.y)
+        })
+    };
+    let inside = |g: &&Glyph| sides.0 < g.x0 && g.x0 < sides.1 && band.0 <= g.y && g.y <= band.1;
+    (pg.glyphs.iter())
+        .filter(inside)
+        .any(|g| of_a_note(g.code) && !taken(g))
+}
+
+/// A bar's unread staves solved by `spacing::solve`, where a read staff's notes fill the bar (its
+/// length is then sure), every staff is in the score's time, and nothing printed in a solved
+/// staff's bar was passed over. One entry a staff: its voices if solved.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn spaced(
+    pg: &Page,
+    mine: &[Staff],
+    names: &[String],
+    events: &[Vec<Ev>],
+    voices: &BarVoices,
+    own: &[Option<(i64, i64)>],
+    sp: f64,
+    (len, sides, (ceiling, floor)): (Q, (f64, f64), (f64, f64)),
+) -> Vec<Option<Vec<Vec<Ev>>>> {
+    let none = vec![None; voices.len()];
+    let full = voices.iter().any(|v| {
+        v.as_ref()
+            .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()) && !padded(vs))
+    });
+    if !full || voices.iter().all(|v| v.is_ok()) || own.iter().any(|t| t.is_some()) {
+        return none;
+    }
+    let parts: Vec<&str> = (names.iter())
+        .map(|n| n.split('.').next().unwrap_or(n))
+        .collect();
+    let staves: Vec<crate::spacing::StaffIn> = (0..voices.len())
+        .map(|i| crate::spacing::StaffIn {
+            part: parts[i],
+            events: &events[i],
+            read: voices[i].as_ref().ok().map(|v| &v[..]),
+        })
+        .collect();
+    let solved = crate::spacing::solve(&staves, sp, len, sides.1);
+    let Ok(mut solved) = solved else {
+        return none;
+    };
+    let theirs: Vec<&Ev> = events.iter().flatten().collect();
+    for (i, vs) in solved.iter_mut().enumerate() {
+        let band = staff_band(pg, mine, i, sp, ceiling, floor);
+        let clean = |vs: &Vec<Vec<Ev>>| {
+            !head_passed_over(pg, band, sides, &theirs)
+                && (vs.iter()).all(|v| nothing_where_blank(pg, &mine[i], v, sides, sp, &theirs))
+        };
+        if vs.as_ref().is_some_and(|vs| !clean(vs)) {
+            return none;
+        }
+    }
+    solved
+}
+
 /// An empty staff's bar, held so far as a bar's rest, made blank time of the bar's length
 /// (where the format has lengths for it).
 fn blank_if_bar_rest(voices: &mut [Vec<Ev>], len: Q) {
@@ -2858,6 +2931,18 @@ fn read_system(
             crate::between::tuplets_between(bar, read, names, sp, len, (right, false));
         }
     }
+    // a bar still unread, solved from where its notes stand among the read staves' columns
+    for b in 0..groups.len() {
+        let solved = spaced(pg, mine, names, &per_bar[b], &all_voices[b], &own[b], sp, {
+            let sides = (if b > 0 { edges[b] } else { opening_end }, edges[b + 1]);
+            (bar_len(bar_times[b]), sides, (ceiling, floor))
+        });
+        for (i, vs) in solved.into_iter().enumerate() {
+            if let Some(vs) = vs {
+                all_voices[b][i] = Ok(vs);
+            }
+        }
+    }
     crate::ties::settle(&mut all_voices, names);
     for voices in all_voices.iter_mut().flatten().flatten() {
         dots_hidden_under_a_beam(voices, sp);
@@ -2884,6 +2969,7 @@ fn read_system(
             .map(|i| crate::key::known(keys.at[i][b], all_voices[b][i].clone()))
             .collect();
         let lost_with = lost_with_the_other_staff(&readable, &per_bar[b], names);
+        crate::spacing::trace(number, names, &per_bar[b], &readable, sp, len_of(0, b), r);
         let mut bar_doubts = crate::doubt::of_bar(&per_bar[b], &readable, sp);
         for (i, ds) in bar_doubts.iter_mut().enumerate() {
             // (a tie into the bar from a bar that was not read)
@@ -5590,5 +5676,33 @@ mod tests {
         assert_eq!(by_staff[1].1[&2], by_staff[2].0);
         assert_eq!(by_staff[2].1[&1], by_staff[1].0);
         assert!(by_staff[0].1.is_empty());
+    }
+
+    #[test]
+    fn a_solved_bar_with_a_head_no_event_took_is_not_taken() {
+        let glyph = |code: u32, x0: f64| Glyph {
+            code,
+            x0,
+            x1: x0 + 1.2,
+            y: 12.0,
+            size: 4.0,
+        };
+        let note = Ev::new(vec![glyph(0xE0A4, 5.0)], None, Some(true));
+        let theirs = [&note];
+        let (band, sides) = ((8.0, 16.0), (0.0, 40.0));
+        // the note's head and its dot: nothing passed over
+        let pg = Page {
+            glyphs: vec![glyph(0xE0A4, 5.0), glyph(0xE1E7, 6.6)],
+            ..Page::default()
+        };
+        assert!(!head_passed_over(&pg, band, sides, &theirs));
+        // a second head no event took
+        let pg = Page {
+            glyphs: vec![glyph(0xE0A4, 5.0), glyph(0xE0A4, 20.0)],
+            ..Page::default()
+        };
+        assert!(head_passed_over(&pg, band, sides, &theirs));
+        // (past the bar's side it is another bar's)
+        assert!(!head_passed_over(&pg, band, (0.0, 15.0), &theirs));
     }
 }

@@ -40,6 +40,7 @@ mod passing;
 mod read;
 mod shapes;
 mod smufl;
+mod spacing;
 mod staff;
 mod ties;
 mod times;
