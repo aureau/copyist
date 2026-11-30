@@ -1409,6 +1409,15 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 if let Some(l) = lengths.iter_mut().find(|l| l.0 == *vk) {
                     l.1 = want;
                 }
+                // (a mark after the rest stands at the rest's new end)
+                let mut after = false;
+                for item in doc.bars[bi].voices.get_mut(vk).into_iter().flatten() {
+                    match item {
+                        Item::Note(m) => after |= m == n,
+                        Item::Dir(d) if after => d.at = want,
+                        Item::Dir(_) => {}
+                    }
+                }
             }
         }
         for (vk, len) in &lengths {
@@ -3301,6 +3310,14 @@ mod tests {
         let x = ok("bar 0 pickup\nV: f4/8\nV lyrics: Voi\nbar 1\nV: f4/2\n");
         assert!(x.contains("<measure number=\"0\" implicit=\"yes\">"));
         assert!(x.contains("<rest measure=\"yes\"/>"));
+    }
+
+    #[test]
+    fn a_mark_after_a_bar_s_rest_in_a_short_bar_stands_at_its_end() {
+        // the voice rests a bar that the piano makes a quarter long: the pedal's end
+        // after the rest is at one quarter, not at the time's two
+        let x = ok("bar 1\nV: c5/2\nP.1: c4/2\nP.2: c3/2\nbar 2 short\nV: \\ped R \\ped*\nP.1: c4/4\nP.2: c3/4\n");
+        assert_eq!(x.matches("<pedal ").count(), 2);
     }
 
     #[test]

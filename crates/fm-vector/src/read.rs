@@ -397,6 +397,10 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 notices.push(format!("left out: {what} (system {})", si + 1));
             } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < 8) {
                 blanked.push(u);
+            } else if let Some(mut us) =
+                blank_named(&mut done, &mut notes_text, &e).filter(|_| blanked.len() < 8)
+            {
+                blanked.append(&mut us);
             } else {
                 break;
             }
@@ -432,7 +436,8 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                         || (carry.partial
                             && (without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
                                 .is_some()
-                                || blank_bar(&mut with, &e).is_some())));
+                                || blank_bar(&mut with, &e).is_some()
+                                || blank_named(&mut done, &mut with, &e).is_some())));
                 if !mended {
                     break;
                 }
@@ -2266,6 +2271,79 @@ fn blank_bar(text: &mut String, msg: &str) -> Option<Unread> {
     })
 }
 
+/// The last mending of a system the compiler will not have: the bar its message names (the bar
+/// a tie or a slur that pairs with nothing is from) left as a rest, in the staff the message
+/// names or, if it names none, in every staff; in this system's text, or in the text before.
+/// The staves' bars left so, or None if the message names no bar that is there.
+fn blank_named(done: &mut String, text: &mut String, msg: &str) -> Option<Vec<Unread>> {
+    let number = |key: &str| -> Option<String> {
+        let at = msg.rfind(key)? + key.len();
+        let n: String = msg[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        (!n.is_empty()).then_some(n)
+    };
+    let bar = number("from bar ").or_else(|| number("bar "))?;
+    // the voice as the compiler names it: `P.2/2`, or `V.1/1` for a part of one staff
+    let voice = msg
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ':')
+        .find(|w| {
+            w.contains('/')
+                && w.rsplit('/')
+                    .next()
+                    .is_some_and(|v| v.parse::<u8>().is_ok())
+        });
+    let staff: Option<(&str, &str)> = voice.and_then(|v| v.rsplit_once('/')).and_then(|(ps, _)| {
+        ps.rsplit_once('.')
+            .map(|(p, st)| (ps, if st == "1" { p } else { ps }))
+    });
+    let why = msg.lines().last().unwrap_or(msg);
+    for target in [text, done] {
+        let before = target.clone();
+        // (every staff of the bar, one at a time, when the message names none)
+        let staves: Vec<String> = match staff {
+            Some((a, b)) if a == b => vec![a.to_string()],
+            Some((a, b)) => vec![a.to_string(), b.to_string()],
+            None => staves_of_bar(target, &bar),
+        };
+        let mut lost: Vec<Unread> = Vec::new();
+        for st in staves {
+            if let Some(name) = rest_staff_bar(target, &bar, |base| base == st) {
+                lost.push(Unread {
+                    bar: bar.parse().unwrap_or(0),
+                    why: format!("bar {bar}, {name}: {why}"),
+                    staff: name,
+                });
+            }
+        }
+        if *target != before {
+            return Some(lost);
+        }
+    }
+    None
+}
+
+/// The staves that have a line in bar `bar` of `text`, by their names, in order.
+fn staves_of_bar(text: &str, bar: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_bar = false;
+    for line in text.lines() {
+        if let Some(n) = line.strip_prefix("bar ") {
+            in_bar = n.split_whitespace().next() == Some(bar);
+            continue;
+        }
+        let Some((label, _)) = line.split_once(':').filter(|_| in_bar) else {
+            continue;
+        };
+        let base = label.split('/').next().unwrap_or("");
+        if !label.contains(' ') && !out.iter().any(|o| o == base) {
+            out.push(base.to_string());
+        }
+    }
+    out
+}
+
 /// Bar `bar`'s lines of the staff `mine` knows (by the name before the voice's number) left as a
 /// bar's rest: its first voice's line rests, its other voices' and its words' lines go. The
 /// staff's name as written, or None if the bar has none of it.
@@ -2533,12 +2611,17 @@ fn untie_in(line: &str, pitch: Option<&str>) -> Option<String> {
                         t.insert(q.0 + q.1.len(), '~');
                     }
                 } else if let Some(q) = pitches.iter().find(|q| q.1 == p && q.2) {
+                    // (its tie after the mark of a printed accidental: `bf2!~`)
                     let k = q.0 + q.1.len();
+                    let k = k + t[k..].chars().take_while(|c| "!?".contains(*c)).count();
                     if t[k..].starts_with('~') {
                         t.replace_range(k..k + 1, "");
                     }
                 }
             }
+        }
+        if t == tok {
+            continue;
         }
         best = Some(format!(
             "{}{}{}",
@@ -3091,6 +3174,43 @@ mod tests {
         assert!(without_lines_or_bars(&mut done, &mut text, msg, &mut lost).is_some());
         assert!(lost.is_empty());
         assert_eq!(text, "bar 2\nP.1: c4/2 d4/2\n");
+    }
+
+    #[test]
+    fn a_tie_after_a_printed_accidental_s_mark_is_taken_out_too() {
+        let line = "P.2/2: cs4/4 \\sf <bf2!~ f3!~ d4>/8";
+        assert_eq!(
+            untie_in(line, Some("bf2")).as_deref(),
+            Some("P.2/2: cs4/4 \\sf <bf2! f3!~ d4>/8")
+        );
+        // none on that pitch: nothing to take out
+        assert_eq!(untie_in(line, Some("d4")), None);
+    }
+
+    #[test]
+    fn a_bar_whose_tie_the_format_cannot_carry_is_left_as_a_rest() {
+        // a tie from a staff's second voice that lands in no voice: its bar, in the text before
+        let mut done = "bar 63\nP.1: c5/1\nP.2: c3/1\nP.2/2: e3/2 g3~\n".to_string();
+        let mut text = "bar 64\nP.1: c5/1\nP.2: <c3 g3>/1\n".to_string();
+        let msg = "a tie on g3 in P.2/2 from bar 63 never lands";
+        let lost = blank_named(&mut done, &mut text, msg).unwrap();
+        assert_eq!(done, "bar 63\nP.1: c5/1\nP.2: R\n");
+        assert_eq!(text, "bar 64\nP.1: c5/1\nP.2: <c3 g3>/1\n");
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].bar, lost[0].staff.as_str()), (63, "P.2"));
+        // already a rest: nothing more to leave out
+        assert!(blank_named(&mut done, &mut text, msg).is_none());
+        // a message that names a bar and no staff: every staff of the bar
+        let lost = blank_named(
+            &mut done,
+            &mut text,
+            "bar 64: internal: a mark out of place",
+        )
+        .unwrap();
+        assert_eq!(text, "bar 64\nP.1: R\nP.2: R\n");
+        assert_eq!(lost.len(), 2);
+        // one that names no bar: nothing
+        assert!(blank_named(&mut done, &mut text, "internal: a mark out of place").is_none());
     }
 
     #[test]
