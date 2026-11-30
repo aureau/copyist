@@ -14,7 +14,7 @@ use hayro_interpret::{
 };
 
 /// A glyph as set: its Unicode, how often, its advance and its outline.
-type Seen = (u32, usize, f32, String);
+type Seen = (u32, usize, f32, String, u128);
 
 #[derive(Default)]
 struct Fonts {
@@ -34,6 +34,10 @@ impl<'a> Device<'a> for Fonts {
                 Some(BfString::Char(c)) => c as u32,
                 Some(BfString::String(s)) => s.chars().next().map_or(0, |c| c as u32),
                 None => 0,
+            };
+            let glyph_key = match &**g {
+                PdfGlyph::Outline(og) => og.identifier().cache_key(),
+                PdfGlyph::Type3(_) => 0,
             };
             let (name, key, adv, path) = match &**g {
                 PdfGlyph::Outline(og) => {
@@ -62,7 +66,7 @@ impl<'a> Device<'a> for Fonts {
             let e = self
                 .seen
                 .entry((name, key, g.char_code()))
-                .or_insert((uni, 0, adv, path));
+                .or_insert((uni, 0, adv, path, glyph_key));
             e.1 += 1;
         }
     }
@@ -93,9 +97,14 @@ fn main() {
         );
         interpret_page(page, &mut ctx, &mut dev);
     }
-    for ((name, key, code), (uni, n, adv, path)) in dev.seen {
+    // (the last column: the font's name and the glyph's, where the PDF's fonts give them)
+    let names = fm_vector::names::glyph_names(&pdf, |_| true);
+    for ((name, key, code), (uni, n, adv, path, glyph_key)) in dev.seen {
+        let named = names
+            .get(&glyph_key)
+            .map_or(String::new(), |n| format!("{}/{}", n.font, n.glyph));
         println!(
-            "{name}\t{:08x}\t{code}\t{uni:04X}\t{n}\t{adv}\t{path}",
+            "{name}\t{:08x}\t{code}\t{uni:04X}\t{n}\t{adv}\t{path}\t{named}",
             key as u32
         );
     }

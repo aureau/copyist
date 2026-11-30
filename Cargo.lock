@@ -112,6 +112,7 @@ name = "fm-vector"
 version = "0.1.0"
 dependencies = [
  "fm-transcribe",
+ "hayro-font",
  "hayro-interpret",
  "hayro-syntax",
  "readback",

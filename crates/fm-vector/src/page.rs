@@ -2,6 +2,7 @@
 //! and the drawn lines, beams and curves. Coordinates are the page's, y growing downwards.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use hayro_interpret::font::{Glyph as PdfGlyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
@@ -12,6 +13,8 @@ use hayro_interpret::{
 };
 
 use crate::legacy::{self, Decoding, Family, Role};
+use crate::lilypond;
+use crate::mscore;
 use crate::shapes;
 use crate::smufl;
 
@@ -106,6 +109,8 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
         .map_err(|e| format!("not a PDF it can open ({e:?})"))?;
     let cache = InterpreterCache::new();
     let mut out = Vec::new();
+    // LilyPond's glyphs, known by their names
+    let named = Rc::new(lilypond::glyphs(&pdf));
     for page in pdf.pages().iter() {
         let (w, h) = page.render_dimensions();
         let t = Affine::new(page.initial_transform(true).as_coeffs());
@@ -116,8 +121,12 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
             pdf.xref(),
             InterpreterSettings::default(),
         );
-        let mut dev = Collect::default();
+        let mut dev = Collect {
+            named: named.clone(),
+            ..Collect::default()
+        };
         interpret_page(page, &mut ctx, &mut dev);
+        dev.off_the_page_dropped(w as f64, h as f64);
         out.push((dev, w as f64));
     }
     // what each font is, from all the pages
@@ -148,6 +157,9 @@ struct Drawn {
     high: f64,
     /// Its outline's signature (`signature`); 0 for a glyph with no outline to be had.
     sig: u64,
+    /// For a glyph of a font known by its glyphs' names (LilyPond's): what it is, or None for
+    /// one the reader has no use for.
+    named: Option<Option<legacy::Sym>>,
 }
 
 /// An outline's signature: its on-curve points (each segment's end) to an eighth of a thousandth
@@ -245,7 +257,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
     let mut by_font: HashMap<u128, Vec<&Drawn>> = HashMap::new();
     let mut names: HashMap<u128, &str> = HashMap::new();
     for d in devs {
-        for g in &d.drawn {
+        for g in d.drawn.iter().filter(|g| g.named.is_none()) {
             by_font.entry(g.font).or_default().push(g);
         }
         for (k, n) in &d.font_names {
@@ -262,6 +274,18 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
     if smufl {
         return out;
     }
+    // MuseScore's old font says what it is by its name, and its glyphs by their Unicode
+    for (&key, gs) in &by_font {
+        if let Some(f) = names.get(&key).and_then(|n| mscore::font_by_name(n)) {
+            // (a PDF may hold the font with its glyphs drawn to another scale than its size
+            // says: the black notehead's advance tells)
+            let head = gs.iter().find_map(|g| {
+                let adv = (g.x1_adv? - g.x0) / g.size;
+                (g.chars.first() == Some(&mscore::HEAD) && g.size > 0.0).then_some(adv)
+            });
+            out.insert(key, (Role::MScore(f, mscore::em_of(head)), Decoding::Code));
+        }
+    }
     let heads_of = |gs: &[&Drawn], d: Decoding, is_head: fn(u8) -> bool| {
         gs.iter()
             .filter(|g| {
@@ -275,7 +299,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
     let mut doc_decoding = None;
     let mut doc_capella = false;
     for (&key, gs) in &by_font {
-        if key == TYPE3 {
+        if key == TYPE3 || out.contains_key(&key) {
             continue;
         }
         let named = names.get(&key).and_then(|n| legacy::role_by_name(n));
@@ -376,6 +400,8 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
 
 #[derive(Default)]
 struct Collect {
+    /// The glyphs known by their names (`lilypond::glyphs`), by the interpreter's key.
+    named: Rc<HashMap<u128, Option<legacy::Sym>>>,
     drawn: Vec<Drawn>,
     font_names: HashMap<u128, String>,
     glyphs: Vec<Glyph>,
@@ -390,6 +416,30 @@ struct Collect {
     curves: Vec<Rect>,
     diagonals: Vec<(f64, f64, f64, f64, f64)>,
     runs: usize,
+    /// The closed straight-edged path stroked last, if nothing was drawn since (`Outlined`).
+    outlined: Option<Outlined>,
+}
+
+/// A closed straight-edged path as stroked: its box, the stroke's width, and how many level,
+/// upright and other lines there were before its own. LilyPond draws a stem or a beam so and
+/// then fills the same path (a box with rounded corners): the lines are then no lines of their
+/// own but the shape's edge.
+#[derive(Clone, Copy)]
+struct Outlined {
+    bbox: Rect,
+    w: f64,
+    lines: (usize, usize, usize),
+}
+
+/// A shape grown by `by` on every side: each corner moved out from the middle.
+fn grown(pts: &mut [(f64, f64)], by: f64) {
+    let n = pts.len().max(1) as f64;
+    let cx = pts.iter().map(|q| q.0).sum::<f64>() / n;
+    let cy = pts.iter().map(|q| q.1).sum::<f64>() / n;
+    for q in pts.iter_mut() {
+        q.0 += if q.0 < cx { -by } else { by };
+        q.1 += if q.1 < cy { -by } else { by };
+    }
 }
 
 /// A straight-edged shape cut to a box (a clip path's): what of it is drawn. Some programs draw
@@ -474,10 +524,71 @@ fn scale_of(t: &Affine) -> f64 {
 }
 
 impl Collect {
+    /// A filled straight-edged shape of box `b`: an upright line or a shape, with the line
+    /// stroked round it just before (`outlined`, the same path) taken into it.
+    fn filled(&mut self, mut pts: Vec<(f64, f64)>, b: Rect, outlined: Option<Outlined>) {
+        let edge = outlined.filter(|o| {
+            (o.bbox.x0 - b.x0).abs() < 0.05
+                && (o.bbox.x1 - b.x1).abs() < 0.05
+                && (o.bbox.y0 - b.y0).abs() < 0.05
+                && (o.bbox.y1 - b.y1).abs() < 0.05
+        });
+        let mut unstroke = |o: &Outlined| {
+            self.hlines.truncate(o.lines.0);
+            self.vlines.truncate(o.lines.1);
+            self.diagonals.truncate(o.lines.2);
+        };
+        match (upright_fill(&pts), edge) {
+            // a stem thinner than the line round it: one line, as wide as both
+            (Some(v), Some(o)) if o.w >= v.w => {
+                unstroke(&o);
+                self.vfills.push(VLine {
+                    x: v.x,
+                    y0: v.y0 - o.w / 2.0,
+                    y1: v.y1 + o.w / 2.0,
+                    w: v.w + o.w,
+                });
+            }
+            (Some(v), _) => self.vfills.push(v),
+            // a beam with a line round it (not a level line drawn as a thin box)
+            (None, Some(o)) if b.height() > 2.0 * o.w || b.height() > b.width() => {
+                unstroke(&o);
+                grown(&mut pts, o.w / 2.0);
+                self.polys.push(pts);
+            }
+            (None, _) => self.polys.push(pts),
+        }
+    }
+
     /// Every glyph drawn, as a music glyph or as letters, by its font.
     fn sort_glyphs(&mut self, fonts: &Fonts) {
         let mut dots: Vec<Glyph> = Vec::new();
+        let lily = self.drawn.iter().any(|g| g.named.is_some());
+        let lily_heads = if lily { self.named_head_size() } else { 0.0 };
         for g in std::mem::take(&mut self.drawn) {
+            if let Some(named) = g.named {
+                let Some(sym) = named else { continue };
+                let glyph = Glyph {
+                    code: sym.code,
+                    x0: g.x0,
+                    x1: g.x1_ink,
+                    y: g.y,
+                    size: g.size,
+                };
+                match sym.code {
+                    lilypond::DOT => dots.push(glyph),
+                    c if (lilypond::DIGIT..lilypond::DIGIT + 10).contains(&c) => {
+                        let (code, rise) = lilypond::digit(c - lilypond::DIGIT, g.size, lily_heads);
+                        self.glyphs.push(Glyph {
+                            code,
+                            y: g.y - rise * g.size,
+                            ..glyph
+                        });
+                    }
+                    _ => self.glyphs.push(glyph),
+                }
+                continue;
+            }
             let Some(&c) = g.chars.first() else { continue };
             let Some(&(role, decoding)) = fonts.get(&g.font) else {
                 if c == NO_UNICODE {
@@ -507,8 +618,9 @@ impl Collect {
                 continue;
             };
             // a legacy music font's glyph, as SMuFL's; what the reader has no use for is dropped
-            let named = match decoding {
-                Decoding::Shape => shapes::by_shape(g.sig),
+            let named = match (role, decoding) {
+                (Role::MScore(..), _) => Some((role, 0)),
+                (_, Decoding::Shape) => shapes::by_shape(g.sig),
                 _ => decoding.byte(g.code, c as u32).map(|b| (role, b)),
             };
             let Some((role, byte)) = named else {
@@ -516,6 +628,7 @@ impl Collect {
             };
             let tall = g.high > 0.4;
             let sym = match role {
+                Role::MScore(f, _) => mscore::glyph(f, c as u32),
                 Role::Main(f) if is_type1(g.font) => legacy::merged_glyph(f, byte, g.high),
                 Role::Main(f) => legacy::main_glyph(f, byte, tall),
                 Role::Special => legacy::special_glyph(byte, tall),
@@ -524,14 +637,18 @@ impl Collect {
                 Role::Unread => None,
             };
             let Some(sym) = sym else { continue };
+            let em = match role {
+                Role::MScore(_, em) => em * g.size,
+                _ => g.size,
+            };
             let glyph = Glyph {
                 code: sym.code,
-                x0: g.x0 + sym.shift * g.size,
+                x0: g.x0 + sym.shift * em,
                 x1: g.x1_ink,
-                y: g.y - sym.rise * g.size,
-                size: g.size * sym.scale,
+                y: g.y - sym.rise * em,
+                size: em * sym.scale,
             };
-            if sym.code == legacy::DOT_BY_PLACE {
+            if sym.code == legacy::DOT_BY_PLACE || sym.code == lilypond::DOT {
                 dots.push(glyph);
             } else {
                 self.glyphs.push(glyph);
@@ -540,6 +657,7 @@ impl Collect {
         // a dot is an augmentation dot just right of a notehead, a rest or another such dot, at
         // its height or half a space off it; else a staccato dot
         dots.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let mut apart: Vec<Glyph> = Vec::new();
         for mut d in dots {
             let sp = d.size / 4.0;
             let beside = self.glyphs.iter().any(|g| {
@@ -550,9 +668,125 @@ impl Collect {
                     && d.x0 < g.x1 + 1.6 * sp
                     && (d.y - g.y).abs() < 0.8 * sp
             });
-            d.code = if beside { smufl::DOT } else { 0xE4A2 };
+            d.code = match (beside, d.code) {
+                (true, _) => smufl::DOT,
+                // (LilyPond's staccato dot is another glyph)
+                (false, lilypond::DOT) => {
+                    apart.push(d);
+                    continue;
+                }
+                (false, _) => 0xE4A2,
+            };
             self.glyphs.push(d);
         }
+        // LilyPond's dot beside no note: a repeat sign's where it is one of a pair, one over the
+        // other a space apart; else a note's dot all the same, set further off
+        for d in &apart {
+            let pair = apart
+                .iter()
+                .any(|e| lilypond::repeat_pair((d.x0, d.y), (e.x0, e.y), d.size / 4.0));
+            self.glyphs.push(Glyph {
+                code: if pair { 0xE044 } else { smufl::DOT },
+                ..*d
+            });
+        }
+        if lily {
+            self.clefs_with_8();
+            self.metronome_notes();
+        }
+    }
+
+    /// LilyPond sets a metronome mark's note with the staff's own notehead (and a stem, a flag
+    /// and a dot like any note's): a notehead with `=` right after it, level with it, is made
+    /// the note SMuFL has for metronome marks, so that it is no note of the staff under it.
+    fn metronome_notes(&mut self) {
+        for k in 0..self.glyphs.len() {
+            let g = self.glyphs[k];
+            let Some(len) = smufl::head(g.code) else {
+                continue;
+            };
+            let sp = g.size / 4.0;
+            let marked = self.letters.iter().any(|l| {
+                l.ch == '=' && l.x0 > g.x1 && l.x0 - g.x1 < 4.0 * sp && (l.base - g.y).abs() < sp
+            });
+            if !marked {
+                continue;
+            }
+            // its flag: at the stem's end, up to four spaces over the head and just right of it
+            let flag = self.glyphs.iter().position(|f| {
+                smufl::flag(f.code).is_some()
+                    && (f.x0 - g.x1).abs() < 0.5 * sp
+                    && g.y - f.y > 2.0 * sp
+                    && g.y - f.y < 4.5 * sp
+            });
+            self.glyphs[k].code = match (len.cmp(&crate::frac::Q::ONE), flag) {
+                (std::cmp::Ordering::Greater, _) => 0xE1D3,
+                (_, None) => 0xE1D5,
+                (_, Some(f)) if smufl::flag(self.glyphs[f].code) == Some(1) => 0xE1D7,
+                (_, Some(_)) => 0xE1D9,
+            };
+            if let Some(f) = flag {
+                self.glyphs[f].code = 0;
+            }
+        }
+        self.glyphs.retain(|g| g.code != 0);
+    }
+
+    /// The commonest size of the noteheads known by name; 0 with none.
+    fn named_head_size(&self) -> f64 {
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for g in &self.drawn {
+            if let Some(Some(sym)) = g.named {
+                if smufl::head(sym.code).is_some() {
+                    *counts.entry((g.size * 4.0).round() as i64).or_default() += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(s, n)| (n, s))
+            .map_or(0.0, |(s, _)| s as f64 / 4.0)
+    }
+
+    /// LilyPond sets the 8 of a clef an octave off (a tenor's treble clef) as a letter of the
+    /// text font, centred under or over the clef: the clef is made the one SMuFL has for it and
+    /// the letter taken away.
+    fn clefs_with_8(&mut self) {
+        for g in self.glyphs.iter_mut() {
+            if smufl::clef(g.code).is_none() {
+                continue;
+            }
+            let sp = g.size / 4.0;
+            let mid = (g.x0 + g.x1) / 2.0;
+            let found = self.letters.iter().position(|l| {
+                l.ch == '8'
+                    && l.size < g.size
+                    && ((l.x0 + l.x1) / 2.0 - mid).abs() < 0.8 * sp
+                    && lilypond::clef_with_8(g.code, (l.base - g.y) / sp).is_some()
+            });
+            if let Some(k) = found {
+                let l = self.letters.remove(k);
+                g.code = lilypond::clef_with_8(g.code, (l.base - g.y) / sp).unwrap_or(g.code);
+            }
+        }
+    }
+
+    /// What is drawn wholly off the page is not on it: a program may leave a neighbouring
+    /// system's staves and notes past the page's edge (cut off by the page's box), where their
+    /// lines would stand between this page's own.
+    fn off_the_page_dropped(&mut self, width: f64, height: f64) {
+        let on =
+            |x0: f64, x1: f64, y0: f64, y1: f64| x1 > 0.0 && x0 < width && y1 > 0.0 && y0 < height;
+        self.drawn
+            .retain(|g| on(g.x0, g.x1_ink.max(g.x0), g.y, g.y));
+        self.hlines.retain(|l| on(l.x0, l.x1, l.y, l.y));
+        self.vlines.retain(|v| on(v.x, v.x, v.y0, v.y1));
+        self.vfills.retain(|v| on(v.x, v.x, v.y0, v.y1));
+        self.polys
+            .retain(|p| p.iter().any(|&(x, y)| on(x, x, y, y)));
+        self.curves.retain(|c| on(c.x0, c.x1, c.y0, c.y1));
+        self.diagonals
+            .retain(|d| on(d.0, d.2, d.1.min(d.3), d.1.max(d.3)));
     }
 
     fn into_page(self, width: f64) -> Page {
@@ -668,13 +902,20 @@ impl Page {
 
     /// The width of the page's commonest upright line of a stem's length; 0 with none.
     pub fn stem_width(&self, sp: f64) -> f64 {
-        let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
         // (as long as a stem: a barline drawn staff by staff is as tall as the staff)
-        for v in self
-            .vlines
-            .iter()
-            .filter(|v| v.y1 - v.y0 > 2.0 * sp && v.y1 - v.y0 < 3.9 * sp)
-        {
+        let usual = self.commonest_width(|len| len > 2.0 * sp && len < 3.9 * sp);
+        if usual > 0.0 {
+            return usual;
+        }
+        // a page of chords alone has no stem so short: its stems are the lines longer than a
+        // staff is tall, and shorter than two staves
+        self.commonest_width(|len| len > 4.15 * sp && len < 8.0 * sp)
+    }
+
+    /// The commonest width of the page's upright lines whose length `is_stem` says yes to.
+    fn commonest_width(&self, is_stem: impl Fn(f64) -> bool) -> f64 {
+        let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+        for v in self.vlines.iter().filter(|v| is_stem(v.y1 - v.y0)) {
             *counts.entry((v.w * 100.0).round() as i64).or_default() += 1;
         }
         counts
@@ -694,9 +935,22 @@ impl Page {
 impl<'a> Device<'a> for Collect {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
         let p = props.transform * path.clone();
+        let outlined = self.outlined.take();
         match mode {
             DrawMode::Stroke(sp) => {
                 let w = sp.line_width as f64 * scale_of(&props.transform);
+                let before = (self.hlines.len(), self.vlines.len(), self.diagonals.len());
+                let straight = !p
+                    .elements()
+                    .iter()
+                    .any(|e| matches!(e, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
+                if straight && matches!(p.elements().last(), Some(PathEl::ClosePath)) {
+                    self.outlined = Some(Outlined {
+                        bbox: p.bounding_box(),
+                        w,
+                        lines: before,
+                    });
+                }
                 let mut last = Point::ZERO;
                 for el in p.elements() {
                     match *el {
@@ -756,10 +1010,7 @@ impl<'a> Device<'a> for Collect {
                             return;
                         }
                     }
-                    match upright_fill(&pts) {
-                        Some(v) => self.vfills.push(v),
-                        None => self.polys.push(pts),
-                    }
+                    self.filled(pts, p.bounding_box(), outlined);
                 }
             }
             DrawMode::Invisible => {}
@@ -796,8 +1047,12 @@ impl<'a> Device<'a> for Collect {
             // the glyph space is a thousandth of the font size
             let size = scale_of(&t) * 1000.0;
             let mut sig = 0;
+            let mut named = None;
             let (font, advance, ink) = match &**g {
                 PdfGlyph::Outline(og) => {
+                    if !self.named.is_empty() {
+                        named = self.named.get(&og.identifier().cache_key()).copied();
+                    }
                     // (a Type 1 font has no key to be had: its glyphs of one size stand for one
                     // font, which a music font's are)
                     let font = og
@@ -835,6 +1090,7 @@ impl<'a> Device<'a> for Collect {
                 run: self.runs,
                 high: ink.map_or(0.0, |b| b.height() / 1000.0),
                 sig,
+                named,
             });
         }
     }
@@ -1070,6 +1326,220 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_chords_alone_has_its_stems_width_from_their_long_stems() {
+        // stems 0.7 wide and 26 long (a chord of three and its stem), barlines 0.8 wide and
+        // as tall as the staff: no line is of a single note's stem's length
+        let line = |x: f64, y0: f64, y1: f64, w: f64| VLine { x, y0, y1, w };
+        let mut vlines: Vec<VLine> = (0..6)
+            .map(|k| line(80.0 + 16.0 * k as f64, 118.0, 144.0, 0.7))
+            .collect();
+        vlines.extend((0..3).map(|k| line(160.0 + 100.0 * k as f64, 113.0, 133.0, 0.8)));
+        let pg = Page {
+            vlines,
+            ..Page::default()
+        };
+        assert_eq!(pg.stem_width(5.0), 0.7);
+        assert!((pg.barline_width(5.0) - 0.75).abs() < 1e-9);
+        // with a stem of the usual length on the page, that is the width
+        let mut pg = pg;
+        pg.vlines.push(line(300.0, 120.0, 137.0, 0.5));
+        assert_eq!(pg.stem_width(5.0), 0.5);
+    }
+
+    #[test]
+    fn what_is_drawn_off_the_page_is_not_on_it() {
+        // a staff's line on the page, and one of a system left past its left edge
+        let line = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.4 };
+        let mut dev = Collect {
+            hlines: vec![line(67.0, 567.0, 151.0), line(-127.5, -29.1, 152.9)],
+            vlines: vec![
+                VLine {
+                    x: 100.0,
+                    y0: 10.0,
+                    y1: 30.0,
+                    w: 0.5,
+                },
+                VLine {
+                    x: -40.0,
+                    y0: 10.0,
+                    y1: 30.0,
+                    w: 0.5,
+                },
+                VLine {
+                    x: 100.0,
+                    y0: 800.0,
+                    y1: 830.0,
+                    w: 0.5,
+                },
+            ],
+            ..Collect::default()
+        };
+        let mut on = drawn(7, 0xCF, 0.26);
+        (on.x0, on.x1_ink, on.y) = (100.0, 106.0, 150.0);
+        let mut off = drawn(7, 0xCF, 0.26);
+        (off.x0, off.x1_ink, off.y) = (-60.0, -54.0, 150.0);
+        dev.drawn.extend([on, off]);
+        dev.off_the_page_dropped(595.0, 792.0);
+        assert_eq!(dev.hlines, vec![line(67.0, 567.0, 151.0)]);
+        assert_eq!(dev.vlines.len(), 1);
+        assert_eq!(dev.drawn.len(), 1);
+    }
+
+    #[test]
+    fn a_shape_stroked_round_and_then_filled_is_one_shape() {
+        let h = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.4 };
+        let v = |x: f64, y0: f64, y1: f64| VLine { x, y0, y1, w: 0.4 };
+        // LilyPond's stem: a box 0.25 wide and 15 tall, stroked 0.4 wide and then filled
+        let mut dev = Collect {
+            hlines: vec![
+                h(71.0, 583.0, 111.4),
+                h(113.25, 113.5, 115.0),
+                h(113.25, 113.5, 130.0),
+            ],
+            vlines: vec![v(113.25, 115.0, 130.0), v(113.5, 115.0, 130.0)],
+            ..Collect::default()
+        };
+        let stem = Rect::new(113.25, 115.0, 113.5, 130.0);
+        let round = Some(Outlined {
+            bbox: stem,
+            w: 0.4,
+            lines: (1, 0, 0),
+        });
+        let corners = |r: Rect| vec![(r.x0, r.y1), (r.x1, r.y1), (r.x1, r.y0), (r.x0, r.y0)];
+        dev.filled(corners(stem), stem, round);
+        // the staff's line is kept, the stem's own edge is gone, and the stem is 0.65 wide
+        assert_eq!(dev.hlines, vec![h(71.0, 583.0, 111.4)]);
+        assert!(dev.vlines.is_empty());
+        assert_eq!(dev.vfills.len(), 1);
+        assert!((dev.vfills[0].w - 0.65).abs() < 1e-9 && (dev.vfills[0].x - 113.375).abs() < 1e-9);
+        // its beam: a level box 69 long and 2 thick, whose edge would be a long line in the staff
+        let beam = Rect::new(147.7, 130.4, 216.4, 132.4);
+        dev.hlines
+            .extend([h(147.7, 216.4, 130.4), h(147.7, 216.4, 132.4)]);
+        let round = Some(Outlined {
+            bbox: beam,
+            w: 0.4,
+            lines: (1, 0, 0),
+        });
+        dev.filled(corners(beam), beam, round);
+        assert_eq!(dev.hlines.len(), 1);
+        let ys: Vec<f64> = dev.polys[0].iter().map(|q| q.1).collect();
+        assert!((ys.iter().cloned().fold(f64::MAX, f64::min) - 130.2).abs() < 1e-9);
+        assert!((ys.iter().cloned().fold(f64::MIN, f64::max) - 132.6).abs() < 1e-9);
+        // a staff's line drawn as a thin box with a line round it stays the lines it was, and a
+        // shape with nothing stroked round it (or another path) is itself
+        let line = Rect::new(70.0, 100.0, 500.0, 100.3);
+        dev.hlines
+            .extend([h(70.0, 500.0, 100.0), h(70.0, 500.0, 100.3)]);
+        let round = Some(Outlined {
+            bbox: line,
+            w: 0.2,
+            lines: (1, 0, 0),
+        });
+        dev.filled(corners(line), line, round);
+        assert_eq!(dev.hlines.len(), 3);
+        dev.filled(corners(beam), beam, round);
+        assert_eq!(dev.hlines.len(), 3);
+        assert_eq!(dev.polys[2], corners(beam));
+    }
+
+    fn named(code: u32, x0: f64, y: f64, size: f64) -> Drawn {
+        let mut g = drawn(TYPE1 + 80, 0, 0.26);
+        (g.x0, g.x1_ink, g.y, g.size) = (x0, x0 + 0.33 * size, y, size);
+        g.named = Some(Some(legacy::Sym {
+            code,
+            scale: 1.0,
+            rise: 0.0,
+            shift: 0.0,
+        }));
+        g
+    }
+
+    fn letter(ch: char, x0: f64, base: f64, size: f64) -> Drawn {
+        let mut g = drawn(TYPE1 + 44, 0, 0.5);
+        (g.chars, g.x0, g.y, g.size) = (vec![ch], x0, base, size);
+        g.x1_adv = Some(x0 + 0.5 * size);
+        g
+    }
+
+    #[test]
+    fn glyphs_known_by_their_names_are_read_as_smufl_s() {
+        let mut dev = Collect::default();
+        // twelve noteheads 20 large; a time signature's 3 on the middle line and an 8 on the
+        // bottom one (the staff from 100 to 120); a fingering's 3, small; a brace (nothing)
+        dev.drawn
+            .extend((0..12).map(|k| named(0xE0A4, 100.0 + 20.0 * k as f64, 110.0, 20.0)));
+        dev.drawn
+            .push(named(lilypond::DIGIT + 3, 80.0, 110.0, 20.0));
+        dev.drawn
+            .push(named(lilypond::DIGIT + 8, 80.0, 120.0, 20.0));
+        dev.drawn
+            .push(named(lilypond::DIGIT + 3, 140.0, 95.0, 11.0));
+        let mut brace = named(0, 60.0, 110.0, 20.0);
+        brace.named = Some(None);
+        dev.drawn.push(brace);
+        // a dot beside the first notehead, a repeat sign's pair by the barline, and a dot set
+        // well off its note
+        dev.drawn.push(named(lilypond::DOT, 109.0, 107.5, 20.0));
+        dev.drawn.push(named(lilypond::DOT, 390.0, 107.5, 20.0));
+        dev.drawn.push(named(lilypond::DOT, 390.0, 112.5, 20.0));
+        dev.drawn.push(named(lilypond::DOT, 372.0, 107.5, 20.0));
+        let fonts = font_roles([&dev].into_iter());
+        assert!(fonts.is_empty());
+        dev.sort_glyphs(&fonts);
+        let at = |code: u32| -> Vec<(f64, f64)> {
+            let mut v: Vec<(f64, f64)> = (dev.glyphs.iter())
+                .filter(|g| g.code == code)
+                .map(|g| (g.x0, g.y))
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v
+        };
+        assert_eq!(at(0xE0A4).len(), 12);
+        // the time signature's digits, raised a space to where SMuFL's stand
+        assert_eq!(at(0xE083), vec![(80.0, 105.0)]);
+        assert_eq!(at(0xE088), vec![(80.0, 115.0)]);
+        assert_eq!(at(0xED13), vec![(140.0, 95.0)]);
+        assert_eq!(at(smufl::DOT), vec![(109.0, 107.5), (372.0, 107.5)]);
+        assert_eq!(at(0xE044), vec![(390.0, 107.5), (390.0, 112.5)]);
+        assert_eq!(dev.glyphs.len(), 12 + 3 + 4);
+        assert!(dev.letters.is_empty());
+    }
+
+    #[test]
+    fn a_metronome_mark_s_note_is_no_note_of_the_staff() {
+        // a notehead with its flag and `= 64` after it over the staff, and a note of the staff
+        let mut dev = Collect::default();
+        dev.drawn.push(named(0xE0A4, 107.7, 96.1, 16.4));
+        dev.drawn.push(named(0xE240, 113.1, 82.0, 16.4));
+        dev.drawn.push(letter('=', 119.6, 98.4, 10.1));
+        dev.drawn.push(letter('6', 128.6, 98.4, 10.1));
+        dev.drawn.push(named(0xE0A4, 129.7, 131.7, 18.4));
+        dev.sort_glyphs(&Fonts::new());
+        let codes: Vec<u32> = dev.glyphs.iter().map(|g| g.code).collect();
+        assert_eq!(codes, vec![0xE1D7, 0xE0A4]);
+        assert_eq!(dev.letters.len(), 2);
+    }
+
+    #[test]
+    fn an_8_under_a_clef_is_the_clef_s() {
+        // a treble clef on the line at 131.7 (a space is 4.6), an italic 8 under it; and a
+        // bar's number 8 over another clef's left end, which is not its
+        let mut dev = Collect::default();
+        let mut clef = named(0xE050, 66.0, 131.7, 18.4);
+        clef.x1_ink = 78.0;
+        let mut second = named(0xE050, 66.0, 331.7, 18.4);
+        second.x1_ink = 78.0;
+        dev.drawn.extend([clef, second]);
+        dev.drawn.push(letter('8', 69.5, 150.0, 9.0));
+        dev.drawn.push(letter('8', 62.0, 300.0, 9.0));
+        dev.sort_glyphs(&Fonts::new());
+        let codes: Vec<u32> = dev.glyphs.iter().map(|g| g.code).collect();
+        assert_eq!(codes, vec![0xE052, 0xE050]);
+        assert_eq!(dev.letters.len(), 1);
+    }
+
+    #[test]
     fn a_thin_upright_filled_rectangle_is_a_line() {
         // a stem 0.24 wide and 15 tall, filled
         let stem = [(10.0, 30.0), (10.24, 30.0), (10.24, 15.0), (10.0, 15.0)];
@@ -1125,6 +1595,7 @@ mod tests {
             run: 0,
             high,
             sig: 0,
+            named: None,
         }
     }
 
