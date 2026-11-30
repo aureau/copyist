@@ -1714,6 +1714,11 @@ fn read_system(
         let over = kept.len().saturating_sub(64);
         kept.drain(..over);
     }
+    // a staff's bar whose notes do not stand in the columns its starts say is misread: it is
+    // timed again by the other staves' columns, or left unread
+    for voices in all_voices.iter_mut() {
+        crate::columns::unread_misread(voices, sp);
+    }
     untie_strays(&mut all_voices);
     let mut ties = carry.ties.clone();
     let mut number = first_number;
@@ -1752,6 +1757,11 @@ fn read_system(
         let pickup = first_piece && b == 0 && held < len;
         if pickup {
             number = 0;
+            // (the staves' bars left unread so far, all of this first system, were listed as
+            // numbered from 1)
+            for u in carry.unread.iter_mut() {
+                u.bar -= 1;
+            }
         }
         let short = !pickup && may_be_short && held < len;
         let beat = if bar_times[b].1 == 8 && bar_times[b].0 % 3 == 0 {

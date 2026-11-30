@@ -21,6 +21,7 @@
 //! time (two voices that do not add up however its rests are given out) is refused, saying where
 //! and why; so is a scan, or a PDF in a music font that is not SMuFL.
 
+mod columns;
 mod frac;
 mod jumps;
 mod layout;
