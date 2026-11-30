@@ -80,6 +80,9 @@ struct Carry {
     open: marks::Open,
     /// The ending whose bracket runs on over the system's end.
     ending: Option<String>,
+    /// staff -> the notes of tuplets read on it in the systems before (the last few): an unmarked
+    /// run shaped like one is that tuplet again ("simile").
+    tupleted: BTreeMap<String, Vec<Ev>>,
 }
 
 fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
@@ -1217,6 +1220,43 @@ fn read_system(
                 }
             }
         }
+    }
+    // tuplets marked once and then not ("simile"): where a staff's bar does not add up, its
+    // unmarked runs shaped like a tuplet seen before on the staff, in this system, take its ratio
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        for i in 0..mine.len() {
+            if all_voices[b][i].is_ok() {
+                continue;
+            }
+            let before = carry.tupleted.get(&names[i]).cloned().unwrap_or_default();
+            let seen: Vec<&[Ev]> = std::iter::once(&before[..])
+                .chain((0..=b).map(|c| &per_bar[c][i][..]))
+                .collect();
+            if let Some((evs, voices)) = crate::staff::simile(
+                &per_bar[b][i],
+                &seen,
+                sp,
+                len,
+                Some(edges[b + 1]),
+                may_be_short,
+            ) {
+                per_bar[b][i] = evs;
+                all_voices[b][i] = Ok(voices);
+            }
+        }
+    }
+    for i in 0..mine.len() {
+        let kept = carry.tupleted.entry(names[i].clone()).or_default();
+        kept.extend(
+            (0..groups.len())
+                .flat_map(|b| per_bar[b][i].iter())
+                .filter(|e| !e.tuplets.is_empty())
+                .cloned(),
+        );
+        let over = kept.len().saturating_sub(64);
+        kept.drain(..over);
     }
     untie_strays(&mut all_voices);
     let mut ties = carry.ties.clone();

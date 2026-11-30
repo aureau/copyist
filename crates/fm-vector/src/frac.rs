@@ -33,6 +33,11 @@ impl Q {
         Q { n, d: 1 }
     }
 
+    /// A whole power of two, or one over one: a length one undotted note can have.
+    pub fn is_power_of_two(self) -> bool {
+        self.n > 0 && (self.n as u64).is_power_of_two() && (self.d as u64).is_power_of_two()
+    }
+
     pub fn to_f64(self) -> f64 {
         self.n as f64 / self.d as f64
     }
@@ -116,5 +121,12 @@ mod tests {
         assert_eq!(Q::new(3, 2).floor_div(Q::ONE), 1);
         assert!(Q::new(1, 3) < Q::new(1, 2));
         assert_eq!([Q::new(1, 2), Q::new(1, 2)].into_iter().sum::<Q>(), Q::ONE);
+    }
+
+    #[test]
+    fn a_power_of_two_is_one_note_value() {
+        assert!(Q::new(1, 8).is_power_of_two() && Q::int(4).is_power_of_two());
+        assert!(!Q::new(3, 8).is_power_of_two() && !Q::new(2, 3).is_power_of_two());
+        assert!(!Q::ZERO.is_power_of_two());
     }
 }

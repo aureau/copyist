@@ -25,7 +25,7 @@ set). PDFs in older fonts that are not SMuFL (Sibelius's Opus, Finale's Maestro)
 
 - Against six PDFs with the MusicXML their program exported beside them, every one of the 607
   staff-bars is read right (each note's pitch, onset and length), and all six read whole.
-- Of 102 SMuFL PDFs tried, 28 read whole; the rest are refused at a named bar, most often a bar
+- Of 102 SMuFL PDFs tried, 34 read whole; the rest are refused at a named bar, most often a bar
   whose notes do not add up or two voices it cannot time.
 - A PDF takes 5 to 150 ms natively.
 

@@ -530,6 +530,17 @@ fn place_tuplets(
 ) {
     let mut nums: Vec<Number> = Vec::new();
     let digit = |g: &Glyph| smufl::is_tuplet_digit(g.code) || g.code == 0xE88A;
+    // how far from the staff a number may stand: 7 spaces, or past its notes' stems and beams
+    // where they reach farther (notes high on ledger lines, stemmed down below the staff)
+    let (reach_top, reach_bottom) = out.iter().fold(
+        (staff.top() - 7.0 * sp, staff.bottom() + 7.0 * sp),
+        |(lo, hi), e| {
+            let ys = e.stem.iter().flat_map(|s| [s.y0, s.y1]).chain([e.y()]);
+            ys.fold((lo, hi), |(lo, hi), y| {
+                (lo.min(y - 3.0 * sp), hi.max(y + 3.0 * sp))
+            })
+        },
+    );
     let mine = |g: &Glyph| {
         inside
             .iter()
@@ -545,7 +556,7 @@ fn place_tuplets(
         pg.glyphs
             .iter()
             .filter(|g| digit(g) && l < g.x0 && g.x0 < r && !mine(g))
-            .filter(|g| g.y > staff.top() - 7.0 * sp && g.y < staff.bottom() + 7.0 * sp)
+            .filter(|g| g.y > reach_top && g.y < reach_bottom)
             .map(|g| (g, true)),
     );
     ds.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
@@ -586,15 +597,15 @@ fn place_tuplets(
             continue;
         }
         if !(l < cx && cx < r)
-            || w.base < staff.top() - 7.0 * sp
-            || w.base > staff.bottom() + 7.0 * sp
+            || w.base < reach_top
+            || w.base > reach_bottom
             || w.size > 2.5 * sp
             || w.text.len() > 5
         {
             continue;
         }
-        if w.text.chars().all(|c| c.is_ascii_digit() || c == ':') && tuplet_ratio(&w.text).is_some()
-        {
+        // (a digit that is no ratio, a 1 or a 0, is kept too: it tells fingering)
+        if w.text.chars().all(|c| c.is_ascii_digit() || c == ':') && !w.text.starts_with(':') {
             nums.push(Number {
                 text: w.text.clone(),
                 x0: w.x0,
@@ -608,11 +619,20 @@ fn place_tuplets(
     let mut groups: Vec<Group> = Vec::new();
     // notes whose voice is not the one their stem says (turned in a tuplet of the other's)
     let mut turned: Vec<(usize, bool)> = Vec::new();
+    // the numbers standing on a beam: (beam, text, left edge, height)
+    let mut on_beam: Vec<(usize, String, f64, f64)> = Vec::new();
+    // each group's beam, where it is a beam's
+    let mut group_beam: Vec<Option<usize>> = Vec::new();
     for n in nums {
-        let Some(ratio) = tuplet_ratio(&n.text) else {
+        let ratio = tuplet_ratio(&n.text);
+        let span = tuplet_span(pg, &n, l, r, sp, out);
+        if let Some((_, Some(b))) = span {
+            on_beam.push((b, n.text.clone(), n.x0, n.y));
+        }
+        let Some(ratio) = ratio else {
             continue;
         };
-        let Some((span, beam)) = tuplet_span(pg, &n, l, r, sp, out) else {
+        let Some((span, beam)) = span else {
             continue;
         };
         // on a beam, its notes (and rests among them), not another voice's beside them
@@ -705,7 +725,54 @@ fn place_tuplets(
             continue;
         }
         groups.push((ratio, members, span.1 - span.0, gap));
+        group_beam.push(beam);
     }
+    // fingering: digits side by side on one beam, at one height, not all one number (a tuplet
+    // has one number to its beam, or the same again over each of its parts: 3 3)
+    let fingered = |b: usize| {
+        let here: Vec<&(usize, String, f64, f64)> = on_beam.iter().filter(|o| o.0 == b).collect();
+        here.iter().any(|a| {
+            here.iter()
+                .any(|c| a.1 != c.1 && (a.3 - c.3).abs() < 1.0 * sp && (a.2 - c.2).abs() > 0.8 * sp)
+        })
+    };
+    let mut keep: Vec<bool> = group_beam
+        .iter()
+        .map(|b| b.is_none_or(|b| !fingered(b)))
+        .collect();
+    // a tuplet holds its number of one note value: what its notes show, the tuplets inside it
+    // taken, divides by its number into a power of two (five eighths, or a quarter and an eighth
+    // under 3; not one half rest under 3, nor four eighths under 5)
+    for g in 0..groups.len() {
+        let (ratio, members, _, _) = &groups[g];
+        let shown: Q = members
+            .iter()
+            .map(|&i| {
+                groups
+                    .iter()
+                    .enumerate()
+                    .filter(|&(h, gh)| {
+                        h != g
+                            && keep[h]
+                            && gh.1.contains(&i)
+                            && gh.1.len() < members.len()
+                            && gh.1.iter().all(|j| members.contains(j))
+                    })
+                    .fold(out[i].dur, |d, (_, gh)| {
+                        d * Q::new(gh.0 .1 as i64, gh.0 .0 as i64)
+                    })
+            })
+            .sum();
+        if members.len() < 2 || !(shown / Q::int(ratio.0 as i64)).is_power_of_two() {
+            keep[g] = false;
+        }
+    }
+    let groups: Vec<Group> = groups
+        .into_iter()
+        .zip(keep)
+        .filter(|g| g.1)
+        .map(|g| g.0)
+        .collect();
     // one number to a group of notes: of two over the same notes with one ratio (another staff's
     // number between the staves), the nearer
     let mut keep = vec![true; groups.len()];
@@ -778,7 +845,9 @@ fn tuplet_span(
                 .collect();
             ys.iter().sum::<f64>() / ys.len().max(1) as f64
         };
-        (hi - lo < 1.5 * sp && x1 - x0 > 2.0 * (hi - lo)).then(|| (x0, end(x0), x1, end(x1)))
+        // (short halves, sloped with the beam and hooked, are not much longer than high)
+        (hi - lo < 1.5 * sp && x1 - x0 >= sp && x1 - x0 > 1.2 * (hi - lo))
+            .then(|| (x0, end(x0), x1, end(x1)))
     });
     let segs = pg
         .hlines
@@ -794,6 +863,21 @@ fn tuplet_span(
     let mut span: Option<(f64, f64)> = None;
     for (x0, y0, x1, y1) in segs {
         if x1 - x0 < 0.5 * sp || x1 - x0 > r - l + 2.0 * sp {
+            continue;
+        }
+        // a chord box's fret, its strings crossing it, is no bracket (its fret number beside it)
+        let level = |x: f64| y0 + (y1 - y0) * ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let crossed = pg
+            .vlines
+            .iter()
+            .filter(|v| {
+                x0 + 0.3 * sp < v.x
+                    && v.x < x1 - 0.3 * sp
+                    && v.y0 < level(v.x) - 0.2 * sp
+                    && v.y1 > level(v.x) + 0.2 * sp
+            })
+            .count();
+        if crossed >= 3 {
             continue;
         }
         // its height where it meets the number
@@ -815,7 +899,8 @@ fn tuplet_span(
         }
     }
     if let Some((a, b)) = span {
-        return Some(((a - 1.2 * sp, b + 0.5 * sp), None));
+        // (its notes' heads start inside it: the next note's, just past its end, is not one)
+        return Some(((a - 1.2 * sp, b + 0.1 * sp), None));
     }
     // the beam it stands on: the notes the beam nearest it joins
     let dist = |b: usize| -> f64 {
@@ -827,12 +912,55 @@ fn tuplet_span(
         }
         poly_y_at(p, cx.clamp(lo, hi)).map_or(1e9, |by| (by - n.y).abs())
     };
-    let beam = out
+    // beyond the beam from its notes' heads (over a beam over them, or under one under them)
+    let beyond = |b: usize| -> bool {
+        let p = &pg.polys[b];
+        let lo = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
+        let hi = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
+        let heads: Vec<f64> = out
+            .iter()
+            .filter(|e| e.beam_polys.contains(&b))
+            .map(|e| e.y())
+            .collect();
+        let Some(by) = poly_y_at(p, cx.clamp(lo, hi)) else {
+            return false;
+        };
+        let hy = heads.iter().sum::<f64>() / heads.len().max(1) as f64;
+        (n.y - by) * (by - hy) > 0.0
+    };
+    let mut near: Vec<usize> = out
         .iter()
         .filter(|e| e.is_note())
         .flat_map(|e| e.beam_polys.iter().copied())
-        .filter(|&b| dist(b) < 3.0 * sp)
-        .min_by(|&a, &b| dist(a).total_cmp(&dist(b)))?;
+        .filter(|&b| dist(b) < 3.0 * sp || (dist(b) < 4.5 * sp && beyond(b)))
+        .collect();
+    near.sort();
+    near.dedup();
+    // of beams one over another (a 16th's under an eighth's), the one whose notes it is centred
+    // over, nearer first; and of those the first whose notes its number divides (three 16ths
+    // under 3, not with the eighth after them on the same first beam)
+    let off = |b: usize| {
+        let on: Vec<&Ev> = out.iter().filter(|e| e.beam_polys.contains(&b)).collect();
+        let lo = on.iter().map(|e| e.x).fold(f64::MAX, f64::min);
+        let hi = on.iter().map(|e| e.right()).fold(f64::MIN, f64::max);
+        ((lo + hi) / 2.0 - cx).abs() + 0.3 * dist(b)
+    };
+    near.sort_by(|&a, &b| off(a).total_cmp(&off(b)));
+    let divides = |b: usize| {
+        tuplet_ratio(&n.text).is_some_and(|(a, _)| {
+            let shown: Q = out
+                .iter()
+                .filter(|e| e.grace.is_none() && e.beam_polys.contains(&b))
+                .map(|e| e.dur)
+                .sum();
+            (shown / Q::int(a as i64)).is_power_of_two()
+        })
+    };
+    let beam = near
+        .iter()
+        .copied()
+        .find(|&b| divides(b))
+        .or(near.first().copied())?;
     let xs: Vec<f64> = out
         .iter()
         .filter(|e| e.beam_polys.contains(&beam))
@@ -853,6 +981,93 @@ fn total(evs: &[Ev]) -> Q {
 
 const TWO_VOICES: &str =
     "two voices that do not each fill the bar (a voice entering later, or an unseen rest)";
+
+/// Tuplets written out once and then left unmarked ("simile"): where a bar does not add up, the
+/// runs of its unmarked notes that show what a tuplet seen before on the staff showed (its notes'
+/// values, its rests where they were, its notes on one beam) take that tuplet's ratio. The bar
+/// so read, if its voices then fill it.
+pub fn simile(
+    events: &[Ev],
+    seen: &[&[Ev]],
+    sp: f64,
+    bar_len: Q,
+    right: Option<f64>,
+    short: bool,
+) -> Option<(Vec<Ev>, Vec<Vec<Ev>>)> {
+    // each tuplet seen: its ratio, and its members' values as shown and whether each is a note
+    type Shape = (u32, u32, Vec<(Q, bool)>);
+    let mut shapes: Vec<Shape> = Vec::new();
+    for evs in seen {
+        let mut ids: Vec<usize> = Vec::new();
+        for e in evs.iter() {
+            if let [(_, _, id)] = e.tuplets[..] {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in ids {
+            let members: Vec<&Ev> = evs
+                .iter()
+                .filter(|e| e.grace.is_none() && e.tuplets.iter().any(|t| t.2 == id))
+                .collect();
+            let (a, n, _) = members[0].tuplets[0];
+            let shape = (
+                a,
+                n,
+                members.iter().map(|e| (e.written(), e.is_note())).collect(),
+            );
+            if members.len() >= 2 && !shapes.contains(&shape) {
+                shapes.push(shape);
+            }
+        }
+    }
+    if shapes.is_empty() {
+        return None;
+    }
+    shapes.sort_by_key(|s| std::cmp::Reverse(s.2.len()));
+    let mut evs = events.to_vec();
+    let timed: Vec<usize> = (0..evs.len())
+        .filter(|&i| evs[i].grace.is_none() && evs[i].rest != Rest::Blank)
+        .collect();
+    let mut changed = false;
+    let mut k = 0;
+    while k < timed.len() {
+        let fits = |s: &Shape| {
+            let run = timed.get(k..k + s.2.len())?;
+            let ok = run.iter().zip(&s.2).all(|(&i, &(d, note))| {
+                evs[i].tuplets.is_empty() && evs[i].dur == d && evs[i].is_note() == note
+            });
+            // its notes on one beam
+            let beams: Vec<&BTreeSet<usize>> = run
+                .iter()
+                .filter(|&&i| evs[i].is_note())
+                .map(|&i| &evs[i].beam_polys)
+                .collect();
+            let joined = beams.len() < 2
+                || beams[0]
+                    .iter()
+                    .any(|b| beams.iter().all(|bs| bs.contains(b)));
+            (ok && joined).then_some(run.len())
+        };
+        let Some((s, len)) = shapes.iter().find_map(|s| fits(s).map(|l| (s, l))) else {
+            k += 1;
+            continue;
+        };
+        let id = NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for &i in &timed[k..k + len] {
+            evs[i].tuplets.push((s.0, s.1, id));
+            evs[i].dur = evs[i].dur * Q::new(s.1 as i64, s.0 as i64);
+        }
+        changed = true;
+        k += len;
+    }
+    if !changed {
+        return None;
+    }
+    let voices = voices_of(evs.clone(), sp, bar_len, right, short).ok()?;
+    Some((evs, voices))
+}
 
 /// One voice, or two (notes sounding at once that are not one chord). In two, the upper voice
 /// has the stems up (or, unstemmed, stands higher), the lower the stems down. `short`: the bar may
@@ -1116,6 +1331,7 @@ fn fill_two(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::{HLine, Letter};
 
     #[test]
     fn a_sloped_beam_is_met_where_it_crosses() {
@@ -1369,5 +1585,146 @@ mod tests {
         assert_eq!(tuplet_ratio("6"), Some((6, 4)));
         assert_eq!(tuplet_ratio("2"), Some((2, 3)));
         assert_eq!(tuplet_ratio("3:2"), Some((3, 2)));
+    }
+
+    fn staff_at_20() -> Staff {
+        Staff {
+            lines: [20.0, 21.0, 22.0, 23.0, 24.0],
+            left: 0.0,
+            right: 30.0,
+            breaks: Vec::new(),
+        }
+    }
+
+    fn digit(ch: char, x: f64, base: f64, run: usize) -> Letter {
+        Letter {
+            ch,
+            x0: x,
+            x1: x + 0.6,
+            base,
+            size: 1.0,
+            run,
+        }
+    }
+
+    /// Four eighths on one beam over the staff (stems up), the beam the page's first shape.
+    fn four_beamed() -> (Vec<Ev>, Vec<(f64, f64)>) {
+        let half = Q::new(1, 2);
+        let mut out: Vec<Ev> = [10.0, 13.0, 16.0, 19.0]
+            .iter()
+            .map(|&x| note(x, 22.0, half, true))
+            .collect();
+        for e in &mut out {
+            e.beam_polys.insert(0);
+        }
+        let beam = vec![(10.0, 17.0), (20.2, 17.0), (20.2, 17.5), (10.0, 17.5)];
+        (out, beam)
+    }
+
+    #[test]
+    fn fingering_over_a_beam_is_no_tuplet() {
+        // 5 2 over the first two of four beamed eighths: fingers, not a 5:4 and a 2:3
+        let (mut out, beam) = four_beamed();
+        let pg = Page {
+            width: 600.0,
+            polys: vec![beam],
+            letters: vec![digit('5', 10.0, 16.0, 1), digit('2', 13.0, 16.0, 2)],
+            ..Page::default()
+        };
+        place_tuplets(&pg, &[], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert!(out
+            .iter()
+            .all(|e| e.tuplets.is_empty() && e.dur == Q::new(1, 2)));
+    }
+
+    #[test]
+    fn a_number_its_notes_do_not_divide_by_is_no_tuplet() {
+        // a 3 over four beamed eighths: four eighths are no three of one value
+        let (mut out, beam) = four_beamed();
+        let three = Glyph {
+            code: 0xE883,
+            x0: 14.5,
+            x1: 15.5,
+            y: 16.2,
+            size: 1.0,
+        };
+        let pg = Page {
+            width: 600.0,
+            glyphs: vec![three],
+            polys: vec![beam],
+            ..Page::default()
+        };
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert!(out.iter().all(|e| e.tuplets.is_empty()));
+    }
+
+    #[test]
+    fn a_chord_box_fret_is_no_bracket() {
+        // a fret number 3 beside a chord box whose top fret, crossed by its strings, meets it
+        // at its height: the eighths under it stay eighths
+        let half = Q::new(1, 2);
+        let mut out = vec![
+            note(15.0, 22.0, half, true),
+            note(16.5, 22.0, half, true),
+            note(18.0, 22.0, half, true),
+        ];
+        let three = Glyph {
+            code: 0xE883,
+            x0: 13.5,
+            x1: 14.5,
+            y: 10.0,
+            size: 1.0,
+        };
+        let pg = Page {
+            width: 600.0,
+            glyphs: vec![three],
+            hlines: vec![HLine {
+                x0: 14.8,
+                x1: 19.0,
+                y: 9.5,
+                w: 0.1,
+            }],
+            vlines: [15.6, 16.5, 17.4, 18.3]
+                .iter()
+                .map(|&x| VLine {
+                    x,
+                    y0: 9.0,
+                    y1: 13.0,
+                    w: 0.1,
+                })
+                .collect(),
+            ..Page::default()
+        };
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert!(out.iter().all(|e| e.tuplets.is_empty()));
+    }
+
+    #[test]
+    fn a_tuplet_marked_once_is_taken_again_where_unmarked() {
+        // in 2/4: a triplet of eighths marked 3, then three more beamed eighths not marked
+        let half = Q::new(1, 2);
+        let mut marked: Vec<Ev> = [0.0, 2.0, 4.0]
+            .iter()
+            .map(|&x| note(x, 22.0, half, true))
+            .collect();
+        for e in &mut marked {
+            e.tuplets.push((3, 2, 9999));
+            e.dur = Q::new(1, 3);
+            e.beam_polys.insert(0);
+        }
+        let mut bar = marked.clone();
+        for x in [8.0, 10.0, 12.0] {
+            let mut e = note(x, 22.0, half, true);
+            e.beam_polys.insert(1);
+            bar.push(e);
+        }
+        assert!(voices_of(bar.clone(), 1.0, Q::int(2), Some(16.0), false).is_err());
+        let (evs, voices) = simile(&bar, &[&bar[..]], 1.0, Q::int(2), Some(16.0), false).unwrap();
+        assert_eq!(voices.len(), 1);
+        assert!(evs.iter().all(|e| e.dur == Q::new(1, 3)));
+        // a run of other values, or not on one beam, is not taken
+        let mut apart = bar.clone();
+        apart[4].beam_polys = BTreeSet::from([2]);
+        assert!(simile(&apart, &[&apart[..]], 1.0, Q::int(2), Some(16.0), false).is_none());
     }
 }
