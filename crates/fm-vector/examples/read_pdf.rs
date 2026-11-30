@@ -34,12 +34,12 @@ fn main() {
                 println!("notice: {n}");
             }
             // the bars in the order they play, runs written as from-to
-            let score = fm_musicxml::parse_str(&r.musicxml).expect("its own MusicXML reads");
+            let score = readback::parse_str(&r.musicxml).expect("its own MusicXML reads");
             let labels: Vec<String> = score.bars.iter().map(|b| b.label.clone()).collect();
             match score.playback_order() {
                 Ok(order) => {
                     let mut runs: Vec<(usize, usize)> = Vec::new();
-                    for &i in order.as_slice() {
+                    for &i in &order {
                         match runs.last_mut() {
                             Some(run) if run.1 + 1 == i => run.1 = i,
                             _ => runs.push((i, i)),

@@ -1,0 +1,14 @@
+[package]
+name = "readback"
+description = "A compiled MusicXML read back, for copyist's tests and examples: the bars and their marks, the order they play in, the notes and the pedal. Only what those checks ask; not a MusicXML library."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+roxmltree.workspace = true
+
+[lints]
+workspace = true

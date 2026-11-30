@@ -48,12 +48,12 @@ No PDFs or scores are kept here: the ones it is measured on are copyrighted.
 
 ## History
 
-Both crates were written in [Fermata](https://github.com/imedwei/fermata) and moved here with their
-history.
+`fm-vector` and `fm-transcribe` were written in [Fermata](https://github.com/imedwei/fermata) and moved here with their
+history. `readback`, which the tests and the `read_pdf` example use to read the compiled
+MusicXML back, is cut from Fermata's MusicXML reader and its repeat expansion: only what those
+checks ask.
 
 ## Before this is made public
 
 - Choose a licence (`LICENSE.md`) and take out `publish = false`.
-- The tests and the `read_pdf` example read the compiled MusicXML back with Fermata's
-  `fm-musicxml`, a dev-dependency from Fermata's private repository. They need to stand without it.
 - Fermata then takes both crates from here instead of its own copies.

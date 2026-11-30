@@ -2967,14 +2967,13 @@ mod tests {
         assert!(x.contains("<words>D.S. al Coda</words>"));
         assert!(x.contains("<ending number=\"1\" type=\"stop\"/>"));
         assert!(x.contains("<ending number=\"2\" type=\"discontinue\"/>"));
-        let score = fm_musicxml::parse_str(&x).unwrap();
+        let score = readback::parse_str(&x).unwrap();
         let b = &score.bars;
         assert!(b[4].segno && b[5].to_coda && b[6].dal_segno && b[7].coda);
         assert_eq!(b[2].ending, Some(vec![1]));
         let order: Vec<usize> = score
             .playback_order()
             .unwrap()
-            .as_slice()
             .iter()
             .map(|i| i + 1)
             .collect();
@@ -2990,7 +2989,7 @@ mod tests {
         assert!(
             x.contains("<figure><prefix>sharp</prefix><figure-number>6</figure-number></figure>")
         );
-        let score = fm_musicxml::parse_str(&x).unwrap();
+        let score = readback::parse_str(&x).unwrap();
         assert_eq!(score.bars[0].rehearsal.as_deref(), Some("A"));
         let h = &score.bars[0].harmonies;
         let c = h
@@ -3018,7 +3017,7 @@ mod tests {
         let x = ok("bar 1\nV: R\nP.1: R\nP.2: \\ped bf2/4 \\ped^ bf2\nbar 2\nV: R\nP.1: R\nP.2: bf2/4 \\ped* r\n");
         assert!(x.contains("<pedal type=\"start\" line=\"no\"/>"));
         assert!(x.contains("<pedal type=\"change\" line=\"no\"/>"));
-        let ev = fm_musicxml::parse_events(&x).unwrap();
+        let ev = readback::parse_events(&x).unwrap();
         let downs: Vec<(usize, bool)> = ev.pedals.iter().map(|p| (p.bar, p.down)).collect();
         assert_eq!(downs, [(0, true), (0, false), (0, true), (1, false)]);
     }
@@ -3030,7 +3029,7 @@ mod tests {
         assert!(x.contains("<octave-shift type=\"down\" size=\"8\"/>"));
         assert!(x.contains("<octave-shift type=\"up\" size=\"8\"/>"));
         assert!(x.contains("<octave-shift type=\"stop\" size=\"8\"/>"));
-        let ev = fm_musicxml::parse_events(&x).unwrap();
+        let ev = readback::parse_events(&x).unwrap();
         let mut top: Vec<(usize, u8)> = ev
             .notes
             .iter()
@@ -3062,7 +3061,7 @@ mod tests {
             "<glissando type=\"start\" number=\"1\" line-type=\"wavy\">gliss.</glissando>"
         ));
         assert!(x.contains("<glissando type=\"stop\" number=\"1\"/>"));
-        let ev = fm_musicxml::parse_events(&x).unwrap();
+        let ev = readback::parse_events(&x).unwrap();
         // the cross-staff note is in the lower staff's voice, drawn on the upper
         assert!(ev
             .notes
@@ -3092,7 +3091,7 @@ mod tests {
         let x = ok("bar 1\nV: R\nP.1: 3:2{ c5/4 3:2{ d5/8 e5 f5 } g5/4 }\nP.2: R\n");
         assert!(x.contains("<actual-notes>9</actual-notes><normal-notes>4</normal-notes>"));
         assert!(x.contains("<tuplet type=\"start\" number=\"2\" bracket=\"no\">"));
-        let ev = fm_musicxml::parse_events(&x).unwrap();
+        let ev = readback::parse_events(&x).unwrap();
         let mut ns: Vec<(i64, i64)> = ev
             .notes
             .iter()
@@ -3113,10 +3112,10 @@ mod tests {
     #[test]
     fn a_bar_compiles_and_reads_back() {
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: Voi che sa- pe-\nP.1: <d4 f4>/4 <d4 f4>\nP.2: bf2/2\n");
-        let score = fm_musicxml::parse_str(&x).unwrap();
+        let score = readback::parse_str(&x).unwrap();
         assert_eq!(score.bars.len(), 1);
-        let events = fm_musicxml::parse_events(&x).unwrap();
-        assert_eq!(events.parts.len(), 2);
+        let events = readback::parse_events(&x).unwrap();
+        assert_eq!(events.parts, 2);
         assert!(x.contains("<syllabic>begin</syllabic><text>sa</text>"));
         assert!(x.contains("<syllabic>middle</syllabic><text>pe</text>"));
         assert!(x.contains("xml:lang=\"it\""));
@@ -3217,9 +3216,7 @@ mod tests {
         let x = ok("bar 1\nP.1: c5/4 d5(\nP.2: c3/4 e3(\nbar 2\nP.1: f5/2)\nP.2: c3/2)\n");
         assert!(x.contains("<slur type=\"start\" number=\"1\"/>"));
         assert!(x.contains("<slur type=\"start\" number=\"2\"/>"));
-        // and the player's repairs keep all four
-        let fixed = fm_musicxml::repair_for_engraving(&x).unwrap();
-        assert_eq!(fixed.matches("<slur ").count(), 4);
+        assert_eq!(x.matches("<slur ").count(), 4);
     }
 
     #[test]

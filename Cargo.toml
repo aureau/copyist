@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fm-vector", "crates/fm-transcribe"]
+members = ["crates/fm-vector", "crates/fm-transcribe", "crates/readback"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,10 +13,9 @@ fm-transcribe = { path = "crates/fm-transcribe" }
 anyhow = "1"
 hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }
 hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
-# Only the tests and examples read the compiled MusicXML back, with Fermata's reader. It comes
-# from Fermata's private repository at a fixed commit; before copyist is published these
-# checks must stand without it.
-fm-musicxml = { git = "ssh://git@github.com/imedwei/fermata.git", rev = "6c2adb6b260eef6b3845674ed48734525fe205bb" }
+# the tests and examples read the compiled MusicXML back with it
+readback = { path = "crates/readback" }
+roxmltree = "0.20"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

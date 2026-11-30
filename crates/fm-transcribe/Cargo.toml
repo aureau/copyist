@@ -15,4 +15,4 @@ workspace = true
 
 [dev-dependencies]
 # The tests read the compiled MusicXML back.
-fm-musicxml.workspace = true
+readback.workspace = true

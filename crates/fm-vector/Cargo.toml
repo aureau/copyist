@@ -16,7 +16,7 @@ hayro-syntax.workspace = true
 
 [dev-dependencies]
 # the example says in what order the score it read plays (repeats, endings, jumps)
-fm-musicxml.workspace = true
+readback.workspace = true
 
 [lints]
 workspace = true
