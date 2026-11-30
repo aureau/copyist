@@ -152,6 +152,11 @@ struct Drawn {
 const TYPE3: u128 = 1;
 const TYPE1: u128 = 1 << 16;
 
+/// Whether a font's key is a Type 1 font's size, not a font's own key.
+fn is_type1(key: u128) -> bool {
+    (TYPE1..2 * TYPE1).contains(&key)
+}
+
 /// A font's part and how its glyphs name their bytes.
 type Fonts = HashMap<u128, (Role, Decoding)>;
 
@@ -423,6 +428,7 @@ impl Collect {
             };
             let tall = g.high > 0.4;
             let sym = match role {
+                Role::Main(f) if is_type1(g.font) => legacy::merged_glyph(f, byte, g.high),
                 Role::Main(f) => legacy::main_glyph(f, byte, tall),
                 Role::Special => legacy::special_glyph(byte, tall),
                 Role::Marks => legacy::marks_glyph(byte, tall),

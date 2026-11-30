@@ -685,7 +685,33 @@ fn full_height_lines(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64
         })
         .map(|(x, _)| x as f64 / 10.0)
         .collect();
-    if xs.iter().any(|x| (x - right).abs() <= 0.5 * sp) {
+    // (or, where the staff runs on a little past its last barline, nothing but a change of key,
+    // time or clef announced for the next system stands after it: no note, no rest)
+    let announces = |last: f64| {
+        let (top, bottom) = (staves[0].top(), staves[staves.len() - 1].bottom());
+        right - last < 10.0 * sp
+            && !pg.glyphs.iter().any(|g| {
+                g.x0 > last
+                    && g.x0 < right
+                    && top - 4.0 * sp < g.y
+                    && g.y < bottom + 4.0 * sp
+                    && (smufl::head(g.code).is_some() || smufl::rest(g.code).is_some())
+            })
+            && pg.glyphs.iter().any(|g| {
+                g.x0 > last
+                    && g.x0 < right
+                    && top - sp < g.y
+                    && g.y < bottom + sp
+                    && (smufl::accidental(g.code).is_some()
+                        || smufl::is_time(g.code)
+                        || smufl::clef(g.code).is_some())
+            })
+    };
+    if xs.iter().any(|x| (x - right).abs() <= 0.5 * sp)
+        || xs
+            .last()
+            .is_some_and(|&last| xs.len() >= 2 && announces(last))
+    {
         xs
     } else {
         Vec::new()
@@ -3027,6 +3053,29 @@ mod tests {
         );
         // with no line at the staves' end, these are not the barlines
         assert!(full_height_lines(&pg, &staves, 1.0, 0.0, 90.0).is_empty());
+    }
+
+    #[test]
+    fn a_staff_may_run_on_past_its_last_barline_to_announce_a_key() {
+        // barlines at 30 and 92, the staff's lines on to 100: three sharps for the next system
+        // stand after the last barline
+        let v = |x: f64, y0: f64, y1: f64| crate::page::VLine { x, y0, y1, w: 0.1 };
+        let mut pg = Page {
+            vlines: vec![v(30.0, 10.0, 24.0), v(92.0, 10.0, 24.0)],
+            glyphs: vec![glyph(0xE262, 94.0, 95.0, 10.0)],
+            ..Page::default()
+        };
+        let staves = [staff(10.0), staff(20.0)];
+        assert_eq!(
+            full_height_lines(&pg, &staves, 1.0, 0.0, 100.0),
+            vec![30.0, 92.0]
+        );
+        // a note after the last line: these are stems, or the barline is not found
+        pg.glyphs.push(glyph(0xE0A4, 96.0, 97.2, 12.0));
+        assert!(full_height_lines(&pg, &staves, 1.0, 0.0, 100.0).is_empty());
+        // nothing after it: no reason for the staff to run on
+        pg.glyphs.clear();
+        assert!(full_height_lines(&pg, &staves, 1.0, 0.0, 100.0).is_empty());
     }
 
     #[test]
