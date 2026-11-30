@@ -48,6 +48,7 @@ mod repeats;
 mod shapes;
 mod shown;
 mod smufl;
+mod spacing;
 mod staff;
 mod stems;
 mod ties;
