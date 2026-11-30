@@ -1989,6 +1989,7 @@ fn voices_with(
         Err(e) => voices_set_beside(&events, sp, bar_len, right, short)
             .or_else(|| voices_by_time(&events, sp, bar_len, short))
             .or_else(|| voices_by_a_full_one(&events, sp, bar_len, short))
+            .or_else(|| voices_by_place(&events, sp, bar_len, short))
             .ok_or(e),
         r => r,
     }
@@ -2030,12 +2031,36 @@ fn after_last(voices: &mut [Vec<Ev>], mut g: Ev) -> Res<()> {
 /// several voices at once. Every voice must fill the bar; of the ways that do, the one whose
 /// voices cross least in height, upper voice first.
 fn voices_by_time(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Vec<Vec<Ev>>> {
+    voices_by_search(events, sp, bar_len, short, false)
+}
+
+/// Two voices found by place where neither the stems nor `voices_by_time` part them (one voice
+/// whose stems turn in the bar, beside a whole note or a voice of longer notes): every note and
+/// rest printed, each voice filling the bar, notes that stand in one column starting together
+/// and no others. Read so only where every such way starts each note at the same time (which
+/// voice a note is of may then be open; when it sounds is not); not in a bar that may be short,
+/// nor with small notes or a dot that may be another note's.
+fn voices_by_place(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Vec<Vec<Ev>>> {
+    let unsure = |e: &Ev| e.rest == Rest::Blank || e.dots_shared > 0 || e.dots_partial;
+    if short || events.iter().any(unsure) {
+        return None;
+    }
+    voices_by_search(events, sp, bar_len, false, true)
+}
+
+fn voices_by_search(
+    events: &[Ev],
+    sp: f64,
+    bar_len: Q,
+    short: bool,
+    by_place: bool,
+) -> Option<Vec<Vec<Ev>>> {
     if events.iter().any(|e| e.grace.is_some()) || events.len() > 40 {
         return None;
     }
     let mut evs = events.to_vec();
     evs.sort_by(|a, b| a.x.total_cmp(&b.x));
-    for k in 2..=4 {
+    for k in 2..=(if by_place { 3 } else { 4 }) {
         let mut s = TimeSearch {
             evs: &evs,
             k,
@@ -2048,8 +2073,19 @@ fn voices_by_time(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Vec
             assign: Vec::new(),
             found: Vec::new(),
             nodes: 0,
+            by_place,
+            starts: Vec::new(),
+            found_starts: Vec::new(),
         };
         s.walk(0, Q::ZERO, evs.first()?.x);
+        // (by place: only where the search ran to its end and every way starts each note alike)
+        if by_place
+            && (s.nodes > 200_000
+                || s.found.len() >= 64
+                || s.found_starts.windows(2).any(|w| w[0] != w[1]))
+        {
+            return None;
+        }
         let best = s
             .found
             .iter()
@@ -2279,6 +2315,11 @@ struct TimeSearch<'a> {
     assign: Vec<u8>,
     found: Vec<Vec<u8>>,
     nodes: usize,
+    /// By place alone (`voices_by_place`): a voice's stems may turn, and notes start together
+    /// just where they stand in one column. Each event's start so far, and those of each way found.
+    by_place: bool,
+    starts: Vec<Q>,
+    found_starts: Vec<Vec<Q>>,
 }
 
 impl TimeSearch<'_> {
@@ -2295,6 +2336,7 @@ impl TimeSearch<'_> {
                 && (end == self.bar_len || (self.short && end < self.bar_len && !end.is_zero()));
             if full && self.used.iter().all(|&u| u) {
                 self.found.push(self.assign.clone());
+                self.found_starts.push(self.starts.clone());
             }
             return;
         }
@@ -2318,9 +2360,17 @@ impl TimeSearch<'_> {
             if start + e.takes() > self.bar_len {
                 continue;
             }
+            if self.by_place && i > 0 {
+                // in one column with the event before it, and only then, it starts with it
+                let beside = e.x - self.evs[i - 1].x < 0.6 * self.sp;
+                let together = start == last;
+                if beside != together || (together && e.x - group_x > 1.7 * self.sp) {
+                    continue;
+                }
+            }
             if e.is_note() {
                 let v = vs[0];
-                if self.dir[v].is_some_and(|d| d != e.up) {
+                if !self.by_place && self.dir[v].is_some_and(|d| d != e.up) {
                     continue;
                 }
                 // notes on one beam are one voice's
@@ -2349,9 +2399,11 @@ impl TimeSearch<'_> {
                 }
             }
             self.assign.push(mask);
+            self.starts.push(start);
             let gx = if start == last { group_x } else { e.x };
             self.walk(i + 1, start, gx);
             self.assign.pop();
+            self.starts.pop();
             for (&v, &(t, d, u)) in vs.iter().zip(&saved) {
                 self.t[v] = t;
                 self.dir[v] = d;
@@ -3860,6 +3912,30 @@ mod tests {
     }
 
     #[test]
+    fn a_voice_whose_stems_turn_beside_a_whole_note_is_found_by_place() {
+        // 4/4: a whole note, and eight eighths over it whose stems turn down after the fifth
+        let h = Q::new(1, 2);
+        let mut whole = note(0.0, 12.0, Q::int(4), true);
+        whole.up = None;
+        let mut ev = vec![whole];
+        ev.extend((0..8).map(|k| note(0.1 + 3.0 * k as f64, 6.0, h, k < 5)));
+        assert!(voices_by_time(&ev, 1.0, Q::int(4), false).is_none());
+        let v = voices_of(ev.clone(), 1.0, Q::int(4), Some(30.0), false).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].len(), v[1].len()), (8, 1));
+        assert!(v.iter().all(|voice| total(voice) == Q::int(4)));
+        // a note that stands in no column but would have to start with another: not read
+        let mut off = ev.clone();
+        off.push(note(13.5, 9.0, Q::int(2), false));
+        off[0].dur = Q::int(2);
+        assert!(voices_by_place(&off, 1.0, Q::int(4), false).is_none());
+        // nor in a bar that may be short, nor with a dot that may be another note's
+        assert!(voices_by_place(&ev, 1.0, Q::int(4), true).is_none());
+        ev[3].dots_partial = true;
+        assert!(voices_by_place(&ev, 1.0, Q::int(4), false).is_none());
+    }
+
+    #[test]
     fn a_tuplet_ratio_is_read_from_its_number() {
         assert_eq!(tuplet_ratio("3"), Some((3, 2)));
         assert_eq!(tuplet_ratio("5"), Some((5, 4)));
@@ -4637,10 +4713,11 @@ mod tests {
         assert_eq!(total(&v[0]), Q::int(4));
         assert_eq!(v[0].last().unwrap().x, 9.0);
         assert_eq!(v[1].len(), 2);
-        // a beamed note's beam says its voice: it stays where its stem puts it
+        // a beamed note's beam says its voice: it is not turned (`voices_by_place` may still
+        // read the bar, where the notes' places leave one way only)
         let mut beamed = ev;
         beamed[5].beam_polys.insert(0);
-        assert!(voices_of(beamed, 1.0, Q::int(4), Some(12.0), false).is_err());
+        assert!(turned_tail(&beamed, 1.0, Q::int(4), Some(12.0), false).is_none());
     }
 
     /// A "3" over or under the staff, between the two halves of a filled bracket from x 9 to 19.

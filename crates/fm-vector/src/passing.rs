@@ -236,7 +236,12 @@ pub fn line_between(p: &Pair) -> Option<[Option<Vec<Vec<Ev>>>; 2]> {
         }
     }
     items.sort_by(|a, b| a.x.total_cmp(&b.x));
-    if items.len() > 48 || !(0..2).all(|s| items.iter().any(|i| i.staff == s && i.e.is_note())) {
+    // (the line has notes on one staff at least, and on the other notes or the rests it is
+    // printed with there: a hand's line written on the other staff, its rests left at home)
+    if items.len() > 48
+        || !(0..2).all(|s| items.iter().any(|i| i.staff == s))
+        || !items.iter().any(|i| i.e.is_note())
+    {
         return None;
     }
     for k in 0..items.len() {
@@ -283,12 +288,8 @@ pub fn line_between(p: &Pair) -> Option<[Option<Vec<Vec<Ev>>>; 2]> {
     type Reading = (Vec<(usize, Q, Q, i32)>, [Option<Vec<Vec<Ev>>>; 2]);
     let mut readings: Vec<Reading> = Vec::new();
     'chains: for chain in &search.found {
-        let on = |s: usize| {
-            chain
-                .iter()
-                .any(|&k| items[k].staff == s && items[k].e.is_note())
-        };
-        if !(on(0) && on(1)) {
+        let on = |s: usize| chain.iter().any(|&k| items[k].staff == s);
+        if !(on(0) && on(1)) || !chain.iter().any(|&k| items[k].e.is_note()) {
             continue;
         }
         let mut t = Q::ZERO;
@@ -607,6 +608,33 @@ mod tests {
         assert_eq!(shape(&b[0]).last(), Some(&(q, true)));
         // a bar the line does not fill: notes are missing, and nothing is read
         assert!(line_between(&pair(&upper, &lower, &[], 3)).is_none());
+    }
+
+    #[test]
+    fn a_line_written_on_the_other_staff_leaves_only_its_rests_at_home() {
+        let (q, e) = (Q::ONE, Q::new(1, 2));
+        // 3/4: the upper staff has two eighth rests, at the first and the third beat; the
+        // lower a half and a quarter, stems down, and the upper hand's eighths, stems up, after
+        // each rest
+        let upper = vec![rest(0.0, 10.0, e), rest(12.0, 10.0, e)];
+        let mut lower = vec![
+            note(0.0, 40.0, Q::int(2), false),
+            note(12.0, 40.0, q, false),
+        ];
+        lower.extend([3.0, 6.0, 9.0, 15.0].map(|x| note(x, 34.0, e, true)));
+        let [a, b] = line_between(&pair(&upper, &lower, &[], 3)).unwrap();
+        let (a, b) = (a.unwrap(), b.unwrap());
+        // the upper staff: its rests, blank time where the line sounds below; the lower: its
+        // own voice whole, and the line with blank time where the upper staff rests
+        assert_eq!(a.len(), 1);
+        assert_eq!(shape(&a[0])[..2], [(e, false), (q + e, true)]);
+        assert_eq!(b.len(), 2);
+        assert!(b
+            .iter()
+            .any(|v| shape(v) == [(Q::int(2), false), (q, false)]));
+        assert!(b.iter().any(|v| shape(v)[0] == (e, true) && v.len() == 6));
+        // rests on both staves and no note: nothing passes
+        assert!(line_between(&pair(&upper, &upper, &[], 3)).is_none());
     }
 
     #[test]

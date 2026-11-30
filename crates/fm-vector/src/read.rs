@@ -2880,6 +2880,7 @@ fn read_system(
             let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
             let v = crate::doubt::sure(&per_bar[b][i], &bar_doubts[i], v);
+            let v = rests_only(&per_bar[b][i], v, len, edges[b]);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
                 true => v.and(Err(Untaken(format!(
@@ -3672,6 +3673,26 @@ fn blank_line(done: &str, text: &mut String, msg: &str) -> Option<Unread> {
         place: None,
         beside: Vec::new(),
     })
+}
+
+/// A staff's bar that holds printed rests alone and could not be timed (rests that do not add
+/// up to the bar: the others are hidden, or the bar is short) is read as what it is, a bar with
+/// no note: a bar's rest. Where its rests stand in the bar is not said; nothing sounds in it.
+fn rests_only(
+    events: &[Ev],
+    read: Result<Vec<Vec<Ev>>, String>,
+    len: Q,
+    x: f64,
+) -> Result<Vec<Vec<Ev>>, String> {
+    let printed = |e: &Ev| matches!(e.rest, crate::staff::Rest::Printed(_)) && e.heads.is_empty();
+    if read.is_ok() || events.is_empty() || !events.iter().all(printed) {
+        return read;
+    }
+    let mut rest = Ev::spacer(len, x);
+    rest.rest = crate::staff::Rest::Bar;
+    let marks = events.iter().flat_map(|e| e.before.iter().chain(&e.after));
+    rest.before = ottava_marks_kept(marks.map(String::as_str));
+    Ok(vec![vec![rest]])
 }
 
 /// The staves that have a line in bar `bar` of `text`, by their names, in order.
@@ -4502,6 +4523,40 @@ mod tests {
         assert_eq!(text, "bar 4\nP.1: c4/1\nP.2: R\nbar 5\nP.1: d4/1\n");
         // (a line of the text before is not this system's to rest)
         assert!(blank_line(done, &mut text, "line 3: P.1: c4/1: no").is_none());
+    }
+
+    #[test]
+    fn a_bar_of_rests_alone_that_do_not_add_up_is_a_bar_s_rest() {
+        let rest = |x: f64| {
+            let mut e = Ev::spacer(Q::new(1, 2), x);
+            e.rest = crate::staff::Rest::Printed(Glyph {
+                code: 0xE4E6,
+                x0: x,
+                x1: x + 1.0,
+                y: 0.0,
+                size: 4.0,
+            });
+            e
+        };
+        let evs = vec![rest(0.0), rest(12.0)];
+        let read = rests_only(&evs, Err("no".to_string()), Q::int(3), 0.0).unwrap();
+        assert_eq!((read.len(), read[0].len()), (1, 1));
+        assert_eq!(read[0][0].rest, crate::staff::Rest::Bar);
+        // (not a bar with a note in it, nor one with nothing at all)
+        let mut with = evs.clone();
+        with.push(Ev::new(
+            vec![Glyph {
+                code: 0xE0A4,
+                x0: 6.0,
+                x1: 7.2,
+                y: 0.0,
+                size: 4.0,
+            }],
+            None,
+            Some(true),
+        ));
+        assert!(rests_only(&with, Err("no".to_string()), Q::int(3), 0.0).is_err());
+        assert!(rests_only(&[], Err("no".to_string()), Q::int(3), 0.0).is_err());
     }
 
     #[test]
