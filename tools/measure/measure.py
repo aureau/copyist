@@ -32,7 +32,8 @@ and rests apart) are the key's; unread when the reader left it as a rest and sai
 otherwise. A score the reader refuses, or reads with another number of staves than the key,
 counts all its staves' bars as refused or misaligned. Where it reads another number of bars, the
 bars are paired by what they hold, and a bar of the key with no partner is miscounted
-(miscounted.tsv says which).
+(miscounted.tsv says which). The key's bars are the page's: measures with a barline between them
+that is not printed (a bar split to run on over a system's end) are one bar.
 
 Keep two sets: one to work on and one kept back (EXCLUDE), read only to score a finished change.
 A fix made by looking at a set's wrong bars says little about that set. A kept-back set that has
@@ -184,13 +185,18 @@ def xml_bars(root):
     """(staff keys top to bottom, [per measure {staff key: sorted notes}], [measure numbers]); a note is
     (start, (step, alter, octave), length), grace notes and rests left out."""
     staff_keys, per_part, numbers = [], [], []
+    per_part_open, per_part_len = [], []
     for pi, part in enumerate(root.findall("part")):
         nstaves, div, bars = 1, 1, []
-        nums = []
+        nums, lengths, opens = [], [], []
         for m in part.findall("measure"):
-            t = last = F(0)
+            t = last = reach = F(0)
             notes = collections.defaultdict(list)
+            hidden = False
             for el in m:
+                reach = max(reach, t)
+                if el.tag == "barline":
+                    hidden |= el.get("location", "right") == "right" and el.findtext("bar-style") == "none"
                 if el.tag == "attributes":
                     if el.find("divisions") is not None:
                         div = int(el.find("divisions").text)
@@ -218,18 +224,29 @@ def xml_bars(root):
                         t += dur
             bars.append(notes)
             nums.append(m.get("number"))
+            lengths.append(max(reach, t))
+            opens.append(hidden)
         per_part.append(bars)
+        per_part_open.append(opens)
+        per_part_len.append(lengths)
         numbers = numbers or nums
         staff_keys += [(pi, s) for s in range(1, nstaves + 1)]
     n = min((len(b) for b in per_part), default=0)
-    out = []
+    out, nums_out = [], []
+    # a measure after a barline that is not printed (in any part) is the same bar on the page: a
+    # bar the program split to break it over a system's end, or to hide a barline
+    at, joined = F(0), False
     for i in range(n):
-        merged = {}
+        merged = {} if not joined else out[-1]
         for bars in per_part:
             for k, v in bars[i].items():
-                merged[k] = sorted(v)
-        out.append(merged)
-    return staff_keys, out, numbers[:n]
+                merged[k] = sorted(merged.get(k, []) + [(o + at, p, d) for o, p, d in v])
+        if not joined:
+            out.append(merged)
+            nums_out.append(numbers[i])
+        joined = all(o[i] for o in per_part_open) and i + 1 < n
+        at = at + max(l[i] for l in per_part_len) if joined else F(0)
+    return staff_keys, out, nums_out
 
 
 def score(style):
