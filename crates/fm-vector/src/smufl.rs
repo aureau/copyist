@@ -66,7 +66,8 @@ pub const DOT: u32 = 0xE1E7;
 pub fn clef(c: u32) -> Option<&'static str> {
     match c {
         0xE050 | 0xE07A => Some("treble"),
-        0xE052 => Some("treble8"),
+        // (an octave lower: plain, the old way, with a C clef, or in parentheses, optional)
+        0xE052 | 0xE055 | 0xE056 | 0xE057 => Some("treble8"),
         0xE062 | 0xE07C => Some("bass"),
         0xE05C | 0xE07B => Some("alto"),
         _ => None,
@@ -194,5 +195,12 @@ mod tests {
         assert_eq!(head(0xF4BC), Some(Q::int(4)));
         assert_eq!(head(0xF4BD), Some(Q::int(2)));
         assert_eq!(head(0xF4BE), Some(Q::ONE));
+    }
+
+    #[test]
+    fn a_treble_clef_with_an_eight_under_it_is_an_octave_down() {
+        // the 8 in parentheses (optional) too
+        assert_eq!(clef(0xE052), Some("treble8"));
+        assert_eq!(clef(0xE057), Some("treble8"));
     }
 }
