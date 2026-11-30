@@ -33,7 +33,7 @@ music is drawn as pictures or bare outlines, and LilyPond's and MuseScore 1's fo
   0.9% read wrong; of the bars it gives as read, 99.0% are right. Most of the wrong bars are in
   two scores that leave empty staves out of some systems.
   On a second kept-back set of 197: 98.1% right, 1.3% unread, 0.5% wrong (99.5% of read bars).
-- On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 510 give a score, some
+- On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 519 give a score, some
   with bars left unread (LilyPond's and MuseScore 1-2's fonts included). The older fonts have no answer keys: what is measured for
   them is that the same song printed in two keys reads alike.
 - A PDF takes 5 to 150 ms natively.

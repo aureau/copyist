@@ -309,9 +309,10 @@ staff stays unread to the score's end (48 bars of one score, in `tight` and
 **The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
 ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most
 printed through Windows' PDF printer; 64 Doremi; about 50 capella's; 30
-Finale's). 464 give a score: 100 of the SMuFL ones (79 whole) and 364 of the
-others. Of the 181 older-font PDFs refused, 111 are in a font the reader
-has no table for (about 50 of them draw their music as pictures or
+Finale's). 519 give a score: 100 of the SMuFL ones and 419 of the others,
+none taking longer than five minutes (the longest, whole opera anthologies,
+about four). Of the 126 older-font PDFs refused, 83 are in a font the reader
+has no table for (about 50 of them draw their music as pictures, 25 as bare
 outlines). The older fonts have no answer keys; the
 same song printed in two keys (73 pairs, 7,643 staves' bars) is compared
 instead, rhythm to rhythm and pitches a constant interval apart
