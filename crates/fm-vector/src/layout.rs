@@ -40,7 +40,7 @@ impl Part {
 
 /// Whether a vertical line joins staff `a` to staff `b` below it; `from_x`: only lines right of
 /// it (a bar's barline, not the system's opening line).
-fn joined(pg: &Page, a: &Staff, b: &Staff, from_x: f64) -> bool {
+pub(crate) fn joined(pg: &Page, a: &Staff, b: &Staff, from_x: f64) -> bool {
     let sp = a.sp();
     pg.vlines
         .iter()
@@ -203,7 +203,12 @@ fn same_name(a: &str, b: &str) -> bool {
 /// order, each of its part's number of staves. With `named`, the names printed left of the
 /// staves count: a group named as a part is, is that part; an unnamed one is rather a part that
 /// has no name printed. The choices that fit best, each the index of its part group by group.
-fn parts_shown(pg: &Page, staves: &[Staff], parts: &[Part], named: bool) -> Vec<Vec<usize>> {
+pub(crate) fn parts_shown(
+    pg: &Page,
+    staves: &[Staff],
+    parts: &[Part],
+    named: bool,
+) -> Vec<Vec<usize>> {
     let shapes = shapes_of(pg, staves);
     let names = printed_names(pg, staves, &shapes);
     let size = |p: &Part| if p.kind == Kind::Piano { 2 } else { 1 };

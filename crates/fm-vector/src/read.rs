@@ -287,6 +287,12 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
     let parts = layout::parts(pages, &systems);
     let all_names: Vec<String> = parts.iter().flat_map(Part::staff_names).collect();
     let shown = layout::systems_parts(pages, &systems, &parts);
+    let short = crate::shown::short(pages, &systems, &parts);
+    // the staves' bars of parts a short system does not tell apart: unread, and counted apart
+    // from the bars that could not be read
+    let mut untold: Vec<Unread> = Vec::new();
+    // the staves a tie or slur runs on from, out of the system just read
+    let mut went_on: BTreeSet<String> = BTreeSet::new();
     let mut header = String::new();
     let (title, composer) =
         layout::title_and_composer(&pages[systems[0].page], &systems[0].staves[0]);
@@ -360,10 +366,16 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             system: Some((si + 1, sys.page + 1)),
             why,
         };
+        // (fewer staves: what the page says of which parts they are, `shown.rs`)
+        let told = {
+            let before = |name: &str| carry.clef.get(name).copied();
+            let goes_on = |name: &str| went_on.contains(name);
+            short.tell(si, &parts, &before, &goes_on, shown[si].as_ref())
+        };
         let names: Vec<String> = match all_names.len().checked_sub(sys.staves.len()) {
             // fewer staves: the top ones left out (a voice not printed while it rests), or the
             // parts its staves' shapes and printed names say
-            Some(skip) => match &shown[si] {
+            Some(skip) => match told.as_ref().map(|t| &t.parts).or(shown[si].as_ref()) {
                 Some(shown) => (shown.iter())
                     .flat_map(|&j| parts[j].staff_names())
                     .collect(),
@@ -401,6 +413,30 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             &sung,
         )
         .map_err(|u| at(u.0))?;
+        // the parts the page does not tell apart here: their bars are left as rests
+        let doubted: Vec<usize> = told.map(|t| t.doubted).unwrap_or_default();
+        let clefs_before = carry.clef.clone();
+        if !doubted.is_empty() {
+            let staves: Vec<String> = (doubted.iter())
+                .flat_map(|&j| parts[j].staff_names())
+                .collect();
+            let bars = read.leave_untold(&staves, &carry.unread);
+            if !carry.partial && !bars.is_empty() {
+                return Err(at(crate::shown::why(&staves[0], &doubted, &parts)));
+            }
+            carry
+                .unread
+                .retain(|u| !(bars.contains(&u.bar) && staves.contains(&u.staff)));
+            for &bar in &bars {
+                untold.extend(staves.iter().map(|staff| Unread {
+                    bar,
+                    staff: staff.clone(),
+                    why: format!("bar {bar}, {}", crate::shown::why(staff, &doubted, &parts)),
+                    place: None,
+                    beside: Vec::new(),
+                }));
+            }
+        }
         notices.append(&mut read.notices);
         if first_piece {
             header.push_str(&format!(
@@ -569,7 +605,24 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         if first_unread.is_none() && !carry.unread.is_empty() {
             first_unread = Some((si + 1, sys.page + 1));
         }
+        went_on = (read.ties_out.iter())
+            .filter(|(_, places)| !places.is_empty())
+            .map(|(k, _)| k.0.clone())
+            .chain(
+                read.slurs_out
+                    .iter()
+                    .filter(|(_, &n)| n > 0)
+                    .map(|(k, _)| k.clone()),
+            )
+            .collect();
         read.commit(&mut carry, &names);
+        // (a doubted part's clef stays the one it was last surely left in)
+        for name in doubted.iter().flat_map(|&j| parts[j].staff_names()) {
+            match clefs_before.get(&name) {
+                Some(c) => carry.clef.insert(name, c),
+                None => carry.clef.remove(&name),
+            };
+        }
     }
     // (no barline in any system: they were not found, and the score is not one long bar)
     if carry.runs.barred == 0 {
@@ -595,6 +648,8 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             ),
         });
     }
+    unread.retain(|u| !untold.iter().any(|o| o.bar == u.bar && o.staff == u.staff));
+    unread.append(&mut untold);
     // a bar that ran on over a system's end, read a piece to each system, is one bar
     let compiles = |text: &str| fm_transcribe::compile(text).is_ok();
     let places = &mut carry.places;
@@ -962,6 +1017,39 @@ impl SystemRead {
             }
         }
         (out, score, own, said)
+    }
+
+    /// The bars of `staves` left as bars' rests, with nothing carried out of them: staves the
+    /// page does not tell apart in this system (`shown.rs`). A bar in which each of them that is
+    /// shown rests throughout (as read, and not listed in `unread`) is kept: there every part
+    /// they may be rests, shown or not. The numbers of the bars left.
+    fn leave_untold(&mut self, staves: &[String], unread: &[Unread]) -> Vec<i64> {
+        let mut numbers = Vec::new();
+        for bar in self.bars.iter_mut() {
+            let span = bar.number..bar.number + bar.rests.max(1);
+            let sounds = self.names.iter().enumerate().any(|(i, name)| {
+                staves.contains(name)
+                    && (bar.staves[i].1.iter().any(|e| !e.heads.is_empty())
+                        || (unread.iter()).any(|u| &u.staff == name && span.contains(&u.bar)))
+            });
+            if !sounds {
+                continue;
+            }
+            numbers.extend(span);
+            for (i, name) in self.names.iter().enumerate() {
+                if staves.contains(name) {
+                    let (n, d) = bar.times[i];
+                    let rest = bar_rest(Q::new(4 * n, d), bar.left);
+                    bar.staves[i] = (vec![format!("{name}: R")], vec![rest]);
+                }
+            }
+        }
+        self.slurs_out.retain(|k, _| !staves.contains(k));
+        self.slur_stems.retain(|k, _| !staves.contains(k));
+        self.slurs_in_left.retain(|k, _| !staves.contains(k));
+        self.ties_out.retain(|k, _| !staves.contains(&k.0));
+        self.tied_over.retain(|k, _| !staves.contains(k));
+        numbers
     }
 
     fn commit(&self, carry: &mut Carry, names: &[String]) {
@@ -4934,6 +5022,79 @@ mod tests {
             sys.text(&BTreeMap::new()),
             "bar 3 system\nP: R\n\nbar 4\nP: R\n\nbar 5\nbarline double\nP: R\n"
         );
+    }
+
+    #[test]
+    fn a_doubted_staff_s_bars_are_left_where_it_sounds() {
+        // a voice the page does not tell from another: its bars with notes are left as rests,
+        // a bar it rests through is kept (both voices rest there), and so is the piano's
+        let mut note = Ev::spacer(Q::int(4), 20.0);
+        note.heads.push(glyph(0xE0A2, 19.0, 21.0, 5.0));
+        let rest = Ev::spacer(Q::int(4), 20.0);
+        let bar = |number: i64, v: Ev| BarRead {
+            number,
+            pickup: false,
+            short: false,
+            free: false,
+            time: (4, 4),
+            times: vec![(4, 4); 2],
+            time_sign: None,
+            time_signs: vec![None; 2],
+            keys: vec![Some(0); 2],
+            key_changes: vec![None; 2],
+            end: None,
+            start_before: None,
+            staves: vec![
+                (vec!["V: c5/1".to_string()], vec![v]),
+                (vec!["P.1: c5/1".to_string()], vec![note.clone()]),
+            ],
+            left: 0.0,
+            right: 100.0,
+            jumps: Vec::new(),
+            ending: None,
+            tempo: None,
+            rests: 1,
+        };
+        let mut sys = SystemRead {
+            fifths: 0,
+            bar_keys: Vec::new(),
+            keys_out: Vec::new(),
+            key_said: 0,
+            own_keys: vec![None; 2],
+            reprints: false,
+            time: (4, 4),
+            time_sign: None,
+            prev_time: (4, 4),
+            times_before: vec![(4, 4); 2],
+            every_staff_times: false,
+            names: ["V", "P.1"].map(String::from).to_vec(),
+            clefs: vec!["treble"; 2],
+            clef_changes: vec![None; 2],
+            end_clefs: vec!["treble"; 2],
+            notices: Vec::new(),
+            last_bar: 3,
+            ends_with_start: None,
+            slurs_out: BTreeMap::from([("V".to_string(), 1)]),
+            slur_stems: BTreeMap::new(),
+            slurs_in_left: BTreeMap::new(),
+            ties_out: BTreeMap::new(),
+            tied_over: BTreeMap::new(),
+            opens_with: None,
+            bars: vec![bar(1, note.clone()), bar(2, rest.clone()), bar(3, rest)],
+        };
+        // bar 3's rest stands for notes that could not be read
+        let unread = vec![Unread {
+            bar: 3,
+            staff: "V".to_string(),
+            why: String::new(),
+            place: None,
+            beside: Vec::new(),
+        }];
+        assert_eq!(sys.leave_untold(&["V".to_string()], &unread), [1, 3]);
+        assert_eq!(sys.bars[0].staves[0].0, ["V: R"]);
+        assert_eq!(sys.bars[1].staves[0].0, ["V: c5/1"]);
+        assert_eq!(sys.bars[0].staves[1].0, ["P.1: c5/1"]);
+        assert!(sys.slurs_out.is_empty());
     }
 
     #[test]
