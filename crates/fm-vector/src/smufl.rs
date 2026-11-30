@@ -19,6 +19,10 @@ pub fn head(c: u32) -> Option<Q> {
         0xF4BC => Some(Q::int(4)),
         0xF4BD => Some(Q::int(2)),
         0xF4BE => Some(Q::ONE),
+        // x heads (spoken or unpitched notes): whole, half and black
+        0xE0A7 => Some(Q::int(4)),
+        0xE0A8 => Some(Q::int(2)),
+        0xE0A9 => Some(Q::ONE),
         _ => None,
     }
 }
@@ -202,5 +206,12 @@ mod tests {
         // the 8 in parentheses (optional) too
         assert_eq!(clef(0xE052), Some("treble8"));
         assert_eq!(clef(0xE057), Some("treble8"));
+    }
+
+    #[test]
+    fn x_heads_are_heads() {
+        assert_eq!(head(0xE0A7), Some(Q::int(4)));
+        assert_eq!(head(0xE0A8), Some(Q::int(2)));
+        assert_eq!(head(0xE0A9), Some(Q::ONE));
     }
 }

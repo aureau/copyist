@@ -177,7 +177,8 @@ impl Collect {
                 None => vlines.push(v),
             }
         }
-        let frames = frames_of(&vlines);
+        // (lengths in points, for a page whose noteheads are their usual size: scaled with them)
+        let frames = frames_of(&vlines, if size > 0.0 { size / 20.0 } else { 1.0 });
         Page {
             frames,
             width,
@@ -194,10 +195,13 @@ impl Collect {
 }
 
 /// Guitar chord frames: four or more thin upright lines of one length, side by side at an even
-/// spacing (the strings).
-fn frames_of(vlines: &[VLine]) -> Vec<(f64, f64, f64, f64)> {
+/// spacing (the strings). `u` is the page's scale: a point where its noteheads are 20 wide.
+fn frames_of(vlines: &[VLine], u: f64) -> Vec<(f64, f64, f64, f64)> {
     let mut by_span: HashMap<(i64, i64), Vec<&VLine>> = HashMap::new();
-    for v in vlines.iter().filter(|v| v.w < 0.6 && v.y1 - v.y0 > 4.0) {
+    for v in vlines
+        .iter()
+        .filter(|v| v.w < 0.6 * u && v.y1 - v.y0 > 4.0 * u)
+    {
         by_span
             .entry(((v.y0 * 2.0).round() as i64, (v.y1 * 2.0).round() as i64))
             .or_default()
@@ -210,24 +214,24 @@ fn frames_of(vlines: &[VLine]) -> Vec<(f64, f64, f64, f64)> {
         let mut flush = |run: &mut Vec<&VLine>| {
             if run.len() >= 4 {
                 out.push((
-                    run[0].x - 1.0,
-                    run[0].y0 - 1.0,
-                    run.last().unwrap().x + 1.0,
-                    run[0].y1 + 1.0,
+                    run[0].x - u,
+                    run[0].y0 - u,
+                    run.last().unwrap().x + u,
+                    run[0].y1 + u,
                 ));
             }
             run.clear();
         };
         for v in vs.iter() {
             let even = match run.as_slice() {
-                [.., a, b] => ((v.x - b.x) - (b.x - a.x)).abs() < 0.5,
-                [b] => v.x - b.x < 8.0,
+                [.., a, b] => ((v.x - b.x) - (b.x - a.x)).abs() < 0.5 * u,
+                [b] => v.x - b.x < 8.0 * u,
                 [] => true,
             };
             if !even
                 || run
                     .last()
-                    .is_some_and(|b| v.x - b.x > 8.0 || v.x - b.x < 1.0)
+                    .is_some_and(|b| v.x - b.x > 8.0 * u || v.x - b.x < u)
             {
                 flush(&mut run);
             }
@@ -486,5 +490,21 @@ mod tests {
         assert_eq!(st.len(), 1);
         assert_eq!((st[0].left, st[0].right), (70.0, 570.0));
         assert_eq!(st[0].breaks, vec![(150.0, 170.0)]);
+    }
+
+    #[test]
+    fn a_chord_frame_is_found_on_a_page_drawn_large() {
+        // six strings 80 long, 17.5 apart, 2 wide: a frame where noteheads are 100 wide, not
+        // where they are 20
+        let vlines: Vec<VLine> = (0..6)
+            .map(|k| VLine {
+                x: 400.0 + 17.5 * k as f64,
+                y0: 3000.0,
+                y1: 3080.0,
+                w: 2.0,
+            })
+            .collect();
+        assert_eq!(frames_of(&vlines, 5.0).len(), 1);
+        assert!(frames_of(&vlines, 1.0).is_empty());
     }
 }

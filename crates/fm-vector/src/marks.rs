@@ -319,6 +319,9 @@ fn ottavas(s: &Sys, bars: &mut Bars, open: &mut Open) {
                     .staves
                     .iter()
                     .any(|st| g.y < st.top() && g.y > st.top() - 6.0 * sp);
+        if !bassa && above_reach(s, g) {
+            continue;
+        }
         let i = if bassa {
             (0..s.staves.len())
                 .filter(|&j| s.staves[j].bottom() < g.y)
@@ -359,6 +362,14 @@ fn ottavas(s: &Sys, bars: &mut Bars, open: &mut Open) {
             put_first(bars, i, "\\loco".into());
         }
     }
+}
+
+/// An ottava mark far over the system's first staff: the system above's, under its last staff
+/// (an 8 marking a line below it), not this one's.
+fn above_reach(s: &Sys, g: &Glyph) -> bool {
+    s.staves
+        .first()
+        .is_some_and(|st| g.y < st.top() - 7.0 * s.sp)
 }
 
 /// The pedal: `Ped.` where it goes down and `*` where it comes up, or a line under the notes
@@ -785,4 +796,44 @@ fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed
         put(bars, s, i, p.x0, tok);
     }
     placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ottava_far_over_the_system_is_the_system_above_s() {
+        // an 8 nine spaces over the first staff (under the last staff of the system above) is
+        // not this system's; one two spaces over it is
+        let staves = [Staff {
+            lines: [100.0, 101.0, 102.0, 103.0, 104.0],
+            left: 0.0,
+            right: 50.0,
+            breaks: Vec::new(),
+        }];
+        let pg = Page::default();
+        let names = ["V".to_string()];
+        let sung = BTreeSet::new();
+        let s = Sys {
+            pg: &pg,
+            staves: &staves,
+            names: &names,
+            bars: &[(0.0, 50.0)],
+            sp: 1.0,
+            right: 50.0,
+            first_event: 5.0,
+            ceiling: 0.0,
+            sung: &sung,
+        };
+        let eight = |y: f64| Glyph {
+            code: 0xE510,
+            x0: 10.0,
+            x1: 11.0,
+            y,
+            size: 4.0,
+        };
+        assert!(above_reach(&s, &eight(91.0)));
+        assert!(!above_reach(&s, &eight(98.0)));
+    }
 }
