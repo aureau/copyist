@@ -154,10 +154,26 @@ pub fn beam_marks(events: &[Ev], beat: Q) -> Vec<String> {
 /// over from before (into the bar's first notes); `printed`: the accidentals printed on the staff in the bar, in any of its
 /// voices, as (onset, place, alteration): one holds from its note on, whichever voice's note
 /// comes after it. Returns the tokens and the {place: alteration} tied on.
+// (a voice with no note drawn on another staff; the reader writes with `write_voice_across`)
+#[allow(dead_code)]
 pub fn write_voice(
     events: &[Ev],
     fifths: i32,
     printed: &[(Q, i32, i32)],
+    ties_in: &BTreeMap<i32, i32>,
+    beat: Q,
+) -> Res<(String, BTreeMap<i32, i32>)> {
+    write_voice_across(events, fifths, printed, &BTreeMap::new(), ties_in, beat)
+}
+
+/// [`write_voice`] for a voice some of whose notes are drawn on the part's other staves
+/// (`Ev::on_staff`): an accidental holds on the staff it is printed on, so such a note goes by
+/// the accidentals printed on its own staff, `printed_on` by staff number.
+pub fn write_voice_across(
+    events: &[Ev],
+    fifths: i32,
+    printed: &[(Q, i32, i32)],
+    printed_on: &BTreeMap<u8, Vec<(Q, i32, i32)>>,
     ties_in: &BTreeMap<i32, i32>,
     beat: Q,
 ) -> Res<(String, BTreeMap<i32, i32>)> {
@@ -218,6 +234,10 @@ pub fn write_voice(
                 // the bar's accidental on a place so far: the last printed before this note on the
                 // staff, in any voice (this voice's own included), else the key's
                 // `with`: a head both voices share at this onset takes the other's accidental
+                let printed = e
+                    .on_staff
+                    .and_then(|n| printed_on.get(&n))
+                    .map_or(printed, |v| &v[..]);
                 let so_far = |place: i32, with: bool| -> i32 {
                     printed
                         .iter()
@@ -426,5 +446,20 @@ mod tests {
         let late = vec![rest, ev(c5, Q::ONE)];
         let (line, _) = write_voice(&late, 0, &[], &ties_in, Q::ONE).unwrap();
         assert_eq!(line, "s/4 c5/4", "{line}");
+    }
+
+    #[test]
+    fn a_note_drawn_on_the_other_staff_goes_by_that_staff_s_accidentals() {
+        let c4 = 4 * 7;
+        let mut across = ev(c4, Q::ONE);
+        across.on_staff = Some(2);
+        let v = vec![across, ev(c4, Q::ONE)];
+        // a sharp printed on the lower staff's c, a flat on this staff's
+        let own = [(Q::ZERO, c4, -1)];
+        let mut printed_on = BTreeMap::new();
+        printed_on.insert(2u8, vec![(Q::ZERO, c4, 1)]);
+        let (line, _) =
+            write_voice_across(&v, 0, &own, &printed_on, &BTreeMap::new(), Q::ONE).unwrap();
+        assert_eq!(line, "cs4/4@2 cf4/4", "{line}");
     }
 }
