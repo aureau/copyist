@@ -648,6 +648,54 @@ fn same_ends(run: &[(f64, Vec<(f64, f64)>)], gap: f64) -> bool {
 }
 
 impl Page {
+    /// A staff's ends with the short pieces of its lines that go on from them: a program may
+    /// draw a staff's last bar (or its first) as lines of its own, too short to be found as a
+    /// staff's. Taken only where all five lines go on from the same place.
+    fn with_short_pieces(&self, ys: &[f64; 5], left: f64, right: f64, gap: f64) -> (f64, f64) {
+        let pieces: Vec<Vec<&HLine>> = ys
+            .iter()
+            .map(|&y| {
+                self.hlines
+                    .iter()
+                    .filter(|l| (l.y - y).abs() < 0.15 * gap && l.x1 - l.x0 > gap)
+                    .collect()
+            })
+            .collect();
+        let (mut left, mut right) = (left, right);
+        loop {
+            // each line's piece that starts at the end and goes on past it
+            let on: Vec<f64> = pieces
+                .iter()
+                .filter_map(|row| {
+                    row.iter()
+                        .filter(|l| (l.x0 - right).abs() < 0.5 * gap && l.x1 > right + 0.5 * gap)
+                        .map(|l| l.x1)
+                        .reduce(f64::max)
+                })
+                .collect();
+            if on.len() < 5 {
+                break;
+            }
+            right = on.into_iter().fold(f64::MAX, f64::min);
+        }
+        loop {
+            let on: Vec<f64> = pieces
+                .iter()
+                .filter_map(|row| {
+                    row.iter()
+                        .filter(|l| (l.x1 - left).abs() < 0.5 * gap && l.x0 < left - 0.5 * gap)
+                        .map(|l| l.x0)
+                        .reduce(f64::min)
+                })
+                .collect();
+            if on.len() < 5 {
+                break;
+            }
+            left = on.into_iter().fold(f64::MIN, f64::max);
+        }
+        (left, right)
+    }
+
     /// Five-line staves, top to bottom.
     pub fn staves(&self) -> Vec<Staff> {
         let mut rows: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
@@ -676,6 +724,8 @@ impl Page {
                 let xs = run.iter().flat_map(|(_, xs)| xs.iter());
                 let left = xs.clone().map(|x| x.0).fold(f64::MAX, f64::min);
                 let right = xs.map(|x| x.1).fold(f64::MIN, f64::max);
+                let ys = [run[0].0, run[1].0, run[2].0, run[3].0, run[4].0];
+                let (left, right) = self.with_short_pieces(&ys, left, right, lo);
                 // the top line's pieces, short ones too (a line drawn bar by bar has short bars)
                 let mut top: Vec<(f64, f64)> = self
                     .hlines
@@ -734,6 +784,43 @@ mod tests {
         assert_eq!(staves.len(), 1);
         assert_eq!(staves[0].top(), 136.0);
         assert_eq!(staves[0].bottom(), 172.0);
+    }
+
+    #[test]
+    fn a_staff_s_last_bar_drawn_as_short_lines_of_its_own_is_the_staff_s() {
+        // each line from 70 to 500, and on from 500 to 530 (a bar too short to be found alone)
+        let mut hlines = Vec::new();
+        for k in 0..5 {
+            let y = 100.0 + 5.0 * k as f64;
+            hlines.push(HLine {
+                x0: 70.0,
+                x1: 500.0,
+                y,
+                w: 0.5,
+            });
+            hlines.push(HLine {
+                x0: 500.0,
+                x1: 530.0,
+                y,
+                w: 0.5,
+            });
+        }
+        // a ledger line level with nothing of the staff's, and a short line on one line only
+        hlines.push(HLine {
+            x0: 530.0,
+            x1: 540.0,
+            y: 100.0,
+            w: 0.5,
+        });
+        let pg = Page {
+            width: 600.0,
+            hlines,
+            ..Page::default()
+        };
+        let staves = pg.staves();
+        assert_eq!(staves.len(), 1);
+        assert_eq!((staves[0].left, staves[0].right), (70.0, 530.0));
+        assert!(staves[0].breaks.is_empty());
     }
 
     #[test]

@@ -194,6 +194,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
     }
     let parts = layout::parts(pages, &systems);
     let all_names: Vec<String> = parts.iter().flat_map(Part::staff_names).collect();
+    let shown = layout::systems_parts(pages, &systems, &parts);
     let mut header = String::new();
     let (title, composer) =
         layout::title_and_composer(&pages[systems[0].page], &systems[0].staves[0]);
@@ -267,8 +268,14 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             why,
         };
         let names: Vec<String> = match all_names.len().checked_sub(sys.staves.len()) {
-            // fewer staves: the top ones left out (a voice not printed while it rests)
-            Some(skip) => all_names[skip..].to_vec(),
+            // fewer staves: the top ones left out (a voice not printed while it rests), or the
+            // parts its staves' shapes and printed names say
+            Some(skip) => match &shown[si] {
+                Some(shown) => (shown.iter())
+                    .flat_map(|&j| parts[j].staff_names())
+                    .collect(),
+                None => all_names[skip..].to_vec(),
+            },
             None => {
                 return Err(at(format!(
                     "it has {} staves where the score's parts have {}",
@@ -1455,6 +1462,7 @@ fn read_system(
     }
 
     // dynamics: on the nearest chord of the staff above them
+    let mut left_out: Vec<String> = Vec::new();
     let dyn_glyphs: Vec<Glyph> = {
         let mut v: Vec<Glyph> = staff_glyphs
             .iter()
@@ -1482,13 +1490,17 @@ fn read_system(
                 .iter()
                 .filter_map(|g| smufl::dynamic_text(g.code))
                 .collect();
-            if !DYNAMICS.contains(&text.as_str()) {
-                return Err(Untaken::new(format!(
-                    "a dynamic the format may not have ({} letters)",
-                    text.len()
-                )));
-            }
             let x = (w[0].x0 + w.last().unwrap().x1) / 2.0;
+            if !DYNAMICS.contains(&text.as_str()) {
+                // a mark, not a note: left out and said, the bar kept
+                let b = edges[1..].iter().position(|&e| x < e);
+                left_out.push(format!(
+                    "left out: a dynamic the format may not have ({} letters) (bar {})",
+                    text.len(),
+                    first_number + b.unwrap_or(groups.len() - 1) as i64
+                ));
+                continue;
+            }
             if let Some((b, k)) = (0..groups.len())
                 .flat_map(|b| (0..per_bar[b][i].len()).map(move |k| (b, k)))
                 .min_by(|&(b, k), &(c, l)| {
@@ -1557,7 +1569,7 @@ fn read_system(
         );
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
-    let notices = Vec::new();
+    let notices = left_out;
 
     // the voices, and the bars as text
     let mut bars = Vec::new();
@@ -1747,8 +1759,16 @@ fn read_system(
             (first_piece && b == 0) || (last_piece && b == nb - 1) || short_bars.contains(&b);
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
+        let lost_with = lost_with_the_other_staff(&all_voices[b], &per_bar[b], names);
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
+            let v = match lost_with.contains(&i) {
+                true => v.and(Err(Untaken(format!(
+                    "bar {number}, {}: its notes are beamed with the part's other staff's, whose bar could not be read",
+                    names[i]
+                )))),
+                false => v,
+            };
             let v = match v {
                 Ok(v) => v,
                 Err(e) if carry.partial => {
@@ -1799,6 +1819,29 @@ fn read_system(
                 }
             }
             printed.sort_by_key(|a| a.0);
+            // a bar the format cannot write (a length it has no note for) is left unread
+            let unwritable = vs.iter().enumerate().find_map(|(vi, v)| {
+                let tied = ties.get(&(name.clone(), vi + 1));
+                write_voice(v, fifths, &printed, tied.unwrap_or(&BTreeMap::new()), beat).err()
+            });
+            let vs = match unwritable {
+                Some(e) if carry.partial => {
+                    carry.unread.push(Unread {
+                        bar: number,
+                        staff: name.clone(),
+                        why: format!("bar {number}, {name}: {}", e.0),
+                    });
+                    let mut rest = Ev::spacer(len, edges[b]);
+                    rest.rest = crate::staff::Rest::Bar;
+                    let marks = vs
+                        .iter()
+                        .flatten()
+                        .flat_map(|e| e.before.iter().chain(&e.after));
+                    rest.before = ottava_marks_kept(marks.map(String::as_str));
+                    vec![vec![rest]]
+                }
+                _ => vs,
+            };
             let mut lines = Vec::new();
             for (vi, v) in vs.iter().enumerate() {
                 let key = (name.clone(), vi + 1);
@@ -2671,6 +2714,28 @@ fn unpair(done: &mut String, text: &mut String, msg: &str) -> Option<String> {
     None
 }
 
+/// The staves whose bar is lost with another's: a staff's notes beamed with its part's other
+/// staff are read there (`cross_staff`), and when that staff's bar cannot be read, this one's
+/// is not the rests left behind either.
+fn lost_with_the_other_staff(
+    voices: &BarVoices,
+    evs: &[Vec<Ev>],
+    names: &[String],
+) -> BTreeSet<usize> {
+    let mut lost = BTreeSet::new();
+    for (i, v) in voices.iter().enumerate() {
+        if v.is_ok() {
+            continue;
+        }
+        let part = names[i].split('.').next().unwrap_or("");
+        for n in evs[i].iter().filter_map(|e| e.on_staff) {
+            let from = format!("{part}.{n}");
+            lost.extend(names.iter().position(|name| *name == from));
+        }
+    }
+    lost
+}
+
 /// A bar's voices, staff by staff, or why a staff's could not be timed.
 type BarVoices = Vec<Result<Vec<Vec<Ev>>, String>>;
 
@@ -2931,6 +2996,21 @@ mod tests {
         assert_eq!((u.bar, u.staff.as_str()), (4, "V"));
         assert!(text.starts_with("bar 4\nV: R\nP.1: R\n"));
         assert!(blank_bar(&mut text, "bar 9: a slur ends that never began").is_none());
+    }
+
+    #[test]
+    fn a_staff_whose_notes_went_to_one_that_cannot_be_read_is_not_read_either() {
+        let names = ["V".to_string(), "P.1".to_string(), "P.2".to_string()];
+        // the upper staff's note was read on the lower (beamed with its notes), which fails
+        let mut moved = Ev::spacer(Q::ONE, 5.0);
+        moved.on_staff = Some(1);
+        let evs = vec![Vec::new(), vec![Ev::spacer(Q::ONE, 5.0)], vec![moved]];
+        let voices: BarVoices = vec![Ok(Vec::new()), Ok(Vec::new()), Err("no".into())];
+        let lost = lost_with_the_other_staff(&voices, &evs, &names);
+        assert_eq!(lost.into_iter().collect::<Vec<_>>(), [1]);
+        // read, it takes nothing with it
+        let voices: BarVoices = vec![Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())];
+        assert!(lost_with_the_other_staff(&voices, &evs, &names).is_empty());
     }
 
     #[test]
