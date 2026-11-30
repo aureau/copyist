@@ -28,9 +28,9 @@ music is drawn as pictures or bare outlines, and LilyPond's and MuseScore 1's fo
 ## How well
 
 - Measured on generated answer keys (`tools/measure`): 197 songs it was never tuned on, engraved by
-  MuseScore and read back, 32,267 staves' bars. 91.3% are read right, 5.4% left unread and said
-  so, 0.7% read wrong, 2.7% in scores whose bars it counts otherwise. Of the bars it gives as
-  read, 99.3% are right (each note's start, spelled pitch and length).
+  MuseScore and read back, 32,267 staves' bars. 93.6% are read right, 5.5% left unread and said
+  so, 0.8% read wrong. Of the bars it gives as read, 99.2% are right (each note's start, spelled
+  pitch and length).
 - On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 451 give a score: 184
   whole, 267 with some bars left unread. The older fonts have no answer keys: what is measured for
   them is that the same song printed in two keys reads alike.

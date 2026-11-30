@@ -189,15 +189,18 @@ one to work on, one kept back and read only to score a finished change.
 
 | | worked on (298 scores, 51,229 staves' bars) | kept back (197, 32,267) |
 | --- | --- | --- |
-| right | 92.5% | 91.3% |
-| unread, and said so | 5.2% | 5.4% |
-| wrong | 0.7% | 0.7% |
+| right | 93.9% | 93.6% |
+| unread, and said so | 5.2% | 5.5% |
+| wrong | 0.7% | 0.8% |
 | in a score refused whole | 0.1% | 0% |
-| in a score whose bars are counted otherwise | 1.5% | 2.7% |
-| of the bars given as read, right | 99.27% | 99.29% |
+| a bar of the key the reading has none for | 11 bars | 12 bars |
+| of the bars given as read, right | 99.26% | 99.18% |
 
-Before this measure the same reader scored 73% right and 3.1% wrong on the
-kept-back set, with 12% in scores refused whole: reading 85 of 102 library
+Where the reading has another number of bars than the key, the bars are
+paired by what they hold, so a barline missed costs its bar and not the
+score. Before this measure the same reader scored 73% right and 3.1% wrong
+on the kept-back set (bars paired by number), with 12% in scores refused
+whole: reading 85 of 102 library
 PDFs "whole" had said little about whether they were read right. What the
 measure found, by weight: one key taken for every staff and for the whole
 system; a staff's last bar dropped where its lines end in short pieces;
@@ -205,10 +208,12 @@ voices with hidden rests timed from the bar's start; every C clef read as
 alto; a notehead two voices share read as one voice's.
 
 Unread bars are mostly rhythm that does not add up: tuplets with no number,
-notes beamed across a part's two staves, a dot a program hides. A score
-whose bars are "counted otherwise" has a barline the reader does not see
-(MuseScore's invisible one at a key change or an ending inside a bar): its
-notes may be right but are not measured.
+notes beamed across a part's two staves, a dot a program hides. A bar of
+the key with none in the reading is mostly MuseScore's own: a bar it keeps
+as two with no barline printed between them (at a key change or an ending
+inside the bar). Known and not mended: a bar so long that it runs on over a
+system's end is read as a bar to each system (one kept-back score, 72
+staves' bars made of 26 bars' worth).
 
 **The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
 ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most

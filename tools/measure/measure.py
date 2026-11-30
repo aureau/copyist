@@ -19,8 +19,10 @@ From the environment:
 
 A staff's bar is right when its notes (each one's start, pitch as spelled and length; grace notes
 and rests apart) are the key's; unread when the reader left it as a rest and said so; wrong
-otherwise. A score the reader refuses, or reads with another number of bars or staves than the
-key, counts all its staves' bars as refused or misaligned.
+otherwise. A score the reader refuses, or reads with another number of staves than the key,
+counts all its staves' bars as refused or misaligned. Where it reads another number of bars, the
+bars are paired by what they hold, and a bar of the key with no partner is miscounted
+(miscounted.tsv says which).
 
 Keep two sets: one to work on and one kept back (EXCLUDE), read only to score a finished change.
 A fix made by looking at a set's wrong bars says little about that set."""
@@ -45,7 +47,7 @@ OUT = os.environ.get("GENOUT", G)
 
 
 def sub(name, style):
-    base = OUT if name in ("out", "score", "wrong") else G
+    base = OUT if name in ("out", "score", "wrong", "miscounted") else G
     return os.path.join(base, name + ("-" + style if style else ""))
 
 
@@ -206,7 +208,7 @@ def score(style):
     kinds = {l.split("\t")[0]: l.split("\t")[1] for l in open(os.path.join(G, "set.tsv"), encoding="utf-8")}
     tot = collections.Counter()
     per_kind = collections.defaultdict(collections.Counter)
-    rows, wrong, why = [], [], collections.Counter()
+    rows, wrong, why, miscounted = [], [], collections.Counter(), []
     for i in ids():
         log = os.path.join(out, i + ".log")
         key = os.path.join(back, i + ".musicxml")
@@ -237,35 +239,53 @@ def score(style):
                     unread.add((b, st))
             rs, rbars, rnums = xml_bars(load_xml(os.path.join(out, i + ".musicxml")))
             fmn_staves = staves_of(os.path.join(out, i + ".fmn"))
-            if len(rs) != len(ks) or len(rbars) != len(kbars):
+            if len(rs) != len(ks):
                 c["misaligned"] = nsb
-                status = f"misaligned: {len(rs)} staves {len(rbars)} bars, key {len(ks)} staves {len(kbars)} bars"
+                status = f"misaligned: {len(rs)} staves, key {len(ks)} staves"
             else:
+                # the bars paired by what they hold: where the reader counts a bar more or fewer
+                # (a barline it does not see, or sees where there is none) only that bar is lost
+                pairs = align(kbars, rbars, ks, rs)
                 status = "read"
-                for b in range(len(kbars)):
+                if len(rbars) != len(kbars):
+                    status = f"read, miscounted: {len(rbars)} bars, key {len(kbars)}"
+                for kb, rb in pairs:
+                    if kb is None:
+                        # a bar the reading has and the key has not
+                        c["extra"] += len(ks)
+                        continue
+                    if rb is None:
+                        c["miscounted"] += len(ks)
+                        miscounted.append((i, knums[kb], len(rbars), len(kbars)))
+                        continue
                     for si, (kk, rk) in enumerate(zip(ks, rs)):
                         name = fmn_staves[si] if si < len(fmn_staves) else "?"
-                        if (rnums[b], name) in unread:
+                        if (rnums[rb], name) in unread:
                             c["unread"] += 1
-                        elif kbars[b].get(kk, []) == rbars[b].get(rk, []):
+                        elif kbars[kb].get(kk, []) == rbars[rb].get(rk, []):
                             c["right"] += 1
                         else:
                             c["wrong"] += 1
-                            wrong.append((i, rnums[b], name, fmt(kbars[b].get(kk, [])), fmt(rbars[b].get(rk, []))))
+                            wrong.append((i, rnums[rb], name, fmt(kbars[kb].get(kk, [])), fmt(rbars[rb].get(rk, []))))
         tot.update(c)
         tot["scores"] += 1
-        tot["scores " + status.split(":")[0]] += 1
+        tot["scores " + status.split(":")[0].split(",")[0]] += 1
+        if status.startswith("read, miscounted"):
+            tot["scores miscounted"] += 1
         if status == "read" and not c["wrong"] and not c["unread"]:
             tot["scores whole and right"] += 1
         per_kind[kinds[i]].update(c)
-        rows.append((i, kinds[i], status, c["right"], c["wrong"], c["unread"], c["refused"] + c["misaligned"]))
+        rows.append((i, kinds[i], status, c["right"], c["wrong"], c["unread"], c["refused"] + c["misaligned"] + c["miscounted"]))
     with open(sub("score", style) + ".tsv", "w", encoding="utf-8") as o:
         for r in rows:
             o.write("\t".join(str(x) for x in r) + "\n")
     with open(sub("wrong", style) + ".tsv", "w", encoding="utf-8") as o:
         for r in wrong:
             o.write("\t".join(str(x) for x in r) + "\n")
-    sb = tot["right"] + tot["wrong"] + tot["unread"] + tot["refused"] + tot["misaligned"]
+    with open(sub("miscounted", style) + ".tsv", "w", encoding="utf-8") as o:
+        for r in miscounted:
+            o.write("\t".join(str(x) for x in r) + "\n")
+    sb = tot["right"] + tot["wrong"] + tot["unread"] + tot["refused"] + tot["misaligned"] + tot["miscounted"]
     given = tot["right"] + tot["wrong"]
     print(f"scores: {tot['scores']} ({tot['scores read']} read, {tot['scores whole and right']} whole and right, "
           f"{tot['scores refused']} refused, {tot['scores misaligned']} misaligned)")
@@ -275,11 +295,49 @@ def score(style):
         print(f"  wrong      {tot['wrong']:6}  {100 * tot['wrong'] / sb:5.1f}%")
         print(f"  unread     {tot['unread']:6}  {100 * tot['unread'] / sb:5.1f}%  (flagged, left as a rest)")
         print(f"  refused    {tot['refused']:6}  {100 * tot['refused'] / sb:5.1f}%  (the whole score refused)")
-        print(f"  misaligned {tot['misaligned']:6}  {100 * tot['misaligned'] / sb:5.1f}%  (bars or staves counted otherwise)")
+        print(f"  miscounted {tot['miscounted']:6}  {100 * tot['miscounted'] / sb:5.1f}%  (a bar of the key the reading has no bar for; {tot['scores miscounted']} scores)")
+        print(f"  misaligned {tot['misaligned']:6}  {100 * tot['misaligned'] / sb:5.1f}%  (staves counted otherwise)")
+    if tot["extra"]:
+        print(f"  and {tot['extra']} staves' bars the reading has that the key has not (bars it made of one)")
     if given:
         print(f"of the bars it gave as read: {100 * tot['right'] / given:.2f}% right ({tot['wrong']} wrong of {given})")
     for w, n in why.most_common(12):
         print(f"  refused {n:3}: {w}")
+
+
+def align(kbars, rbars, ks, rs):
+    """The key's bars paired with the reading's, in order: [(key bar or None, read bar or None)].
+    Two bars pair by how many of their staves hold the same notes; a bar with no partner stands
+    alone. Bars of equal number pair one to one."""
+    n, m = len(kbars), len(rbars)
+    if n == m:
+        return [(i, i) for i in range(n)]
+
+    def like(a, b):
+        same = sum(1 for kk, rk in zip(ks, rs) if kbars[a].get(kk, []) == rbars[b].get(rk, []))
+        return same / max(1, len(ks)) - 0.25
+
+    gap = -0.3
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for a in range(1, n + 1):
+        best[a][0] = a * gap
+    for b in range(1, m + 1):
+        best[0][b] = b * gap
+    for a in range(1, n + 1):
+        for b in range(1, m + 1):
+            best[a][b] = max(best[a - 1][b - 1] + like(a - 1, b - 1), best[a - 1][b] + gap, best[a][b - 1] + gap)
+    out, a, b = [], n, m
+    while a or b:
+        if a and b and best[a][b] == best[a - 1][b - 1] + like(a - 1, b - 1):
+            out.append((a - 1, b - 1))
+            a, b = a - 1, b - 1
+        elif a and best[a][b] == best[a - 1][b] + gap:
+            out.append((a - 1, None))
+            a -= 1
+        else:
+            out.append((None, b - 1))
+            b -= 1
+    return out[::-1]
 
 
 def staves_of(fmn):
