@@ -102,6 +102,19 @@ struct Carry {
     unread: Vec<Unread>,
 }
 
+/// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
+/// goes on in the next system. The staves' end then closes a bar of its own here, as the
+/// program that set it counts it; without it that music would be lost unseen.
+fn open_end(staff_glyphs: &[Vec<Glyph>], groups: &[Vec<f64>], right: f64, sp: f64) -> Option<f64> {
+    let last = *groups.last()?.last()?;
+    let after = staff_glyphs.iter().flatten().any(|g| {
+        (smufl::head(g.code).is_some() || smufl::rest(g.code).is_some())
+            && g.x0 > last + sp
+            && g.x1 < right
+    });
+    (after && right - last > 3.0 * sp).then_some(right)
+}
+
 /// A clef glyph's clef on its staff, by the line it is set on (`smufl::clef_on`).
 fn clef_of(g: &Glyph, st: &Staff) -> Option<&'static str> {
     smufl::clef_on(g.code, (st.bottom() - g.y) / st.sp() + 1.0)
@@ -947,6 +960,9 @@ fn read_system(
     }
     if groups.is_empty() {
         return Err(Untaken::new("no barlines found through its top staff"));
+    }
+    if let Some(end) = open_end(&staff_glyphs, &groups, right, sp) {
+        groups.push(vec![end]);
     }
     let mut edges = vec![left];
     edges.extend(groups.iter().map(|g| g[0]));
@@ -3094,6 +3110,27 @@ mod tests {
         // read, it takes nothing with it
         let voices: BarVoices = vec![Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())];
         assert!(lost_with_the_other_staff(&voices, &evs, &names).is_empty());
+    }
+
+    #[test]
+    fn notes_after_a_system_s_last_barline_are_a_bar_that_ends_with_the_staves() {
+        let g = |code: u32, x0: f64| Glyph {
+            code,
+            x0,
+            x1: x0 + 1.2,
+            y: 22.0,
+            size: 4.0,
+        };
+        // barlines at 40 and 70, the staves end at 100: a note at 80 is in a bar with no
+        // barline of its own
+        let groups = vec![vec![40.0], vec![70.0]];
+        let open = vec![vec![g(0xE0A4, 20.0), g(0xE0A4, 50.0), g(0xE0A4, 80.0)]];
+        assert_eq!(open_end(&open, &groups, 100.0, 1.0), Some(100.0));
+        // the last barline at the staves' end, or only a clef after it: no bar more
+        let closed = vec![vec![g(0xE0A4, 20.0), g(0xE0A4, 50.0), g(0xE050, 72.0)]];
+        assert_eq!(open_end(&closed, &groups, 100.0, 1.0), None);
+        let groups = vec![vec![40.0], vec![99.5, 100.0]];
+        assert_eq!(open_end(&open, &groups, 100.0, 1.0), None);
     }
 
     #[test]
