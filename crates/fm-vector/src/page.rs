@@ -98,6 +98,12 @@ pub struct Page {
     /// Guitar chord frames (a grid of strings and frets over the staff), as (x0, y0, x1, y1): their
     /// lines are no stems, their dots no ties, their numbers no fingering.
     pub frames: Vec<(f64, f64, f64, f64)>,
+    /// The letter pairs the document shows kerned (`words::kerned_pairs`): None for a page
+    /// read alone.
+    pub kerned: Option<std::sync::Arc<std::collections::BTreeSet<crate::words::Kern>>>,
+    /// The level lines stroked with a dash pattern (they are among `hlines` too): the line
+    /// after `cresc.`, an ottava's.
+    pub dashed: Vec<HLine>,
     /// The most common notehead size: a smaller head is a grace note. 0 when the page has no
     /// SMuFL noteheads (no music, or a music font this reader does not know).
     pub size: f64,
@@ -131,13 +137,19 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
     }
     // what each font is, from all the pages
     let fonts = font_roles(out.iter().map(|(d, _)| d));
-    Ok(out
+    let mut pages: Vec<Page> = out
         .into_iter()
         .map(|(mut dev, w)| {
             dev.sort_glyphs(&fonts);
             dev.into_page(w)
         })
-        .collect())
+        .collect();
+    // the kerning, from all the pages' text
+    let kerned = std::sync::Arc::new(crate::words::kerned_pairs(&pages));
+    for pg in &mut pages {
+        pg.kerned = Some(kerned.clone());
+    }
+    Ok(pages)
 }
 
 /// A glyph as drawn, before its font is known for a music font or one of words.
@@ -415,6 +427,7 @@ struct Collect {
     polys: Vec<Vec<(f64, f64)>>,
     curves: Vec<Rect>,
     diagonals: Vec<(f64, f64, f64, f64, f64)>,
+    dashed: Vec<HLine>,
     runs: usize,
     /// The closed straight-edged path stroked last, if nothing was drawn since (`Outlined`).
     outlined: Option<Outlined>,
@@ -839,6 +852,8 @@ impl Collect {
             polys: self.polys,
             curves: self.curves,
             diagonals: self.diagonals,
+            dashed: self.dashed,
+            kerned: None,
             size,
         }
     }
@@ -964,6 +979,9 @@ impl<'a> Device<'a> for Collect {
                                     y: a.y,
                                     w,
                                 });
+                                if !sp.dash_array.is_empty() {
+                                    self.dashed.extend(self.hlines.last());
+                                }
                             } else if (a.x - b.x).abs() < 0.5 {
                                 self.vlines.push(VLine {
                                     x: a.x,

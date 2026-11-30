@@ -20,6 +20,16 @@ pub struct Open {
     pub pedal: BTreeSet<String>,
     /// Staves under an ottava line.
     pub ottava: BTreeSet<String>,
+    /// Staves with a line of dashes (`cresc. - - -`) open.
+    pub dashes: BTreeSet<String>,
+    /// The words each staff's open line of dashes runs on from.
+    pub dashes_words: BTreeMap<String, String>,
+    /// Lines of dashes found to have begun at the end of the system before, whose words had no
+    /// room for a dash there: the staff and the words (`dashes::open_late`).
+    pub dashes_late: Vec<(String, String)>,
+    /// The plain words of the system's last bar (staff, text): the next system may show the
+    /// line of dashes they had no room for.
+    pub words_at_end: Vec<(String, String)>,
 }
 
 /// A system as the marks need it.
@@ -87,11 +97,11 @@ impl Sys<'_> {
         (j, y < self.staves[j].top() + 2.0 * self.sp)
     }
 
-    fn top(&self) -> f64 {
+    pub(crate) fn top(&self) -> f64 {
         self.staves[0].top()
     }
 
-    fn bottom(&self) -> f64 {
+    pub(crate) fn bottom(&self) -> f64 {
         self.staves.last().map_or(0.0, |s| s.bottom())
     }
 }
@@ -149,7 +159,7 @@ pub fn place(s: &Sys, bars: &mut Bars, open: &mut Open) -> Placed {
     let words = band_words(s);
     let mut taken = vec![false; words.len()];
     fingering(s, bars, &words, &mut taken);
-    texts(s, bars, &words, &mut taken)
+    texts(s, bars, &words, &mut taken, open)
 }
 
 /// The page's words in the system's band, not in a chord frame.
@@ -659,9 +669,14 @@ fn fingering(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) {
             None,
         ));
     }
+    // a tuplet's number set as text is no finger's
+    let numbers = tuplet_numbers(bars, &digits, sp);
     // per note: the digits by it
     let mut by_note: BTreeMap<(usize, usize, usize), Vec<Finger>> = BTreeMap::new();
-    for (x, y, f, k) in digits {
+    for (n, (x, y, f, k)) in digits.into_iter().enumerate() {
+        if numbers.contains(&n) {
+            continue;
+        }
         if x < s.first_event - 0.5 * sp {
             continue; // a bar's number
         }
@@ -722,6 +737,44 @@ fn fingering(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) {
     }
 }
 
+/// The text digits (x, y, digit, word) that are tuplets' numbers: for each group of notes read
+/// as a tuplet, the digit of its number standing nearest the middle of the group, within its
+/// width.
+fn tuplet_numbers(
+    bars: &Bars,
+    digits: &[(f64, f64, u8, Option<usize>)],
+    sp: f64,
+) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for evs in bars.iter().flatten() {
+        // each group: its number, its notes' left and right ends
+        let mut groups: BTreeMap<usize, (u32, f64, f64)> = BTreeMap::new();
+        for e in evs {
+            for &(actual, _, id) in &e.tuplets {
+                let g = groups.entry(id).or_insert((actual, f64::MAX, f64::MIN));
+                g.1 = g.1.min(e.x);
+                g.2 = g.2.max(e.x + 1.2 * sp);
+            }
+        }
+        for (actual, l, r) in groups.into_values() {
+            let mid = (l + r) / 2.0;
+            let number = (0..digits.len())
+                .filter(|n| !out.contains(n))
+                .filter(|&n| {
+                    let (x, _, f, word) = digits[n];
+                    word.is_some() && f as u32 == actual && l - 0.5 * sp < x && x < r + 0.5 * sp
+                })
+                .min_by(|&a, &b| {
+                    (digits[a].0 - mid)
+                        .abs()
+                        .total_cmp(&(digits[b].0 - mid).abs())
+                });
+            out.extend(number);
+        }
+    }
+    out
+}
+
 /// Whether a word is boxed (a rehearsal mark): level lines over it and under it.
 fn boxed(pg: &Page, w: &Word) -> bool {
     let spans = |lo: f64, hi: f64| {
@@ -776,7 +829,7 @@ fn tempo_inside(words: &str, number: &str) -> String {
 }
 
 /// The words: chord symbols, rehearsal marks, tempo and expression words.
-fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed {
+fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool], open: &mut Open) -> Placed {
     let sp = s.sp;
     let mut placed = Placed::default();
     // words under a sung staff are its song's
@@ -790,10 +843,12 @@ fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed
             w.base > st.bottom() && w.base < next
         })
     };
+    // (but not words a line of dashes runs on from: `cresc. - - -` under a singer's staff)
+    let with_dashes = crate::dashes::phrases_with_dashes(s.pg, sp, words);
     let free: Vec<Word> = words
         .iter()
         .enumerate()
-        .filter(|(k, w)| !taken[*k] && !sung_band(w))
+        .filter(|(k, w)| !taken[*k] && (!sung_band(w) || with_dashes[*k]))
         .map(|(_, w)| w.clone())
         .collect();
     // chord symbols first, from the pieces they are set in
@@ -926,7 +981,19 @@ fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed
                 >= 4
     };
     let lyrics: Vec<bool> = ps.iter().map(lyric_line).collect();
-    for (p, _) in ps.iter().zip(&lyrics).filter(|(_, l)| !**l) {
+    // the lines of dashes that run on from words (`cresc. - - -`)
+    let mut dashes = crate::dashes::Plan::new(
+        s,
+        &ps,
+        |p| Some(s.nearest_staff(p.base - 0.35 * p.size).0),
+        open,
+    );
+    for (k, (p, _)) in ps
+        .iter()
+        .zip(&lyrics)
+        .enumerate()
+        .filter(|(_, (_, l))| !**l)
+    {
         let t = p.text.trim();
         if t.is_empty()
             || jump_named(t).is_some()
@@ -956,15 +1023,43 @@ fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed
         if p.base < s.top() - 6.0 * sp {
             continue;
         }
-        let tok = format!("{}\"{quoted}\"", if above { '^' } else { '_' });
+        let mut tok = format!("{}\"{quoted}\"", if above { '^' } else { '_' });
+        match dashes.role(k) {
+            crate::dashes::Role::Continues => continue,
+            crate::dashes::Role::Opens => tok.push_str("--"),
+            crate::dashes::Role::Plain => dashes.wrote(s, i, p.x0, &quoted),
+        }
         put(bars, s, i, p.x0, tok);
     }
+    dashes.close(s, bars, open);
     placed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tuplet_s_number_set_as_text_is_no_fingering() {
+        // three notes read as a triplet (group 7) at 10, 14, 18; a 3 over their middle is
+        // the triplet's number, a second 3 by the first note a finger, and a 2 a finger
+        let mut evs = notes_at(&[10.0, 14.0, 18.0, 30.0], 102.0);
+        for e in evs.iter_mut().take(3) {
+            e.tuplets.push((3, 2, 7));
+        }
+        let bars: Bars = vec![vec![evs]];
+        let digits = [
+            (10.5, 99.0, 3, Some(0)),
+            (14.6, 98.0, 3, Some(1)),
+            (18.5, 99.0, 2, Some(2)),
+            (30.5, 99.0, 3, Some(3)),
+        ];
+        let numbers = tuplet_numbers(&bars, &digits, 1.0);
+        assert_eq!(numbers.into_iter().collect::<Vec<_>>(), [1]);
+        // a digit of the music font's fingering is a finger wherever it stands
+        let digits = [(14.6, 98.0, 3, None)];
+        assert!(tuplet_numbers(&bars, &digits, 1.0).is_empty());
+    }
 
     #[test]
     fn a_printed_metronome_mark_inside_a_bar_is_a_token_the_format_takes() {

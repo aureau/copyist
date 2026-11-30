@@ -191,8 +191,21 @@ pub fn dynamic_text(c: u32) -> Option<String> {
         .or_else(|| dynamic_word(c).map(String::from))
 }
 
-pub fn is_fermata(c: u32) -> bool {
-    c == 0xE4C0 || c == 0xE4C1
+/// A fermata as the format writes it: over the note or under it, the angled one (short), the
+/// square one (long).
+pub fn fermata(c: u32) -> Option<&'static str> {
+    match c {
+        0xE4C0 => Some("-fermata"),
+        0xE4C1 => Some("-fermatabelow"),
+        0xE4C4 | 0xE4C5 => Some("-shortfermata"),
+        0xE4C6 | 0xE4C7 => Some("-longfermata"),
+        _ => None,
+    }
+}
+
+/// A piece of an arpeggio's wavy line (the line is a chain of them, set upright).
+pub fn is_arpeggio(c: u32) -> bool {
+    matches!(c, 0xE63C | 0xE63D | 0xE634 | 0xE635 | 0xEAA9..=0xEAAE)
 }
 
 /// An articulation as the format writes it.
@@ -215,7 +228,7 @@ pub fn ornament(c: u32) -> Option<&'static str> {
         0xE56C => Some("-prall"),
         0xE56D => Some("-mordent"),
         0xE4CE | 0xE4CF => Some("-breath"),
-        0xE63C | 0xE63D | 0xE634 | 0xE635 => Some("-arp"),
+        0xE63C | 0xE63D | 0xE634 | 0xE635 | 0xEAA9..=0xEAAE => Some("-arp"),
         0xE220 => Some("-trem1"),
         0xE221 => Some("-trem2"),
         0xE222 => Some("-trem3"),
@@ -315,6 +328,23 @@ D: c5/4 f4 g5-head:x c5
             let text = format!(
                 "part V \"V\" voice\ntime 4/4\nclef V {name}\nbar 1\nV: \\clef:{name} c4/1\n"
             );
+            fm_transcribe::compile(&text).unwrap();
+        }
+    }
+
+    #[test]
+    fn fermatas_and_arpeggios_by_their_glyphs() {
+        assert_eq!(fermata(0xE4C0), Some("-fermata"));
+        assert_eq!(fermata(0xE4C1), Some("-fermatabelow"));
+        assert_eq!(fermata(0xE4C6), Some("-longfermata"));
+        assert_eq!(fermata(0xE4A2), None);
+        // the wavy line's pieces, as MuseScore sets them, and the one-glyph signs
+        assert!(is_arpeggio(0xEAA9) && is_arpeggio(0xEAAD) && is_arpeggio(0xE63C));
+        assert_eq!(ornament(0xEAA9), Some("-arp"));
+        assert!(!is_arpeggio(0xEAA4));
+        // and the format has each
+        for m in ["-fermatabelow", "-shortfermata", "-longfermata", "-arp"] {
+            let text = format!("part V \"V\" voice\ntime 4/4\nbar 1\nV: <c4 e4>/1{m}\n");
             fm_transcribe::compile(&text).unwrap();
         }
     }

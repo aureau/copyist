@@ -472,6 +472,8 @@ fn read_pass(
             }
             done = header.clone();
         }
+        // (words at the end of the system before whose line of dashes begins in this one)
+        crate::dashes::open_late(&mut done, &mut carry.open.dashes_late);
         // the jumps and endings over it, on their bars
         let edges: Vec<(f64, f64)> = read.bars.iter().map(|b| (b.left, b.right)).collect();
         let marks = jumps::marks(
@@ -501,7 +503,9 @@ fn read_pass(
                         .any(|w| msg.contains(w));
                     // a hairpin or an ottava line may run on over several systems
                     let runs_on = msg.contains("is never closed")
-                        && (msg.contains("hairpin") || msg.contains("ottava"));
+                        && (msg.contains("hairpin")
+                            || msg.contains("ottava")
+                            || msg.contains("line of dashes"));
                     if open
                         && si != last_system
                         && (runs_on || msg.contains(&format!("bar {}", read.last_bar)))
@@ -532,6 +536,10 @@ fn read_pass(
             tries += 1;
             let all = format!("{done}\n{notes_text}");
             if unties_last(&mut done, &e, first, &all) {
+                continue;
+            }
+            if let Some(what) = crate::dashes::mend(&mut done, &mut notes_text, &e) {
+                notices.push(format!("left out: {what}"));
                 continue;
             }
             // (lines the mender does not settle in a few tries go out a system at a time)
@@ -600,9 +608,10 @@ fn read_pass(
                 let stuck =
                     carry.partial && tries > 6 && (e.contains("hairpin") || e.contains("ottava"));
                 let mended = tries <= 48
-                    && ((stuck
-                        && without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
-                            .is_some())
+                    && (crate::dashes::mend(&mut done, &mut with, &e).is_some()
+                        || (stuck
+                            && without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
+                                .is_some())
                         || unpair(&mut done, &mut with, &e).is_some()
                         || (carry.partial
                             && without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
@@ -2655,8 +2664,8 @@ fn read_system(
         }
         // fermatas and articulations: on the staff's nearest note
         for g in &staff_glyphs[i] {
-            let mark = if smufl::is_fermata(g.code) {
-                "-fermata"
+            let mark = if let Some(f) = smufl::fermata(g.code) {
+                f
             } else if let Some(a) = smufl::articulation(g.code).or(smufl::ornament(g.code)) {
                 a
             } else {
@@ -2672,6 +2681,21 @@ fn read_system(
                 .filter(|&(b, k)| per_bar[b][i][k].is_note() && per_bar[b][i][k].grace.is_none())
                 .collect();
             let pool = if notes.is_empty() { &all } else { &notes };
+            // (an arpeggio's line stands before its chord, past the chord's accidentals: the
+            // first notes right of it, never the note before)
+            let arpeggio = smufl::is_arpeggio(g.code);
+            let after: Vec<(usize, usize)> = pool
+                .iter()
+                .copied()
+                .filter(|&(b, k)| {
+                    let x = per_bar[b][i][k].x;
+                    arpeggio && x > cx - 0.3 * sp && x < cx + 5.0 * sp
+                })
+                .collect();
+            if arpeggio && after.is_empty() {
+                continue;
+            }
+            let pool = if arpeggio { &after } else { pool };
             if let Some(&(b, k)) = pool.iter().min_by(|&&(b, k), &&(c, l)| {
                 (per_bar[b][i][k].x + 0.6 * sp - cx)
                     .abs()
@@ -2703,6 +2727,7 @@ fn read_system(
     for &(i, x, c) in &clef_marks {
         marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
     }
+    crate::cues::mark_sung(pg, mine, sung, &mut per_bar, left, right);
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
     let notices = left_out;
 

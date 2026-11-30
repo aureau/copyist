@@ -27,6 +27,8 @@
 
 mod between;
 mod columns;
+mod cues;
+mod dashes;
 mod doubt;
 mod frac;
 mod judge;
@@ -168,6 +170,12 @@ pub fn dump_system(bytes: &[u8], system: usize) -> Result<String, String> {
     {
         out.push_str(&format!(
             "hline x {:.1}-{:.1} y {:.1} w {:.2}\n",
+            l.x0, l.x1, l.y, l.w
+        ));
+    }
+    for l in pg.dashed.iter().filter(|l| inside(l.y)) {
+        out.push_str(&format!(
+            "dashed x {:.1}-{:.1} y {:.1} w {:.2}\n",
             l.x0, l.x1, l.y, l.w
         ));
     }
