@@ -755,6 +755,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `<bf3 d4 f4>/4` | a chord |
 | `r/4` `R` `s/8` | a rest; the whole bar's rest; time with nothing written (a voice that enters later) |
 | `~` | tie (after the duration: the whole note or chord; after a pitch inside a chord: that pitch). It lands on the voice's next note; where that is not of its pitch (or is a rest, or the voice stops or goes blank with `s`), on the note of that pitch that starts where the tied note ends in another voice of the part, on its staff or the part's other |
+| `~~` | a tie held over the notes that follow (an arpeggio whose notes are each held into the chord after it: `a2/8 e3 g3 cs4~~ g3~~ e3~`, then `<e3 g3 cs4>/2.`). It lands on the part's next note of its pitch that starts where the tied note ends or later, in this bar or the next, whatever its voice has between: the earliest such note, and of several at once its own voice's, then its own staff's. Written where `~` is: after the duration, or after a pitch inside a chord (`<c3 c4~~>/8`). The note it lands on shows no accidental, as with `~`, but is a new note of its voice's line: sung, it takes a lyric token (`_` or `*` where no syllable is printed under it). One with no note to land on by the end of the next bar is refused |
 | `(` `)` | slur start, end (after the duration) |
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |

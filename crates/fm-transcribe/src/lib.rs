@@ -82,6 +82,9 @@ struct Pitch {
     /// `!` forces the accidental, `?` shows it in parentheses.
     force: Option<bool>,
     tie: bool,
+    /// The tie is held over the notes that follow (`~~`): it lands on the part's next note of
+    /// its pitch, not on its voice's next note.
+    held: bool,
 }
 
 impl Pitch {
@@ -169,6 +172,9 @@ struct NoteEv {
     onset: Q,
     /// The note continues a tie from the note before.
     tie_stop: Vec<(char, i8, i8)>,
+    /// Those of `tie_stop` a tie held over other notes (`~~`) lands on: the note is a new one
+    /// in its voice's line, and takes a lyric token.
+    held_stop: Vec<(char, i8, i8)>,
     lyrics: BTreeMap<u32, Lyric>,
     beams: Vec<BeamMark>,
     manual_beam: Option<u32>,
@@ -1240,10 +1246,13 @@ fn parse_pitch(s: &str) -> Result<Pitch> {
     }
     let mut force = None;
     let mut tie = false;
+    let mut held = false;
     for c in cs {
         match c {
             '!' => force = Some(false),
             '?' => force = Some(true),
+            // (`~~`: the tie is held over the notes that follow)
+            '~' if tie => held = true,
             '~' => tie = true,
             _ => bail!("{s:?}: unexpected {c:?} after the pitch"),
         }
@@ -1254,6 +1263,7 @@ fn parse_pitch(s: &str) -> Result<Pitch> {
         octave: digits.parse()?,
         force,
         tie,
+        held,
     })
 }
 
@@ -1604,6 +1614,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             dur: Q::ZERO,
             onset: Q::ZERO,
             tie_stop: Vec::new(),
+            held_stop: Vec::new(),
             lyrics: BTreeMap::new(),
             beams: Vec::new(),
             manual_beam: in_manual,
@@ -1616,14 +1627,17 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
         let mut ends_manual = false;
         while !cs.is_empty() {
             if let Some(r) = cs.strip_prefix('~') {
+                // (`~~`: held over the notes that follow, to the part's next note of the pitch)
+                let held = r.starts_with('~');
                 if let Kind::Pitches(ps) = &mut ev.kind {
                     for p in ps {
                         p.tie = true;
+                        p.held |= held;
                     }
                 } else {
                     bail!("{t}: a rest cannot be tied");
                 }
-                cs = r;
+                cs = r.strip_prefix('~').unwrap_or(r);
             } else if let Some(r) = cs.strip_prefix('(') {
                 ev.slur_starts += 1;
                 cs = r;
@@ -1915,6 +1929,8 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     let mut key = Held::new(doc.key.0, &fifths_of(&doc.own_keys));
     // pending ties per voice: pitches tied out of the last note
     let mut ties: BTreeMap<VoiceKey, Tied> = BTreeMap::new();
+    // the ties held over the notes that follow (`~~`), each waiting for its pitch
+    let mut held_ties: Vec<HeldTie> = Vec::new();
     let mut slurs: BTreeMap<VoiceKey, (i64, i64)> = BTreeMap::new();
     // per voice the numbers of its open slurs (innermost last), per part
     // the numbers in use
@@ -2103,6 +2119,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         dur: want,
                         onset: Q::ZERO,
                         tie_stop: Vec::new(),
+                        held_stop: Vec::new(),
                         lyrics: BTreeMap::new(),
                         beams: Vec::new(),
                         manual_beam: None,
@@ -2195,14 +2212,29 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 }
                 let ev = &mut doc.notes[*n];
                 if let Kind::Pitches(ps) = &ev.kind {
-                    let out: Vec<_> = ps.iter().filter(|p| p.tie).map(|p| p.key()).collect();
+                    let tied = |held: bool| -> Vec<PitchKey> {
+                        let ps = ps.iter().filter(|p| p.tie && p.held == held);
+                        ps.map(|p| p.key()).collect()
+                    };
+                    let out = tied(false);
+                    let end = ev.onset.add(ev.dur);
+                    let ends = if Some(end) == total {
+                        (bi + 1, Q::ZERO)
+                    } else {
+                        (bi, end)
+                    };
+                    // a tie held over what follows waits for the part's next note of its pitch
+                    for pitch in tied(true).into_iter().filter(|_| ev.grace.is_none()) {
+                        held_ties.push(HeldTie {
+                            from: vk.clone(),
+                            note: *n,
+                            pitch,
+                            from_bar: number,
+                            from_bi: bi,
+                            ends,
+                        });
+                    }
                     if !out.is_empty() && ev.grace.is_none() {
-                        let end = ev.onset.add(ev.dur);
-                        let ends = if Some(end) == total {
-                            (bi + 1, Q::ZERO)
-                        } else {
-                            (bi, end)
-                        };
                         ties.insert(
                             vk.clone(),
                             Tied {
@@ -2308,6 +2340,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 ties.insert(vk, tied);
             }
         }
+        land_held_ties(doc, bi, &mut held_ties)?;
         place_accidentals(doc, bi, &mut key)?;
         place_beams(doc, bi, &time);
         place_stems(doc, bi);
@@ -2323,6 +2356,9 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             vk.1,
             vk.2
         );
+    }
+    if let Some(h) = held_ties.first() {
+        bail!("{}", h.never_lands());
     }
     for (vk, (open, b)) in slurs {
         if open > 0 {
@@ -2418,6 +2454,84 @@ struct Tied {
     pitches: Vec<PitchKey>,
     from_bar: i64,
     ends: (usize, Q),
+}
+
+/// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch, the
+/// bar it is from, and where its note stops sounding.
+#[derive(Debug, Clone)]
+struct HeldTie {
+    from: VoiceKey,
+    note: usize,
+    pitch: PitchKey,
+    from_bar: i64,
+    from_bi: usize,
+    ends: (usize, Q),
+}
+
+impl HeldTie {
+    fn never_lands(&self) -> String {
+        format!(
+            "a tie on {} in {}.{}/{} from bar {} never lands",
+            pitch_name(self.pitch),
+            self.from.0,
+            self.from.1,
+            self.from.2,
+            self.from_bar
+        )
+    }
+}
+
+/// The ties held over what follows (`~~`) that land in bar `bi`: each on the part's next note
+/// of its pitch that starts where its own note ends or later, in its own bar or the next (the
+/// earliest; of several at once its own voice's, then its own staff's). One with no such note
+/// by the end of the next bar lands nowhere.
+fn land_held_ties(doc: &mut Doc, bi: usize, held: &mut Vec<HeldTie>) -> Result<()> {
+    let mut waiting = Vec::new();
+    for h in std::mem::take(held) {
+        // (in its own bar from where its note ends; in the next from the start)
+        let from = match h.ends.0 == bi {
+            true => Some(h.ends.1),
+            false => (h.ends.0 < bi || h.from_bi < bi).then_some(Q::ZERO),
+        };
+        let mut found: Option<(Q, (bool, bool), usize)> = None;
+        for (vk, items) in doc.bars[bi]
+            .voices
+            .iter()
+            .filter(|(vk, _)| vk.0 == h.from.0)
+        {
+            for it in items {
+                let Item::Note(n) = it else { continue };
+                let ev = &doc.notes[*n];
+                let has =
+                    matches!(&ev.kind, Kind::Pitches(ps) if ps.iter().any(|p| p.key() == h.pitch));
+                if !has
+                    || ev.grace.is_some()
+                    || *n == h.note
+                    || !from.is_some_and(|f| f.le(ev.onset))
+                {
+                    continue;
+                }
+                let far = (*vk != h.from, vk.1 != h.from.1);
+                let nearer = found
+                    .is_none_or(|(at, was, _)| ev.onset.lt(at) || (ev.onset == at && far < was));
+                if nearer {
+                    found = Some((ev.onset, far, *n));
+                }
+            }
+        }
+        match found {
+            Some((_, _, n)) => {
+                if !doc.notes[n].tie_stop.contains(&h.pitch) {
+                    doc.notes[n].tie_stop.push(h.pitch);
+                    doc.notes[n].held_stop.push(h.pitch);
+                }
+            }
+            None if h.from_bi < bi => bail!("{}", h.never_lands()),
+            None => waiting.push(h),
+        }
+    }
+    *held = waiting;
+    Ok(())
 }
 
 /// A tie whose own voice does not go on with its pitch: the note of that pitch that starts
@@ -2632,6 +2746,7 @@ fn pitch_name(k: (char, i8, i8)) -> String {
         octave: k.2,
         force: None,
         tie: false,
+        held: false,
     }
     .name()
 }
@@ -2923,7 +3038,11 @@ fn place_lyrics(
                 ev.grace.is_none()
                     && match &ev.kind {
                         // sung unless every pitch only continues a tie
-                        Kind::Pitches(ps) => ps.iter().any(|p| !ev.tie_stop.contains(&p.key())),
+                        // (a note reached by ties alone takes none; one a held tie lands on
+                        // does)
+                        Kind::Pitches(ps) => ps.iter().any(|p| {
+                            !ev.tie_stop.contains(&p.key()) || ev.held_stop.contains(&p.key())
+                        }),
                         _ => false,
                     }
             })
@@ -4785,6 +4904,55 @@ mod tests {
                 .contains("ends on a rest")
         );
         assert!(err("bar 1\nP.1: e4/4~ f4 \nP.1/2: c4/4 d4\n").contains("wants e4"));
+    }
+
+    #[test]
+    fn a_tie_held_over_the_notes_that_follow() {
+        // an arpeggio whose notes are each held into the next bar's chord: every tie starts on
+        // its note and stops on the chord's note of its pitch, which shows no accidental
+        let x = ok("bar 1\ntime 3/4\nkey 0 major\nP.1: R\nP.2: a2/8 e3 g3 cs4~~ g3~~ e3~\nbar 2\nP.1: R\nP.2: <e3 g3 cs4>/2.\n");
+        let ties = |x: &str, ty: &str| x.matches(&format!("<tied type=\"{ty}\"/>")).count();
+        assert_eq!((ties(&x, "start"), ties(&x, "stop")), (3, 3));
+        let m2 = x.split("<measure number=\"2\">").nth(2).unwrap();
+        for step in ["E", "G", "C"] {
+            let alter = if step == "C" { "<alter>1</alter>" } else { "" };
+            let landed = format!("<pitch><step>{step}</step>{alter}<octave>{}</octave></pitch><duration>6</duration><tie type=\"stop\"/>", if step == "C" { 4 } else { 3 });
+            assert!(m2.contains(&landed), "{step}: {m2}");
+        }
+        assert_eq!(x.matches("<accidental>sharp</accidental>").count(), 1);
+        // the earlier g3 is not tied (it has no mark), and the first g3~~ does not land on a
+        // note that starts before its own ends
+        assert!(x.contains(
+            "<pitch><step>G</step><octave>3</octave></pitch><duration>1</duration><voice>5</voice>"
+        ));
+        // inside a chord, a pitch at a time; into another voice or staff of the part, in the
+        // same bar; the nearest note of the pitch is the one
+        let x = ok(
+            "bar 1\ntime 3/4\nkey 0 major\nP.1: r/4 c4/4 c4/4\nP.2: <c3 c4~~>/8 e3 g3 e3 g3 e3\n",
+        );
+        assert_eq!((ties(&x, "start"), ties(&x, "stop")), (1, 1));
+        assert!(x.contains("<duration>2</duration><tie type=\"stop\"/><voice>1</voice>"));
+        // a sung note it lands on is a new note of its line: it takes a token, and may have a
+        // syllable of its own
+        let x = ok(
+            "bar 1\ntime 3/4\nkey 0 major\nV: c5/4~~ d5 c5\nV lyrics: la _ la\nP.1: R\nP.2: R\n",
+        );
+        let sung = "<tie type=\"stop\"/><voice>1</voice><type>quarter</type><notations><tied type=\"stop\"/></notations><lyric number=\"1\"";
+        assert!(x.contains(sung), "{x}");
+        // one that lands nowhere by the end of the next bar is refused
+        let e = err("bar 1\ntime 3/4\nkey 0 major\nP.1: R\nP.2: e3/4~~ g3 c4\nbar 2\nP.1: R\nP.2: g3/2.\nbar 3\nP.1: R\nP.2: e3/2.\n");
+        assert!(
+            e.contains("a tie on e3 in P.2/1 from bar 1 never lands"),
+            "{e}"
+        );
+        let e = err("bar 1\ntime 3/4\nkey 0 major\nP.1: R\nP.2: e3/4 g3 c4~~\n");
+        assert!(
+            e.contains("a tie on c4 in P.2/1 from bar 1 never lands"),
+            "{e}"
+        );
+        // nor does it land on a note sounding before its own has ended
+        let e = err("bar 1\ntime 3/4\nkey 0 major\nP.1: c4/2.\nP.2: e3/4 g3 c4~~\n");
+        assert!(e.contains("never lands"), "{e}");
     }
 
     #[test]

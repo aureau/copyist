@@ -653,6 +653,18 @@ fn ties_into(
     into
 }
 
+/// Whether a curve between two heads at one height (its left edge and its top and bottom; `from`
+/// the head it leaves) ends by them, as a tie does: its nearer edge, where its two ends are, is
+/// within 0.8 of a staff space of the heads' middle (a slur over the same two notes stands
+/// further off its heads); it starts at its head, not by a later note; and where it starts over
+/// or under the head it is clear of it. A tie that passes over later notes of its voice is taken
+/// only from such a curve (`ties::settle`).
+fn curve_ends_by((x0, y0, y1): (f64, f64, f64), from: &Glyph, sp: f64) -> bool {
+    let off = (y0 - from.y).abs().min((y1 - from.y).abs());
+    let after = x0 - from.x1;
+    off < 0.8 * sp && after < 0.5 * sp && (after > -0.1 * sp || off > 0.5 * sp)
+}
+
 /// A curve starts by a head of a chord whose heads stand on both sides of the stem (a second in
 /// it): just after a head at its own height, though short of the chord's right edge.
 fn starts_by_a_head(x0: f64, cy: f64, heads: &[Glyph], sp: f64) -> bool {
@@ -2088,6 +2100,10 @@ fn read_system(
                 };
                 if is_tie {
                     let place = ev(a).place_of[hk];
+                    // (its ends lie by the heads, as a tie's do: a slur's stand off them)
+                    if curve_ends_by((c.x0, c.y0, c.y1), ha, sp) {
+                        per_bar[a.0][si][a.1].tie_close.insert(place);
+                    }
                     per_bar[a.0][si][a.1].tied.insert(place);
                     continue;
                 }
@@ -2531,6 +2547,8 @@ fn read_system(
         dots_hidden_under_a_beam(voices, sp);
     }
     let mut ties = carry.ties.clone();
+    // the pitches the ties held over what follows (`~~`) carry out of the bar before, by staff
+    let mut held_over: BTreeMap<String, BTreeMap<i32, i32>> = BTreeMap::new();
     let mut tied_over: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
     let mut number = first_number;
     let nb = groups.len();
@@ -2658,6 +2676,7 @@ fn read_system(
             }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());
+            let held_in = held_over.remove(name).unwrap_or_default();
             // a key signature inside the bar: from the note after it on, in each voice
             let change = keys.mid[i][b].map(|(x, k)| (crate::write::key_change_at(&vs, x), k));
             for (vi, v) in vs.iter().enumerate() {
@@ -2667,15 +2686,17 @@ fn read_system(
                     fifths,
                     say: voice == vi,
                 });
-                let (line, tied_on) = write_voice_across(
+                let (line, tied_on, held_on) = crate::write::write_voice_held(
                     v,
                     keys.at[i][b].unwrap_or(fifths),
                     printed,
                     printed_on,
                     &tied_in,
+                    &held_in,
                     beat,
                     change,
                 )?;
+                held_over.entry(name.clone()).or_default().extend(held_on);
                 lines.push(format!(
                     "{name}{}: {line}",
                     if vi == 0 {
@@ -3616,22 +3637,24 @@ fn untie_in(line: &str, pitch: Option<&str>) -> Option<String> {
             continue;
         }
         let mut t = tok.to_string();
+        // (a tie held over what follows is `~~`: both go, or stay, together)
+        let run = |t: &str, k: usize| t[k..].chars().take_while(|c| *c == '~').count();
         match pitch {
             None => t = t.replace('~', ""),
             Some(p) => {
                 if let Some(w) = whole {
                     // the chord's tie: its other pitches keep theirs
-                    t.replace_range(w..w + 1, "");
+                    let mark = "~".repeat(run(&t, w));
+                    t.replace_range(w..w + mark.len(), "");
                     for q in pitches.iter().rev().filter(|q| q.1 != p && !q.2) {
-                        t.insert(q.0 + q.1.len(), '~');
+                        t.insert_str(q.0 + q.1.len(), &mark);
                     }
                 } else if let Some(q) = pitches.iter().find(|q| q.1 == p && q.2) {
                     // (its tie after the mark of a printed accidental: `bf2!~`)
                     let k = q.0 + q.1.len();
                     let k = k + t[k..].chars().take_while(|c| "!?".contains(*c)).count();
-                    if t[k..].starts_with('~') {
-                        t.replace_range(k..k + 1, "");
-                    }
+                    let n = run(&t, k);
+                    t.replace_range(k..k + n, "");
                 }
             }
         }
@@ -3926,6 +3949,27 @@ mod tests {
             right: 100.0,
             breaks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_ties_curve_ends_by_its_heads_and_a_slurs_stands_off_them() {
+        // a head 1.2 wide at x 10, y 20 (a staff space of 1)
+        let head = Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y: 20.0,
+            size: 4.0,
+        };
+        // a tie over the head: from its middle, 0.73 above; one inside a chord: from just
+        // after the head, at its height
+        assert!(curve_ends_by((10.6, 18.3, 19.27), &head, 1.0));
+        assert!(curve_ends_by((11.4, 19.9, 20.6), &head, 1.0));
+        // a slur stands 0.9 off; a curve that starts by the next note is not this head's; one
+        // drawn through the head is no tie
+        assert!(!curve_ends_by((10.6, 17.5, 19.1), &head, 1.0));
+        assert!(!curve_ends_by((12.4, 18.3, 19.27), &head, 1.0));
+        assert!(!curve_ends_by((10.6, 18.7, 19.98), &head, 1.0));
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {

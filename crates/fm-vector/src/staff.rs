@@ -58,6 +58,13 @@ pub struct Ev {
     /// Staff places a tie lands on, from a note before it in whichever voice (`ties::settle`):
     /// a note reached by ties alone takes no syllable.
     pub landed: BTreeSet<i32>,
+    /// Those of `tied` held over the notes that follow (`~~`): the tie lands on the staff's next
+    /// note at the place, not on its voice's next note (`ties::settle`).
+    pub held: BTreeSet<i32>,
+    /// Those of `landed` a held tie lands on: the note takes the pitch the tie carries.
+    pub held_in: BTreeSet<i32>,
+    /// Those of `tied` whose curve ends by its heads, as a tie's does and a slur's does not.
+    pub tie_close: BTreeSet<i32>,
     pub marks: Vec<&'static str>,
     pub dynamic: Option<String>,
     pub slur_open: u32,
@@ -109,6 +116,9 @@ impl Ev {
             beam_polys: BTreeSet::new(),
             tied: BTreeSet::new(),
             landed: BTreeSet::new(),
+            held: BTreeSet::new(),
+            held_in: BTreeSet::new(),
+            tie_close: BTreeSet::new(),
             marks: Vec::new(),
             dynamic: None,
             slur_open: 0,
