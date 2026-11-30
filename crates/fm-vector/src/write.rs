@@ -161,6 +161,48 @@ pub fn write_voice(
     ties_in: &BTreeMap<i32, i32>,
     beat: Q,
 ) -> Res<(String, BTreeMap<i32, i32>)> {
+    write_voice_in(events, fifths, printed, ties_in, beat, None)
+}
+
+/// A key signature inside a bar, on a staff: when it holds from (in quarters from the bar's
+/// start), its key, and whether this voice's line is the one that says it (`\key:N`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyChange {
+    pub at: Q,
+    pub fifths: i32,
+    pub say: bool,
+}
+
+/// Where a key signature that stands at `x` inside a staff's bar holds from: the start of the
+/// first note or rest of the staff's voices that stands after it (the bar's end if none does),
+/// and the voice whose line says it: the first with a note or rest starting there.
+pub fn key_change_at(voices: &[Vec<Ev>], x: f64) -> (Q, usize) {
+    let mut starts: Vec<(Q, usize)> = Vec::new();
+    let mut end = Q::ZERO;
+    for (vi, v) in voices.iter().enumerate() {
+        let mut t = Q::ZERO;
+        for e in v {
+            if e.grace.is_none() && e.rest != Rest::Blank && e.x > x {
+                starts.push((t, vi));
+            }
+            t += e.takes();
+        }
+        end = end.max(t);
+    }
+    starts.into_iter().min().unwrap_or((end, 0))
+}
+
+/// [`write_voice`], with a key signature inside the bar (`change`): from where it holds the
+/// notes go by its key, and what the bar had altered before it is forgotten.
+pub fn write_voice_in(
+    events: &[Ev],
+    fifths: i32,
+    printed: &[(Q, i32, i32)],
+    ties_in: &BTreeMap<i32, i32>,
+    beat: Q,
+    change: Option<KeyChange>,
+) -> Res<(String, BTreeMap<i32, i32>)> {
+    let mut said = change.is_none_or(|c| !c.say);
     let mut toks: Vec<String> = Vec::new();
     let mut out_ties = BTreeMap::new();
     // the beams by the notes that take time; a grace note's are its own
@@ -190,6 +232,11 @@ pub fn write_voice(
         for &(a, n, id) in &e.tuplets[keep..] {
             toks.push(format!("{a}:{n}{{"));
             open.push(id);
+        }
+        let changed = change.filter(|c| now >= c.at);
+        if let Some(c) = changed.filter(|_| !said) {
+            toks.push(format!("\\key:{}", c.fifths));
+            said = true;
         }
         toks.extend(e.before.iter().cloned());
         let mut t = e
@@ -221,8 +268,15 @@ pub fn write_voice(
                 let so_far = |place: i32, with: bool| -> i32 {
                     printed
                         .iter()
-                        .rfind(|&&(o, p, _)| p == place && (o < now || (with && o == now)))
-                        .map_or_else(|| key_alter(fifths, place), |t| t.2)
+                        .rfind(|&&(o, p, _)| {
+                            p == place
+                                && (o < now || (with && o == now))
+                                && changed.is_none_or(|c| o >= c.at)
+                        })
+                        .map_or_else(
+                            || key_alter(changed.map_or(fifths, |c| c.fifths), place),
+                            |t| t.2,
+                        )
                 };
                 let mut names = Vec::new();
                 let mut alts = BTreeMap::new();
@@ -316,12 +370,51 @@ pub fn write_voice(
     for _ in 0..open.len() {
         toks.push("}".into());
     }
+    if let Some(c) = change.filter(|_| !said) {
+        toks.push(format!("\\key:{}", c.fifths));
+    }
     Ok((toks.join(" "), out_ties))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_signature_inside_the_bar_holds_from_its_note_on() {
+        // in two flats: b4 (flat by the key), then one sharp from the second note on: b4 is
+        // natural and f5 sharp; a flat printed on the first note is forgotten after it
+        let note = |x: f64, place: i32| {
+            let mut e = Ev::new(Vec::new(), None, Some(true));
+            e.x = x;
+            e.dur = Q::ONE;
+            e.places = vec![place];
+            e.place_of = vec![place];
+            e
+        };
+        let mut first = note(0.0, 34);
+        first.accs.insert(34, (-1, false));
+        let voice = vec![first, note(10.0, 34), note(20.0, 38)];
+        let printed = [(Q::ZERO, 34, -1)];
+        let (at, voice_no) = key_change_at(std::slice::from_ref(&voice), 5.0);
+        assert_eq!((at, voice_no), (Q::ONE, 0));
+        let change = KeyChange {
+            at,
+            fifths: 1,
+            say: true,
+        };
+        let none = BTreeMap::new();
+        let (line, _) = write_voice_in(&voice, -2, &printed, &none, Q::ONE, Some(change)).unwrap();
+        assert_eq!(line, "bf4!/4 \\key:1 b4/4 fs5/4");
+        // the staff's other voice goes by it too, and does not say it again
+        let other = vec![note(0.0, 31), note(10.0, 31), note(20.0, 31)];
+        let quiet = KeyChange {
+            say: false,
+            ..change
+        };
+        let (line, _) = write_voice_in(&other, -2, &printed, &none, Q::ONE, Some(quiet)).unwrap();
+        assert_eq!(line, "f4/4 fs4/4 fs4/4");
+    }
 
     #[test]
     fn lengths_and_names() {

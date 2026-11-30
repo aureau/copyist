@@ -105,6 +105,9 @@ struct Carry {
     fifths: i32,
     /// staff -> its own key (`None`: a signature that could not be made out).
     staff_keys: BTreeMap<String, Option<i32>>,
+    /// The key the text so far has said for the score, and for each staff that has its own.
+    said_key: Option<i32>,
+    own_keys: BTreeMap<String, i32>,
     /// The score prints its key signature at every system's start.
     reprints: bool,
     time: (i64, i64),
@@ -685,11 +688,13 @@ fn common_keys(keys: &crate::key::Keys, before: i32) -> Vec<i32> {
 /// One system read: its bars' heads and staves' lines, ready to be written.
 struct SystemRead {
     fifths: i32,
-    new_fifths: bool,
     /// The key from each bar on (the one most staves are in), each staff's key after the system,
     /// and whether a signature stands at its start after the score's first.
     bar_keys: Vec<i32>,
     keys_out: Vec<Option<i32>>,
+    /// What the text before the system has said of the keys: the score's, each staff's own.
+    key_said: i32,
+    own_keys: Vec<Option<i32>>,
     reprints: bool,
     time: (i64, i64),
     /// Each staff's time before the system, and whether the score prints its time signatures
@@ -722,6 +727,10 @@ struct BarRead {
     time: (i64, i64),
     /// Each staff's own time.
     times: Vec<(i64, i64)>,
+    /// Each staff's own key as the bar starts (`None`: not made out), and the key a signature
+    /// inside the bar turns it to.
+    keys: Vec<Option<i32>>,
+    key_changes: Vec<Option<i32>>,
     end: Option<&'static str>,
     start_before: Option<&'static str>,
     /// Per staff: its voices' lines (`V: ...`, `V/2: ...`) and the upper voice's events.
@@ -741,6 +750,7 @@ impl SystemRead {
     /// The system's bars as text; `words`: (bar index, staff name) -> its lyric lines.
     fn text(&self, words: &BTreeMap<(usize, String), Vec<String>>) -> String {
         let mut out = Vec::new();
+        let mut key_lines = self.key_lines().0;
         for (b, bar) in self.bars.iter().enumerate() {
             let mut head = format!("bar {}", bar.number);
             if bar.pickup {
@@ -753,17 +763,7 @@ impl SystemRead {
                 head.push_str(" system");
             }
             let mut lines = vec![head];
-            if b == 0 && self.new_fifths {
-                lines.push(format!("key {} major", self.fifths));
-            }
-            if b > 0
-                && self
-                    .bar_keys
-                    .get(b)
-                    .is_some_and(|k| *k != self.bar_keys[b - 1])
-            {
-                lines.push(format!("key {} major", self.bar_keys[b]));
-            }
+            lines.append(&mut key_lines[b]);
             let before = if b > 0 {
                 self.bars[b - 1].time
             } else {
@@ -836,7 +836,53 @@ impl SystemRead {
         out.join("\n\n") + "\n"
     }
 
+    /// The lines that say the keys, bar by bar: the score's (the key most staves are in) where
+    /// it changes, and a staff's or a part's own beside it (`key P.2 0 major`). Then what the
+    /// text has said after the system (the score's key, each staff's own), and whether the
+    /// score's was said in it.
+    fn key_lines(&self) -> (Vec<Vec<String>>, i32, Vec<Option<i32>>, bool) {
+        let say = |who: Option<&str>, k: i32| match who {
+            Some(name) => format!("key {name} {k} major"),
+            None => format!("key {k} major"),
+        };
+        let (mut score, mut own) = (self.key_said, self.own_keys.clone());
+        let mut said = false;
+        let mut out = Vec::new();
+        for (b, bar) in self.bars.iter().enumerate() {
+            let before = score;
+            // (a staff whose key is not made out keeps its own, or goes with the score: its bar
+            // is not read)
+            let common = self.bar_keys.get(b).copied().unwrap_or(score);
+            let want: Vec<i32> = (0..own.len())
+                .map(|i| (bar.keys.get(i).copied().flatten()).unwrap_or(own[i].unwrap_or(common)))
+                .collect();
+            out.push(crate::times::lines_for(
+                &self.names,
+                &want,
+                common,
+                (&mut score, &mut own),
+                &say,
+            ));
+            said |= score != before;
+            for (i, k) in bar.key_changes.iter().enumerate() {
+                own[i] = k.or(own[i]);
+            }
+        }
+        (out, score, own, said)
+    }
+
     fn commit(&self, carry: &mut Carry, names: &[String]) {
+        let (_, score, own, said) = self.key_lines();
+        carry.said_key = Some(score);
+        if said {
+            carry.own_keys.clear();
+        }
+        for (n, k) in names.iter().zip(own) {
+            match k {
+                Some(k) => carry.own_keys.insert(n.clone(), k),
+                None => carry.own_keys.remove(n),
+            };
+        }
         carry.fifths = self.bar_keys.last().copied().unwrap_or(self.fifths);
         for (n, k) in names.iter().zip(&self.keys_out) {
             carry.staff_keys.insert(n.clone(), *k);
@@ -2178,10 +2224,23 @@ fn read_system(
             }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());
+            // a key signature inside the bar: from the note after it on, in each voice
+            let change = keys.mid[i][b].map(|(x, k)| (crate::write::key_change_at(&vs, x), k));
             for (vi, v) in vs.iter().enumerate() {
                 let key = (name.clone(), vi + 1);
-                let (line, tied_on) =
-                    write_voice(v, keys.at[i][b].unwrap_or(fifths), &printed, &tied_in, beat)?;
+                let change = change.map(|((at, voice), fifths)| crate::write::KeyChange {
+                    at,
+                    fifths,
+                    say: voice == vi,
+                });
+                let (line, tied_on) = crate::write::write_voice_in(
+                    v,
+                    keys.at[i][b].unwrap_or(fifths),
+                    &printed,
+                    &tied_in,
+                    beat,
+                    change,
+                )?;
                 lines.push(format!(
                     "{name}{}: {line}",
                     if vi == 0 {
@@ -2212,6 +2271,8 @@ fn read_system(
             short,
             time: bar_times[b],
             times: times.at.iter().map(|t| t[b]).collect(),
+            keys: keys.at.iter().map(|k| k[b]).collect(),
+            key_changes: (keys.mid.iter()).map(|m| m[b].map(|(_, k)| k)).collect(),
             end: styles[b].0,
             start_before: if b > 0 { styles[b - 1].1 } else { None },
             staves,
@@ -2236,10 +2297,20 @@ fn read_system(
         carry.starts_with
     };
     Ok(SystemRead {
-        new_fifths: !first_piece && fifths != carry.fifths,
         fifths,
         bar_keys,
         keys_out: keys.out,
+        // (the score's first system has its key in the header)
+        key_said: match first_piece {
+            true => fifths,
+            false => carry.said_key.unwrap_or(carry.fifths),
+        },
+        own_keys: match first_piece {
+            true => vec![None; names.len()],
+            false => (names.iter())
+                .map(|n| carry.own_keys.get(n).copied())
+                .collect(),
+        },
         reprints: !first_piece && keys.at_start,
         time: bar_times[0],
         prev_time: if first_piece {
@@ -3676,6 +3747,8 @@ mod tests {
             short: false,
             time: (4, 4),
             times: vec![(4, 4)],
+            keys: vec![Some(0)],
+            key_changes: vec![None],
             end: Some("double"),
             start_before: None,
             staves: vec![(vec!["P: R".to_string()], vec![rest])],
@@ -3687,10 +3760,11 @@ mod tests {
             rests: 3,
         };
         let sys = SystemRead {
-            new_fifths: false,
             fifths: 0,
             bar_keys: Vec::new(),
             keys_out: Vec::new(),
+            key_said: 0,
+            own_keys: vec![None],
             reprints: false,
             time: (4, 4),
             prev_time: (4, 4),
@@ -3726,6 +3800,8 @@ mod tests {
             short: false,
             time,
             times: vec![time, (6, 8), (6, 8)],
+            keys: vec![Some(0); 3],
+            key_changes: vec![None; 3],
             end: None,
             start_before: None,
             staves: ["V: R", "P.1: R", "P.2: R"]
@@ -3740,10 +3816,11 @@ mod tests {
             rests: 1,
         };
         let sys = SystemRead {
-            new_fifths: false,
             fifths: 0,
             bar_keys: Vec::new(),
             keys_out: Vec::new(),
+            key_said: 0,
+            own_keys: vec![None; 3],
             reprints: false,
             time: (6, 8),
             prev_time: (6, 8),

@@ -173,6 +173,57 @@ pub fn own_lines(
     lines
 }
 
+/// What the text has said of something each staff has (its key): the score's, and each staff's
+/// own where it has one. The lines a bar needs for every staff to have what it should
+/// (`want`), `common` being what most have: nothing where each has it already; the score's line
+/// where that is no longer `common` (it makes every staff's the score's again), then the own
+/// lines of those that differ; else only the own lines of those that changed. A part whose
+/// staves all want one thing says it once. `say`: a line for the score (`None`) or for a part
+/// or staff by name.
+pub fn lines_for<T: Copy + PartialEq>(
+    names: &[String],
+    want: &[T],
+    common: T,
+    (score, own): (&mut T, &mut [Option<T>]),
+    say: &dyn Fn(Option<&str>, T) -> String,
+) -> Vec<String> {
+    let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    let has = |i: usize, score: T, own: &[Option<T>]| own[i].unwrap_or(score);
+    let mut lines = Vec::new();
+    if (0..names.len()).all(|i| has(i, *score, own) == want[i]) {
+        return lines;
+    }
+    // (said again where every staff changes to it from a key of its own: one line for all)
+    let all_change = (0..names.len()).all(|i| want[i] == common && has(i, *score, own) != common);
+    if common != *score || all_change {
+        lines.push(say(None, common));
+        *score = common;
+        own.fill(None);
+    }
+    let mut i = 0;
+    while i < names.len() {
+        let p = part(&names[i]);
+        let end = (i..names.len())
+            .find(|&j| part(&names[j]) != p)
+            .unwrap_or(names.len());
+        if (i..end).any(|j| has(j, *score, own) != want[j]) {
+            if (i..end).all(|j| want[j] == want[i]) {
+                lines.push(say(Some(&p), want[i]));
+                own[i..end].fill(Some(want[i]));
+            } else {
+                for j in i..end {
+                    if has(j, *score, own) != want[j] {
+                        lines.push(say(Some(&names[j]), want[j]));
+                        own[j] = Some(want[j]);
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+    lines
+}
+
 /// How much longer the top staff's bar is than staff `i`'s: a start on staff `i`, times this, is
 /// where it stands in the top staff's time (a beat of one against a beat of the other).
 pub fn scales(times: &[Time]) -> Vec<Q> {
@@ -283,6 +334,44 @@ mod tests {
         let t = read(&seen(&glyphs, &staves, &names, &edges), &was).unwrap();
         assert!(!t.every);
         assert_eq!(t.at, vec![vec![(3, 4)], vec![(3, 4)]]);
+    }
+
+    #[test]
+    fn a_staff_in_its_own_key_says_so_once() {
+        let names: Vec<String> = ["V", "P.1", "P.2"].map(String::from).to_vec();
+        let say = |who: Option<&str>, k: i32| match who {
+            Some(n) => format!("key {n} {k} major"),
+            None => format!("key {k} major"),
+        };
+        // the score in three flats, the piano's lower staff printed with none
+        let (mut score, mut own) = (-3, vec![None; 3]);
+        let want = [-3, -3, 0];
+        let lines = lines_for(&names, &want, -3, (&mut score, &mut own), &say);
+        assert_eq!(lines, vec!["key P.2 0 major"]);
+        // nothing more while nothing changes
+        assert!(lines_for(&names, &want, -3, (&mut score, &mut own), &say).is_empty());
+        // the score turns to two sharps, the lower staff keeps its own: it says so again
+        let want = [2, 2, 0];
+        let lines = lines_for(&names, &want, 2, (&mut score, &mut own), &say);
+        assert_eq!(lines, vec!["key 2 major", "key P.2 0 major"]);
+        assert_eq!((score, own.clone()), (2, vec![None, None, Some(0)]));
+        // every staff changed inside a bar (`\\key:1` on each line): each has its own, and
+        // the bars after say nothing
+        own.fill(Some(1));
+        assert!(lines_for(&names, &[1, 1, 1], 1, (&mut score, &mut own), &say).is_empty());
+        // every staff back to the score's key: its line, once
+        let lines = lines_for(&names, &[2, 2, 2], 2, (&mut score, &mut own), &say);
+        assert_eq!(lines, vec!["key 2 major"]);
+        assert_eq!(own, vec![None; 3]);
+        // one staff alone back to it: its own line, the others' staves print nothing new
+        own[0] = Some(0);
+        let lines = lines_for(&names, &[2, 2, 2], 2, (&mut score, &mut own), &say);
+        assert_eq!(lines, vec!["key V 2 major"]);
+        // a transposing part in a key of its own
+        let names: Vec<String> = ["Cl", "P.1", "P.2"].map(String::from).to_vec();
+        let (mut score, mut own) = (0, vec![None; 3]);
+        let lines = lines_for(&names, &[2, 0, 0], 0, (&mut score, &mut own), &say);
+        assert_eq!(lines, vec!["key Cl 2 major"]);
     }
 
     #[test]

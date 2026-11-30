@@ -179,6 +179,9 @@ pub(crate) struct Keys {
     pub inner: Vec<Vec<Glyph>>,
     /// A staff has a signature at the system's start.
     pub at_start: bool,
+    /// Per staff, per bar: a signature inside the bar (not at its barline), as where it stands
+    /// and the key from there on. `at` is the key the bar starts in.
+    pub mid: Vec<Vec<Option<(f64, i32)>>>,
 }
 
 impl Keys {
@@ -232,6 +235,7 @@ pub(crate) fn keys(
         opening_end: f64::MIN,
         inner: vec![Vec::new(); n],
         at_start: false,
+        mid: vec![Vec::new(); n],
     };
     // at the system's start
     let starts: Vec<Found> = (0..n)
@@ -281,6 +285,8 @@ pub(crate) fn keys(
     for (i, k) in now.iter().enumerate() {
         keys.at[i].push(*k);
     }
+    let seen = (staff_glyphs, staves, clef_bottoms);
+    inside(seen, (first_event, edges[1]), &mut now, &mut keys);
     // at each barline inside it: before the bar's first note or rest on any staff
     for b in 1..nb {
         let first_in = staff_glyphs
@@ -323,6 +329,7 @@ pub(crate) fn keys(
             }
             keys.at[i].push(now[i]);
         }
+        inside(seen, (edges[b], edges[b + 1]), &mut now, &mut keys);
     }
     // after the last barline: the next system's key, announced
     for i in 0..n {
@@ -342,9 +349,142 @@ pub(crate) fn keys(
     keys
 }
 
+/// A system as the signatures are read from it: each staff's glyphs, the staves, and the place of
+/// a staff's bottom line at an x.
+type Seen<'a> = (&'a [Vec<Glyph>], &'a [Staff], &'a dyn Fn(usize, f64) -> i32);
+
+/// A key signature inside a bar (from `lo` to `hi`): between two of the bar's notes or rests,
+/// not at its barline. As at a barline, it shows on the staves together, at one place: on two at
+/// least, one's accidentals plainly no notes' own (or, where some may be their notes', all to
+/// one key); on one staff alone, two accidentals or more that are no notes' own. Each staff's
+/// key goes on from it (`now`), its bar's `mid` says where, and its glyphs are no note's.
+fn inside(
+    (staff_glyphs, staves, clef_bottoms): Seen,
+    (lo, hi): (f64, f64),
+    now: &mut [Option<i32>],
+    keys: &mut Keys,
+) {
+    let n = staves.len();
+    let sp = staves[0].sp();
+    for m in keys.mid.iter_mut() {
+        m.push(None);
+    }
+    // where the bar's notes and rests stand, on any staff
+    let mut xs: Vec<f64> = staff_glyphs
+        .iter()
+        .flatten()
+        .filter(|g| smufl::head(g.code).is_some() || smufl::rest(g.code).is_some())
+        .map(|g| g.x0)
+        .filter(|&x| lo <= x && x < hi)
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|b, a| *b - *a < 0.5 * sp);
+    for w in xs.windows(2) {
+        // (accidentals in the gap at all, on a staff: most gaps have none)
+        let any = staff_glyphs
+            .iter()
+            .flatten()
+            .any(|g| smufl::accidental(g.code).is_some() && w[0] + 0.5 * sp <= g.x0 && g.x0 < w[1]);
+        if !any {
+            continue;
+        }
+        let found: Vec<Found> = (0..n)
+            .map(|i| {
+                let from = w[0] + 0.5 * sp;
+                let at = clef_bottoms(i, from);
+                let f = signature(&staff_glyphs[i], from, w[1], &staves[i], at);
+                match f.holds_after(now[i]) && !f.unclear && f.fifths != now[i] {
+                    true => f,
+                    false => Found::nothing(),
+                }
+            })
+            .collect();
+        let signed: Vec<&Found> = found.iter().filter(|f| f.fifths.is_some()).collect();
+        let Some(first) = signed.first() else {
+            continue;
+        };
+        let x = first.glyphs[0].x0;
+        let aligned = signed.iter().all(|f| (f.glyphs[0].x0 - x).abs() < sp);
+        let together = signed.len() >= n.min(2)
+            && signed.iter().any(|f| !f.beside)
+            && (signed.iter().all(|f| !f.beside)
+                || signed.iter().all(|f| f.fifths == signed[0].fifths));
+        let mut taken = false;
+        for (i, f) in found.into_iter().enumerate() {
+            let alone = !f.beside && f.glyphs.len() >= 2;
+            if f.fifths.is_some() && aligned && (together || alone) {
+                now[i] = f.fifths;
+                let b = keys.mid[i].len() - 1;
+                keys.mid[i][b] = f.fifths.map(|k| (f.glyphs[0].x0, k));
+                keys.inner[i].extend(f.glyphs);
+                taken = true;
+            }
+        }
+        if taken {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signature_between_a_bars_notes_changes_the_key_from_there() {
+        // two staves in two flats; in the first bar, after a half note and before the last
+        // quarter (a d4, no f), a sharp on each staff's f line, one over the other
+        let staves = [staff(0.0), staff(10.0)];
+        let flats = |top: f64| {
+            vec![
+                glyph(FLAT, 3.0, top + 2.0),
+                glyph(FLAT, 4.0, top + 0.5),
+                glyph(HEAD, 10.0, top + 3.0),
+                glyph(SHARP, 20.0, top),
+                glyph(HEAD, 24.0, top + 4.5),
+                glyph(HEAD, 40.0, top + 3.0),
+            ]
+        };
+        let glyphs = vec![flats(0.0), flats(10.0)];
+        let edges = [0.0, 30.0, 60.0];
+        let k = keys(
+            &glyphs,
+            &staves,
+            10.0,
+            &edges,
+            &|_, _| TREBLE,
+            &[Some(0), Some(0)],
+            false,
+            true,
+        );
+        assert_eq!(k.at[0], vec![Some(-2), Some(1)]);
+        assert_eq!(k.mid[0], vec![Some((20.0, 1)), None]);
+        assert_eq!(k.mid[1], vec![Some((20.0, 1)), None]);
+        assert_eq!(k.inner[0].len(), 1);
+        assert_eq!(k.out, vec![Some(1), Some(1)]);
+        // a sharp before an f on one staff alone is that note's own
+        let mut one = flats(0.0);
+        one[4].y = 0.0;
+        let glyphs = vec![
+            one,
+            flats(10.0)
+                .into_iter()
+                .filter(|g| g.code != SHARP)
+                .collect(),
+        ];
+        let k = keys(
+            &glyphs,
+            &staves,
+            10.0,
+            &edges,
+            &|_, _| TREBLE,
+            &[Some(0), Some(0)],
+            false,
+            true,
+        );
+        assert_eq!(k.at[0], vec![Some(-2), Some(-2)]);
+        assert_eq!(k.mid[0], vec![None, None]);
+    }
 
     fn glyph(code: u32, x0: f64, y: f64) -> Glyph {
         Glyph {
