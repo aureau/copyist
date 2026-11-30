@@ -1006,6 +1006,15 @@ pub fn read_staff_bar(
                     })
             })
             .count();
+        // (a tremolo's two notes are written alike, each at the length of the whole: one
+        // stroke between a quarter and a half is something else's, an arpeggio's arrow; two
+        // or more are a tremolo's to a note not found, on the part's other staff)
+        if strokes > 0 && out[a].dur != out[b].dur {
+            if strokes > 1 {
+                out[a].doubts.push(crate::doubt::TREMOLO_UNLIKE);
+            }
+            continue;
+        }
         if strokes > 0 {
             out[a].tremolo = Some(Trem::Start(strokes.min(4) as u8));
             out[b].tremolo = Some(Trem::Stop);
@@ -2787,8 +2796,10 @@ fn moved_where_silent(voices: &[Vec<Ev>], moved: &[&Ev]) -> bool {
 /// rests are a second voice (the format writes it: `s/4 r/16 r/16 r/8`), each starting with the
 /// note or rest of the first voice it stands under or over, or where the rest apart before it
 /// ends (and then standing where the first voice's columns have that moment); the time before,
-/// between and after them is blank. Read so only where one choice of rests does this; not in a
-/// bar that may be short, nor with small notes or lengths that are not sure. No rest is made
+/// between and after them is blank. Read so only where one choice of rests does this; not
+/// with small notes or lengths that are not sure. In a bar that may be short (`short`: a
+/// pickup, a last bar) the first voice may hold less than the bar, and the rests apart must
+/// then last just as long as it does, from its start, with no blank time. No rest is made
 /// up: a voice of rests the reader would invent to fill a bar is not this. (Tried last, where
 /// a staff's bar reads no other way: a rest under a staff's first note may be the voice's that
 /// passes to the part's other staff.)
@@ -2799,9 +2810,10 @@ pub fn rests_apart(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Ve
             || e.dots_shared > 0
             || e.dots_partial
     };
-    if short || events.iter().any(unsure) || !events.iter().any(|e| e.is_note()) {
+    if events.iter().any(unsure) || !events.iter().any(|e| e.is_note()) {
         return None;
     }
+    let whole = bar_len;
     let mut evs = events.to_vec();
     evs.sort_by(|a, b| a.x.total_cmp(&b.x));
     let rests: Vec<usize> = (0..evs.len()).filter(|&i| !evs[i].is_note()).collect();
@@ -2826,6 +2838,11 @@ pub fn rests_apart(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Ve
             t += evs[i].takes();
         }
         let beside = main.windows(2).any(|w| one_column(&evs[w[0]], &evs[w[1]]));
+        // (a short bar: as long as its first voice)
+        let bar_len = match short {
+            true if t < whole => t,
+            _ => whole,
+        };
         if t != bar_len || beside || !main.iter().any(|&i| evs[i].is_note()) {
             continue;
         }
@@ -2866,6 +2883,10 @@ pub fn rests_apart(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Ve
             end = at + e.takes();
         }
         if !fits || end > bar_len || (end < bar_len && !gap_writable(bar_len - end)) {
+            continue;
+        }
+        let blank = end < bar_len || voice.iter().any(|e| e.rest == Rest::Blank);
+        if bar_len < whole && blank {
             continue;
         }
         if end < bar_len {
@@ -2991,8 +3012,10 @@ fn fill_two(
                         // straight on from the voice's note before, where that is near
                         // (the voice's first note: only where it is set beside the full
                         // voice's note for the second or unison between them)
+                        // (not at that note's own start where it stands clear of it: what
+                        // starts with a note stands in its column, or just beside it)
                         if (k > 0 || set_beside(full, xa, e))
-                            && ta <= now
+                            && (ta < now || (ta == now && e.x - xa < 2.2 * sp))
                             && now < tb
                             && (guess - now.to_f64()).abs() <= 0.5 * (tb - ta).to_f64()
                         {
@@ -3506,8 +3529,21 @@ mod tests {
         let mut between = notes.clone();
         between.push(r(18.0, sixteenth));
         assert!(rests_apart(&between, 1.0, Q::int(2), false).is_none());
-        // nor in a bar that may be short
-        assert!(rests_apart(&evs, 1.0, Q::int(3), true).is_none());
+        // (a bar its first voice fills reads the same where it might have been short)
+        assert!(rests_apart(&evs, 1.0, Q::int(3), true).is_some());
+        // a pickup: an eighth, and the other voice's eighth rest under it, in a bar of 2/4
+        let h = Q::new(1, 2);
+        let pickup = vec![note(0.0, 6.0, h, false), rest(0.0, 2.0, h)];
+        assert!(rests_apart(&pickup, 1.0, Q::int(2), false).is_none());
+        let voices = rests_apart(&pickup, 1.0, Q::int(2), true).unwrap();
+        assert_eq!((total(&voices[0]), total(&voices[1])), (h, h));
+        // (not where the rests apart would leave blank time in the short bar)
+        let longer = vec![
+            note(0.0, 6.0, h, false),
+            note(3.0, 6.0, h, false),
+            rest(3.0, 2.0, h),
+        ];
+        assert!(rests_apart(&longer, 1.0, Q::int(2), true).is_none());
     }
 
     fn rest(x: f64, y: f64, dur: Q) -> Ev {
@@ -3936,6 +3972,45 @@ mod tests {
     }
 
     #[test]
+    fn a_note_clear_of_the_full_voice_s_note_does_not_start_with_it() {
+        // 3/4: three quarters below; above, after an eighth not printed, three eighths, and
+        // after another a last one that stands three spaces right of the third quarter
+        let h = Q::new(1, 2);
+        let ev = |last: f64| {
+            let mut ev: Vec<Ev> = [0.0, 6.0, 12.0]
+                .iter()
+                .map(|&x| note(x, 9.0, Q::ONE, false))
+                .collect();
+            ev.extend([3.0, 6.0, 9.0, last].map(|x| note(x, 2.0, h, true)));
+            ev
+        };
+        let starts = |v: &[Ev]| -> Vec<Q> {
+            let mut t = Q::ZERO;
+            let mut out = Vec::new();
+            for e in v {
+                if e.is_note() {
+                    out.push(t);
+                }
+                t += e.takes();
+            }
+            out
+        };
+        let v = voices_of(ev(15.0), 1.0, Q::int(3), Some(18.0), false).unwrap();
+        let upper = v.iter().find(|v| v.iter().any(|e| e.up == Some(true)));
+        assert_eq!(
+            starts(upper.unwrap()),
+            vec![h, Q::ONE, Q::new(3, 2), Q::new(5, 2)]
+        );
+        // set just beside the quarter (for a second, or a flag), it starts with it
+        let v = voices_of(ev(13.7), 1.0, Q::int(3), Some(18.0), false).unwrap();
+        let upper = v.iter().find(|v| v.iter().any(|e| e.up == Some(true)));
+        assert_eq!(
+            starts(upper.unwrap()),
+            vec![h, Q::ONE, Q::new(3, 2), Q::int(2)]
+        );
+    }
+
+    #[test]
     fn a_tuplet_ratio_is_read_from_its_number() {
         assert_eq!(tuplet_ratio("3"), Some((3, 2)));
         assert_eq!(tuplet_ratio("5"), Some((5, 4)));
@@ -4214,6 +4289,33 @@ mod tests {
         };
         let ev = read_staff_bar(&thin, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
         assert!(ev.iter().all(|e| e.tremolo.is_none() && e.dur == Q::int(2)));
+        // nor are strokes between a half and a dotted half: a tremolo's notes are written alike
+        let mut unlike = glyphs.clone();
+        unlike.push(Glyph {
+            code: smufl::DOT,
+            x0: 16.7,
+            x1: 17.1,
+            y: 22.5,
+            size: 4.0,
+        });
+        let mixed = Page {
+            glyphs: unlike.clone(),
+            ..pg.clone()
+        };
+        let ev = read_staff_bar(&mixed, &unlike, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ev.iter().all(|e| e.tremolo.is_none()));
+        assert_eq!((ev[0].dur, ev[1].dur), (Q::int(2), Q::int(3)));
+        // (three of them are a tremolo's all the same, its other note not this one: in doubt)
+        assert!(ev[0].doubts.contains(&crate::doubt::TREMOLO_UNLIKE));
+        assert!(crate::doubt::KEPT.contains(&crate::doubt::TREMOLO_UNLIKE));
+        let one = Page {
+            polys: vec![band(7.0, 15.4, 17.0, 0.5)],
+            ..mixed.clone()
+        };
+        let ev = read_staff_bar(&one, &unlike, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ev
+            .iter()
+            .all(|e| e.tremolo.is_none() && e.doubts.is_empty()));
         // a stroke touching a third stem (another staff's beam) is none either
         let crossed = Page {
             vlines: vec![

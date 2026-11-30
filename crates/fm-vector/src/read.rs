@@ -2714,7 +2714,9 @@ fn read_system(
     // a voice of rests alone, as printed, beside one that fills the bar
     for (b, voices) in all_voices.iter_mut().enumerate() {
         for (i, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.is_err()) {
-            if let Some(read) = crate::staff::rests_apart(&per_bar[b][i], sp, len_of(i, b), false) {
+            // (a pickup or a last bar may be short: its first voice then says how long)
+            let short = (first_piece && b == 0) || (last_piece && b + 1 == groups.len());
+            if let Some(read) = crate::staff::rests_apart(&per_bar[b][i], sp, len_of(i, b), short) {
                 *v = Ok(read);
             }
         }

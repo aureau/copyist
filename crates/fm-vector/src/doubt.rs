@@ -26,6 +26,8 @@ pub const KEPT: &[&str] = &[
     PAD_SMALL,
     TIE_FROM_UNREAD_SIGNED,
     SMALL_BY_REST,
+    SMALL_PADDED,
+    TREMOLO_UNLIKE,
 ];
 
 /// The first doubt of a staff's bar that the reader acts on.
@@ -55,6 +57,8 @@ pub fn sure(
     }
 }
 
+/// Two or more strokes like a tremolo's between two notes not written alike.
+pub const TREMOLO_UNLIKE: &str = "a tremolo's strokes between two notes of different lengths";
 /// A tremolo between two notes that the voices as read set apart.
 pub const TREMOLO_APART: &str =
     "a tremolo between two notes that are not one voice's, one after the other";
@@ -301,6 +305,9 @@ pub const SMALL_APART: &str =
     "a small note read as a grace note that stands clear of the next note";
 /// A small note read as a grace note at the place of a rest of its staff.
 pub const SMALL_BY_REST: &str = "a small note read as a grace note, at a rest's place";
+/// A voice of small notes alone after the bar's last full-size note, with blank time.
+pub const SMALL_PADDED: &str =
+    "small notes after the bar's last note, read as taking time the reader filled in before them";
 /// Blank time in a bar with a tuplet's number that no notes were given to.
 pub const PAD_NUMBER: &str =
     "time the reader filled in, by a tuplet's number no notes were given to";
@@ -470,6 +477,25 @@ pub fn of_bar(
         };
         if vs.iter().flatten().filter(lone).any(by_rest) {
             ds.push(SMALL_BY_REST);
+        }
+        // a voice of small notes alone, read as taking time after the bar's last full-size
+        // note, with blank time before them: when they sound is a guess (they may be the note's
+        // closing notes, or grace notes leading over the barline)
+        let last_full = (evs[i].iter())
+            .filter(|e| e.is_note() && !small(e))
+            .map(|e| e.left())
+            .fold(f64::MIN, f64::max);
+        let small_padded = last_full > f64::MIN
+            && vs.iter().any(|v| {
+                // (with a rest printed for them they are a voice in its own time)
+                let mut notes = v.iter().filter(|e| e.is_note() && e.grace.is_none());
+                v.iter().any(|e| e.rest == Rest::Blank)
+                    && !v.iter().any(|e| matches!(e.rest, Rest::Printed(_)))
+                    && v.iter().any(|e| e.is_note())
+                    && notes.all(|e| small(e) && e.left() > last_full + 0.6 * sp)
+            });
+        if small_padded {
+            ds.push(SMALL_PADDED);
         }
         if ds.contains(&PAD_ANY) && ds.contains(&NUMBER_LOOSE) {
             ds.push(PAD_NUMBER);
@@ -720,8 +746,30 @@ mod tests {
         let read = vec![Ok(vec![vec![a.clone(), timed, b.clone()]])];
         assert!(!of_bar(&evs, &read, SP)[0].contains(&SMALL_BY_REST));
         let evs = vec![vec![a.clone(), small.clone(), b.clone()]];
-        let read = vec![Ok(vec![vec![a, small, b]])];
+        let read = vec![Ok(vec![vec![a.clone(), small.clone(), b.clone()]])];
         assert!(!of_bar(&evs, &read, SP)[0].contains(&SMALL_BY_REST));
+        // a small note after the bar's last full-size note, read as a voice of its own that
+        // takes time after blank time: a guess (it may lead over the barline)
+        let mut last = small.clone();
+        last.grace = None;
+        last.heads[0].x0 += 80.0;
+        last.heads[0].x1 += 80.0;
+        let evs = vec![vec![a.clone(), b.clone(), last.clone()]];
+        let read = vec![Ok(vec![
+            vec![a.clone(), b.clone()],
+            vec![blank(), last.clone()],
+        ])];
+        assert!(of_bar(&evs, &read, SP)[0].contains(&SMALL_PADDED));
+        assert!(KEPT.contains(&SMALL_PADDED));
+        // (not one in a full-size note's column, nor a voice with nothing filled in)
+        let mut under = last.clone();
+        under.heads[0].x0 = b.heads[0].x0;
+        under.heads[0].x1 = b.heads[0].x1;
+        let evs_under = vec![vec![a.clone(), b.clone(), under.clone()]];
+        let read = vec![Ok(vec![vec![a.clone(), b.clone()], vec![blank(), under]])];
+        assert!(!of_bar(&evs_under, &read, SP)[0].contains(&SMALL_PADDED));
+        let read = vec![Ok(vec![vec![a, b], vec![last]])];
+        assert!(!of_bar(&evs, &read, SP)[0].contains(&SMALL_PADDED));
         assert_eq!(Ev::spacer(Q::ONE, 0.0).rest, Rest::Blank);
     }
 
