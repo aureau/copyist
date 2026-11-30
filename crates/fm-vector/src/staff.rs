@@ -293,6 +293,11 @@ pub fn read_staff_bar(
                 chords.entry(u).or_default().push((*h, Some(true)));
                 chords.entry(d).or_default().push((*h, Some(false)));
             }
+            // a stem down from its left, and past its right the next head's stem down, running
+            // on far below it (close heads in a run, stemmed down): its own
+            (Some(u), Some(d), _) if stems[u].y1 - h.y > 2.0 * sp => {
+                chords.entry(d).or_default().push((*h, Some(false)));
+            }
             (_, _, Some((si, side))) => chords.entry(si).or_default().push((*h, side)),
             _ => loose.push(*h),
         }
@@ -757,9 +762,11 @@ fn place_tuplets(
     let words = crate::words::words_of(pg);
     for w in &words {
         let cx = (w.x0 + w.x1) / 2.0;
-        // a number run on with other text is a chord symbol's (C7/E) or a word's
+        // a number run on with other text is a chord symbol's (C7/E) or a word's (not with much
+        // smaller text: a lyric beside a bracket's number)
         let joined = words.iter().any(|v| {
             !std::ptr::eq(v, w)
+                && v.size > 0.5 * w.size
                 && (v.base - w.base).abs() < 0.6 * w.size
                 && (v.x0 - w.x1).max(w.x0 - v.x1) < 0.3 * w.size
         });
@@ -1092,8 +1099,14 @@ fn tuplet_span(
         }
     }
     if let Some((a, b)) = span {
-        // (its notes' heads start inside it: the next note's, just past its end, is not one)
-        return Some(((a - 1.2 * sp, b + 0.1 * sp), None));
+        // (its notes' heads start inside it: the next note's, just past its end, is not one; its
+        // first stemmed up, its stem where the bracket starts, its head a head's width before)
+        let head_w = out
+            .iter()
+            .flat_map(|e| e.heads.iter())
+            .map(|h| h.x1 - h.x0)
+            .fold(0.0, f64::max);
+        return Some(((a - (1.2 * sp).max(head_w + 0.1 * sp), b + 0.1 * sp), None));
     }
     // the beam it stands on: the notes the beam nearest it joins
     let dist = |b: usize| -> f64 {
@@ -2471,5 +2484,81 @@ mod tests {
             .filter(|e| e.up == Some(true))
             .all(|e| e.dur == Q::new(1, 6)));
         assert_eq!(evs[1].dur, Q::ONE);
+    }
+
+    #[test]
+    fn close_heads_stemmed_down_are_each_on_its_own_stem() {
+        // two quarters stemmed down a head's width apart: the first head's right edge meets the
+        // second's stem, which runs on far below it, but its own stem is the one at its left
+        let glyphs = vec![head(0xE0A4, 5.0, 23.0), head(0xE0A4, 6.4, 22.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(5.05, 23.2, 27.0), stem(6.4, 22.2, 27.0)],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev.len(), 2);
+        assert!(ev.iter().all(|e| e.up == Some(false) && e.heads.len() == 1));
+    }
+
+    #[test]
+    fn a_wide_head_stemmed_up_where_its_bracket_starts_is_in_it() {
+        // a quarter and an eighth under a bracketed 3, the quarter's stem (at its wide head's
+        // right) where the bracket starts
+        let (three, pg) = bracketed_three(17.0, false);
+        let wide = |x: f64, dur: Q| {
+            let mut e = note(x, 22.0, dur, true);
+            e.heads[0].x1 = x + 1.6;
+            e
+        };
+        let mut out = vec![wide(7.4, Q::ONE), wide(14.0, Q::new(1, 2))];
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert_eq!(out[0].dur, Q::new(2, 3));
+        assert_eq!(out[1].dur, Q::new(1, 3));
+    }
+
+    #[test]
+    fn a_lyric_beside_a_bracket_s_number_does_not_make_it_a_word() {
+        // the 3 set as text, a small syllable just left of it on about its line
+        let (_, mut pg) = bracketed_three(17.0, false);
+        pg.glyphs.clear();
+        pg.letters = vec![
+            Letter {
+                ch: 's',
+                x0: 12.4,
+                x1: 12.7,
+                base: 17.6,
+                size: 0.3,
+                run: 2,
+            },
+            Letter {
+                ch: 'o',
+                x0: 12.7,
+                x1: 13.0,
+                base: 17.6,
+                size: 0.3,
+                run: 2,
+            },
+            Letter {
+                ch: 'n',
+                x0: 13.0,
+                x1: 13.3,
+                base: 17.6,
+                size: 0.3,
+                run: 2,
+            },
+            digit('3', 13.5, 17.35, 1),
+        ];
+        let half = Q::new(1, 2);
+        let mut out = vec![
+            note(10.0, 22.0, half, true),
+            note(14.0, 21.5, half, true),
+            note(18.0, 21.0, half, true),
+        ];
+        place_tuplets(&pg, &[], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert!(out.iter().all(|e| e.dur == Q::new(1, 3)));
     }
 }
