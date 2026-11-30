@@ -148,6 +148,11 @@ struct NoteEv {
     on_staff: Option<u8>,
     /// `Some(slashed)` for a grace note.
     grace: Option<bool>,
+    /// A grace note after its note (a trill's closing notes, a Nachschlag): the share of that
+    /// note's time it takes, in percent. 0 for one before its note.
+    steal: u32,
+    /// The notehead's shape when not the usual (`x`, `diamond`, ...).
+    notehead: Option<&'static str>,
     slur_starts: u32,
     slur_stops: u32,
     /// The numbers its slurs take, unique among the slurs open at once in
@@ -869,6 +874,8 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
     let mut tuplets: Vec<(u32, u32, bool, Option<usize>)> = Vec::new();
     // an alternating tremolo waiting for its second note
     let mut trem_open: Option<u8> = None;
+    // the line's last note that takes time, and the after-grace notes written since it
+    let mut after_of: Option<(usize, Vec<usize>)> = None;
     let mut beam_group = 0u32;
     let mut in_manual: Option<u32> = None;
     for tok in lex(body)? {
@@ -966,7 +973,16 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
         }
         let mut s = t;
         let mut grace = None;
-        if let Some(r) = s.strip_prefix("gs:") {
+        let mut after = false;
+        if let Some(r) = s.strip_prefix("gsa:") {
+            grace = Some(true);
+            after = true;
+            s = r;
+        } else if let Some(r) = s.strip_prefix("ga:") {
+            grace = Some(false);
+            after = true;
+            s = r;
+        } else if let Some(r) = s.strip_prefix("gs:") {
             grace = Some(true);
             s = r;
         } else if let Some(r) = s.strip_prefix("g:") {
@@ -1039,6 +1055,8 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             gliss_stop: false,
             on_staff: None,
             grace,
+            steal: 0,
+            notehead: None,
             slur_starts: 0,
             slur_stops: 0,
             slur_start_nums: Vec::new(),
@@ -1136,6 +1154,24 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                 if !matches!(ev.kind, Kind::Pitches(_)) {
                     bail!("{t}: a rest has no tremolo");
                 }
+            } else if let Some(r) = cs.strip_prefix("-head:") {
+                let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                ev.notehead = Some(match w.as_str() {
+                    "x" => "x",
+                    "diamond" => "diamond",
+                    "triangle" => "triangle",
+                    "slash" => "slash",
+                    "square" => "square",
+                    "cross" => "cross",
+                    "circlex" => "circle-x",
+                    _ => bail!(
+                        "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex)"
+                    ),
+                });
+                if !matches!(ev.kind, Kind::Pitches(_)) {
+                    bail!("{t}: a rest has no notehead");
+                }
+                cs = &r[w.len()..];
             } else if let Some(r) = cs.strip_prefix("-gliss") {
                 ev.gliss_start = true;
                 cs = r;
@@ -1186,6 +1222,32 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             }
         }
         let idx = notes.len();
+        if after {
+            let Some((main, graces)) = after_of.as_mut() else {
+                bail!("{t}: a grace note after its note (ga:) follows a note in its line");
+            };
+            if !matches!(ev.kind, Kind::Pitches(_)) {
+                bail!("{t}: a grace note is a note, not a rest");
+            }
+            graces.push(idx);
+            let main_len = written(notes[*main].base, notes[*main].dots);
+            let mut taken = written(ev.base, ev.dots);
+            for &g in graces.iter().filter(|&&g| g != idx) {
+                taken = taken.add(written(notes[g].base, notes[g].dots));
+            }
+            // (a share of the note: at most half of it)
+            let pct = (taken.n * 100 * main_len.d) / (taken.d * main_len.n).max(1);
+            ev.steal = pct.clamp(1, 50) as u32;
+            for &g in graces.iter().filter(|&&g| g != idx) {
+                notes[g].steal = ev.steal;
+            }
+        } else if ev.grace.is_some() {
+            after_of = None;
+        } else if matches!(ev.kind, Kind::Pitches(_)) {
+            after_of = Some((idx, Vec::new()));
+        } else {
+            after_of = None;
+        }
         if ev.grace.is_none() {
             // the second note of an alternating tremolo
             if let Some(k) = trem_open.take() {
@@ -1366,6 +1428,8 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         gliss_stop: false,
                         on_staff: None,
                         grace: None,
+                        steal: 0,
+                        notehead: None,
                         slur_starts: 0,
                         slur_stops: 0,
                         slur_start_nums: Vec::new(),
@@ -2687,11 +2751,13 @@ fn write_note(
     for (k, p) in pitches.iter().enumerate() {
         let mut s = String::from("      <note>");
         if let Some(sl) = ev.grace {
-            s.push_str(if sl {
-                "<grace slash=\"yes\"/>"
+            let slash = if sl { " slash=\"yes\"" } else { "" };
+            if ev.steal > 0 {
+                // after its note: the time it takes is that note's
+                let _ = write!(s, "<grace{slash} steal-time-previous=\"{}\"/>", ev.steal);
             } else {
-                "<grace/>"
-            });
+                let _ = write!(s, "<grace{slash}/>");
+            }
         }
         if k > 0 {
             s.push_str("<chord/>");
@@ -2759,6 +2825,9 @@ fn write_note(
             if p.is_some() {
                 let _ = write!(s, "<stem>{stem}</stem>");
             }
+        }
+        if let (Some(h), Some(_)) = (ev.notehead, p) {
+            let _ = write!(s, "<notehead>{h}</notehead>");
         }
         s.push_str(&st);
         if k == 0 {
@@ -3228,6 +3297,32 @@ mod tests {
         assert!(
             err("bar 1\nV: c5/8 g:e5 d5 ef5 f5\n").contains("grace note gives its own duration")
         );
+    }
+
+    #[test]
+    fn grace_notes_after_their_note_take_a_share_of_it() {
+        // a trilled half note and its two closing sixteenths, then the next bar's
+        let x = ok("bar 1\nV: d5/2-tr ga:c5/16 ga:d5/16\nbar 2\nV: e5/2\n");
+        assert_eq!(x.matches("<grace steal-time-previous=\"25\"/>").count(), 2);
+        // written after the half note, before the next
+        let half = x.find("<type>half</type>").unwrap();
+        let grace = x.find("<grace steal").unwrap();
+        let last = x.rfind("<step>E</step>").unwrap();
+        assert!(half < grace && grace < last);
+        // the bar's last note may have them too
+        let x = ok("bar 1\nV: c5/2-tr gsa:b4/16\n");
+        assert!(x.contains("<grace slash=\"yes\" steal-time-previous=\"12\"/>"));
+        assert!(err("bar 1\nV: ga:c5/16 c5/2\n").contains("follows a note"));
+        assert!(err("bar 1\nV: r/4 ga:c5/16 c5/4\n").contains("follows a note"));
+    }
+
+    #[test]
+    fn a_notehead_may_be_an_x() {
+        let x = ok("bar 1\nV: c5/8-head:x d5-head:diamond <e5 g5>/4-head:x\n");
+        assert_eq!(x.matches("<notehead>x</notehead>").count(), 3);
+        assert_eq!(x.matches("<notehead>diamond</notehead>").count(), 1);
+        assert!(err("bar 1\nV: c5/2-head:blob\n").contains("unknown notehead"));
+        assert!(err("bar 1\nV: r/2-head:x\n").contains("no notehead"));
     }
 
     #[test]

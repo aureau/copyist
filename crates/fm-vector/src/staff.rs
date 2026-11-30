@@ -67,6 +67,8 @@ pub struct Ev {
     pub accs: BTreeMap<i32, (i32, bool)>,
     /// A grace note: `Some(slashed)`. It takes no time in its bar.
     pub grace: Option<bool>,
+    /// A grace note after its note (a trill's closing notes), not before the next.
+    pub grace_after: bool,
     /// The tuplets it is in, outermost first: (actual, normal, the group's number).
     pub tuplets: Vec<(u32, u32, usize)>,
     /// Marks written before its token and after it (`\ped`, `^"dolce"`, `\loco`).
@@ -101,6 +103,7 @@ impl Ev {
             places: Vec::new(),
             accs: BTreeMap::new(),
             grace: None,
+            grace_after: false,
             tuplets: Vec::new(),
             before: Vec::new(),
             after: Vec::new(),
@@ -1532,6 +1535,31 @@ pub fn voices_of(
     right: Option<f64>,
     short: bool,
 ) -> Res<Vec<Vec<Ev>>> {
+    // small notes after every note of the bar: a resting voice's cue notes if the bar reads so,
+    // else the closing notes of the note before them
+    voices_with(events.clone(), sp, bar_len, right, short, false).or_else(|e| {
+        let trailing = events.iter().any(|g| {
+            g.grace.is_some()
+                && !events
+                    .iter()
+                    .any(|n| n.grace.is_none() && n.rest != Rest::Blank && n.x > g.x)
+        });
+        if trailing {
+            voices_with(events, sp, bar_len, right, short, true).map_err(|_| e)
+        } else {
+            Err(e)
+        }
+    })
+}
+
+fn voices_with(
+    events: Vec<Ev>,
+    sp: f64,
+    bar_len: Q,
+    right: Option<f64>,
+    short: bool,
+    after: bool,
+) -> Res<Vec<Vec<Ev>>> {
     // grace notes take no time: the voices are found without them, and each goes before the
     // note it leads to
     let (graces, timed): (Vec<Ev>, Vec<Ev>) =
@@ -1545,12 +1573,13 @@ pub fn voices_of(
                 .filter_map(|v| {
                     voices[v]
                         .iter()
-                        .position(|e| e.x > g.x && e.rest != Rest::Blank)
+                        .position(|e| e.x > g.x && e.rest != Rest::Blank && !e.grace_after)
                         .map(|k| (v, k, (voices[v][k].x - g.x) + (voices[v][k].y() - gy).abs()))
                 })
                 .min_by(|a, b| a.2.total_cmp(&b.2));
             match best {
                 Some((v, k, _)) => voices[v].insert(k, g),
+                None if after => after_last(&mut voices, g)?,
                 None => return Err(Untaken::new("a grace note after the bar's last note")),
             }
         }
@@ -1595,6 +1624,33 @@ pub fn voices_of(
             .ok_or(e),
         r => r,
     }
+}
+
+/// A grace note after every note of the bar: the closing notes of the note before it (a trill's
+/// Nachschlag), in the voice whose last note it stands nearest, after that note and any closing
+/// notes already set after it.
+fn after_last(voices: &mut [Vec<Ev>], mut g: Ev) -> Res<()> {
+    let gy = g.y();
+    let best = (0..voices.len())
+        .filter_map(|v| {
+            let k = voices[v]
+                .iter()
+                .rposition(|e| e.grace.is_none() && e.rest != Rest::Blank && e.x < g.x)?;
+            let e = &voices[v][k];
+            e.is_note()
+                .then(|| (v, k, (g.x - e.x) + (e.y() - gy).abs()))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    let Some((v, k, _)) = best else {
+        return Err(Untaken::new("a grace note after the bar's last note"));
+    };
+    let mut at = k + 1;
+    while at < voices[v].len() && voices[v][at].grace_after && voices[v][at].x < g.x {
+        at += 1;
+    }
+    g.grace_after = true;
+    voices[v].insert(at, g);
+    Ok(())
 }
 
 /// Two to four voices found by time where the stems do not part them (two voices stemmed one
@@ -3101,6 +3157,24 @@ mod tests {
             .unwrap()
             .stem
             .is_none());
+    }
+
+    #[test]
+    fn grace_notes_after_the_bar_s_last_note_close_it() {
+        // a whole note and two small notes after it: its closing notes
+        let mut w = note(2.0, 22.0, Q::int(4), true);
+        w.up = None;
+        let mut a = note(20.0, 22.5, Q::new(1, 4), true);
+        a.grace = Some(false);
+        let mut b = note(22.0, 22.0, Q::new(1, 4), true);
+        b.grace = Some(false);
+        // (where a cue note reading fails: here the small notes would read as one)
+        let v = voices_with(vec![w, b, a], 1.0, Q::int(4), Some(30.0), false, true).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].len(), 3);
+        assert!(v[0][0].grace.is_none());
+        assert!(v[0][1..].iter().all(|e| e.grace_after));
+        assert!(v[0][1].x < v[0][2].x);
     }
 
     fn staff_at_20() -> Staff {

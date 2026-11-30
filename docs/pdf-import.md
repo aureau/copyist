@@ -71,8 +71,10 @@ Besides the notes it reads (`marks.rs`, `staff.rs`): tuplets (the number,
 as digits of the music font or of the text, over a bracket or a beam;
 nested ones too), grace notes and acciaccaturas (heads smaller than the
 staff's own; small notes the bar needs the time of are cue notes and
-played), the ornaments (trill, turn, mordent, prall, arpeggio, breath),
-tremolos (strokes across one stem, or between two notes' stems or whole
+played), the ornaments (trill, turn, mordent, prall, arpeggio, breath; small notes
+after a bar's last note, that no other reading takes, are its closing
+grace notes, written `ga:`),
+x noteheads (written `-head:x`), tremolos (strokes across one stem, or between two notes' stems or whole
 notes' heads, each note then sounding half its length), hairpins (over
 systems too), words above and below the
 staves, a tempo mark with its metronome note, rehearsal marks (boxed
@@ -97,6 +99,18 @@ not add up however its rests are given out, and a notehead without its
 stem. Figured bass is not read. A slur, tie or hairpin that pairs with
 nothing (a slur's end with no start, a tie to a note that is not there, a
 hairpin opened over another) is left out with a notice, and the bar kept.
+
+Each staff's band of glyphs stops halfway to the system beside it on the
+page, and a head well out past a staff's ledger lines is not that staff's,
+so a low note of the system above (or a high one of the system below) is
+not read into this one. Where no barline is wider than the stems, a line
+running from the top staff's top line to the bottom staff's bottom line is
+one. Two dynamics set one over the other are two words. A tuplet's bracket
+may be only its two hooks, it belongs to the staff its hooks turn toward,
+and a chord frame's fret number is no tuplet. Where the stems do not part a
+staff's voices (two stemmed one way, a voice alone for part of the bar, a
+voice set beside the other past its dots), up to four voices are found by
+when each note starts and where it stands.
 
 Stems and barlines are told apart by width: a barline is wider than the
 page's commonest stem, so an engraver's thin barlines and thick stems both
@@ -129,9 +143,10 @@ before, like the note it left) is taken, then the one nearer its height.
 
 On the library of about 2,800 PDFs it was tried on, 2,100 are scans and
 545 use a music font that is not SMuFL (mostly Sibelius's Opus and
-Finale's Maestro); of the 102 SMuFL PDFs it reads 59 whole (12 before the
+Finale's Maestro); of the 102 SMuFL PDFs it reads 85 whole (12 before the
 answer measure below, 39 before tremolos and the mending of unpaired
-marks), and refuses the rest at one bar, most often a bar whose rhythm it
+marks, 59 before the system-edge, voice and bracket rules above), and
+refuses the rest at one bar, most often a bar whose rhythm it
 cannot make add up.
 
 **Measured against answers.** Six of the PDFs have the MusicXML their

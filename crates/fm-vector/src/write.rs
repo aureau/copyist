@@ -194,10 +194,12 @@ pub fn write_voice(
             .as_ref()
             .map(|d| format!("\\{d} "))
             .unwrap_or_default();
-        match e.grace {
-            Some(true) => t.push_str("gs:"),
-            Some(false) => t.push_str("g:"),
-            None => {}
+        match (e.grace, e.grace_after) {
+            (Some(true), false) => t.push_str("gs:"),
+            (Some(false), false) => t.push_str("g:"),
+            (Some(true), true) => t.push_str("gsa:"),
+            (Some(false), true) => t.push_str("ga:"),
+            (None, _) => {}
         }
         match &e.rest {
             Rest::Bar => t.push('R'),
@@ -279,6 +281,19 @@ pub fn write_voice(
                     Some(crate::staff::Trem::Single(k)) => t.push_str(&format!("-trem{k}")),
                     Some(crate::staff::Trem::Start(k)) => t.push_str(&format!("-trem{k}=")),
                     _ => {}
+                }
+                // a shape every head of it has (x heads)
+                let shape = e
+                    .heads
+                    .first()
+                    .and_then(|h| crate::smufl::head_shape(h.code));
+                if let Some(sh) = shape {
+                    if e.heads
+                        .iter()
+                        .all(|h| crate::smufl::head_shape(h.code) == shape)
+                    {
+                        t.push_str(&format!("-head:{sh}"));
+                    }
                 }
                 out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
             }

@@ -594,26 +594,6 @@ fn full_height_lines(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64
         .collect()
 }
 
-/// A bar's events without the grace notes after its last note, when that note is trilled: a
-/// trill's closing notes (its Nachschlag), which the format has no way to write after their
-/// note. None when the bar has no such notes.
-fn without_trill_ending(pg: &Page, evs: &[Ev], sp: f64) -> Option<Vec<Ev>> {
-    let last = evs
-        .iter()
-        .filter(|e| e.grace.is_none() && e.is_note())
-        .max_by(|a, b| a.x.total_cmp(&b.x))?;
-    let after = |e: &Ev| e.grace.is_some() && e.x > last.x;
-    let trilled = pg.glyphs.iter().any(|g| {
-        smufl::ornament(g.code) == Some("-tr")
-            && (g.x0 - last.left()).abs() < 1.5 * sp
-            && (g.y - last.y()).abs() < 8.0 * sp
-    });
-    if !trilled || !evs.iter().any(after) {
-        return None;
-    }
-    Some(evs.iter().filter(|e| !after(e)).cloned().collect())
-}
-
 /// Whether a glyph is a notehead well out past a staff's outer line `edge` (`dir` -1 above, 1
 /// below), further than the staff's ledger lines there reach: it is not that staff's.
 fn other_systems_head(pg: &Page, h: &Glyph, edge: f64, dir: f64, sp: f64) -> bool {
@@ -1457,7 +1437,7 @@ fn read_system(
         marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
-    let mut notices = Vec::new();
+    let notices = Vec::new();
 
     // the voices, and the bars as text
     let mut bars = Vec::new();
@@ -1541,28 +1521,6 @@ fn read_system(
             ) {
                 per_bar[b][i] = evs;
                 all_voices[b][i] = Ok(voices);
-            }
-        }
-    }
-    // a trill's closing notes after the bar's last note: left out, with a notice
-    for b in 0..groups.len() {
-        let len = bar_len(bar_times[b]);
-        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
-        for i in 0..mine.len() {
-            if all_voices[b][i].is_err() {
-                if let Some(kept) = without_trill_ending(pg, &per_bar[b][i], sp) {
-                    if let Ok(v) =
-                        voices_of(kept.clone(), sp, len, Some(edges[b + 1]), may_be_short)
-                    {
-                        per_bar[b][i] = kept;
-                        all_voices[b][i] = Ok(v);
-                        notices.push(format!(
-                            "left out: a trill's closing grace notes (bar {}, {})",
-                            first_number + b as i64,
-                            names[i]
-                        ));
-                    }
-                }
             }
         }
     }
@@ -2753,25 +2711,6 @@ mod tests {
             e.grace = Some(false);
         }
         e
-    }
-
-    #[test]
-    fn a_trills_closing_notes_are_left_out() {
-        // a whole note trilled, two small notes after it
-        let evs = vec![
-            ev(2.0, Q::int(4), false),
-            ev(20.0, Q::new(1, 2), true),
-            ev(22.0, Q::new(1, 2), true),
-        ];
-        let pg = Page {
-            glyphs: vec![glyph(0xE566, 2.0, 4.0, 7.0)],
-            ..Page::default()
-        };
-        let kept = without_trill_ending(&pg, &evs, 1.0).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].dur, Q::int(4));
-        // with no trill they stay (and the bar is refused)
-        assert!(without_trill_ending(&Page::default(), &evs, 1.0).is_none());
     }
 
     #[test]

@@ -687,11 +687,13 @@ each other); a staff with no line rests the bar.
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
 | `-turnsharp` `-turnflat` `-turnnatural`; `-sharpturn` `-flatturn` `-naturalturn` | a turn with an accidental printed under it (its lower note) or over it (its upper) |
 | `bf4!` `bf4?` | an accidental shown even where not needed, plain or in parentheses (a cautionary) |
-| `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed) |
+| `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed), before the note it leads to |
+| `ga:c5/16` `gsa:c5/16` | a grace note after its note (a trill's closing notes): it follows the note it belongs to, and takes a share of its time |
 | `3:2{ c5/8 d5 ef5 }` | a tuplet: 3 in the time of 2; tuplets nest (`3:2{ c5/4 3:2{ d5/8 e5 f5 } g5/4 }`) |
 | `-f1` `-f135` | fingering: one digit a note, a chord's low to high |
 | `-trem3` | a tremolo of three strokes on the note; `-trem2=` joins it to the next note (a two-note tremolo: each is written at the whole length, and takes half) |
 | `-gliss` | a glissando to the voice's next note |
+| `-head:x` | the notehead's shape: `x` `diamond` `triangle` `slash` `square` `cross` `circlex` |
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
 | `\p` `\sf` `\fp` ... | a dynamic before the next note |
@@ -736,6 +738,6 @@ note and a rest take none):
   `<identification>`.
 
 What it does not do yet (add it to `crates/fm-transcribe/src/lib.rs` with a
-test when a score needs it): three or more voices on a staff, harmonics,
+test when a score needs it): harmonics,
 bowings and other string marks, lines of words (`cresc. - - -`), and
 lyrics in more than one language at once.

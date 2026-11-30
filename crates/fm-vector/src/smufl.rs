@@ -27,6 +27,14 @@ pub fn head(c: u32) -> Option<Q> {
     }
 }
 
+/// A notehead's shape when it is not the usual one, by the format's name (`-head:x`).
+pub fn head_shape(c: u32) -> Option<&'static str> {
+    match c {
+        0xE0A7..=0xE0A9 => Some("x"),
+        _ => None,
+    }
+}
+
 pub fn rest(c: u32) -> Option<Q> {
     match c {
         0xE4E2 => Some(Q::int(8)),
@@ -210,6 +218,8 @@ mod tests {
 
     #[test]
     fn x_heads_are_heads() {
+        assert_eq!(head_shape(0xE0A9), Some("x"));
+        assert_eq!(head_shape(0xE0A4), None);
         assert_eq!(head(0xE0A7), Some(Q::int(4)));
         assert_eq!(head(0xE0A8), Some(Q::int(2)));
         assert_eq!(head(0xE0A9), Some(Q::ONE));
