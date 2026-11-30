@@ -807,6 +807,7 @@ part from there on:
 | `sa_è` | two syllables on one note (an elision, ‿) |
 | `_` | the syllable before is held over this note (a melisma: the line after the word, or the hyphens inside one) |
 | `*` | nothing on this note |
+| `to\ the` `a\_b` `\*` `\#1` `x\-` `\\` | a backslash takes the character after it as it stands: a space inside a syllable (two words under one note), and the marks read otherwise: an underscore, an asterisk, a sharp after a space (else a comment's start), a hyphen at a syllable's end that is its own, a backslash |
 
 ## What the compiler decides
 

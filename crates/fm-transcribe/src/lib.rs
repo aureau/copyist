@@ -1144,7 +1144,7 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
                         _ => bail!("unknown lyrics option {w:?} (lang=en)"),
                     }
                 }
-                let tokens = body.split_whitespace().map(str::to_owned).collect();
+                let tokens = lyric_tokens(body);
                 if b.lyrics
                     .insert((part, staff, voice, n), (tokens, ln))
                     .is_some()
@@ -3290,8 +3290,7 @@ fn place_lyrics(
                 }
                 "*" => {}
                 _ => {
-                    let cont = tok.ends_with('-');
-                    let text = tok.trim_end_matches('-');
+                    let (text, cont) = lyric_text(tok);
                     if text.is_empty() {
                         bail!("bar {number}, line {ln}: a lyric token {tok:?} has no letters");
                     }
@@ -3304,7 +3303,7 @@ fn place_lyrics(
                     doc.notes[n].lyrics.insert(
                         verse,
                         Lyric {
-                            text: straight_apostrophes(text),
+                            text: straight_apostrophes(&text),
                             syllabic,
                             extend: false,
                             lang: langs.get(&(part.clone(), verse)).cloned(),
@@ -3322,6 +3321,59 @@ fn place_lyrics(
 /// the modifier letter apostrophe (`s’io`, what an OCR or a model copying
 /// it writes) become `'`, so a transcription spells them one way whatever
 /// it was read from.
+/// A line of words as its tokens: apart at spaces, but for a space with a backslash before it
+/// (`to\ the`: two words under one note).
+fn lyric_tokens(body: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut escaped = false;
+    for c in body.chars() {
+        if c.is_whitespace() && !escaped {
+            out.push(String::new());
+        } else if let Some(t) = out.last_mut() {
+            t.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out.retain(|t| !t.is_empty());
+    out
+}
+
+/// A literal `_` inside a syllable's text (written `\_`), kept apart from the `_` that joins two
+/// syllables on one note until the text is written.
+const LYRIC_UNDERSCORE: &str = "\u{E000}";
+
+/// A lyric token's text, and whether its word goes on (a `-` at its end). A backslash takes the
+/// character after it as it stands: `\ ` a space, `\_` `\*` `\#` `\-` `\\` the marks the format
+/// reads otherwise.
+fn lyric_text(tok: &str) -> (String, bool) {
+    let mut text = String::new();
+    // (the hyphens at its end that are the format's, not the text's)
+    let mut hyphens = 0;
+    let mut cs = tok.chars();
+    while let Some(c) = cs.next() {
+        match (c, cs.clone().next()) {
+            ('\\', Some(next)) => {
+                cs.next();
+                match next {
+                    '_' => text.push_str(LYRIC_UNDERSCORE),
+                    c => text.push(c),
+                }
+                hyphens = 0;
+            }
+            ('-', _) => {
+                text.push('-');
+                hyphens += 1;
+            }
+            _ => {
+                text.push(c);
+                hyphens = 0;
+            }
+        }
+    }
+    text.truncate(text.len() - hyphens);
+    (text, hyphens > 0)
+}
+
 fn straight_apostrophes(s: &str) -> String {
     s.replace(['\u{2019}', '\u{02BC}'], "'")
 }
@@ -4454,7 +4506,8 @@ fn write_note(
                     } else {
                         let _ = write!(s, "<syllabic>{}</syllabic>", l.syllabic);
                     }
-                    let _ = write!(s, "<text>{}</text>", esc(t));
+                    let t = t.replace(LYRIC_UNDERSCORE, "_");
+                    let _ = write!(s, "<text>{}</text>", esc(&t));
                 }
                 if l.extend {
                     s.push_str("<extend/>");
@@ -4736,6 +4789,23 @@ mod tests {
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è a- mor\nbar 2\nV: c5/8( d5) r/4\nV lyrics: Voi _\n");
         assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
         assert!(x.contains("<text>Voi</text><extend/>"));
+    }
+
+    #[test]
+    fn a_syllable_holds_the_marks_the_format_reads_after_a_backslash() {
+        // two words under one note, a literal underscore, asterisk, sharp and hyphen
+        let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: to\\ the a\\_b \\* \\#1\nbar 2\nV: c5/4 d5\nV lyrics: x\\- y\\\\z-\nbar 3\nV: c5/2\nV lyrics: end\n");
+        for text in ["to the", "a_b", "*", "#1", "x-", "y\\z"] {
+            assert!(x.contains(&format!("<text>{text}</text>")), "{text}: {x}");
+        }
+        assert!(!x.contains("<elision>"));
+        // `x\-` ends its word, `y\\z-` goes on
+        assert!(x.contains("<syllabic>single</syllabic><text>x-</text>"));
+        assert!(x.contains("<syllabic>begin</syllabic><text>y\\z</text>"));
+        // without a backslash every token is as it was
+        let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è * mor\n");
+        assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
+        assert_eq!(x.matches("<lyric ").count(), 3);
     }
 
     #[test]
