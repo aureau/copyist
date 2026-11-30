@@ -851,6 +851,9 @@ pub fn read_staff_bar(
     order.sort_by(|&a, &b| out[a].x.total_cmp(&out[b].x));
     for w in order.windows(2) {
         let (a, b) = (w[0], w[1]);
+        // (of two voices' notes at the first one's place, the one as long as the second and
+        // stemmed its way: a tremolo's two notes are written alike)
+        let a = tremolo_first(&out, &order, a, b, sp);
         if out[a].tremolo.is_some() || out[b].tremolo.is_some() {
             continue;
         }
@@ -1684,6 +1687,20 @@ fn hooked_bracket(pg: &Page, n: &Number, sp: f64) -> Option<(f64, f64)> {
 
 fn total(evs: &[Ev]) -> Q {
     evs.iter().map(|e| e.takes()).sum()
+}
+
+/// The first note of a tremolo between two notes, the second being `b`: `a`, or the note of
+/// another voice at `a`'s place that is as long as `b` where `a` is not, stemmed `b`'s way
+/// before one that is not.
+fn tremolo_first(out: &[Ev], order: &[usize], a: usize, b: usize, sp: f64) -> usize {
+    let unlike = |k: usize| (out[k].dur != out[b].dur, out[k].up != out[b].up);
+    order
+        .iter()
+        .copied()
+        .filter(|&k| k != b && (out[k].x - out[a].x).abs() < 0.6 * sp)
+        .filter(|&k| out[k].tremolo.is_none() && unlike(k) < unlike(a))
+        .min_by_key(|&k| unlike(k))
+        .unwrap_or(a)
 }
 
 const TWO_VOICES: &str =
@@ -3899,6 +3916,20 @@ mod tests {
         let clefs = [(f64::MIN, "treble")];
         let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
         assert_eq!(ev[0].dur, Q::new(1, 8));
+    }
+
+    #[test]
+    fn a_tremolo_s_first_note_is_the_one_written_like_its_second() {
+        // a dotted half chord, stem up, and under it a half note, stem down, at one place; then
+        // a half note, stem down: strokes between the two stems down are those two notes'
+        let chord = note(0.0, 20.0, Q::int(3), true);
+        let first = note(0.0, 24.0, Q::int(2), false);
+        let second = note(8.0, 26.0, Q::int(2), false);
+        let out = vec![chord, first, second];
+        assert_eq!(tremolo_first(&out, &[0, 1, 2], 0, 2, 1.0), 1);
+        assert_eq!(tremolo_first(&out, &[0, 1, 2], 1, 2, 1.0), 1);
+        // with no other note at its place, the note before the second is the first
+        assert_eq!(tremolo_first(&out[1..], &[0, 1], 0, 1, 1.0), 0);
     }
 
     #[test]
