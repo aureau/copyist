@@ -1922,7 +1922,7 @@ fn read_system(
     }
     // (a system with no barline at all is a piece of a bar that runs on over its end)
     let continues = carry.runs.open;
-    if !crate::longbars::all_one_piece(&mut carry.runs, groups.len(), &staff_glyphs)
+    if !crate::longbars::all_one_piece(&mut carry.runs, groups.len(), sys.page, &staff_glyphs)
         && groups.is_empty()
     {
         return Err(Untaken::new(crate::longbars::NO_BARLINES));
