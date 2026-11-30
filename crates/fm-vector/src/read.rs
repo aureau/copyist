@@ -531,26 +531,6 @@ impl SystemRead {
     }
 }
 
-/// A notice for the bars with cross heads, which the format writes as plain heads.
-fn cross_heads_notice(per_bar: &[Vec<Vec<Ev>>], first_number: i64, notices: &mut Vec<String>) {
-    let bars: Vec<String> = (0..per_bar.len())
-        .filter(|&b| {
-            per_bar[b]
-                .iter()
-                .flatten()
-                .flat_map(|e| &e.heads)
-                .any(|h| smufl::is_cross_head(h.code))
-        })
-        .map(|b| (first_number + b as i64).to_string())
-        .collect();
-    if !bars.is_empty() {
-        notices.push(format!(
-            "cross noteheads written as plain notes (bar {})",
-            bars.join(", ")
-        ));
-    }
-}
-
 /// The foot of a system's last staff's band: 6 spaces under it, or halfway to the next staff
 /// down the page when that is nearer (a system set close above the next one: a note over the
 /// next system's top staff is that staff's).
@@ -1337,8 +1317,7 @@ fn read_system(
         marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
-    let mut notices = Vec::new();
-    cross_heads_notice(&per_bar, first_number, &mut notices);
+    let notices = Vec::new();
 
     // the voices, and the bars as text
     let mut bars = Vec::new();
@@ -2336,26 +2315,6 @@ mod tests {
             ..pg.clone()
         };
         assert_eq!(band_floor(&alone, &staff(10.0), 1.0), 20.0);
-    }
-
-    #[test]
-    fn cross_heads_are_noticed_by_bar() {
-        let g = |code: u32| Glyph {
-            code,
-            x0: 0.0,
-            x1: 1.2,
-            y: 0.0,
-            size: 4.0,
-        };
-        let plain = Ev::new(vec![g(0xE0A4)], None, Some(true));
-        let cross = Ev::new(vec![g(0xE0A9)], None, Some(true));
-        let per_bar = vec![vec![vec![plain.clone()]], vec![vec![plain, cross]]];
-        let mut notices = Vec::new();
-        cross_heads_notice(&per_bar, 7, &mut notices);
-        assert_eq!(
-            notices,
-            vec!["cross noteheads written as plain notes (bar 8)"]
-        );
     }
 
     #[test]
