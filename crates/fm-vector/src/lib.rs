@@ -37,6 +37,7 @@ mod read;
 mod shapes;
 mod smufl;
 mod staff;
+mod tuplets;
 mod words;
 mod write;
 

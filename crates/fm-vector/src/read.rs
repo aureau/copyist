@@ -128,6 +128,9 @@ struct Carry {
     /// staff -> the notes of tuplets read on it in the systems before (the last few): an unmarked
     /// run shaped like one is that tuplet again ("simile").
     tupleted: BTreeMap<String, Vec<Ev>>,
+    /// staff -> the time signature last printed on it (a part may keep its own: a piano in 6/8
+    /// under a voice in 2/4).
+    own_time: BTreeMap<String, (i64, i64)>,
     /// Whether a staff's bar that cannot be read is left as a rest (and listed here) or refuses
     /// the PDF.
     partial: bool,
@@ -245,6 +248,65 @@ fn stemmed(pg: &Page, (x0, y0, x1, y1): (f64, f64, f64, f64), sp: f64) -> bool {
 
 fn bar_len(t: (i64, i64)) -> Q {
     Q::new(4 * t.0, t.1)
+}
+
+/// Each bar's staves that keep a time of their own: a time signature is printed on every staff
+/// it holds for, so a staff with none where the top staff has a new one keeps the one last
+/// printed on it (a piano in 6/8 under a voice gone to 2/4). `[bar][staff]`: that time where it
+/// is not the bar's. `printed` is each staff's last, kept from system to system.
+#[allow(clippy::too_many_arguments)]
+fn own_times(
+    staff_glyphs: &[Vec<Glyph>],
+    staves: &[Staff],
+    names: &[String],
+    (first_event, size): (f64, f64),
+    edges: &[f64],
+    ev_x: &[f64],
+    bar_times: &[(i64, i64)],
+    printed: &mut BTreeMap<String, (i64, i64)>,
+) -> Vec<Vec<Option<(i64, i64)>>> {
+    let mut out = vec![vec![None; staves.len()]; bar_times.len()];
+    for (i, st) in staves.iter().enumerate() {
+        let sp = st.sp();
+        let on = |g: &&Glyph| {
+            smufl::is_time(g.code) && on_staff_for_time(g, st.top(), st.bottom(), sp, size)
+        };
+        for b in 0..bar_times.len() {
+            let ts: Vec<&Glyph> = if b == 0 {
+                let before = |g: &&Glyph| g.x0 < first_event;
+                staff_glyphs[i].iter().filter(on).filter(before).collect()
+            } else {
+                // (as the system's is found: after the bar before's last note, before this
+                // bar's first)
+                let within =
+                    |lo: f64, hi: f64| ev_x.iter().cloned().filter(move |&x| lo < x && x < hi);
+                let lo = within(edges[b - 1], edges[b]).fold(edges[b - 1], f64::max);
+                let first_in = within(edges[b], edges[b + 1]).fold(edges[b + 1], f64::min);
+                let here = |g: &&Glyph| lo <= g.x0 && g.x0 < first_in;
+                staff_glyphs[i].iter().filter(on).filter(here).collect()
+            };
+            if let Ok(t) = time_of(&ts) {
+                printed.insert(names[i].clone(), t);
+            }
+            out[b][i] = printed
+                .get(&names[i])
+                .copied()
+                .filter(|&t| t != bar_times[b]);
+        }
+    }
+    out
+}
+
+/// Why a staff's bar is unread, where the staff keeps a time of its own: that, for the bar is
+/// then not the system's length.
+fn own_time_said(e: String, own: Option<(i64, i64)>, time: (i64, i64)) -> String {
+    match own {
+        Some((n, d)) => format!(
+            "a time signature of its own ({n}/{d} under {}/{}) ({e})",
+            time.0, time.1
+        ),
+        None => e,
+    }
 }
 
 /// Read a PDF's pages whole, or say why not.
@@ -1392,6 +1454,16 @@ fn read_system(
         }
         bar_times.push(time);
     }
+    let own = own_times(
+        &staff_glyphs,
+        mine,
+        names,
+        (first_event, pg.size),
+        &edges,
+        &ev_x,
+        &bar_times,
+        &mut carry.own_time,
+    );
     let first_number = if first_piece { 1 } else { carry.next_bar };
 
     // clefs changed inside the system: each staff's clef from where it stands on
@@ -1915,31 +1987,36 @@ fn read_system(
             }
         }
     }
-    // tuplets marked once and then not ("simile"): where a staff's bar does not add up, its
-    // unmarked runs shaped like a tuplet seen before on the staff, in this system, take its ratio
+    // tuplets with no number where the reader looks for one: a bare number over notes no one
+    // beam joins, a beam of three, a run set as a tuplet marked before on the staff was
+    // ("simile"), or one the other staves' columns show
     for b in 0..groups.len() {
         let len = bar_len(bar_times[b]);
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
-        for i in 0..mine.len() {
-            if all_voices[b][i].is_ok() {
-                continue;
-            }
-            let before = carry.tupleted.get(&names[i]).cloned().unwrap_or_default();
-            let seen: Vec<&[Ev]> = std::iter::once(&before[..])
-                .chain((0..=b).map(|c| &per_bar[c][i][..]))
-                .collect();
-            if let Some((evs, voices)) = crate::staff::simile(
-                &per_bar[b][i],
-                &seen,
-                sp,
-                len,
-                Some(edges[b + 1]),
-                may_be_short,
-            ) {
-                per_bar[b][i] = evs;
-                all_voices[b][i] = Ok(voices);
-            }
+        if all_voices[b].iter().all(|v| v.is_ok()) {
+            continue;
         }
+        let seen: Vec<Vec<Ev>> = (0..mine.len())
+            .map(|i| {
+                let before = carry.tupleted.get(&names[i]).into_iter().flatten();
+                let here = (0..=b).flat_map(|c| per_bar[c][i].iter());
+                before
+                    .chain(here)
+                    .filter(|e| !e.tuplets.is_empty())
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        let bar = crate::tuplets::Bar {
+            names,
+            own_time: &own[b],
+            seen: &seen,
+            sp,
+            len,
+            right: Some(edges[b + 1]),
+            short: may_be_short,
+        };
+        crate::tuplets::unnumbered_in_bar(&mut per_bar[b], &mut all_voices[b], &bar);
     }
     // a 2 over notes in simple time, after triplets, that says they are plain again
     for b in 0..groups.len() {
@@ -2052,6 +2129,7 @@ fn read_system(
         let lost_with = lost_with_the_other_staff(&all_voices[b], &per_bar[b], names);
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let v = crate::key::known(keys.at[i][b], v);
+            let v = v.map_err(|e| own_time_said(e, own[b][i], bar_times[b]));
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
                 true => v.and(Err(Untaken(format!(

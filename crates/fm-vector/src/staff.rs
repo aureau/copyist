@@ -84,6 +84,9 @@ pub struct Ev {
     /// A glissando line runs from it to the voice's next note.
     pub gliss: bool,
     pub tremolo: Option<Trem>,
+    /// Tuplet numbers standing by it that no bracket or beam gave notes to: (actual, normal,
+    /// the number's middle). `tuplets::unnumbered` gives them their notes where the bar needs it.
+    pub loose: Vec<(u32, u32, f64)>,
 }
 
 impl Ev {
@@ -115,6 +118,7 @@ impl Ev {
             on_staff: None,
             gliss: false,
             tremolo: None,
+            loose: Vec::new(),
         }
     }
 
@@ -828,6 +832,11 @@ pub fn tuplet_ratio(text: &str) -> Option<(u32, u32)> {
 
 static NEXT_GROUP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// A new tuplet group's number.
+pub(crate) fn next_group() -> usize {
+    NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A tuplet's number: its text, left and right edges, and the height of its middle.
 struct Number {
     text: String,
@@ -951,9 +960,26 @@ fn place_tuplets(
     let mut on_beam: Vec<(usize, String, f64, f64)> = Vec::new();
     // each group's beam, where it is a beam's
     let mut group_beam: Vec<Option<usize>> = Vec::new();
+    // the numbers that group nothing (no bracket, and no beam whose notes they divide), and each
+    // group's number's middle
+    let mut loose: Vec<(u32, u32, f64)> = Vec::new();
+    let mut group_cx: Vec<(f64, bool)> = Vec::new();
     for n in nums {
         let ratio = tuplet_ratio(&n.text);
         let span = tuplet_span(pg, &n, l, r, sp, out);
+        // (not one out between two staves that may be the other's)
+        if let (Some(ratio), None, false) = (ratio, &span, n.borrowed) {
+            // (nor one in this staff's band that stands by none of its notes)
+            let cx = (n.x0 + n.x1) / 2.0;
+            let by = out.iter().filter(|e| e.grace.is_none()).any(|e| {
+                let ys = e.stem.iter().flat_map(|s| [s.y0, s.y1]).chain([e.y()]);
+                (e.x + 0.6 * sp - cx).abs() < 4.0 * sp
+                    && ys.into_iter().any(|y| (y - n.y).abs() < 3.0 * sp)
+            });
+            if by {
+                loose.push((ratio.0, ratio.1, cx));
+            }
+        }
         let mut pending: Vec<(usize, bool)> = Vec::new();
         if let Some((_, Some(b))) = span {
             on_beam.push((b, n.text.clone(), n.x0, n.y));
@@ -1070,6 +1096,7 @@ fn place_tuplets(
         turned.extend(pending.into_iter().map(|(i, u)| (i, u, groups.len())));
         groups.push((ratio, members, span.1 - span.0, gap));
         group_beam.push(beam);
+        group_cx.push(((n.x0 + n.x1) / 2.0, n.borrowed));
     }
     // fingering: digits side by side on one beam, at one height, not all one number (a tuplet
     // has one number to its beam, or the same again over each of its parts: 3 3)
@@ -1110,7 +1137,20 @@ fn place_tuplets(
         // (one note alone may be a tuplet in a bracket of its own, not on a beam)
         let few = members.len() < 2 && (group_beam[g].is_some() || !out[members[0]].is_note());
         if few || !(shown / Q::int(ratio.0 as i64)).is_power_of_two() {
+            if keep[g] && group_beam[g].is_some() && !group_cx[g].1 {
+                loose.push((ratio.0, ratio.1, group_cx[g].0));
+            }
             keep[g] = false;
+        }
+    }
+    for n in loose {
+        let near = |e: &Ev| (e.x + 0.6 * sp - n.2).abs();
+        if let Some(e) = out
+            .iter_mut()
+            .filter(|e| e.grace.is_none())
+            .min_by(|a, b| near(a).total_cmp(&near(b)))
+        {
+            e.loose.push(n);
         }
     }
     // (each kept group's place among the groups first found)
@@ -1488,103 +1528,6 @@ fn total(evs: &[Ev]) -> Q {
 
 const TWO_VOICES: &str =
     "two voices that do not each fill the bar (a voice entering later, or an unseen rest)";
-
-/// Tuplets written out once and then left unmarked ("simile"): where a bar does not add up, the
-/// runs of its unmarked notes that show what a tuplet seen before on the staff showed (its notes'
-/// values, its rests where they were, its notes on one beam) take that tuplet's ratio. The bar
-/// so read, if its voices then fill it.
-pub fn simile(
-    events: &[Ev],
-    seen: &[&[Ev]],
-    sp: f64,
-    bar_len: Q,
-    right: Option<f64>,
-    short: bool,
-) -> Option<(Vec<Ev>, Vec<Vec<Ev>>)> {
-    // each tuplet seen: its ratio, and its members' values as shown and whether each is a note
-    type Shape = (u32, u32, Vec<(Q, bool)>);
-    let mut shapes: Vec<Shape> = Vec::new();
-    for evs in seen {
-        let mut ids: Vec<usize> = Vec::new();
-        for e in evs.iter() {
-            if let [(_, _, id)] = e.tuplets[..] {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-        for id in ids {
-            let members: Vec<&Ev> = evs
-                .iter()
-                .filter(|e| e.grace.is_none() && e.tuplets.iter().any(|t| t.2 == id))
-                .collect();
-            let (a, n, _) = members[0].tuplets[0];
-            let shape = (
-                a,
-                n,
-                members.iter().map(|e| (e.written(), e.is_note())).collect(),
-            );
-            if members.len() >= 2 && !shapes.contains(&shape) {
-                shapes.push(shape);
-            }
-        }
-    }
-    if shapes.is_empty() {
-        return None;
-    }
-    shapes.sort_by_key(|s| std::cmp::Reverse(s.2.len()));
-    let mut evs = events.to_vec();
-    // all the bar's notes in turn, then each stem's voice alone (a run of one voice's notes with
-    // the other voice's note among them)
-    let all: &[Ev] = &evs;
-    let timed: Vec<usize> = [None, Some(true), Some(false)]
-        .into_iter()
-        .flat_map(|lane: Option<bool>| {
-            (0..all.len()).filter(move |&i| {
-                all[i].grace.is_none()
-                    && all[i].rest != Rest::Blank
-                    && (lane.is_none() || all[i].up != lane.map(|u| !u))
-            })
-        })
-        .collect();
-    let mut changed = false;
-    let mut k = 0;
-    while k < timed.len() {
-        let fits = |s: &Shape| {
-            let run = timed.get(k..k + s.2.len())?;
-            let ok = run.iter().zip(&s.2).all(|(&i, &(d, note))| {
-                evs[i].tuplets.is_empty() && evs[i].dur == d && evs[i].is_note() == note
-            }) && run.windows(2).all(|w| evs[w[0]].x <= evs[w[1]].x);
-            // its notes on one beam
-            let beams: Vec<&BTreeSet<usize>> = run
-                .iter()
-                .filter(|&&i| evs[i].is_note())
-                .map(|&i| &evs[i].beam_polys)
-                .collect();
-            let joined = beams.len() < 2
-                || beams[0]
-                    .iter()
-                    .any(|b| beams.iter().all(|bs| bs.contains(b)));
-            (ok && joined).then_some(run.len())
-        };
-        let Some((s, len)) = shapes.iter().find_map(|s| fits(s).map(|l| (s, l))) else {
-            k += 1;
-            continue;
-        };
-        let id = NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for &i in &timed[k..k + len] {
-            evs[i].tuplets.push((s.0, s.1, id));
-            evs[i].dur = evs[i].dur * Q::new(s.1 as i64, s.0 as i64);
-        }
-        changed = true;
-        k += len;
-    }
-    if !changed {
-        return None;
-    }
-    let voices = voices_of(evs.clone(), sp, bar_len, right, short).ok()?;
-    Some((evs, voices))
-}
 
 /// One voice, or two (notes sounding at once that are not one chord). In two, the upper voice
 /// has the stems up (or, unstemmed, stands higher), the lower the stems down. `short`: the bar may
@@ -3433,35 +3376,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tuplet_marked_once_is_taken_again_where_unmarked() {
-        // in 2/4: a triplet of eighths marked 3, then three more beamed eighths not marked
-        let half = Q::new(1, 2);
-        let mut marked: Vec<Ev> = [0.0, 2.0, 4.0]
-            .iter()
-            .map(|&x| note(x, 22.0, half, true))
-            .collect();
-        for e in &mut marked {
-            e.tuplets.push((3, 2, 9999));
-            e.dur = Q::new(1, 3);
-            e.beam_polys.insert(0);
-        }
-        let mut bar = marked.clone();
-        for x in [8.0, 10.0, 12.0] {
-            let mut e = note(x, 22.0, half, true);
-            e.beam_polys.insert(1);
-            bar.push(e);
-        }
-        assert!(voices_of(bar.clone(), 1.0, Q::int(2), Some(16.0), false).is_err());
-        let (evs, voices) = simile(&bar, &[&bar[..]], 1.0, Q::int(2), Some(16.0), false).unwrap();
-        assert_eq!(voices.len(), 1);
-        assert!(evs.iter().all(|e| e.dur == Q::new(1, 3)));
-        // a run of other values, or not on one beam, is not taken
-        let mut apart = bar.clone();
-        apart[4].beam_polys = BTreeSet::from([2]);
-        assert!(simile(&apart, &[&apart[..]], 1.0, Q::int(2), Some(16.0), false).is_none());
-    }
-
-    #[test]
     fn a_small_head_with_no_stem_before_a_note_is_a_grace_note() {
         // a small black head, no stem, then a quarter
         let small = Glyph {
@@ -3778,36 +3692,6 @@ mod tests {
         for i in [0, 2, 3] {
             assert_eq!(out[i].dur, Q::new(1, 3));
         }
-    }
-
-    #[test]
-    fn an_unmarked_tuplet_is_found_past_the_other_voice_s_note() {
-        // triplet sixteenths marked before; here two runs of three unmarked, the first starting
-        // with a quarter of the lower voice set just after its first note
-        let q = Q::new(1, 4);
-        let mut marked: Vec<Ev> = [0.0, 1.0, 2.0]
-            .iter()
-            .map(|&x| note(x, 22.0, q, true))
-            .collect();
-        for e in &mut marked {
-            e.tuplets.push((3, 2, 9998));
-            e.dur = Q::new(1, 6);
-            e.beam_polys.insert(0);
-        }
-        let mut bar = Vec::new();
-        for (k, x) in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0].into_iter().enumerate() {
-            let mut e = note(x, 22.0, q, true);
-            e.beam_polys.insert(1 + k / 3);
-            bar.push(e);
-        }
-        bar.insert(1, note(0.5, 24.0, Q::ONE, false));
-        let (evs, voices) = simile(&bar, &[&marked[..]], 1.0, Q::ONE, Some(12.0), false).unwrap();
-        assert_eq!(voices.len(), 2);
-        assert!(evs
-            .iter()
-            .filter(|e| e.up == Some(true))
-            .all(|e| e.dur == Q::new(1, 6)));
-        assert_eq!(evs[1].dur, Q::ONE);
     }
 
     #[test]
