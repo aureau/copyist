@@ -85,8 +85,9 @@ pub struct Ev {
     pub gliss: bool,
     pub tremolo: Option<Trem>,
     /// Tuplet numbers standing by it that no bracket or beam gave notes to: (actual, normal,
-    /// the number's middle). `tuplets::unnumbered` gives them their notes where the bar needs it.
-    pub loose: Vec<(u32, u32, f64)>,
+    /// the number's middle, whether it is this staff's: in its band and by its notes, not out
+    /// between two staves). `tuplets::unnumbered` gives them their notes where the bar needs it.
+    pub loose: Vec<(u32, u32, f64, bool)>,
 }
 
 impl Ev {
@@ -589,7 +590,8 @@ pub fn read_staff_bar(
                 .filter(|g| {
                     (g.x0 - stem.x).abs() < 0.4 * sp
                         && ((g.y - tip).abs() < 0.6 * sp
-                            || (added > 0 && inward(&stem, c.up == Some(true), g.y).abs() < reach))
+                            || (added > 0 && inward(&stem, c.up == Some(true), g.y).abs() < reach)
+                            || flag_set_in(g, &stem, c.up == Some(true), sp))
                 })
                 .filter_map(|g| smufl::flag(g.code))
                 .max()
@@ -726,7 +728,10 @@ pub fn read_staff_bar(
                 !on_stem.contains(i)
                     && lo > sa.x - 0.6 * sp
                     && hi < sb.x + 0.6 * sp
-                    && hi - lo > 0.4 * (sb.x - sa.x)
+                    // (or short, midway between the stems: between quarters or shorter notes)
+                    && (hi - lo > 0.4 * (sb.x - sa.x)
+                        || (hi - lo > 0.7 * sp
+                            && ((lo + hi) / 2.0 - (sa.x + sb.x) / 2.0).abs() < 0.4 * sp))
                     && y1 - y0 < 0.6 * (hi - lo) + 1.0 * sp
                     && y0 > sa.y0.min(sb.y0) - 0.5 * sp
                     && y1 < sa.y1.max(sb.y1) + 0.5 * sp
@@ -962,23 +967,21 @@ fn place_tuplets(
     let mut group_beam: Vec<Option<usize>> = Vec::new();
     // the numbers that group nothing (no bracket, and no beam whose notes they divide), and each
     // group's number's middle
-    let mut loose: Vec<(u32, u32, f64)> = Vec::new();
+    let mut loose: Vec<(u32, u32, f64, bool)> = Vec::new();
     let mut group_cx: Vec<(f64, bool)> = Vec::new();
     for n in nums {
         let ratio = tuplet_ratio(&n.text);
         let span = tuplet_span(pg, &n, l, r, sp, out);
-        // (not one out between two staves that may be the other's)
-        if let (Some(ratio), None, false) = (ratio, &span, n.borrowed) {
-            // (nor one in this staff's band that stands by none of its notes)
+        if let (Some(ratio), None) = (ratio, &span) {
+            // (this staff's own: not out between two staves, where it may be the other's, and
+            // by some note of this one)
             let cx = (n.x0 + n.x1) / 2.0;
             let by = out.iter().filter(|e| e.grace.is_none()).any(|e| {
                 let ys = e.stem.iter().flat_map(|s| [s.y0, s.y1]).chain([e.y()]);
                 (e.x + 0.6 * sp - cx).abs() < 4.0 * sp
                     && ys.into_iter().any(|y| (y - n.y).abs() < 3.0 * sp)
             });
-            if by {
-                loose.push((ratio.0, ratio.1, cx));
-            }
+            loose.push((ratio.0, ratio.1, cx, by && !n.borrowed));
         }
         let mut pending: Vec<(usize, bool)> = Vec::new();
         if let Some((_, Some(b))) = span {
@@ -1137,8 +1140,8 @@ fn place_tuplets(
         // (one note alone may be a tuplet in a bracket of its own, not on a beam)
         let few = members.len() < 2 && (group_beam[g].is_some() || !out[members[0]].is_note());
         if few || !(shown / Q::int(ratio.0 as i64)).is_power_of_two() {
-            if keep[g] && group_beam[g].is_some() && !group_cx[g].1 {
-                loose.push((ratio.0, ratio.1, group_cx[g].0));
+            if keep[g] && group_beam[g].is_some() {
+                loose.push((ratio.0, ratio.1, group_cx[g].0, !group_cx[g].1));
             }
             keep[g] = false;
         }
@@ -2436,6 +2439,13 @@ fn inward(stem: &VLine, up: bool, y: f64) -> f64 {
 /// The flags added to a stem's flag (`smufl::is_added_flag`): those set on the stem from its tip
 /// inwards, a space apart. Sibelius sets one just past the tip, over a 16th's flag; Finale sets
 /// them at the tip and its eighth's flag inside them.
+/// A flag of three or more (a 32nd's, a 64th's) set in from its stem's tip: a program that
+/// lengthens the stem for each flag past the second hangs the glyph a space in for each.
+fn flag_set_in(g: &Glyph, stem: &VLine, up: bool, sp: f64) -> bool {
+    let d = inward(stem, up, g.y);
+    smufl::flag(g.code).is_some_and(|k| k >= 3 && d > 0.0 && d < (0.6 + 0.9 * (k - 2) as f64) * sp)
+}
+
 fn added_flags(pg: &Page, stem: &VLine, up: bool, sp: f64) -> u32 {
     pg.glyphs
         .iter()
@@ -3198,6 +3208,67 @@ mod tests {
         };
         let ev = read_staff_bar(&crossed, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
         assert!(ev.iter().all(|e| e.tremolo.is_none()));
+    }
+
+    #[test]
+    fn short_strokes_midway_between_two_quarters_are_a_tremolo() {
+        // two quarter notes, their stems ten apart, and three short strokes floating midway
+        // between the stems (a third of the way long): each quarter takes an eighth
+        let glyphs = vec![head(0xE0A4, 5.0, 22.0), head(0xE0A4, 15.0, 23.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(6.2, 15.0, 22.0), stem(16.2, 16.0, 23.0)],
+            polys: vec![
+                band(9.6, 12.8, 17.0, 0.5),
+                band(9.6, 12.8, 18.0, 0.5),
+                band(9.6, 12.8, 19.0, 0.5),
+            ],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev[0].tremolo, Some(Trem::Start(3)));
+        assert_eq!(ev[1].tremolo, Some(Trem::Stop));
+        assert_eq!(ev[0].dur, Q::new(1, 2));
+        assert_eq!(ev[1].dur, Q::new(1, 2));
+        // as short but off to one side (by the first stem): no tremolo
+        let aside = Page {
+            polys: vec![band(7.6, 10.8, 17.0, 0.5)],
+            ..pg.clone()
+        };
+        let ev = read_staff_bar(&aside, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ev.iter().all(|e| e.tremolo.is_none() && e.dur == Q::ONE));
+    }
+
+    #[test]
+    fn a_32nd_s_flag_set_in_from_its_stem_s_tip_is_its_flag() {
+        // a stem down from 22 to 26; the 32nd's flag (down) hangs 0.8 in from the tip
+        let st = stem(5.0, 22.0, 26.0);
+        let flag = |code: u32, y: f64| Glyph {
+            code,
+            x0: 5.0,
+            x1: 6.0,
+            y,
+            size: 1.0,
+        };
+        assert!(flag_set_in(&flag(0xE245, 25.2), &st, false, 1.0));
+        // an eighth's or a 16th's hangs at the tip, and nothing hangs two spaces in
+        assert!(!flag_set_in(&flag(0xE241, 25.2), &st, false, 1.0));
+        assert!(!flag_set_in(&flag(0xE243, 25.2), &st, false, 1.0));
+        assert!(!flag_set_in(&flag(0xE245, 24.0), &st, false, 1.0));
+        let glyphs = vec![head(0xE0A4, 5.0, 22.0), flag(0xE245, 25.2)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![st],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev[0].dur, Q::new(1, 8));
     }
 
     #[test]

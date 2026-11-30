@@ -86,9 +86,10 @@ fn ratio_of(k: usize) -> Option<(u32, u32)> {
 }
 
 /// The bar's numbers that grouped nothing, each once (a number set in the music font may be
-/// read as a word too, and one between two staves by both).
-fn loose_numbers(evs: &[Ev], sp: f64) -> Vec<(u32, u32, f64)> {
-    let mut out: Vec<(u32, u32, f64)> = Vec::new();
+/// read as a word too, and one between two staves by both): the staff's own, and with `far`
+/// those that may be another staff's (for a part's two staves read together).
+fn loose_numbers(evs: &[Ev], sp: f64, far: bool) -> Vec<(u32, u32, f64, bool)> {
+    let mut out: Vec<(u32, u32, f64, bool)> = Vec::new();
     // (nor one over a tuplet that has its number: another staff's, set between the two)
     let over_one = |cx: f64| {
         evs.iter().flat_map(|e| e.tuplets.iter()).any(|t| {
@@ -100,13 +101,17 @@ fn loose_numbers(evs: &[Ev], sp: f64) -> Vec<(u32, u32, f64)> {
             lo - 0.5 * sp <= cx && cx <= hi + 1.7 * sp
         })
     };
-    for n in evs.iter().flat_map(|e| e.loose.iter().copied()) {
-        if !out
-            .iter()
-            .any(|o| o.0 == n.0 && (o.2 - n.2).abs() < 0.5 * sp)
-            && !over_one(n.2)
-        {
-            out.push(n);
+    for own in [true, false] {
+        for n in evs.iter().flat_map(|e| e.loose.iter().copied()) {
+            if n.3 == own
+                && (own || far)
+                && !out
+                    .iter()
+                    .any(|o| o.0 == n.0 && (o.2 - n.2).abs() < 0.5 * sp)
+                && !over_one(n.2)
+            {
+                out.push(n);
+            }
         }
     }
     out
@@ -114,24 +119,29 @@ fn loose_numbers(evs: &[Ev], sp: f64) -> Vec<(u32, u32, f64)> {
 
 /// The groups a bare number may be over: runs of one lane's notes and rests that the number
 /// divides, the number over their middle. The best centred of them, one that keeps every beam
-/// whole before one that does not.
+/// whole before one that does not, and one of as many notes as the number says before another.
 fn by_number(evs: &[Ev], sp: f64, one: bool, out: &mut Vec<Cand>) {
-    for (k, (a, n, cx)) in loose_numbers(evs, sp).into_iter().enumerate() {
-        let mut best: Option<((bool, f64), Vec<usize>)> = None;
+    for (k, (a, n, cx, own)) in loose_numbers(evs, sp, one).into_iter().enumerate() {
+        let mut best: Option<((bool, bool, f64), Vec<usize>)> = None;
         for lane in lanes(evs, one) {
             for s in 0..lane.len() {
                 let mut shown = Q::ZERO;
                 for e in s..lane.len() {
                     let ev = &evs[lane[e]];
-                    if !free(ev) {
+                    // one note with strokes across its stem, a number at it: the strokes'
+                    // notes written short (a dotted quarter for a triplet of eighths)
+                    let stroked = matches!(ev.tremolo, Some(crate::staff::Trem::Single(_)))
+                        && timed(ev)
+                        && ev.tuplets.is_empty();
+                    if !free(ev) && !(e == s && stroked) {
                         break;
                     }
                     shown += ev.dur;
                     let unit = shown / Q::int(a as i64);
                     // (a tuplet's notes are no longer than twice the note its number counts)
-                    if e == s
+                    if (e == s && !stroked)
                         || !unit.is_power_of_two()
-                        || (s..=e).any(|k| evs[lane[k]].dur > unit * Q::int(2))
+                        || (!stroked && (s..=e).any(|k| evs[lane[k]].dur > unit * Q::int(2)))
                     {
                         continue;
                     }
@@ -141,8 +151,10 @@ fn by_number(evs: &[Ev], sp: f64, one: bool, out: &mut Vec<Cand>) {
                     let splits = run.iter().any(|&m| {
                         (0..evs.len()).any(|o| !run.contains(&o) && beamed(&evs[m], &evs[o]))
                     });
-                    if off < 1.0 * sp && best.as_ref().is_none_or(|b| (splits, off) < b.0) {
-                        best = Some(((splits, off), run.to_vec()));
+                    // (three notes under a 3 before six)
+                    let key = (splits, run.len() != a as usize, off);
+                    if off < 1.0 * sp && best.as_ref().is_none_or(|b| key < b.0) {
+                        best = Some((key, run.to_vec()));
                     }
                 }
             }
@@ -152,7 +164,7 @@ fn by_number(evs: &[Ev], sp: f64, one: bool, out: &mut Vec<Cand>) {
                 members,
                 ratio: (a, n),
                 by: By::Number,
-                number: Some(k),
+                number: own.then_some(k),
                 each: 0,
             });
         }
@@ -619,7 +631,9 @@ fn one_reading(
                 .iter()
                 .filter(|m| m.2 && shown_by_columns(&voices, m.0, &beside.marks, bar.len, sp))
                 .count();
-            if (all && runs > 0 && shown == 0) || (!all && shown < runs) {
+            // (or most of its tuplets are shown by a number, a beam or an earlier tuplet)
+            let most = pick.len() >= 2 * runs;
+            if (all && runs > 0 && shown == 0 && !most) || (!all && shown < runs) {
                 continue;
             }
             let s = starts(&voices);
@@ -667,7 +681,7 @@ fn unnumbered(
     by_beam(events, &mut cands);
     by_shape(events, seen, false, &mut cands);
     by_run(events, false, &mut cands);
-    let numbers = loose_numbers(events, bar.sp).len();
+    let numbers = loose_numbers(events, bar.sp, false).len();
     let mate = beside.mate_read(bar.names);
     let voiced = |evs: Vec<Ev>, shown: bool| {
         voices_of(evs.clone(), bar.sp, bar.len, bar.right, bar.short)
@@ -718,7 +732,7 @@ fn across(
     by_beam(&events, &mut cands);
     by_shape(&events, seen, true, &mut cands);
     by_run(&events, true, &mut cands);
-    let numbers = loose_numbers(&events, sp).len();
+    let numbers = loose_numbers(&events, sp, false).len();
     let voiced = |evs: Vec<Ev>, _: bool| {
         let total: Q = evs.iter().map(|e| e.takes()).sum();
         (total == bar.len).then(|| vec![evs])
@@ -956,15 +970,36 @@ mod tests {
         let mut evs = vec![note(1.0, Q::ONE, true), rest(8.0, half())];
         evs.extend(beamed_at(&[11.0, 14.0], half(), 0));
         evs.push(note(20.0, Q::ONE, true));
-        evs[2].loose.push((3, 2, 11.6));
+        evs[2].loose.push((3, 2, 11.6, true));
         let (n, seen) = (names(), vec![Vec::new(); 3]);
         let (read, _) = unnumbered(&evs, &[], &alone(3), &bar(&n, &seen, 3)).unwrap();
         assert!(read[1..4].iter().all(|e| e.dur == Q::new(1, 3)));
         assert_eq!(read[1].tuplets[0].2, read[3].tuplets[0].2);
         // a number in the bar that finds no notes: nothing is read
         let mut stray = evs.clone();
-        stray[4].loose.push((3, 2, 25.0));
+        stray[4].loose.push((3, 2, 25.0, true));
         assert!(unnumbered(&stray, &[], &alone(3), &bar(&n, &seen, 3)).is_none());
+    }
+
+    #[test]
+    fn a_number_at_one_note_with_strokes_across_its_stem_is_its_tuplet() {
+        // 2/4: two dotted quarters, each with a stroke across its stem and a 3 at it: triplets
+        // of eighths written short, a quarter each
+        let dotted = Q::new(3, 2);
+        let mut evs = vec![note(1.0, dotted, false), note(12.0, dotted, false)];
+        for e in &mut evs {
+            e.tremolo = Some(crate::staff::Trem::Single(1));
+            e.loose.push((3, 2, e.x + 0.6, true));
+        }
+        let (n, seen) = (names(), vec![Vec::new(); 3]);
+        let (read, voices) = unnumbered(&evs, &[], &alone(3), &bar(&n, &seen, 2)).unwrap();
+        assert_eq!(voices.len(), 1);
+        assert!(read.iter().all(|e| e.dur == Q::ONE && e.tuplets.len() == 1));
+        assert_ne!(read[0].tuplets[0].2, read[1].tuplets[0].2);
+        // a number at a plain note groups nothing
+        let mut plain = evs.clone();
+        plain[0].tremolo = None;
+        assert!(unnumbered(&plain, &[], &alone(3), &bar(&n, &seen, 2)).is_none());
     }
 
     #[test]
@@ -1029,8 +1064,8 @@ mod tests {
         evs.extend(beamed_at(&[3.5, 6.0], half(), 0));
         evs.push(rest(17.0, half()));
         evs.extend(beamed_at(&[19.5, 22.0], half(), 1));
-        evs[1].loose.push((3, 2, 4.1));
-        evs[4].loose.push((3, 2, 20.1));
+        evs[1].loose.push((3, 2, 4.1, true));
+        evs[4].loose.push((3, 2, 20.1, true));
         let (n, seen) = (names(), vec![Vec::new(); 3]);
         assert!(unnumbered(&evs, &[], &alone(3), &bar(&n, &seen, 3)).is_none());
         // another staff's quarters at 1, 9 and 17
@@ -1056,8 +1091,8 @@ mod tests {
         upper.extend(beamed_at(&[15.0, 19.0], half(), 0));
         let mut lower = beamed_at(&[1.0, 5.0], half(), 1);
         lower.push(note(23.0, half(), false));
-        lower[1].loose.push((3, 2, 5.6));
-        upper[1].loose.push((3, 2, 19.6));
+        lower[1].loose.push((3, 2, 5.6, false));
+        upper[1].loose.push((3, 2, 19.6, true));
         let n = names();
         let seen = vec![Vec::new(); 3];
         let b = bar(&n, &seen, 2);
