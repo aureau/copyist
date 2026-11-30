@@ -358,7 +358,8 @@ pub fn retimed(voices: &[Vec<Ev>], others: &[Mark], bar_len: Q, sp: f64) -> Opti
 }
 
 /// One bar's staves as read: one misread by its columns is timed again by the columns of the
-/// staves that are not, if that makes a reading nothing contradicts; else it is left unread.
+/// staves that are not, if that makes a reading nothing contradicts in which one voice at least
+/// fills the bar with what is printed; else it is left unread.
 pub fn unread_misread(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64) {
     let views = |r: &[Option<Vec<Vec<Ev>>>]| -> Vec<bool> {
         let v: Vec<Option<&[Vec<Ev>]>> = r.iter().map(|s| s.as_deref()).collect();
@@ -392,7 +393,10 @@ pub fn unread_misread(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64) {
         }
         let again = held
             .zip(now[i].as_ref())
-            .and_then(|(held, vs)| retimed(vs, &others, held, sp));
+            .and_then(|(held, vs)| retimed(vs, &others, held, sp))
+            // a program hides the rests of a second voice, not of a staff's only one: where
+            // no voice fills the bar with what is printed, notes are missing
+            .filter(|vs| vs.iter().any(|v| !v.iter().any(|e| e.rest == Rest::Blank)));
         if let Some(vs) = again {
             let mut tried = now.clone();
             tried[i] = Some(vs.clone());
@@ -545,15 +549,19 @@ mod tests {
         unread_misread(&mut bar, 1.0);
         assert!(bar[0].is_ok());
         assert!(bar[1].is_err());
-        // an eighth and a note in that column: no dot would hold so long, a rest is hidden
-        let hidden = vec![vec![
-            note(0.0, Q::new(1, 2)),
-            note(6.0, Q::new(3, 2)),
-            Ev::spacer(Q::int(2), 6.1),
-        ]];
+        // an eighth and a note in that column, under a whole note: no dot would hold so long,
+        // a rest is hidden
+        let hidden = vec![
+            vec![note(0.0, Q::int(4))],
+            vec![
+                note(0.0, Q::new(1, 2)),
+                note(6.0, Q::new(3, 2)),
+                Ev::spacer(Q::int(2), 6.1),
+            ],
+        ];
         let mut bar = vec![Ok(beats), Ok(hidden)];
         unread_misread(&mut bar, 1.0);
-        let v = &bar[1].as_ref().unwrap()[0];
+        let v = &bar[1].as_ref().unwrap()[1];
         let lens: Vec<(Q, bool)> = v.iter().map(|e| (e.dur, e.is_note())).collect();
         assert_eq!(
             lens,
@@ -564,6 +572,25 @@ mod tests {
                 (Q::ONE, false)
             ]
         );
+    }
+
+    #[test]
+    fn a_staff_whose_only_voice_would_have_blank_time_is_left_unread() {
+        // two quarters in the second and third beats' columns, read as starting with the bar,
+        // and nothing else on the staff: timed by the columns its one voice would enter late
+        // with no rest printed, which a program does not do; notes are missing
+        let late = vec![vec![
+            note(4.0, Q::ONE),
+            note(8.0, Q::ONE),
+            Ev::spacer(Q::int(2), 8.1),
+        ]];
+        let beats = vec![quarters(&[0.0, 4.0, 8.0, 12.0])];
+        let others = columns(&marks(&beats));
+        assert!(retimed(&late, &others, Q::int(4), 1.0).is_some());
+        let mut bar = vec![Ok(beats), Ok(late)];
+        unread_misread(&mut bar, 1.0);
+        assert!(bar[0].is_ok());
+        assert!(bar[1].as_ref().is_err_and(|e| e.starts_with(MISREAD)));
     }
 
     #[test]
