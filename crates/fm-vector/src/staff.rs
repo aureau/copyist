@@ -955,11 +955,18 @@ pub fn read_staff_bar(
         .filter(|&i| out[i].is_note() && out[i].grace.is_none())
         .collect();
     order.sort_by(|&a, &b| out[a].x.total_cmp(&out[b].x));
-    for w in order.windows(2) {
-        let (a, b) = (w[0], w[1]);
+    // (neighbours in order, then each note and the next stemmed its way: two voices each
+    // with a tremolo of their own between their notes)
+    let pairs: Vec<(usize, usize, bool)> = (order.windows(2).map(|w| (w[0], w[1], true)))
+        .chain(same_way_neighbours(&out, &order, sp).map(|(a, b)| (a, b, false)))
+        .collect();
+    for (a, b, neighbours) in pairs {
         // (of two voices' notes at the first one's place, the one as long as the second and
         // stemmed its way: a tremolo's two notes are written alike)
-        let a = tremolo_first(&out, &order, a, b, sp);
+        let a = match neighbours {
+            true => tremolo_first(&out, &order, a, b, sp),
+            false => a,
+        };
         if out[a].tremolo.is_some() || out[b].tremolo.is_some() {
             continue;
         }
@@ -1809,6 +1816,23 @@ fn total(evs: &[Ev]) -> Q {
 /// The first note of a tremolo between two notes, the second being `b`: `a`, or the note of
 /// another voice at `a`'s place that is as long as `b` where `a` is not, stemmed `b`'s way
 /// before one that is not.
+/// Each stemmed note (in `order`, by x) and the next note right of it stemmed its way.
+fn same_way_neighbours<'a>(
+    out: &'a [Ev],
+    order: &'a [usize],
+    sp: f64,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    order.iter().enumerate().filter_map(move |(k, &a)| {
+        let up = out[a].up?;
+        out[a].stem?;
+        let b = order[k + 1..]
+            .iter()
+            .copied()
+            .find(|&b| out[b].x > out[a].x + 0.5 * sp && out[b].up == Some(up))?;
+        Some((a, b))
+    })
+}
+
 fn tremolo_first(out: &[Ev], order: &[usize], a: usize, b: usize, sp: f64) -> usize {
     let unlike = |k: usize| (out[k].dur != out[b].dur, out[k].up != out[b].up);
     order
@@ -4364,6 +4388,50 @@ mod tests {
         };
         let ev = read_staff_bar(&aside, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
         assert!(ev.iter().all(|e| e.tremolo.is_none() && e.dur == Q::ONE));
+    }
+
+    #[test]
+    fn two_voices_each_with_a_tremolo_of_their_own() {
+        // two half notes stemmed up and two stemmed down under them, at the same places;
+        // three strokes between the up stems over the heads, three between the down stems
+        // under them: each voice's pair is a tremolo, each note taking a quarter
+        let glyphs = vec![
+            head(0xE0A3, 5.0, 21.0),
+            head(0xE0A3, 15.0, 21.0),
+            head(0xE0A3, 5.0, 23.0),
+            head(0xE0A3, 15.0, 23.0),
+        ];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![
+                stem(6.2, 15.0, 21.0),
+                stem(16.2, 15.0, 21.0),
+                stem(5.0, 23.0, 29.0),
+                stem(15.0, 23.0, 29.0),
+            ],
+            polys: vec![
+                band(7.5, 13.0, 16.0, 0.5),
+                band(7.5, 13.0, 17.0, 0.5),
+                band(7.5, 13.0, 18.0, 0.5),
+                band(6.5, 12.0, 26.0, 0.5),
+                band(6.5, 12.0, 27.0, 0.5),
+                band(6.5, 12.0, 28.0, 0.5),
+            ],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev.len(), 4);
+        for e in &ev {
+            let first = e.x < 10.0;
+            assert_eq!(
+                e.tremolo,
+                Some(if first { Trem::Start(3) } else { Trem::Stop })
+            );
+            assert_eq!(e.dur, Q::ONE);
+        }
     }
 
     #[test]
