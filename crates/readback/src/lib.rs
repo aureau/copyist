@@ -75,7 +75,9 @@ pub struct Note {
     pub bar: usize,
     /// MIDI pitch as written: a MusicXML pitch already sounds where an ottava puts it.
     pub pitch: u8,
-    /// From the bar's start, in ticks of [`TICKS_PER_QUARTER`].
+    /// From the bar's start, in ticks of [`TICKS_PER_QUARTER`]. Where a part's time is its
+    /// own (a piano in 6/8 under a voice in 2/4) its bars last as long as the first part's, so
+    /// its notes are counted in the first part's quarters: they sound together as printed.
     pub onset: i64,
     pub duration: i64,
 }
@@ -96,6 +98,9 @@ pub struct Events {
     pub parts: usize,
     pub notes: Vec<Note>,
     pub pedals: Vec<Pedal>,
+    /// What each bar lasts, in ticks: as far as the first part's voices reach in it, whatever
+    /// the time signature says (a pickup, a short bar, a cadenza's bar of no fixed length).
+    pub bar_ticks: Vec<i64>,
 }
 
 pub const TICKS_PER_QUARTER: i64 = 960;
@@ -330,15 +335,86 @@ fn harmonies(part: Node, bars: &mut [Bar]) {
     }
 }
 
+/// The times a part's staves are in, as what a bar of each lasts in quarters: staff 0 is
+/// every staff's, a numbered one (`<time number="2">`) that staff's own.
+#[derive(Default)]
+struct Times(Vec<(u8, f64)>);
+
+impl Times {
+    fn take(&mut self, attributes: Node) {
+        for time in elements(attributes, "time") {
+            let (Some(beats), Some(beat_type)) =
+                (child(time, "beats"), child_f64(time, "beat-type"))
+            else {
+                continue;
+            };
+            // (beats may be a sum: 3+2)
+            let beats: f64 = beats
+                .text()
+                .unwrap_or("")
+                .split('+')
+                .filter_map(|n| n.trim().parse::<f64>().ok())
+                .sum();
+            if beats <= 0.0 || beat_type <= 0.0 {
+                continue;
+            }
+            let staff: u8 = time
+                .attribute("number")
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            if staff == 0 {
+                self.0.clear();
+            }
+            self.0.retain(|t| t.0 != staff);
+            self.0.push((staff, 4.0 * beats / beat_type));
+        }
+    }
+    fn of(&self, staff: u8) -> Option<f64> {
+        let find = |s: u8| self.0.iter().find(|t| t.0 == s).map(|t| t.1);
+        find(staff).or_else(|| find(0))
+    }
+}
+
+/// What a bar of the first part's first staff lasts in each measure, by its time signature.
+fn first_part_bars(root: Node) -> Vec<Option<f64>> {
+    let mut times = Times::default();
+    let mut out = Vec::new();
+    for measure in child(root, "part")
+        .into_iter()
+        .flat_map(|p| elements(p, "measure"))
+    {
+        // (the time a bar starts in: one stated later in it is the next bar's)
+        if let Some(a) = child(measure, "attributes") {
+            times.take(a);
+        }
+        out.push(times.of(1));
+    }
+    out
+}
+
 /// Every part's notes and pedal.
 pub fn parse_events(xml: &str) -> Result<Events, String> {
     let doc = document(xml)?;
     let mut ev = Events::default();
+    let first_bars = first_part_bars(doc.root_element());
     for (p, part) in elements(doc.root_element(), "part").enumerate() {
         ev.parts += 1;
         let mut divisions = 1.0;
+        let mut times = Times::default();
         for (b, measure) in elements(part, "measure").enumerate() {
-            let (mut pos, mut last) = (0i64, 0i64);
+            let (mut pos, mut last, mut reach) = (0i64, 0i64, 0i64);
+            if let Some(a) = child(measure, "attributes") {
+                times.take(a);
+            }
+            // a staff whose time is its own is counted as the first part counts the bar
+            let as_first = |staff: u8, t: i64| -> i64 {
+                match (times.of(staff), first_bars.get(b).copied().flatten()) {
+                    (Some(own), Some(first)) if own != first => {
+                        (t as f64 * first / own).round() as i64
+                    }
+                    _ => t,
+                }
+            };
             for node in measure.children().filter(Node::is_element) {
                 let ticks = |name: &str| {
                     let d = child_f64(node, name).unwrap_or(0.0);
@@ -373,19 +449,21 @@ pub fn parse_events(xml: &str) -> Result<Events, String> {
                         };
                         let alter = child_f64(pitch, "alter").unwrap_or(0.0).round() as i32;
                         let octave = child_f64(pitch, "octave").unwrap_or(4.0) as i32;
+                        let staff = child_f64(node, "staff").unwrap_or(1.0) as u8;
                         ev.notes.push(Note {
                             part: p,
-                            staff: child_f64(node, "staff").unwrap_or(1.0) as u8,
+                            staff,
                             bar: b,
                             pitch: ((octave + 1) * 12 + step + alter).clamp(0, 127) as u8,
-                            onset,
-                            duration,
+                            onset: as_first(staff, onset),
+                            duration: as_first(staff, onset + duration) - as_first(staff, onset),
                         });
                     }
                     "backup" => pos = (pos - ticks("duration")).max(0),
                     "forward" => pos += ticks("duration"),
                     "direction" => {
-                        let onset = pos + ticks("offset");
+                        let staff = child_f64(node, "staff").unwrap_or(1.0) as u8;
+                        let onset = as_first(staff, pos + ticks("offset"));
                         for pedal in node.descendants().filter(|n| n.has_tag_name("pedal")) {
                             let downs: &[bool] = match pedal.attribute("type") {
                                 Some("start") | Some("resume") => &[true],
@@ -405,6 +483,10 @@ pub fn parse_events(xml: &str) -> Result<Events, String> {
                     }
                     _ => {}
                 }
+                reach = reach.max(pos);
+            }
+            if p == 0 {
+                ev.bar_ticks.push(reach);
             }
         }
     }
