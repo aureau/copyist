@@ -73,7 +73,8 @@ pub struct Note {
     pub staff: u8,
     /// The bar, from 0.
     pub bar: usize,
-    /// MIDI pitch as written: a MusicXML pitch already sounds where an ottava puts it.
+    /// MIDI pitch as it sounds: a MusicXML pitch already sounds where an ottava puts it, and
+    /// a transposing part's (`<transpose>`) is moved to where it sounds.
     pub pitch: u8,
     /// From the bar's start, in ticks of [`TICKS_PER_QUARTER`]. Where a part's time is its
     /// own (a piano in 6/8 under a voice in 2/4) its bars last as long as the first part's, so
@@ -343,6 +344,15 @@ struct Times(Vec<(u8, f64)>);
 impl Times {
     fn take(&mut self, attributes: Node) {
         for time in elements(attributes, "time") {
+            let staff: u8 = time
+                .attribute("number")
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            if child(time, "senza-misura").is_some() {
+                // no time: nothing to count the staff's bars by
+                self.0.retain(|t| staff != 0 && t.0 != staff);
+                continue;
+            }
             let (Some(beats), Some(beat_type)) =
                 (child(time, "beats"), child_f64(time, "beat-type"))
             else {
@@ -358,10 +368,6 @@ impl Times {
             if beats <= 0.0 || beat_type <= 0.0 {
                 continue;
             }
-            let staff: u8 = time
-                .attribute("number")
-                .and_then(|n| n.trim().parse().ok())
-                .unwrap_or(0);
             if staff == 0 {
                 self.0.clear();
             }
@@ -401,6 +407,8 @@ pub fn parse_events(xml: &str) -> Result<Events, String> {
         ev.parts += 1;
         let mut divisions = 1.0;
         let mut times = Times::default();
+        // the semitones a transposing part sounds from where it is written
+        let mut transpose = 0i32;
         for (b, measure) in elements(part, "measure").enumerate() {
             let (mut pos, mut last, mut reach) = (0i64, 0i64, 0i64);
             if let Some(a) = child(measure, "attributes") {
@@ -424,6 +432,10 @@ pub fn parse_events(xml: &str) -> Result<Events, String> {
                     "attributes" => {
                         if let Some(d) = child_f64(node, "divisions").filter(|&d| d > 0.0) {
                             divisions = d;
+                        }
+                        if let Some(t) = child(node, "transpose") {
+                            let of = |name: &str| child_f64(t, name).unwrap_or(0.0) as i32;
+                            transpose = of("chromatic") + 12 * of("octave-change");
                         }
                     }
                     "note" => {
@@ -454,7 +466,8 @@ pub fn parse_events(xml: &str) -> Result<Events, String> {
                             part: p,
                             staff,
                             bar: b,
-                            pitch: ((octave + 1) * 12 + step + alter).clamp(0, 127) as u8,
+                            pitch: ((octave + 1) * 12 + step + alter + transpose).clamp(0, 127)
+                                as u8,
                             onset: as_first(staff, onset),
                             duration: as_first(staff, onset + duration) - as_first(staff, onset),
                         });

@@ -635,12 +635,19 @@ composer: W. A. Mozart         #       arranger source rights transcriber
 part V "Cherubino" voice lang=it      # a sung part: program 54, voice.vocals
 part P "Piano" piano                  # two staves, program 1
 # other options: staves=N program=N (MusicXML's 1-based) sound=voice.soprano
+#   drums (unpitched percussion: channel 10, a percussion clef)
+#   in=bf3 (a transposing part: the note that sounds where c4 is written)
 
 key -2 major                   # fifths, flats negative; major or minor
-time 2/4                       # or `time common`, `time cut` (the signs C and cut C)
+time 2/4                       # or `time common`, `time cut` (the signs C and cut
+                               # C), `time 3+2/8`, `time none` (none printed)
 key P.2 0 major                # a part's own (`key Cl -1 major`) or a staff's
 time P 6/8                     # a part's own, or a staff's (`time P.2 6/8`)
 clef V treble                  # the clefs are listed below
+drum D f4 36 "Bass Drum"       # a percussion staff's place, its MIDI note, its name
+staff G.1 lines=6              # a staff not of five lines (`lines=1`); a tablature
+                               # staff's strings from the lowest line up:
+                               # `staff G.1 tuning=e2,a2,d3,g3,b3,e4`
 tempo "Andante con moto" 4=72  # the words as printed; the number is ours,
                                # written as <sound tempo> only
 
@@ -695,6 +702,32 @@ time has no voice, as long as the others in proportion (an eighth of 2/4 is
 a dotted eighth of 6/8). The names of a part's own key or time start with a
 letter (`P`, `Cl`), which is how the line is told from the score's.
 
+**No time, and a time printed as a sum.** `time 3+2/8` is written as
+printed (`<beats>3+2</beats>`) and its bars hold five eighths. Under `time
+none` (no time printed and none kept: chant, an unmeasured prelude) every
+bar is as a `free` bar: its voices agree with each other and it holds what
+they hold; MusicXML gets `<senza-misura/>`. A part or a staff may be so on
+its own (`time P none`): it lasts as long as the others.
+
+**A transposing part** is written as printed, in its own key (`key Cl 2
+major` beside `key 0 major`), and says what it sounds: `part Cl "Clarinet
+in B♭" in=bf3` (a written c4 sounds bf3; a horn in F `in=f3`, a guitar
+`in=c3`, a piccolo `in=c5`). MusicXML gets `<transpose>`, and `readback`
+gives the notes where they sound.
+
+**Percussion.** Under a percussion clef (a `drums` part's own, or `clef D.1
+percussion`, or `\clef:percussion` from there on) a note has no pitch: it
+is written by its place on the staff, the one a treble clef would give the
+pitch written (`e4` on the bottom line, `c5` in the third space), as
+MusicXML's `<unpitched>`, and shows no accidental. `-head:x` and the other
+heads say what is printed. Which drum a place is, the header says a place
+at a time, with its MIDI note and its name: `drum D f4 36 "Bass Drum"`,
+`drum D c5 38 "Snare"`; each is an instrument of the part in MusicXML and
+the notes on its place name it (a place with no `drum` line is left to the
+reading program's own drum map). Two drums on one place told apart by
+their heads say the head: `drum D g5:x 42 "Hi-hat"` is the notes written
+`-head:x` there, beside `drum D g5 49 "Cymbal"` for any other.
+
 **Clefs**, as a staff's (`clef P.2 bass`, in the header or a bar) and as a
 change in a bar (`\clef:bass`):
 
@@ -706,7 +739,7 @@ change in a bar (`\clef:bass`):
 | `french` | a G clef on the bottom line (the French violin clef) |
 | `soprano` `mezzo` `baritoneC` | a C clef on the first line, the second, the fifth |
 | `baritone` `subbass` | an F clef on the middle line, on the top line |
-| `percussion` `tab` | the percussion clef; a tablature staff's (the notes are still written as pitches) |
+| `percussion` `tab` | the percussion clef (its notes are places, not pitches: below); a tablature staff's (its notes are written as pitches, with `-string` and `-fret`) |
 
 **A line of music** is `PART[.STAFF][/VOICE]: tokens`. Every voice line
 must fill the bar (a pickup's, a `short` or a `free` bar's voices must agree
@@ -801,9 +834,5 @@ part from there on:
   piano's three quarters under a 2/4 voice's two). `readback` counts such a
   part's notes in the first part's quarters, so they sound together.
 
-What it does not do yet (add it to `crates/fm-transcribe/src/lib.rs` with a
-test when a score needs it): notes under a percussion clef are written as
-pitches (where a treble clef would put them), not as MusicXML's
-`<unpitched>` with an instrument each; a tablature staff has its clef, its
-strings and frets, but not its tuning (`<staff-details>`); a time is two
-numbers or a sign (no `3+2/8`, no time with nothing printed).
+Where a score needs something the format cannot write, add it to
+`crates/fm-transcribe/src/lib.rs` with a test and its row here.

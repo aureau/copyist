@@ -148,6 +148,9 @@ struct NoteEv {
     gliss_stop: bool,
     /// Drawn on another staff of the part than its voice's (cross-staff).
     on_staff: Option<u8>,
+    /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
+    /// the pitch written).
+    unpitched: bool,
     /// `Some(slashed)` for a grace note.
     grace: Option<bool>,
     /// A grace note after its note (a trill's closing notes, a Nachschlag): the share of that
@@ -275,22 +278,63 @@ struct Part {
     program: u8,
     sound: String,
     lang: Option<String>,
+    /// Unpitched percussion (`drums`): MIDI channel 10, a percussion clef unless another is
+    /// said.
+    drums: bool,
+    /// A transposing part (`in=bf3`: the note that sounds where c4 is written), as MusicXML's
+    /// (diatonic, chromatic) steps from written to sounding.
+    transpose: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Time {
     beats: u32,
     beat_type: u32,
-    /// Printed as a sign, not as numbers: `common` (C) or `cut`.
+    /// Printed as a sign, not as numbers: `common` (C) or `cut`; `none` where no time is
+    /// printed and none kept (beats and beat type 0).
     symbol: Option<&'static str>,
+    /// The groups of a time printed as a sum (`3+2/8`), 0 after the last; all 0 when plain.
+    groups: [u8; 6],
 }
 
 impl Time {
+    const fn plain(beats: u32, beat_type: u32, symbol: Option<&'static str>) -> Time {
+        Time {
+            beats,
+            beat_type,
+            symbol,
+            groups: [0; 6],
+        }
+    }
+    /// No time at all (`time none`): a bar holds what its voices hold.
+    fn unmeasured(&self) -> bool {
+        self.beat_type == 0
+    }
     fn length(&self) -> Q {
+        if self.unmeasured() {
+            return Q::ZERO;
+        }
         Q::new(4 * self.beats as i64, self.beat_type as i64)
+    }
+    /// The beats as printed: `3+2`, or the number.
+    fn beats_text(&self) -> String {
+        let groups: Vec<String> = self
+            .groups
+            .iter()
+            .take_while(|g| **g > 0)
+            .map(u8::to_string)
+            .collect();
+        if groups.is_empty() {
+            self.beats.to_string()
+        } else {
+            groups.join("+")
+        }
     }
     /// The span one beam group covers.
     fn beam_group(&self) -> Q {
+        if self.unmeasured() {
+            return Q::new(1, 1);
+        }
         if self.beat_type >= 8 && self.beats % 3 == 0 {
             // compound: three of the beat's notes (6/8: a dotted quarter;
             // 3/8 and 3/16: the bar)
@@ -429,6 +473,9 @@ fn parse_scope(s: &str, doc: &Doc) -> Result<Scope> {
 
 /// Where a voice line writes: (part, staff, voice).
 type VoiceKey = (String, u8, u8);
+/// A drum's place on a percussion staff: the step and octave a treble clef gives it, and the
+/// notehead where the place is that head's alone.
+type DrumPlace = (char, i8, Option<&'static str>);
 /// A verse of a voice: (part, staff, voice, verse).
 type VerseKey = (String, u8, u8, u32);
 /// A pitch as a tie matches it: (step, alter, octave).
@@ -542,6 +589,13 @@ struct Doc {
     own_keys: Vec<(Scope, (i8, String))>,
     own_times: Vec<(Scope, Time)>,
     clefs: Vec<(String, u8, Clef)>,
+    /// What a `staff` line says of a staff: (part, staff, its lines, its strings' tuning from
+    /// the lowest line up).
+    staff_details: Vec<(String, u8, Option<u8>, Vec<Pitch>)>,
+    /// The drums of a percussion staff's places (`drum D f4 36 "Bass Drum"`, `drum D g5:x 42
+    /// "Hi-hat"`): (part, the place as the pitch a treble clef gives it and the head if the
+    /// drum is that head's alone, the MIDI note, the name).
+    drums: Vec<(String, DrumPlace, u8, String)>,
     tempo: Option<(String, Option<(u32, f64)>)>,
     bars: Vec<Bar>,
     notes: Vec<NoteEv>,
@@ -728,6 +782,8 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
                 program: 1,
                 sound: "keyboard.piano".into(),
                 lang: None,
+                drums: false,
+                transpose: None,
             };
             for opt in after.split_whitespace() {
                 match opt.split_once('=') {
@@ -744,7 +800,21 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
                     Some(("program", n)) => part.program = n.parse()?,
                     Some(("sound", s)) => part.sound = s.to_owned(),
                     Some(("lang", l)) => part.lang = Some(l.to_owned()),
-                    _ => bail!("unknown part option {opt:?} (voice, piano, staves=, program=, sound=, lang=)"),
+                    None if opt == "drums" => {
+                        part.sound = "drum.group.set".into();
+                        part.drums = true;
+                    }
+                    // a transposing part, by the note that sounds where c4 is written
+                    Some(("in", p)) => {
+                        let p = parse_pitch(p).context("in= takes the note that sounds for a written c4, like in=bf3")?;
+                        let letter = "CDEFGAB".find(p.step).unwrap_or(0) as i32;
+                        let semis = [0, 2, 4, 5, 7, 9, 11][letter as usize];
+                        part.transpose = Some((
+                            letter + 7 * (p.octave as i32 - 4),
+                            semis + p.alter as i32 + 12 * (p.octave as i32 - 4),
+                        ));
+                    }
+                    _ => bail!("unknown part option {opt:?} (voice, piano, drums, staves=, program=, sound=, lang=, in=)"),
                 }
             }
             if doc.part(&part.id).is_some() {
@@ -818,30 +888,37 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
             let (scope, rest) = own_scope(rest, doc)?;
             let t = match rest.trim() {
                 // the signs: C is 4/4, the cut C 2/2
-                "common" => Time {
-                    beats: 4,
-                    beat_type: 4,
-                    symbol: Some("common"),
-                },
-                "cut" => Time {
-                    beats: 2,
-                    beat_type: 2,
-                    symbol: Some("cut"),
-                },
+                "common" => Time::plain(4, 4, Some("common")),
+                "cut" => Time::plain(2, 2, Some("cut")),
+                // no time printed, and none kept: every bar holds what it holds
+                "none" => Time::plain(0, 0, Some("none")),
                 _ => {
                     let (a, b2) = rest
                         .split_once('/')
-                        .ok_or_else(|| anyhow!("time is like 2/4 (or `common`, `cut`)"))?;
-                    Time {
-                        beats: a.trim().parse()?,
-                        beat_type: b2.trim().parse()?,
-                        symbol: None,
+                        .ok_or_else(|| anyhow!("time is like 2/4 (or `common`, `cut`, `none`)"))?;
+                    let mut t = Time::plain(0, b2.trim().parse()?, None);
+                    match a.split_once('+') {
+                        // printed as a sum: 3+2/8
+                        Some(_) => {
+                            let groups: Vec<u8> = a
+                                .split('+')
+                                .map(|g| g.trim().parse::<u8>())
+                                .collect::<Result<_, _>>()
+                                .map_err(|_| anyhow!("time is like 2/4 or 3+2/8"))?;
+                            if groups.len() > 6 || groups.contains(&0) {
+                                bail!("a time's sum has six numbers at most, each above 0");
+                            }
+                            t.groups[..groups.len()].copy_from_slice(&groups);
+                            t.beats = groups.iter().map(|g| *g as u32).sum();
+                        }
+                        None => t.beats = a.trim().parse()?,
                     }
+                    if (scope.is_some() || t.groups[0] > 0) && (t.beats == 0 || t.beat_type == 0) {
+                        bail!("time is like 2/4");
+                    }
+                    t
                 }
             };
-            if scope.is_some() && (t.beats == 0 || t.beat_type == 0) {
-                bail!("time is like 2/4");
-            }
             match (scope, bar) {
                 (None, Some(b)) => b.time = Some(t),
                 (None, None) => doc.time = Some(t),
@@ -860,6 +937,70 @@ fn parse_line(line: &str, ln: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Re
                 Some(b) => b.clefs.push((part, staff, clef)),
                 None => doc.clefs.push((part, staff, clef)),
             }
+        }
+        "drum" => {
+            // `drum D f4 36 "Bass Drum"`: the drum a place of the part's percussion staves is
+            if bar.is_some() {
+                bail!("a part's drums are said before the first bar");
+            }
+            let mut w = rest.splitn(4, char::is_whitespace);
+            let usage =
+                "drum is a part, a place, its MIDI note and its name: `drum D f4 36 \"Bass Drum\"`";
+            let part = w
+                .next()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow!(usage))?;
+            if doc.part(part).is_none() {
+                bail!("no part {part:?}");
+            }
+            // (`g5:x`: the notes with that head there)
+            let place = w.next().ok_or_else(|| anyhow!(usage))?;
+            let (place, head) = match place.split_once(':') {
+                Some((p, h)) => (p, Some(head_named(h).ok_or_else(|| {
+                    anyhow!("unknown notehead {h:?} (x diamond triangle slash square cross circlex)")
+                })?)),
+                None => (place, None),
+            };
+            let place = parse_pitch(place)?;
+            let midi: u8 = w
+                .next()
+                .and_then(|m| m.parse().ok())
+                .filter(|m| *m < 128)
+                .ok_or_else(|| anyhow!(usage))?;
+            let name = match w.next().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => quoted(n)?.0,
+                None => format!("Drum {midi}"),
+            };
+            let at = (place.step, place.octave, head);
+            if doc.drums.iter().any(|d| d.0 == part && d.1 == at) {
+                bail!("two drums on {} in part {part}", place.name());
+            }
+            doc.drums.push((part.to_owned(), at, midi, name));
+        }
+        "staff" => {
+            // `staff D.1 lines=1`, `staff G.1 tuning=e2,a2,d3,g3,b3,e4`
+            if bar.is_some() {
+                bail!("a staff's lines and tuning are said before the first bar");
+            }
+            let mut w = rest.split_whitespace();
+            let target = w
+                .next()
+                .ok_or_else(|| anyhow!("staff needs a staff, e.g. `staff D.1 lines=1`"))?;
+            let (part, staff, _) = parse_target(target, doc)?;
+            let (mut lines, mut tuning) = (None, Vec::new());
+            for opt in w {
+                match opt.split_once('=') {
+                    Some(("lines", n)) => lines = Some(n.parse::<u8>().context("lines=")?),
+                    Some(("tuning", t)) => {
+                        tuning = t.split(',').map(parse_pitch).collect::<Result<_>>()?;
+                    }
+                    _ => bail!("unknown staff option {opt:?} (lines=, tuning=)"),
+                }
+            }
+            if lines.is_none() && tuning.is_empty() {
+                bail!("staff says its lines (lines=1) or its strings (tuning=e2,a2,d3,g3,b3,e4)");
+            }
+            doc.staff_details.push((part, staff, lines, tuning));
         }
         "tempo" => {
             let t = parse_tempo(rest)?;
@@ -972,7 +1113,7 @@ fn own_scope<'a>(rest: &'a str, doc: &Doc) -> Result<(Option<Scope>, &'a str)> {
     }
     // (a mode with no fifths before it is no part's name: the old words for that)
     if doc.part(first.split('.').next().unwrap_or("")).is_none()
-        && matches!(first, "major" | "minor" | "common" | "cut")
+        && matches!(first, "major" | "minor" | "common" | "cut" | "none")
     {
         return Ok((None, rest));
     }
@@ -1071,6 +1212,20 @@ const DYNAMICS: &[&str] = &[
 /// A dynamic is any run of the letters dynamics are printed in.
 fn is_dynamic(d: &str) -> bool {
     !d.is_empty() && d.chars().all(|c| "pmfszrn".contains(c))
+}
+
+/// A notehead's shape by its name (`-head:x`), as MusicXML calls it.
+fn head_named(w: &str) -> Option<&'static str> {
+    Some(match w {
+        "x" => "x",
+        "diamond" => "diamond",
+        "triangle" => "triangle",
+        "slash" => "slash",
+        "square" => "square",
+        "cross" => "cross",
+        "circlex" => "circle-x",
+        _ => return None,
+    })
 }
 
 /// More marks after a note, by the element MusicXML has for each: (the word after `-`, the
@@ -1371,6 +1526,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             gliss_start: false,
             gliss_stop: false,
             on_staff: None,
+            unpitched: false,
             grace,
             steal: 0,
             notehead: None,
@@ -1473,18 +1629,11 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                 }
             } else if let Some(r) = cs.strip_prefix("-head:") {
                 let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-                ev.notehead = Some(match w.as_str() {
-                    "x" => "x",
-                    "diamond" => "diamond",
-                    "triangle" => "triangle",
-                    "slash" => "slash",
-                    "square" => "square",
-                    "cross" => "cross",
-                    "circlex" => "circle-x",
-                    _ => bail!(
+                ev.notehead = Some(head_named(&w).ok_or_else(|| {
+                    anyhow!(
                         "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex)"
-                    ),
-                });
+                    )
+                })?);
                 if !matches!(ev.kind, Kind::Pitches(_)) {
                     bail!("{t}: a rest has no notehead");
                 }
@@ -1720,6 +1869,14 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     // the ottava over each staff: (octaves, from the bar numbered); and over one voice alone
     let mut octaves: BTreeMap<(String, u8), (i8, i64)> = BTreeMap::new();
     let mut voice_octaves: BTreeMap<VoiceKey, (i8, i64)> = BTreeMap::new();
+    // the staves under a percussion clef
+    let mut percussion: BTreeMap<(String, u8), bool> = BTreeMap::new();
+    for p in doc.parts.iter().filter(|p| p.drums) {
+        percussion.insert((p.id.clone(), 1), true);
+    }
+    for (p, st, clef) in &doc.clefs {
+        percussion.insert((p.clone(), *st), clef.sign == "percussion");
+    }
     let last = doc.bars.len() - 1;
     for bi in 0..doc.bars.len() {
         time.take(doc.bars[bi].time.as_ref(), &doc.bars[bi].own_times);
@@ -1791,18 +1948,23 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
         let rests_bar = |vk: &VoiceKey| resting.iter().any(|r| r.0 == *vk);
         let voice_times: Vec<Time> = lengths.iter().map(|l| *time.of(&l.0 .0, l.0 .1)).collect();
         let as_written = lengths.clone();
+        // (and under no time at all, `time none`, every bar is such a bar)
+        let odd = |t: Time| pickup || short || t.unmeasured();
         let want_under = |t: Time| -> Q {
-            if pickup || short {
+            if odd(t) {
                 odd_length(&as_written, &voice_times, &rests_bar, t)
             } else {
                 t.length()
             }
         };
         let wants: Vec<Q> = voice_times.iter().map(|&t| want_under(t)).collect();
-        if pickup || short {
+        {
             for (vk, n) in &resting {
-                let want = time.of(&vk.0, vk.1);
-                let want = want_under(*want);
+                let want = *time.of(&vk.0, vk.1);
+                if !odd(want) {
+                    continue;
+                }
+                let want = want_under(want);
                 doc.notes[*n].dur = want;
                 if let Some(l) = lengths.iter_mut().find(|l| l.0 == *vk) {
                     l.1 = want;
@@ -1823,7 +1985,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             let bar_len = time.length();
             if *len != want {
                 let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
-                if pickup || short {
+                if odd(time) {
                     bail!("bar {number}: {who} lasts {len}, other voices {want}");
                 }
                 bail!(
@@ -1850,14 +2012,11 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             for st in 1..=p.staves {
                 let has = doc.bars[bi].voices.keys().any(|k| k.0 == p.id && k.1 == st);
                 if !has {
+                    let odd = odd(*time.of(&p.id, st));
                     let want = want_under(*time.of(&p.id, st));
                     let idx = doc.notes.len();
                     doc.notes.push(NoteEv {
-                        kind: if pickup || short {
-                            Kind::Rest
-                        } else {
-                            Kind::BarRest
-                        },
+                        kind: if odd { Kind::Rest } else { Kind::BarRest },
                         base: 4,
                         dots: 0,
                         tuplets: Vec::new(),
@@ -1866,6 +2025,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         gliss_start: false,
                         gliss_stop: false,
                         on_staff: None,
+                        unpitched: false,
                         grace: None,
                         steal: 0,
                         notehead: None,
@@ -1884,7 +2044,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         accidentals: Vec::new(),
                         line: doc.bars[bi].line,
                     });
-                    if pickup || short {
+                    if odd {
                         // a short bar's rest is a note value when one fits
                         // its length, else the time passes unwritten
                         match spell(want) {
@@ -1902,6 +2062,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
             }
         }
         place_octaves(doc, bi, &mut octaves, &mut voice_octaves)?;
+        place_unpitched(doc, bi, &mut percussion);
         // ties and slurs, per voice in order
         let keys: Vec<VoiceKey> = doc.bars[bi].voices.keys().cloned().collect();
         for vk in &keys {
@@ -2138,6 +2299,52 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// Under a percussion clef a note has no pitch: it is written by its place on the staff, the
+/// one a treble clef would give the pitch written. `percussion` says which staves are under one
+/// as the bar starts, and is left as they are at its end.
+fn place_unpitched(doc: &mut Doc, bi: usize, percussion: &mut BTreeMap<(String, u8), bool>) {
+    for (p, st, clef) in &doc.bars[bi].clefs {
+        percussion.insert((p.clone(), *st), clef.sign == "percussion");
+    }
+    // the clef changes inside the bar, per staff by time
+    let mut changes: BTreeMap<(String, u8), Vec<(Q, bool)>> = BTreeMap::new();
+    for (vk, items) in &doc.bars[bi].voices {
+        for it in items {
+            if let Item::Dir(DirEv {
+                kind: DirKind::Clef(c),
+                at,
+            }) = it
+            {
+                changes
+                    .entry((vk.0.clone(), vk.1))
+                    .or_default()
+                    .push((*at, c.sign == "percussion"));
+            }
+        }
+    }
+    for v in changes.values_mut() {
+        v.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+    }
+    for (vk, items) in &doc.bars[bi].voices {
+        let st = (vk.0.clone(), vk.1);
+        let before = percussion.get(&st).copied().unwrap_or(false);
+        let mine = changes.get(&st);
+        for it in items {
+            if let Item::Note(n) = it {
+                let onset = doc.notes[*n].onset;
+                doc.notes[*n].unpitched = mine
+                    .and_then(|cs| cs.iter().rev().find(|c| c.0.le(onset)))
+                    .map_or(before, |c| c.1);
+            }
+        }
+    }
+    for (st, cs) in changes {
+        if let Some(last) = cs.last() {
+            percussion.insert(st, last.1);
+        }
+    }
+}
+
 /// A tie out of a voice's note: its pitches, the bar it is from, and where it ends (the bar's
 /// index and the place in it where the tied note stops sounding).
 #[derive(Debug, Clone)]
@@ -2193,6 +2400,10 @@ fn odd_length(
     }
     if let Some((l, vt)) = voices().find(|(l, vt)| **vt != t && !rests_bar(&l.0)) {
         let (a, b) = (t.length(), vt.length());
+        if a == Q::ZERO || b == Q::ZERO {
+            // (under no time there is no proportion: as long as the others)
+            return l.1;
+        }
         return l.1.mul(Q::new(a.n * b.d, a.d * b.n));
     }
     voices()
@@ -2424,6 +2635,9 @@ fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -> Result<()
             let Kind::Pitches(ps) = &ev.kind else {
                 continue;
             };
+            if ev.unpitched {
+                continue;
+            }
             let mut accs = Vec::new();
             let mut sets = Vec::new();
             for p in ps {
@@ -2830,12 +3044,32 @@ fn write(doc: &Doc) -> Result<String> {
             esc(&p.name),
             esc(&p.sound)
         );
+        // the drums of a percussion staff's places, an instrument each
+        let channel = if p.drums { 10 } else { pi + 1 };
+        let drums = || doc.drums.iter().filter(|d| d.0 == p.id).enumerate();
+        for (k, (_, _, _, name)) in drums() {
+            let _ = writeln!(
+                x,
+                "      <score-instrument id=\"{id}-D{}\"><instrument-name>{}</instrument-name></score-instrument>",
+                k + 1,
+                esc(name)
+            );
+        }
         let _ = writeln!(
             x,
-            "      <midi-instrument id=\"{id}-I1\"><midi-channel>{}</midi-channel><midi-program>{}</midi-program></midi-instrument>",
-            pi + 1,
+            "      <midi-instrument id=\"{id}-I1\"><midi-channel>{channel}</midi-channel><midi-program>{}</midi-program></midi-instrument>",
             p.program
         );
+        for (k, (_, _, midi, _)) in drums() {
+            // (MusicXML counts the unpitched notes from 1)
+            let _ = writeln!(
+                x,
+                "      <midi-instrument id=\"{id}-D{}\"><midi-channel>{channel}</midi-channel><midi-program>{}</midi-program><midi-unpitched>{}</midi-unpitched></midi-instrument>",
+                k + 1,
+                p.program,
+                *midi as u32 + 1
+            );
+        }
         x.push_str("    </score-part>\n");
     }
     x.push_str("  </part-list>\n");
@@ -2844,6 +3078,20 @@ fn write(doc: &Doc) -> Result<String> {
     let header_times = doc.time.map(|t| Held::new(t, &doc.own_times));
     for (pi, p) in doc.parts.iter().enumerate() {
         let _ = writeln!(x, "  <part id=\"P{}\">", pi + 1);
+        // the part's drums by place, as the instruments its notes name
+        let drums: Vec<(DrumPlace, String)> = doc
+            .drums
+            .iter()
+            .filter(|d| d.0 == p.id)
+            .enumerate()
+            .map(|(k, d)| (d.1, format!("P{}-D{}", pi + 1, k + 1)))
+            .chain(
+                doc.drums
+                    .iter()
+                    .any(|d| d.0 == p.id)
+                    .then(|| (('-', 0, None), format!("P{}-I1", pi + 1))),
+            )
+            .collect();
         for (bi, bar) in doc.bars.iter().enumerate() {
             let implicit = if bar.pickup { " implicit=\"yes\"" } else { "" };
             let _ = writeln!(x, "    <measure number=\"{}\"{implicit}>", bar.number);
@@ -2892,10 +3140,13 @@ fn write(doc: &Doc) -> Result<String> {
                     .symbol
                     .map(|s| format!(" symbol=\"{s}\""))
                     .unwrap_or_default();
+                if t.unmeasured() {
+                    return format!("<time{}><senza-misura/></time>", number_attr(n));
+                }
                 format!(
                     "<time{}{symbol}><beats>{}</beats><beat-type>{}</beat-type></time>",
                     number_attr(n),
-                    t.beats,
+                    t.beats_text(),
                     t.beat_type
                 )
             }));
@@ -2909,7 +3160,9 @@ fn write(doc: &Doc) -> Result<String> {
                         .chain(doc.clefs.iter())
                         .find(|c| c.0 == p.id && c.1 == st)
                         .map(|c| c.2)
-                        .or(Some(if p.staves > 1 && st == 2 {
+                        .or(Some(if p.drums {
+                            clef_named("percussion")?
+                        } else if p.staves > 1 && st == 2 {
                             clef_named("bass")?
                         } else {
                             clef_named("treble")?
@@ -2922,6 +3175,46 @@ fn write(doc: &Doc) -> Result<String> {
                 };
                 if let Some(c) = c {
                     attrs.push_str(&clef_xml(c, if p.staves > 1 { Some(st) } else { None }));
+                }
+            }
+            if bi == 0 {
+                // the staves' lines and strings, then what a transposing part sounds
+                for (_, st, lines, tuning) in doc.staff_details.iter().filter(|d| d.0 == p.id) {
+                    let _ = write!(
+                        attrs,
+                        "<staff-details{}><staff-lines>{}</staff-lines>",
+                        number_attr((p.staves > 1).then_some(*st)),
+                        lines.unwrap_or(tuning.len() as u8)
+                    );
+                    for (i, t) in tuning.iter().enumerate() {
+                        let alter = if t.alter != 0 {
+                            format!("<tuning-alter>{}</tuning-alter>", t.alter)
+                        } else {
+                            String::new()
+                        };
+                        let _ = write!(
+                            attrs,
+                            "<staff-tuning line=\"{}\"><tuning-step>{}</tuning-step>{alter}<tuning-octave>{}</tuning-octave></staff-tuning>",
+                            i + 1,
+                            t.step,
+                            t.octave
+                        );
+                    }
+                    attrs.push_str("</staff-details>");
+                }
+                if let Some((diatonic, chromatic)) = p.transpose {
+                    // (whole octaves apart, as MusicXML has them)
+                    let octaves = chromatic / 12;
+                    let _ = write!(
+                        attrs,
+                        "<transpose><diatonic>{}</diatonic><chromatic>{}</chromatic>",
+                        diatonic - 7 * octaves,
+                        chromatic - 12 * octaves
+                    );
+                    if octaves != 0 {
+                        let _ = write!(attrs, "<octave-change>{octaves}</octave-change>");
+                    }
+                    attrs.push_str("</transpose>");
                 }
             }
             if !attrs.is_empty() {
@@ -2985,7 +3278,7 @@ fn write(doc: &Doc) -> Result<String> {
                         }
                         Item::Note(n) => {
                             let ev = &doc.notes[*n];
-                            write_note(&mut x, ev, mv, staff, &dur, p.lang.as_deref(), p.staves)?;
+                            write_note(&mut x, ev, mv, staff, &dur, p, &drums)?;
                             pos = pos.add(ev.dur);
                         }
                     }
@@ -3432,9 +3725,11 @@ fn write_note(
     mv: u32,
     staff: Option<u8>,
     dur: &dyn Fn(Q) -> i64,
-    lang: Option<&str>,
-    max_staff: u8,
+    part: &Part,
+    // the part's drums by place, the part's own instrument last (empty where it has no drums)
+    drums: &[(DrumPlace, String)],
 ) -> Result<()> {
+    let (lang, max_staff) = (part.lang.as_deref(), part.staves);
     if let Some(on) = ev.on_staff {
         match staff {
             Some(_) if on <= max_staff => {}
@@ -3487,6 +3782,13 @@ fn write_note(
             s.push_str("<chord/>");
         }
         match p {
+            Some(p) if ev.unpitched => {
+                let _ = write!(
+                    s,
+                    "<unpitched><display-step>{}</display-step><display-octave>{}</display-octave></unpitched>",
+                    p.step, p.octave
+                );
+            }
             Some(p) => {
                 let alter = if p.alter != 0 {
                     format!("<alter>{}</alter>", p.alter)
@@ -3513,6 +3815,20 @@ fn write_note(
         }
         if tie_start {
             s.push_str("<tie type=\"start\"/>");
+        }
+        // in a part with drums each note names its instrument: its place's drum, or the part's
+        if let (Some(p), Some(own)) = (p, drums.last()) {
+            // (the drum of its head there first, then the place's whatever the head)
+            let at = |head| {
+                let place = (p.step, p.octave, head);
+                drums.iter().find(|d| ev.unpitched && d.0 == place)
+            };
+            let drum = ev
+                .notehead
+                .and_then(|h| at(Some(h)))
+                .or_else(|| at(None))
+                .unwrap_or(own);
+            let _ = write!(s, "<instrument id=\"{}\"/>", drum.1);
         }
         let _ = write!(s, "<voice>{mv}</voice><type>{}</type>", type_name(ev.base));
         for _ in 0..ev.dots {
@@ -4568,6 +4884,111 @@ mod tests {
         // as before, one number cannot open twice
         assert!(err("bar 1\nP.1: \\< c5/4 \\> c5 \\!\n")
             .contains("a hairpin opens on P.1 while one from bar 1 is open"));
+    }
+
+    #[test]
+    fn a_time_printed_as_a_sum_and_no_time_at_all() {
+        let c = |t: &str| {
+            compile(&format!("part V \"V\" voice\npart P \"P\" piano\n{t}"))
+                .map(|c| c.musicxml)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let x = c("time 3+2/8\nbar 1\nV: c5/8 d5 e5 f5 g5\n").unwrap();
+        assert!(x.contains("<time><beats>3+2</beats><beat-type>8</beat-type></time>"));
+        assert!(c("time 3+2/8\nbar 1\nV: c5/8 d5 e5 f5\n")
+            .unwrap_err()
+            .contains("(5/8)"));
+        // under no time every bar holds what its voices hold, and they agree
+        let x = c("time none\nbar 1\nV: c5/4 d5 e5\nP.1: R\nbar 2\nV: c5/1 d5/4\nP.1: c4/1 d4/4\nbar 3\ntime 2/4\nV: c5/2\n").unwrap();
+        assert!(x.contains("<time><senza-misura/></time>"));
+        let ev = readback::parse_events(&x).unwrap();
+        assert_eq!(ev.bar_ticks, [2880, 4800, 1920]);
+        assert!(part(&x, 2).contains("<rest measure=\"yes\"/><duration>3</duration>"));
+        assert!(c("time none\nbar 1\nV: c5/4 d5 e5\nP.1: c4/2\n")
+            .unwrap_err()
+            .contains("other voices"));
+        // a part's own: the piano unmeasured under a voice in 2/4 lasts as long as the voice
+        let x = c("time 2/4\ntime P none\nbar 1\nV: c5/2\nP.1: c4/8 d4 e4 f4\n").unwrap();
+        assert!(
+            part(&x, 2).contains("<senza-misura/>") && !part(&x, 1).contains("<senza-misura/>")
+        );
+    }
+
+    #[test]
+    fn a_drum_part_is_unpitched_and_a_staff_says_its_lines() {
+        let x = compile(
+            "part D \"Drums\" drums\npart G \"Guitar\"\ntime 2/4\nstaff D.1 lines=1\nclef G.1 tab\nstaff G.1 tuning=e2,a2,d3,g3,b3,e4\n\
+             bar 1\nD: e4/4-head:x <e4 g5>\nG: e2/4-string6-fret0 \\clef:percussion c5 \n\
+             bar 2\nD: \\clef:treble e4/4~ e4\nG: c5/4 \\clef:treble c5\n",
+        )
+        .unwrap()
+        .musicxml;
+        // channel 10, a percussion clef unless another is said, a staff of one line
+        assert!(x.contains("<midi-channel>10</midi-channel>"));
+        assert!(part(&x, 1).contains(
+            "<clef><sign>percussion</sign><line>2</line></clef><staff-details><staff-lines>1</staff-lines></staff-details></attributes>"
+        ));
+        assert!(part(&x, 1).contains(
+            "<note><unpitched><display-step>E</display-step><display-octave>4</display-octave></unpitched><duration>1</duration><voice>1</voice><type>quarter</type><notehead>x</notehead></note>"
+        ));
+        assert_eq!(part(&x, 1).matches("<unpitched>").count(), 3);
+        // under another clef from bar 2 the notes are pitches again
+        assert_eq!(part(&x, 1).matches("<pitch>").count(), 2);
+        // a clef change inside a bar is followed too, into the next bar
+        assert_eq!(part(&x, 2).matches("<unpitched>").count(), 2);
+        assert_eq!(part(&x, 2).matches("<pitch>").count(), 2);
+        // the tablature staff's six strings, from the lowest line up
+        assert!(part(&x, 2).contains("<staff-details><staff-lines>6</staff-lines><staff-tuning line=\"1\"><tuning-step>E</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>"));
+        assert!(part(&x, 2).contains("<staff-tuning line=\"6\"><tuning-step>E</tuning-step><tuning-octave>4</tuning-octave></staff-tuning></staff-details>"));
+        assert!(err("staff V.1\nbar 1\nV: f4/2\n").contains("lines"));
+        // the drums of the staff's places: an instrument each, named by the notes there
+        let x = compile(
+            "part D \"Drums\" drums\ntime 2/4\ndrum D f4 36 \"Bass Drum\"\ndrum D c5 38\ndrum D c5:x 37 \"Side Stick\"\n\
+             bar 1\nD: f4/4 <f4 c5>/16 c5-head:x c5-head:diamond g5-head:x\n",
+        )
+        .unwrap()
+        .musicxml;
+        assert!(x.contains(
+            "<score-instrument id=\"P1-D1\"><instrument-name>Bass Drum</instrument-name></score-instrument>\n      <score-instrument id=\"P1-D2\"><instrument-name>Drum 38</instrument-name></score-instrument>\n      <score-instrument id=\"P1-D3\"><instrument-name>Side Stick</instrument-name></score-instrument>\n      <midi-instrument id=\"P1-I1\">"
+        ));
+        assert!(x.contains("<midi-instrument id=\"P1-D1\"><midi-channel>10</midi-channel><midi-program>1</midi-program><midi-unpitched>37</midi-unpitched></midi-instrument>"));
+        assert_eq!(
+            x.matches("</unpitched><duration>4</duration><instrument id=\"P1-D1\"/><voice>")
+                .count(),
+            1
+        );
+        assert_eq!(x.matches("<instrument id=\"P1-D1\"/>").count(), 2);
+        // a place's drum by the head: the x there is the side stick, any other head the snare
+        assert_eq!(x.matches("<instrument id=\"P1-D2\"/>").count(), 2);
+        assert_eq!(x.matches("<instrument id=\"P1-D3\"/>").count(), 1);
+        // a place with no drum said is the part's own instrument
+        assert_eq!(x.matches("<instrument id=\"P1-I1\"/>").count(), 1);
+        assert!(compile(
+            "part D \"Drums\" drums\ntime 2/4\ndrum D f4 36\ndrum D f4 38\nbar 1\nD: f4/2\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_transposing_part_sounds_where_it_says() {
+        // a clarinet in B flat (a written c4 sounds bf3), a guitar an octave down, a piccolo
+        // an octave up; each is written as printed, in its own key
+        let x = compile(
+            "part C \"Clarinet in B flat\" in=bf3\npart G \"Guitar\" in=c3\npart K \"Piccolo\" in=c5\npart H \"Horn in F\" in=f3\n\
+             key 0 major\nkey C 2 major\nkey H 1 major\ntime 2/4\nbar 1\nC: d4/2\nG: c4/2\nK: c5/2\nH: g4/2\n",
+        )
+        .unwrap()
+        .musicxml;
+        assert!(part(&x, 1)
+            .contains("<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>"));
+        assert!(part(&x, 2).contains("<transpose><diatonic>0</diatonic><chromatic>0</chromatic><octave-change>-1</octave-change></transpose>"));
+        assert!(part(&x, 3).contains("<transpose><diatonic>0</diatonic><chromatic>0</chromatic><octave-change>1</octave-change></transpose>"));
+        assert!(part(&x, 4)
+            .contains("<transpose><diatonic>-4</diatonic><chromatic>-7</chromatic></transpose>"));
+        // read back, the notes are where they sound: all four a C
+        let ev = readback::parse_events(&x).unwrap();
+        let ps: Vec<u8> = ev.notes.iter().map(|n| n.pitch).collect();
+        assert_eq!(ps, [60, 48, 84, 60]);
     }
 
     #[test]
