@@ -2438,6 +2438,14 @@ fn read_system(
             }
         }
     }
+    // a voice of rests alone, as printed, beside one that fills the bar
+    for (b, voices) in all_voices.iter_mut().enumerate() {
+        for (i, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.is_err()) {
+            if let Some(read) = crate::staff::rests_apart(&per_bar[b][i], sp, len_of(i, b), false) {
+                *v = Ok(read);
+            }
+        }
+    }
     // a bar shorter than its time with no new time signature printed (a 2/4 bar in 4/4): where
     // a staff's bar does not add up, the bar is short if every staff then fills one shorter
     // length, two of them at least, one with notes (a staff of printed rests alone holds them)
