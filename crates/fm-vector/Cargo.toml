@@ -11,6 +11,7 @@ publish = false
 fm-transcribe.workspace = true
 # embed-fonts: substitutes for the 14 standard fonts a PDF may leave out (its words in Times or
 # Helvetica, not embedded), so their letters are still read. No images: none are read.
+hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
 

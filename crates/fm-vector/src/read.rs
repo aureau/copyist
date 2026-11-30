@@ -281,7 +281,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
     }
     if systems.iter().any(|s| pages[s.page].size == 0.0) {
         return Err(refuse(
-            "its music font is not one whose glyphs this reader knows (not SMuFL: a LilyPond PDF, or an older Sibelius or Finale font)",
+            "its music font is not one whose glyphs this reader knows (its music drawn as pictures or bare outlines, or a font with no table here)",
         ));
     }
     let parts = layout::parts(pages, &systems);

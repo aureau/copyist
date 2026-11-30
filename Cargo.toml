@@ -12,6 +12,8 @@ repository = "https://github.com/fermata-music/copyist"
 fm-transcribe = { path = "crates/fm-transcribe" }
 anyhow = "1"
 hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }
+# the PDF library's fonts, for the names a font gives its glyphs (LilyPond's have no other)
+hayro-font = { version = "0.5", default-features = false }
 hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
 # the tests and examples read the compiled MusicXML back with it
 readback = { path = "crates/readback" }

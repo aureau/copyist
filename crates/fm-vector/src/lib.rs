@@ -18,7 +18,8 @@
 //! printed beams that differ from the beat, and the words of each voice, hyphens and held
 //! syllables included; and over and under the staves (`marks.rs`) hairpins, words, a tempo and
 //! its metronome mark, rehearsal marks, chord symbols, the pedal and ottava lines. The music
-//! fonts before SMuFL (Sibelius's, Finale's, capella's, Doremi) are read as SMuFL (`legacy.rs`).
+//! fonts before SMuFL (Sibelius's, Finale's, capella's, Doremi) are read as SMuFL (`legacy.rs`),
+//! as are LilyPond's, by its glyphs' names (`lilypond.rs`), and MuseScore's old one (`mscore.rs`).
 //! A staff's bar it cannot time (two voices that do not add up however its rests are given out),
 //! or whose notes do not stand where the other staves' say they start (`columns.rs`), is left as
 //! a bar's rest and listed, saying where and why; a scan, or a PDF in a music font it does not
@@ -33,9 +34,13 @@ mod jumps;
 mod key;
 mod layout;
 mod legacy;
+mod lilypond;
 mod longbars;
 mod lyrics;
 mod marks;
+mod mscore;
+#[doc(hidden)]
+pub mod names;
 mod page;
 mod passing;
 mod read;

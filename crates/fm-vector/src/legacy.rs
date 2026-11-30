@@ -29,6 +29,9 @@ pub enum Role {
     Companion,
     /// A companion whose glyphs the reader has no use for (figured bass, metronome marks).
     Unread,
+    /// MuseScore's own font before SMuFL, its glyphs known by their Unicode (`mscore.rs`), and
+    /// how large its em is drawn next to the font size the PDF says.
+    MScore(crate::mscore::Font, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
