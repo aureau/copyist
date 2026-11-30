@@ -2031,6 +2031,14 @@ fn turned_tail(
     None
 }
 
+/// A printed whole rest alone in a bar of another length than four quarters: the whole bar's
+/// rest, in a first or last bar too (which may be short: its length is the other staves' to say,
+/// not four quarters).
+fn whole_rest_alone(events: &[Ev], bar_len: Q) -> bool {
+    matches!(events, [e] if matches!(e.rest, Rest::Printed(_)) && e.dur == Q::int(4))
+        && bar_len != Q::int(4)
+}
+
 fn voices_untimed(
     mut events: Vec<Ev>,
     sp: f64,
@@ -2074,6 +2082,10 @@ fn voices_untimed(
     }
     if !together {
         let t = total(&events);
+        if whole_rest_alone(&events, bar_len) {
+            events[0].rest = Rest::Bar;
+            return Ok(vec![events]);
+        }
         if t == bar_len || (short && t < bar_len && !t.is_zero()) {
             return Ok(vec![events]);
         }
@@ -2565,6 +2577,19 @@ mod tests {
         let mut e = Ev::new(vec![g], None, Some(up));
         e.dur = dur;
         e
+    }
+
+    #[test]
+    fn a_whole_rest_alone_is_the_bars_rest_in_a_first_or_last_bar_too() {
+        // 9/8, a bar that may be short: the whole rest is not four quarters of it
+        let len = Q::new(9, 2);
+        let v = voices_of(vec![rest(10.0, 2.0, Q::int(4))], 1.0, len, None, true).unwrap();
+        assert_eq!(v[0][0].rest, Rest::Bar);
+        assert!(whole_rest_alone(&[rest(10.0, 2.0, Q::int(4))], len));
+        // a half rest alone in a bar that may be short is what it says, and in 4/4 a whole rest
+        // is four quarters
+        assert!(!whole_rest_alone(&[rest(10.0, 2.0, Q::int(2))], len));
+        assert!(!whole_rest_alone(&[rest(10.0, 2.0, Q::int(4))], Q::int(4)));
     }
 
     #[test]

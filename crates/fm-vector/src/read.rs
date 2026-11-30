@@ -1038,6 +1038,80 @@ fn band_floor(pg: &Page, last: &Staff, sp: f64) -> f64 {
     (last.bottom() + 6.0 * sp).min((last.bottom() + below) / 2.0)
 }
 
+/// What a staff's voices hold of a bar: its longest voice's time; none where it only rests
+/// through the bar.
+fn held_by(voices: &[Vec<Ev>]) -> Option<Q> {
+    voices
+        .iter()
+        .filter(|v| v.iter().any(|e| e.rest != crate::staff::Rest::Bar))
+        .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
+        .max()
+}
+
+/// A bar that may be short (a score's first or last), read so: where one staff's notes fill the
+/// whole bar, the bar is not short, and each staff read as shorter (some of its rests hidden) is
+/// read again as in any other bar: its voices fill the bar or it is left unread. Where the bar is
+/// short and the staves with notes agree how long it is (and one staff more, of notes or rests),
+/// a staff of rests alone that rests for less has rests hidden too: it rests through the bar.
+fn not_short_where_filled(voices: &mut BarVoices, evs: &[Vec<Ev>], sp: f64, len: Q, right: f64) {
+    let noted = |vs: &Vec<Vec<Ev>>| vs.iter().flatten().any(|e| e.is_note());
+    let lengths: BTreeSet<Q> = voices
+        .iter()
+        .filter_map(|v| v.as_ref().ok())
+        .filter(|vs| noted(vs))
+        .filter_map(|vs| held_by(vs))
+        .collect();
+    let Some(&longest) = lengths.iter().next_back() else {
+        return;
+    };
+    // (agreed: by every staff with notes, and by two staves at least)
+    let as_long =
+        |v: &Result<Vec<Vec<Ev>>, String>| v.as_ref().is_ok_and(|vs| held_by(vs) == Some(longest));
+    let agreed = lengths.len() == 1 && voices.iter().filter(|v| as_long(v)).count() >= 2;
+    for (v, ev) in voices.iter_mut().zip(evs) {
+        let shorter = v.as_ref().is_ok_and(|vs| {
+            held_by(vs).is_some_and(|h| h < longest) && (longest == len || !noted(vs))
+        });
+        if shorter && (longest == len || agreed) {
+            *v = voices_of(ev.clone(), sp, longest, Some(right), false).map_err(|e| e.0);
+        }
+    }
+}
+
+/// Whether a staff's voices were filled out with blank time (rests the program hid).
+fn padded(voices: &[Vec<Ev>]) -> bool {
+    let blank = |e: &Ev| e.rest == crate::staff::Rest::Blank;
+    voices.iter().flatten().any(blank)
+}
+
+/// A bar shorter than its time where some staff has two voices, one with rests hidden: the bar's
+/// length is what two staves at least, each a single line of notes and rests, both hold; and it
+/// is the bar's if every staff then reads as a whole bar of that length with nothing over. The
+/// staves' voices so read.
+fn short_as_its_lines_say(
+    evs: &[Vec<Ev>],
+    sp: f64,
+    len: Q,
+    right: f64,
+) -> Option<Vec<Vec<Vec<Ev>>>> {
+    let lines: Vec<Q> = evs
+        .iter()
+        .filter_map(|ev| voices_of(ev.clone(), sp, len, Some(right), true).ok())
+        .filter(|vs| vs.len() == 1 && vs[0].iter().any(|e| e.is_note()) && !padded(vs))
+        .filter_map(|vs| held_by(&vs))
+        .collect();
+    let short = *lines.first()?;
+    if lines.len() < 2 || lines.iter().any(|&l| l != short) || short >= len {
+        return None;
+    }
+    let read: Vec<Vec<Vec<Ev>>> = evs
+        .iter()
+        .map(|ev| voices_of(ev.clone(), sp, short, Some(right), false).ok())
+        .collect::<Option<_>>()?;
+    let whole = read.iter().all(|vs| held_by(vs).is_none_or(|h| h == short));
+    whole.then_some(read)
+}
+
 /// A bar's rest standing for a staff's bar: one left unread, or with nothing in it.
 fn bar_rest(len: Q, x: f64) -> Ev {
     let mut rest = Ev::spacer(len, x);
@@ -2071,6 +2145,14 @@ fn read_system(
                 .collect()
         })
         .collect();
+    // a first or last bar that a staff's notes fill is not short: a staff read as shorter there
+    // (its rests hidden) is read as any bar's
+    for b in 0..groups.len() {
+        if (first_piece && b == 0) || (last_piece && b == groups.len() - 1) {
+            let (len, right) = (bar_len(bar_times[b]), edges[b + 1]);
+            not_short_where_filled(&mut all_voices[b], &per_bar[b], sp, len, right);
+        }
+    }
     // a rest out between two staves of one part may be either's: where a staff's bar does not
     // add up, its rests in the gap go to the staff beside, if both then do
     let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
@@ -2168,9 +2250,10 @@ fn read_system(
             continue;
         }
         // a staff whose notes fill the whole bar says the bar is not short
+        // (one filled out with time that is not printed says nothing)
         let full = all_voices[b].iter().any(|v| {
             v.as_ref()
-                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()))
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()) && !padded(vs))
         });
         if full {
             continue;
@@ -2182,6 +2265,15 @@ fn read_system(
         let Ok(tried) = tried.into_iter().collect::<Res<Vec<_>>>() else {
             continue;
         };
+        // (where a staff was read as full only by time that is not printed, the short reading
+        // must need none)
+        let noted_ok = |v: &Result<Vec<Vec<Ev>>, String>| {
+            v.as_ref()
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()))
+        };
+        if all_voices[b].iter().any(noted_ok) && tried.iter().any(|vs| padded(vs)) {
+            continue;
+        }
         // each staff's length: its longest voice's, a bar's rest none
         let lengths: Vec<Option<Q>> = tried
             .iter()
@@ -2220,6 +2312,9 @@ fn read_system(
             for (i, v) in tried.into_iter().enumerate() {
                 all_voices[b][i] = Ok(v);
             }
+        } else if let Some(read) = short_as_its_lines_say(&per_bar[b], sp, len, edges[b + 1]) {
+            short_bars.insert(b);
+            all_voices[b] = read.into_iter().map(Ok).collect();
         }
     }
     for i in 0..mine.len() {
@@ -2286,7 +2381,8 @@ fn read_system(
             .iter()
             .flat_map(|vs| vs.iter())
             .filter(|v| v.iter().all(|e| e.rest != crate::staff::Rest::Bar))
-            .map(|v| v.iter().map(|e| e.dur).sum::<Q>())
+            // (a grace note takes no time of the bar)
+            .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
             .max()
             .unwrap_or(len);
         let pickup = first_piece && b == 0 && held < len;
@@ -4331,6 +4427,85 @@ mod tests {
         let mut glyphs = Vec::new();
         past_band(&pg, 118.0, -1.0, 114.0, (0.0, 100.0), 1.0, &mut glyphs);
         assert!(glyphs.is_empty());
+    }
+
+    fn note_at(x: f64, dur: Q, up: bool) -> Ev {
+        let mut e = Ev::new(vec![glyph(0xE0A4, x, x + 1.2, 10.0)], None, Some(up));
+        e.dur = dur;
+        e
+    }
+
+    fn rest_at(x: f64, dur: Q) -> Ev {
+        let mut e = Ev::new(Vec::new(), None, None);
+        e.rest = crate::staff::Rest::Printed(glyph(0xE4E5, x, x + 1.0, 10.0));
+        e.dur = dur;
+        e.x = x;
+        e
+    }
+
+    fn read_short(evs: &[Vec<Ev>], len: Q) -> BarVoices {
+        evs.iter()
+            .map(|ev| voices_of(ev.clone(), 1.0, len, Some(40.0), true).map_err(|e| e.0))
+            .collect()
+    }
+
+    #[test]
+    fn a_last_bar_one_staff_fills_is_not_short_for_the_others() {
+        // 4/4: the right hand's four quarters fill the bar; the left has a half rest at the
+        // third beat and nothing printed before it
+        let full: Vec<Ev> = (0..4)
+            .map(|k| note_at(10.0 * k as f64, Q::ONE, true))
+            .collect();
+        let evs = vec![full, vec![rest_at(20.0, Q::int(2))]];
+        let mut voices = read_short(&evs, Q::int(4));
+        assert_eq!(held_by(voices[1].as_ref().unwrap()), Some(Q::int(2)));
+        not_short_where_filled(&mut voices, &evs, 1.0, Q::int(4), 40.0);
+        // it rests through the bar
+        assert_eq!(held_by(voices[1].as_ref().unwrap()), None);
+        assert_eq!(held_by(voices[0].as_ref().unwrap()), Some(Q::int(4)));
+    }
+
+    #[test]
+    fn a_short_bars_staff_of_fewer_rests_rests_through_it() {
+        // a last bar of one quarter in 4/4: the voice's quarter rest, the left hand's eighth
+        // chord and eighth rest, and the right hand's eighth rest alone under the second eighth
+        let half = Q::new(1, 2);
+        let evs = vec![
+            vec![rest_at(0.0, Q::ONE)],
+            vec![rest_at(5.0, half)],
+            vec![note_at(0.0, half, false), rest_at(5.0, half)],
+        ];
+        let mut voices = read_short(&evs, Q::int(4));
+        not_short_where_filled(&mut voices, &evs, 1.0, Q::int(4), 40.0);
+        assert_eq!(held_by(voices[0].as_ref().unwrap()), Some(Q::ONE));
+        assert_eq!(held_by(voices[1].as_ref().unwrap()), None);
+        assert_eq!(held_by(voices[2].as_ref().unwrap()), Some(Q::ONE));
+        // with no second staff as long as the notes', nothing says which is right
+        let evs = vec![evs[1].clone(), evs[2].clone()];
+        let mut voices = read_short(&evs, Q::int(4));
+        not_short_where_filled(&mut voices, &evs, 1.0, Q::int(4), 40.0);
+        assert_eq!(held_by(voices[0].as_ref().unwrap()), Some(half));
+    }
+
+    #[test]
+    fn a_bar_two_single_lines_make_short_is_short_for_two_voices_too() {
+        // 3/4 with no 2/4 printed: the voice sings two quarters, the left hand plays a quarter
+        // and rests one, the right hand has a half note under two quarters
+        let line = vec![note_at(0.0, Q::ONE, true), note_at(10.0, Q::ONE, true)];
+        let left = vec![note_at(0.0, Q::ONE, false), rest_at(10.0, Q::ONE)];
+        let two = vec![
+            note_at(0.0, Q::int(2), false),
+            note_at(0.0, Q::ONE, true),
+            note_at(10.0, Q::ONE, true),
+        ];
+        let evs = vec![line.clone(), two.clone(), left];
+        let read = short_as_its_lines_say(&evs, 1.0, Q::int(3), 40.0).unwrap();
+        assert!(read.iter().all(|vs| held_by(vs) == Some(Q::int(2))));
+        assert_eq!(read[1].len(), 2);
+        // one line alone does not say so, nor do lines that fill the bar
+        assert!(short_as_its_lines_say(&[line.clone(), two], 1.0, Q::int(3), 40.0).is_none());
+        let evs = vec![line.clone(), line];
+        assert!(short_as_its_lines_say(&evs, 1.0, Q::int(2), 40.0).is_none());
     }
 
     #[test]
