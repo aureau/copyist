@@ -1416,9 +1416,12 @@ fn voices_untimed(
     let free: Vec<usize> = (0..events.len())
         .filter(|&i| !by_stem(&events[i]))
         .collect();
+    let stemless = free.len().min(10);
+    let free = with_solo_ends(free, &events, sp, together, short);
     let free = &free[..free.len().min(10)];
     let mut flips: Vec<u32> = (0..1u32 << free.len()).collect();
-    flips.sort_by_key(|m| m.count_ones());
+    // (the notes alone moved only where the stems and heights do not do)
+    flips.sort_by_key(|m| (m >> stemless != 0, m.count_ones()));
     let mut first_err = None;
     for m in flips {
         let mut upper = guess.clone();
@@ -1439,13 +1442,125 @@ fn voices_untimed(
             continue; // a voice of rests alone is no voice
         }
         match fill_two(v1, v2, sp, bar_len, right, short) {
-            Ok(v) => return Ok(v),
+            Ok(v) => {
+                let moved: Vec<&Ev> = (stemless..free.len())
+                    .filter(|&k| m >> k & 1 == 1)
+                    .map(|k| &events[free[k]])
+                    .collect();
+                if moved_where_silent(&v, &moved) {
+                    return Ok(v);
+                }
+                first_err.get_or_insert(Untaken::new(TWO_VOICES));
+            }
             Err(e) => {
                 first_err.get_or_insert(e);
             }
         }
     }
     Err(first_err.unwrap_or_else(|| Untaken::new(TWO_VOICES)))
+}
+
+/// The notes a bar starts or ends with where nothing sounds with them (one voice alone, before
+/// two part or after they meet again): their stems need not say their voice, for the voice
+/// alone there may be stemmed either way. Added to `free`, after it, where the voices split
+/// by stems do not fill the bar. Where no notes sound at once anywhere in the bar, the runs
+/// stemmed one way that it starts and ends with. Not in a bar that may be short.
+fn with_solo_ends(
+    mut free: Vec<usize>,
+    events: &[Ev],
+    sp: f64,
+    together: bool,
+    short: bool,
+) -> Vec<usize> {
+    // a bar that may be short: its length is the voices', which would then not be told
+    if short {
+        return free;
+    }
+    let alone = |i: usize| {
+        (0..events.len()).all(|j| {
+            j == i
+                || (events[i].x - events[j].x).abs() >= 0.6 * sp
+                || !(events[i].is_note() || events[j].is_note())
+        })
+    };
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| events[a].x.total_cmp(&events[b].x));
+    let notes: Vec<usize> = order
+        .iter()
+        .cloned()
+        .filter(|&i| events[i].is_note())
+        .collect();
+    let (Some(&first), Some(&last)) = (notes.first(), notes.last()) else {
+        return free;
+    };
+    // (with nothing at once: a run stemmed one way up to a note stemmed the other)
+    let run = |ids: &mut dyn Iterator<Item = usize>, end: usize| -> Vec<usize> {
+        let way = events[end].up;
+        let mut got = Vec::new();
+        for i in ids {
+            if !alone(i) {
+                break;
+            }
+            if !together && events[i].is_note() && events[i].up != way {
+                let turns = matches!((way, events[i].up), (Some(a), Some(b)) if a != b);
+                return if turns { got } else { Vec::new() };
+            }
+            got.push(i);
+        }
+        if together {
+            got
+        } else {
+            Vec::new()
+        }
+    };
+    let mut solo = run(&mut order.iter().cloned(), first);
+    solo.extend(run(&mut order.iter().rev().cloned(), last));
+    for i in solo {
+        if events[i].is_note() && !free.contains(&i) {
+            free.push(i);
+        }
+    }
+    free
+}
+
+/// Notes moved from the voice their stems say to the other (a voice alone, stemmed the other
+/// way): only where the voice they leave has nothing printed while they sound, and sounds
+/// from the bar's start or to its end.
+fn moved_where_silent(voices: &[Vec<Ev>], moved: &[&Ev]) -> bool {
+    let spans = |v: &[Ev]| -> Vec<(Q, Q)> {
+        let mut t = Q::ZERO;
+        v.iter()
+            .map(|e| {
+                let s = (t, t + e.takes());
+                t += e.takes();
+                s
+            })
+            .collect()
+    };
+    for (a, va) in voices.iter().enumerate() {
+        let sa = spans(va);
+        for (e, &(t0, t1)) in va.iter().zip(&sa) {
+            if !moved.iter().any(|m| m.x == e.x && m.y() == e.y()) {
+                continue;
+            }
+            for (b, vb) in voices.iter().enumerate() {
+                if b == a {
+                    continue;
+                }
+                let sb = spans(vb);
+                let busy = vb.iter().zip(&sb).any(|(o, &(u0, u1))| {
+                    o.rest != Rest::Blank && u0 < t1.max(t0 + Q::new(1, 64)) && t0 < u1
+                });
+                // and that voice sounds on from the bar's start, or on to its end (it ends
+                // before the voice alone, or enters after it), not between two stretches alone
+                let blank = |e: Option<&Ev>| e.is_some_and(|e| e.rest == Rest::Blank);
+                if busy || (blank(vb.first()) && blank(vb.last())) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Two voices as split: each fills the bar, or one does and the other's notes stand with its
@@ -1690,6 +1805,68 @@ mod tests {
         let lens: Vec<Q> = v[1].iter().map(|e| e.dur).collect();
         assert_eq!(lens, vec![Q::int(2), Q::int(1), Q::int(1)]);
         assert_eq!(v[1][0].rest, Rest::Blank);
+    }
+
+    #[test]
+    fn two_voices_that_meet_again_end_the_bar_as_one() {
+        // a half over two quarters; then one voice, its chords stemmed up and then down
+        let ev = vec![
+            note(0.0, 6.0, Q::int(2), true),
+            note(0.5, 9.0, Q::ONE, false),
+            note(3.0, 9.5, Q::ONE, false),
+            note(6.0, 5.0, Q::ONE, true),
+            note(9.0, 4.0, Q::ONE, false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(12.0), false).unwrap();
+        assert_eq!(v[0].len(), 3);
+        assert_eq!(total(&v[0]), Q::int(4));
+        let lens: Vec<Q> = v[1].iter().map(|e| e.dur).collect();
+        assert_eq!(lens, vec![Q::ONE, Q::ONE, Q::int(2)]);
+        assert_eq!(v[1][2].rest, Rest::Blank);
+    }
+
+    #[test]
+    fn one_voice_that_parts_into_two_starts_the_bar_alone() {
+        // an eighth and two sixteenths stemmed down, then a dotted half stemmed up over two
+        // quarters entering a beat after it; nothing sounds at once where it starts
+        let s = Q::new(1, 4);
+        let ev = vec![
+            note(1.3, 7.0, Q::new(1, 2), false),
+            note(4.1, 6.5, s, false),
+            note(5.9, 5.5, s, false),
+            note(7.8, 5.5, Q::int(3), true),
+            note(10.4, 9.0, Q::ONE, false),
+            note(14.5, 7.0, Q::ONE, false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(19.2), false).unwrap();
+        assert_eq!(v[0].len(), 4);
+        assert_eq!(total(&v[0]), Q::int(4));
+        let lens: Vec<Q> = v[1].iter().map(|e| e.dur).collect();
+        assert_eq!(lens, vec![Q::int(2), Q::ONE, Q::ONE]);
+        assert_eq!(v[1][0].rest, Rest::Blank);
+    }
+
+    #[test]
+    fn a_note_is_moved_from_its_stem_s_voice_only_where_that_voice_is_silent() {
+        let a = note(0.0, 5.0, Q::int(2), true);
+        let b = note(4.0, 5.0, Q::int(2), true);
+        let c = note(0.0, 9.0, Q::int(2), false);
+        let blank = Ev::spacer(Q::int(2), 4.0);
+        let gap = Ev::spacer(Q::ONE, 0.0);
+        let d = note(1.0, 9.0, Q::ONE, false);
+        let end = Ev::spacer(Q::int(2), 2.0);
+        // `b` sounds where the lower voice is blank
+        let quiet = [vec![a.clone(), b.clone()], vec![c.clone(), blank.clone()]];
+        assert!(moved_where_silent(&quiet, &[&b]));
+        // where the lower voice has a note
+        let busy = [
+            vec![a.clone(), b.clone()],
+            vec![c, note(4.0, 9.0, Q::int(2), false)],
+        ];
+        assert!(!moved_where_silent(&busy, &[&b]));
+        // where the lower voice sounds only between two stretches of the upper one alone
+        let between = [vec![a, b.clone()], vec![gap, d, end]];
+        assert!(!moved_where_silent(&between, &[&b]));
     }
 
     #[test]
