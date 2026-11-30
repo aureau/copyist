@@ -133,12 +133,23 @@ fn groups(pair: &[Vec<Ev>; 2], was: &[Was], sp: f64) -> Vec<Group> {
     };
     for s in 0..2 {
         let evs = &pair[s];
+        // (of a beam some of whose notes are in a tuplet, the others that follow one another)
+        let mut runs_of: Vec<(Vec<usize>, bool)> = Vec::new();
         for beam in beams(evs) {
+            let whole = beam.iter().all(|&i| free(&evs[i]));
+            let mut run: Vec<usize> = Vec::new();
+            for &i in &beam {
+                match free(&evs[i]) {
+                    true => run.push(i),
+                    false => runs_of.push((std::mem::take(&mut run), whole)),
+                }
+            }
+            runs_of.push((run, whole));
+        }
+        for (beam, whole) in runs_of.into_iter().filter(|r| !r.0.is_empty()) {
             let d = evs[beam[0]].dur;
             let n = beam.len();
-            if !beam.iter().all(|&i| free(&evs[i]) && evs[i].dur == d)
-                || d > Q::new(1, 2)
-                || !(2..=12).contains(&n)
+            if !beam.iter().all(|&i| evs[i].dur == d) || d > Q::new(1, 2) || !(2..=12).contains(&n)
             {
                 continue;
             }
@@ -187,7 +198,7 @@ fn groups(pair: &[Vec<Ev>; 2], was: &[Was], sp: f64) -> Vec<Group> {
                     let g = Group {
                         members: three.to_vec(),
                         ratio: ratio.unwrap_or((3, 2)),
-                        shown: n == 3 || ratio.is_some(),
+                        shown: (n == 3 && whole) || ratio.is_some(),
                         number,
                     };
                     push(g, &mut out);
@@ -325,6 +336,9 @@ pub struct Two<'a> {
     pub sp: f64,
     pub len: Q,
     pub right: Option<f64>,
+    /// No time may be made up beside the tuplets' line: the bar may be a short one (a
+    /// pickup), which only a reading that fills it with what is printed shows to be whole.
+    pub strict: bool,
 }
 
 /// When each note starts, how long it lasts and where it stands: what tells two readings apart.
@@ -376,7 +390,7 @@ fn each_alone(two: &Two, evs: &[Vec<Ev>; 2], pick: &Pick) -> Option<[Vec<Vec<Ev>
     if pick.groups.iter().any(across) {
         return None;
     }
-    let unshown = pick.groups.iter().any(|g| !g.shown);
+    let unshown = two.strict || pick.groups.iter().any(|g| !g.shown);
     let blank = |e: &Ev| e.rest == Rest::Blank;
     let made_up = |v: &Vec<Ev>| {
         v.iter().any(blank)
@@ -428,7 +442,7 @@ fn with_a_line(two: &Two, evs: &[Vec<Ev>; 2], pick: &Pick) -> Option<[Vec<Vec<Ev
     let [a, b] = passing::line_between(&p)?;
     let [ra, rb] = again;
     let voices = [a.or(ra)?, b.or(rb)?];
-    let unshown = pick.groups.iter().any(|g| !g.shown);
+    let unshown = two.strict || pick.groups.iter().any(|g| !g.shown);
     let made_up = |v: &Vec<Ev>| {
         v.iter().any(|e| e.rest == Rest::Blank)
             && (v.iter().any(|e| timed(e) && e.tuplets.is_empty()) || !v.iter().any(timed))
@@ -542,27 +556,47 @@ pub fn read_pair(two: &Two) -> Option<Read> {
         sp: two.sp,
         len: two.len,
         right: two.right,
+        strict: two.strict,
     };
     one_reading(&back, &was)
 }
 
 /// One bar's staves: each part's two staves of which one at least does not read are read with
-/// the tuplets shared between them ([`read_pair`]).
+/// the tuplets shared between them ([`read_pair`]); `strict` in a bar that may be short.
 pub fn tuplets_between(
     events: &mut [Vec<Ev>],
     voices: &mut [Result<Vec<Vec<Ev>>, String>],
     names: &[String],
     sp: f64,
     lens: &[Q],
-    right: Option<f64>,
+    (right, strict): (Option<f64>, bool),
 ) {
     let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
     for i in 0..voices.len().saturating_sub(1) {
         let j = i + 1;
-        if part(&names[i]) != part(&names[j])
-            || (voices[i].is_ok() && voices[j].is_ok())
-            || lens[i] != lens[j]
-        {
+        if part(&names[i]) != part(&names[j]) || lens[i] != lens[j] {
+            continue;
+        }
+        // both read, one of them as nothing but one printed rest shorter than the bar (held to
+        // be its bar's rest, or filled out with blank time): the rest may be a tuplet's whose
+        // other notes are on the other staff
+        let alone = |k: usize| -> Vec<f64> {
+            let printed: Vec<&Ev> = events[k].iter().filter(|e| timed(e)).collect();
+            let resting = voices[k].as_ref().is_ok_and(|vs| {
+                !vs.iter().flatten().any(|e| e.is_note())
+                    && vs.iter().all(|v| {
+                        v.iter().any(|e| e.rest == Rest::Blank)
+                            || v.iter().map(|e| e.takes()).sum::<Q>() < lens[k]
+                    })
+            });
+            match printed[..] {
+                [e] if resting && !e.is_note() && e.dur < lens[k] => vec![e.x],
+                _ => Vec::new(),
+            }
+        };
+        let both = voices[i].is_ok() && voices[j].is_ok();
+        let lone = [alone(i), alone(j)];
+        if both && lone.iter().all(|l| l.is_empty()) {
             continue;
         }
         let len = lens[i];
@@ -573,13 +607,28 @@ pub fn tuplets_between(
             .collect();
         let two = Two {
             events: [&events[i], &events[j]],
-            read: [voices[i].as_deref().ok(), voices[j].as_deref().ok()],
+            read: match both {
+                true => [None, None],
+                false => [voices[i].as_deref().ok(), voices[j].as_deref().ok()],
+            },
             others: &others,
             sp,
             len,
             right,
+            strict,
         };
-        if let Some(([a, b], [va, vb])) = read_pair(&two) {
+        let read = read_pair(&two).filter(|(evs, _)| {
+            // (read again only for the rest: it is in a tuplet now)
+            !both
+                || (0..2).all(|s| {
+                    lone[s].iter().all(|&x| {
+                        evs[s]
+                            .iter()
+                            .any(|e| e.x == x && !e.is_note() && !e.tuplets.is_empty())
+                    })
+                })
+        });
+        if let Some(([a, b], [va, vb])) = read {
             events[i] = a;
             events[j] = b;
             voices[i] = Ok(va);
@@ -704,6 +753,7 @@ mod tests {
             sp: 1.0,
             len: Q::int(len),
             right: Some(40.0),
+            strict: false,
         }
     }
 
@@ -760,6 +810,84 @@ mod tests {
         let mut plain = lower[..3].to_vec();
         plain.push(note(9.0, 40.0, Q::ONE, true));
         assert!(read_pair(&two(&upper, &plain, 2)).is_none());
+    }
+
+    #[test]
+    fn a_rest_read_as_its_bar_s_rest_is_the_triplet_s_where_the_other_staff_has_its_notes() {
+        let (upper, lower) = rest_above();
+        let (e, third) = (Q::new(1, 2), Q::new(1, 3));
+        let names: Vec<String> = ["P.1", "P.2"].iter().map(|s| s.to_string()).collect();
+        // both staves read: the upper as its bar's rest (one printed rest, shorter than the
+        // bar), the lower with the two eighths plain and the beam of three a triplet
+        let mut held = Ev::spacer(e, 0.0);
+        held.rest = Rest::Bar;
+        let mut as_read = lower.clone();
+        for n in as_read[3..].iter_mut() {
+            n.tuplets = vec![(3, 2, 99)];
+            n.dur = third;
+        }
+        let was = vec![vec![as_read[0].clone()], as_read[1..].to_vec()];
+        let mut events = vec![upper.clone(), as_read.clone()];
+        let mut voices = vec![Ok(vec![vec![held.clone()]]), Ok(was.clone())];
+        let lens = [Q::int(2), Q::int(2)];
+        let how = (Some(40.0), false);
+        tuplets_between(&mut events, &mut voices, &names, 1.0, &lens, how);
+        // the rest and the two eighths are a triplet now, the line starting on the upper staff
+        assert_eq!(events[0][0].dur, third);
+        assert!(events[1][1..].iter().all(|n| n.dur == third));
+        let line = voices[1].as_ref().unwrap();
+        let line = line.iter().find(|v| v.len() > 1).unwrap();
+        assert_eq!(starts(line)[0], (third, true));
+        // (in a bar that may be short too: nothing is made up to fill it)
+        let mut events = vec![upper.clone(), as_read.clone()];
+        let mut voices = vec![Ok(vec![vec![held.clone()]]), Ok(was.clone())];
+        tuplets_between(
+            &mut events,
+            &mut voices,
+            &names,
+            1.0,
+            &lens,
+            (Some(40.0), true),
+        );
+        assert_eq!(events[0][0].dur, third);
+        // with notes of its own, the upper staff's reading stands: nothing is read again
+        let mut busy = upper.clone();
+        busy.push(note(9.0, 12.0, Q::ONE, true));
+        let mut events = vec![busy.clone(), as_read.clone()];
+        let mut voices = vec![Ok(vec![busy.clone()]), Ok(was)];
+        tuplets_between(&mut events, &mut voices, &names, 1.0, &lens, how);
+        assert_eq!(events[0][0].dur, e);
+    }
+
+    #[test]
+    fn of_a_beam_partly_in_a_tuplet_the_other_notes_may_be_one_with_a_rest() {
+        let (e, third) = (Q::new(1, 2), Q::new(1, 3));
+        // one beam of five eighths, the last three in a tuplet already; an eighth rest before
+        let (upper, mut lower) = rest_above();
+        for n in lower[1..].iter_mut() {
+            n.beam_polys.clear();
+            n.beam_polys.insert(5);
+        }
+        for n in lower[3..].iter_mut() {
+            n.tuplets = vec![(3, 2, 99)];
+            n.dur = third;
+        }
+        let found = groups(&[upper, lower.clone()], &[], 1.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].members, vec![(0, 0), (1, 1), (1, 2)]);
+        assert!(!found[0].shown);
+        // three free notes of a beam with others in a tuplet are not shown by the beam
+        let mut six = lower[1..].to_vec();
+        six.push(note(18.0, 40.0, e, true));
+        six[5].beam_polys.insert(5);
+        for n in six[..3].iter_mut() {
+            n.tuplets.clear();
+            n.dur = e;
+        }
+        six[3].tuplets = vec![(3, 2, 99)];
+        six[3].dur = third;
+        let found = groups(&[Vec::new(), six], &[], 1.0);
+        assert!(found.iter().all(|g| !g.shown));
     }
 
     #[test]

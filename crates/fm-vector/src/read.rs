@@ -2626,16 +2626,13 @@ fn read_system(
             let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
             let (len, right) = (&lens, Some(edges[b + 1]));
             crate::passing::between_staves(&per_bar[b], &mut all_voices[b], names, sp, len, right);
-            // (and one in tuplets shared between the two staves)
-            crate::between::tuplets_between(
-                &mut per_bar[b],
-                &mut all_voices[b],
-                names,
-                sp,
-                len,
-                right,
-            );
         }
+        // (and one in tuplets shared between the two staves: in a bar that may be short, only
+        // where nothing is made up to fill it)
+        let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
+        let how = (Some(edges[b + 1]), may_be_short && !full);
+        let (bar, read) = (&mut per_bar[b], &mut all_voices[b]);
+        crate::between::tuplets_between(bar, read, names, sp, &lens, how);
     }
     // a staff's one voice whose rests the program hid, timed by the other staves' columns,
     // where nothing printed in its bar was passed over
@@ -2792,7 +2789,7 @@ fn read_system(
             let (len, right) = (&lens, Some(edges[b + 1]));
             crate::passing::between_staves(&per_bar[b], &mut all_voices[b], names, sp, len, right);
             let (bar, read) = (&mut per_bar[b], &mut all_voices[b]);
-            crate::between::tuplets_between(bar, read, names, sp, len, right);
+            crate::between::tuplets_between(bar, read, names, sp, len, (right, false));
         }
     }
     crate::ties::settle(&mut all_voices, names);
