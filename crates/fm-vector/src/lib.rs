@@ -48,6 +48,7 @@ mod shapes;
 mod shown;
 mod smufl;
 mod staff;
+mod stems;
 mod ties;
 mod times;
 mod tuplets;
