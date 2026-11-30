@@ -856,6 +856,14 @@ fn chord_runs(ws: &[Word]) -> Vec<(Word, Vec<usize>)> {
     out
 }
 
+/// A tempo mark inside a bar as a token: its words (if any) and its number.
+fn tempo_inside(words: &str, number: &str) -> String {
+    match words.is_empty() {
+        true => format!("\\tempo:{number}"),
+        false => format!("\\tempo:\"{words}\":{number}"),
+    }
+}
+
 /// The words: chord symbols, rehearsal marks, tempo and expression words.
 fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed {
     let sp = s.sp;
@@ -975,10 +983,18 @@ fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed
         }
         let x = left.map_or(g.x0, |l| ps[l].x0);
         let b = s.bar_at(x.max(s.bars[0].0));
-        placed.tempos.push((
-            b,
-            format!("\"{words}\" {unit}{}={bpm}", if dotted { "." } else { "" }),
-        ));
+        // (the number is printed: `!`)
+        let number = format!("{unit}{}={bpm}!", if dotted { "." } else { "" });
+        // one that stands past its bar's first note holds from the note it stands at
+        let first = (bars[b].iter().flatten())
+            .filter(|e| e.rest != Rest::Blank)
+            .map(|e| e.x)
+            .fold(f64::MAX, f64::min);
+        if x > first + 2.0 * sp {
+            put(bars, s, 0, x, tempo_inside(&words, &number));
+        } else {
+            placed.tempos.push((b, format!("\"{words}\" {number}")));
+        }
     }
     let mut k = 0;
     ps.retain(|_| {
@@ -1073,6 +1089,21 @@ mod tests {
         hairpins_in_one_voice(&mut voices);
         assert_eq!(voices[0][0].before, vec!["\\<2"]);
         assert_eq!(voices[0][1].before, vec!["\\!2"]);
+    }
+
+    #[test]
+    fn a_printed_metronome_mark_inside_a_bar_is_a_token_the_format_takes() {
+        assert_eq!(tempo_inside("", "4=96!"), "\\tempo:4=96!");
+        assert_eq!(
+            tempo_inside("Più mosso", "4.=60!"),
+            "\\tempo:\"Più mosso\":4.=60!"
+        );
+        let text = format!(
+            "part V \"V\" voice\ntime 6/8\ntempo \"Andante\" 4.=52!\nbar 1\nV: c5/4. {} c5/4.\n",
+            tempo_inside("Più mosso", "4.=60!")
+        );
+        let x = fm_transcribe::compile(&text).unwrap().musicxml;
+        assert_eq!(x.matches("<metronome").count(), 2);
     }
 
     #[test]
