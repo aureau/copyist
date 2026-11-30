@@ -246,6 +246,7 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             .filter(|p| p.page == sys.page)
             .and_then(|p| p.staves.last())
             .map_or(0.0, |s| s.bottom());
+        let floor = next_system_top(&systems, si);
         let sung: BTreeSet<usize> = (0..names.len())
             .filter(|&i| voice_staves.contains(&names[i]))
             .collect();
@@ -257,6 +258,7 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
             first_piece,
             si == last_system,
             ceiling,
+            floor,
             &sung,
         )
         .map_err(|u| at(u.0))?;
@@ -531,6 +533,142 @@ impl SystemRead {
     }
 }
 
+/// Dynamics' letters, in order of place, as words: each letter joins the word it follows close
+/// on at its height (two dynamics one over the other, as two staves' are, are two words).
+fn dynamic_words(letters: Vec<&Glyph>, sp: f64) -> Vec<Vec<&Glyph>> {
+    let mut words: Vec<Vec<&Glyph>> = Vec::new();
+    for g in letters {
+        match words.iter_mut().rev().find(|w| {
+            g.x0 - w.last().unwrap().x1 < 0.3 * sp && (g.y - w.last().unwrap().y).abs() < 0.5 * sp
+        }) {
+            Some(w) => w.push(g),
+            None => words.push(vec![g]),
+        }
+    }
+    words
+}
+
+/// A bar's events with its duplets (a 2, read as 2 in the time of 3) read as plain notes: in
+/// simple time a 2 after triplets marks notes no longer in threes. None when it has none.
+fn without_duplets(evs: &[Ev]) -> Option<Vec<Ev>> {
+    if !evs
+        .iter()
+        .any(|e| e.tuplets.iter().any(|t| (t.0, t.1) == (2, 3)))
+    {
+        return None;
+    }
+    Some(
+        evs.iter()
+            .cloned()
+            .map(|mut e| {
+                let n = e.tuplets.len();
+                e.tuplets.retain(|t| (t.0, t.1) != (2, 3));
+                for _ in e.tuplets.len()..n {
+                    e.dur = e.dur * Q::new(2, 3);
+                }
+                e
+            })
+            .collect(),
+    )
+}
+
+/// Barlines drawn as thin as the stems: lines of several staves that run from the top staff's
+/// top line to the last staff's bottom line, end to end (a stem ends where its notes are).
+fn full_height_lines(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64) -> Vec<f64> {
+    let (Some(first), Some(last)) = (staves.first(), staves.last()) else {
+        return Vec::new();
+    };
+    if staves.len() < 2 {
+        return Vec::new();
+    }
+    let (top, bottom) = (first.top(), last.bottom());
+    pg.vlines
+        .iter()
+        .filter(|v| {
+            (v.y0 - top).abs() <= 0.4 * sp
+                && (v.y1 - bottom).abs() <= 0.4 * sp
+                && left - 0.2 * sp <= v.x
+                && v.x <= right + 0.2 * sp
+        })
+        .map(|v| (v.x * 10.0).round() / 10.0)
+        .collect()
+}
+
+/// A bar's events without the grace notes after its last note, when that note is trilled: a
+/// trill's closing notes (its Nachschlag), which the format has no way to write after their
+/// note. None when the bar has no such notes.
+fn without_trill_ending(pg: &Page, evs: &[Ev], sp: f64) -> Option<Vec<Ev>> {
+    let last = evs
+        .iter()
+        .filter(|e| e.grace.is_none() && e.is_note())
+        .max_by(|a, b| a.x.total_cmp(&b.x))?;
+    let after = |e: &Ev| e.grace.is_some() && e.x > last.x;
+    let trilled = pg.glyphs.iter().any(|g| {
+        smufl::ornament(g.code) == Some("-tr")
+            && (g.x0 - last.left()).abs() < 1.5 * sp
+            && (g.y - last.y()).abs() < 8.0 * sp
+    });
+    if !trilled || !evs.iter().any(after) {
+        return None;
+    }
+    Some(evs.iter().filter(|e| !after(e)).cloned().collect())
+}
+
+/// Whether a glyph is a notehead well out past a staff's outer line `edge` (`dir` -1 above, 1
+/// below), further than the staff's ledger lines there reach: it is not that staff's.
+fn other_systems_head(pg: &Page, h: &Glyph, edge: f64, dir: f64, sp: f64) -> bool {
+    if smufl::head(h.code).is_none() || (h.y - edge) * dir < 3.0 * sp {
+        return false;
+    }
+    // its ledger lines, each about a space past the one before (some programs set them off the
+    // staff's spacing)
+    let mut at = edge;
+    while let Some(l) = pg.hlines.iter().find(|l| {
+        let past = (l.y - at) * dir;
+        0.5 * sp < past
+            && past < 1.5 * sp
+            && l.x0 <= h.x0 + 0.3 * sp
+            && l.x1 >= h.x1 - 0.3 * sp
+            && l.x1 - l.x0 < 6.0 * sp
+    }) {
+        at = l.y;
+    }
+    // the last ledger, or the staff's edge: its own head is on it or just past it
+    (h.y - at) * dir >= 0.75 * sp
+}
+
+/// The top of the system after `si` on its page, or 0 when it is the page's last.
+fn next_system_top(systems: &[System], si: usize) -> f64 {
+    systems
+        .get(si + 1)
+        .filter(|n| n.page == systems[si].page)
+        .and_then(|n| n.staves.first())
+        .map_or(0.0, |s| s.top())
+}
+
+/// The bottom of the last staff's band: six spaces under it, but no lower than halfway to the
+/// system below on the page (a high note of that system's first staff is that staff's).
+fn last_staff_ceiling(bottom: f64, sp: f64, floor: f64) -> f64 {
+    let hi = bottom + 6.0 * sp;
+    if floor > bottom {
+        hi.min((bottom + floor) / 2.0)
+    } else {
+        hi
+    }
+}
+
+/// The top of the first staff's band: six spaces over it, but no higher than halfway to the
+/// system above on the page (a low note of that system's last staff, on ledger lines, is
+/// that staff's).
+fn first_staff_floor(top: f64, sp: f64, ceiling: f64) -> f64 {
+    let lo = top - 6.0 * sp;
+    if ceiling > 0.0 && ceiling < top {
+        lo.max((ceiling + top) / 2.0)
+    } else {
+        lo
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_system(
     pg: &Page,
@@ -540,6 +678,7 @@ fn read_system(
     first_piece: bool,
     last_piece: bool,
     ceiling: f64,
+    floor: f64,
     sung: &BTreeSet<usize>,
 ) -> Res<SystemRead> {
     let mine = &sys.staves;
@@ -552,12 +691,12 @@ fn read_system(
     let staff_glyphs: Vec<Vec<Glyph>> = (0..mine.len())
         .map(|i| {
             let lo = if i == 0 {
-                mine[0].top() - 6.0 * sp
+                first_staff_floor(mine[0].top(), sp, ceiling)
             } else {
                 (mine[i - 1].bottom() + mine[i].top()) / 2.0
             };
             let hi = if i + 1 == mine.len() {
-                mine[i].bottom() + 6.0 * sp
+                last_staff_ceiling(mine[i].bottom(), sp, floor)
             } else {
                 (mine[i].bottom() + mine[i + 1].top()) / 2.0
             };
@@ -571,6 +710,15 @@ fn read_system(
     // a note between two staves is the staff's whose ledger lines reach it (halfway is only a
     // guess): it goes there with its accidentals and dots
     let mut staff_glyphs = staff_glyphs;
+    // a head out past the system's outer staves that no ledger line of theirs reaches, toward
+    // the system beside on the page, is that system's
+    let last = mine.len() - 1;
+    if ceiling > 0.0 {
+        staff_glyphs[0].retain(|g| !other_systems_head(pg, g, mine[0].top(), -1.0, sp));
+    }
+    if floor > 0.0 {
+        staff_glyphs[last].retain(|g| !other_systems_head(pg, g, mine[last].bottom(), 1.0, sp));
+    }
     for i in 0..mine.len().saturating_sub(1) {
         let (above, below) = (mine[i].bottom(), mine[i + 1].top());
         let ledgers_reach = |h: &Glyph, from: f64, dir: f64| -> bool {
@@ -653,6 +801,9 @@ fn read_system(
         })
         .map(|v| (v.x * 10.0).round() / 10.0)
         .collect();
+    if xs.is_empty() {
+        xs = full_height_lines(pg, mine, sp, left, right);
+    }
     xs.sort_by(f64::total_cmp);
     xs.dedup();
     let mut groups: Vec<Vec<f64>> = Vec::new();
@@ -1206,19 +1357,7 @@ fn read_system(
                     == i
             })
             .collect();
-        let mut words: Vec<Vec<&Glyph>> = Vec::new();
-        for g in mine_dyn {
-            match words.last_mut() {
-                Some(w)
-                    if g.x0 - w.last().unwrap().x1 < 0.3 * sp
-                        && (g.y - w.last().unwrap().y).abs() < 0.5 * sp =>
-                {
-                    w.push(g)
-                }
-                _ => words.push(vec![g]),
-            }
-        }
-        for w in words {
+        for w in dynamic_words(mine_dyn, sp) {
             let text: String = w
                 .iter()
                 .filter_map(|g| smufl::dynamic_text(g.code))
@@ -1292,7 +1431,7 @@ fn read_system(
         marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
-    let notices = Vec::new();
+    let mut notices = Vec::new();
 
     // the voices, and the bars as text
     let mut bars = Vec::new();
@@ -1376,6 +1515,46 @@ fn read_system(
             ) {
                 per_bar[b][i] = evs;
                 all_voices[b][i] = Ok(voices);
+            }
+        }
+    }
+    // a trill's closing notes after the bar's last note: left out, with a notice
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        for i in 0..mine.len() {
+            if all_voices[b][i].is_err() {
+                if let Some(kept) = without_trill_ending(pg, &per_bar[b][i], sp) {
+                    if let Ok(v) =
+                        voices_of(kept.clone(), sp, len, Some(edges[b + 1]), may_be_short)
+                    {
+                        per_bar[b][i] = kept;
+                        all_voices[b][i] = Ok(v);
+                        notices.push(format!(
+                            "left out: a trill's closing grace notes (bar {}, {})",
+                            first_number + b as i64,
+                            names[i]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // a 2 over notes in simple time, after triplets, that says they are plain again
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        let simple = bar_times[b].0 % 3 != 0 || bar_times[b].1 < 8;
+        for i in 0..mine.len() {
+            if simple && all_voices[b][i].is_err() {
+                if let Some(plain) = without_duplets(&per_bar[b][i]) {
+                    if let Ok(v) =
+                        voices_of(plain.clone(), sp, len, Some(edges[b + 1]), may_be_short)
+                    {
+                        per_bar[b][i] = plain;
+                        all_voices[b][i] = Ok(v);
+                    }
+                }
             }
         }
     }
@@ -2364,5 +2543,128 @@ mod tests {
         );
         // a tie from further back is not the new system's to take out
         assert!(!unties_last(&mut done, msg, 33, &all));
+    }
+
+    fn glyph(code: u32, x0: f64, x1: f64, y: f64) -> Glyph {
+        Glyph {
+            code,
+            x0,
+            x1,
+            y,
+            size: 4.0,
+        }
+    }
+
+    #[test]
+    fn a_staffs_band_stops_halfway_to_the_system_beside() {
+        // six spaces out, or halfway to the next system on the page when that is nearer
+        assert_eq!(first_staff_floor(100.0, 1.0, 0.0), 94.0);
+        assert_eq!(first_staff_floor(100.0, 1.0, 92.0), 96.0);
+        assert_eq!(first_staff_floor(100.0, 1.0, 80.0), 94.0);
+        assert_eq!(last_staff_ceiling(104.0, 1.0, 0.0), 110.0);
+        assert_eq!(last_staff_ceiling(104.0, 1.0, 112.0), 108.0);
+    }
+
+    #[test]
+    fn a_head_past_the_ledgers_toward_another_system_is_not_the_staffs() {
+        // a staff's top line at 100: a head 4 spaces over it on ledger lines is its own, one
+        // with none (the low note of the system above) is not
+        let ledger = |y: f64| crate::page::HLine {
+            x0: 9.5,
+            x1: 12.0,
+            y,
+            w: 0.1,
+        };
+        let pg = Page {
+            // set off the staff's spacing a little, as some programs draw them
+            hlines: vec![ledger(98.8), ledger(97.8), ledger(96.8), ledger(95.8)],
+            ..Page::default()
+        };
+        let high = glyph(0xE0A4, 10.0, 11.2, 95.9);
+        assert!(!other_systems_head(&pg, &high, 100.0, -1.0, 1.0));
+        let stray = glyph(0xE0A4, 20.0, 21.2, 95.9);
+        assert!(other_systems_head(&pg, &stray, 100.0, -1.0, 1.0));
+        // near the staff it is the staff's: its ledgers may be drawn some other way
+        let near = glyph(0xE0A4, 20.0, 21.2, 98.0);
+        assert!(!other_systems_head(&pg, &near, 100.0, -1.0, 1.0));
+        // below a staff whose bottom line is at 104
+        let low = glyph(0xE0A4, 20.0, 21.2, 109.0);
+        assert!(other_systems_head(&pg, &low, 104.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn two_dynamics_one_over_the_other_are_two_words() {
+        // mf over mf, their letters sorted by place: m, m, f, f
+        let gs = [
+            glyph(0xE521, 10.0, 11.0, 50.0),
+            glyph(0xE521, 10.1, 11.1, 40.0),
+            glyph(0xE522, 11.0, 12.0, 50.0),
+            glyph(0xE522, 11.1, 12.1, 40.0),
+        ];
+        let words = dynamic_words(gs.iter().collect(), 1.0);
+        assert_eq!(words.len(), 2);
+        assert!(words.iter().all(|w| w.len() == 2 && w[0].y == w[1].y));
+        // apart, two words
+        let gs = [
+            glyph(0xE520, 10.0, 11.0, 50.0),
+            glyph(0xE522, 13.0, 14.0, 50.0),
+        ];
+        assert_eq!(dynamic_words(gs.iter().collect(), 1.0).len(), 2);
+    }
+
+    #[test]
+    fn thin_barlines_are_the_lines_from_the_top_staff_to_the_bottom() {
+        // a piano's two staves at 10 and 20; a stem ends where its notes are
+        let v = |x: f64, y0: f64, y1: f64| crate::page::VLine { x, y0, y1, w: 0.1 };
+        let pg = Page {
+            vlines: vec![v(30.0, 10.0, 24.0), v(40.0, 8.0, 13.5), v(50.0, 12.0, 24.0)],
+            ..Page::default()
+        };
+        let staves = [staff(10.0), staff(20.0)];
+        assert_eq!(full_height_lines(&pg, &staves, 1.0, 0.0, 100.0), vec![30.0]);
+        // one staff alone: its stems may be as tall
+        assert!(full_height_lines(&pg, &staves[..1], 1.0, 0.0, 100.0).is_empty());
+    }
+
+    fn ev(x: f64, dur: Q, grace: bool) -> Ev {
+        let mut e = Ev::new(vec![glyph(0xE0A4, x, x + 1.2, 12.0)], None, Some(true));
+        e.dur = dur;
+        if grace {
+            e.grace = Some(false);
+        }
+        e
+    }
+
+    #[test]
+    fn a_trills_closing_notes_are_left_out() {
+        // a whole note trilled, two small notes after it
+        let evs = vec![
+            ev(2.0, Q::int(4), false),
+            ev(20.0, Q::new(1, 2), true),
+            ev(22.0, Q::new(1, 2), true),
+        ];
+        let pg = Page {
+            glyphs: vec![glyph(0xE566, 2.0, 4.0, 7.0)],
+            ..Page::default()
+        };
+        let kept = without_trill_ending(&pg, &evs, 1.0).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].dur, Q::int(4));
+        // with no trill they stay (and the bar is refused)
+        assert!(without_trill_ending(&Page::default(), &evs, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_two_after_triplets_in_simple_time_is_plain_notes() {
+        // two sixteenths under a 2, read as 2 in the time of 3
+        let mut a = ev(0.0, Q::new(3, 8), false);
+        a.tuplets.push((2, 3, 7));
+        let mut b = ev(2.0, Q::new(3, 8), false);
+        b.tuplets.push((2, 3, 7));
+        let plain = without_duplets(&[a, b]).unwrap();
+        assert!(plain
+            .iter()
+            .all(|e| e.dur == Q::new(1, 4) && e.tuplets.is_empty()));
+        assert!(without_duplets(&[ev(0.0, Q::ONE, false)]).is_none());
     }
 }

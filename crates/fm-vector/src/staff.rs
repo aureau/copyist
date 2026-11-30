@@ -220,6 +220,16 @@ pub fn poly_y_at(poly: &[(f64, f64)], x: f64) -> Option<f64> {
     Some((a + b) / 2.0)
 }
 
+/// A grace note printed without a stem: a small head just before a full-size one (a guitar
+/// part's slide or hammer-on into its note). It is read as a grace note of its head's length.
+fn stemless_grace(h: &Glyph, heads: &[Glyph], sp: f64) -> bool {
+    let full = 0.8 * 4.0 * sp;
+    h.size < full
+        && heads.iter().any(|n| {
+            n.size >= full && n.x0 > h.x1 && n.x0 - h.x1 < 3.0 * sp && (n.y - h.y).abs() < 4.0 * sp
+        })
+}
+
 /// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
 pub fn read_staff_bar(
     pg: &Page,
@@ -329,7 +339,7 @@ pub fn read_staff_bar(
     loose.sort_by(|a, b| a.x0.total_cmp(&b.x0));
     for h in loose {
         // stemless: whole notes
-        if smufl::head(h.code).is_none_or(|d| d < Q::int(4)) {
+        if smufl::head(h.code).is_none_or(|d| d < Q::int(4)) && !stemless_grace(&h, &heads, sp) {
             return Err(Untaken::new("a notehead without its stem"));
         }
         if let Some(c) = out.iter_mut().find(|c| {
@@ -2135,5 +2145,37 @@ mod tests {
         let mut apart = bar.clone();
         apart[4].beam_polys = BTreeSet::from([2]);
         assert!(simile(&apart, &[&apart[..]], 1.0, Q::int(2), Some(16.0), false).is_none());
+    }
+
+    #[test]
+    fn a_small_head_with_no_stem_before_a_note_is_a_grace_note() {
+        // a small black head, no stem, then a quarter
+        let small = Glyph {
+            code: 0xE0A4,
+            x0: 3.0,
+            x1: 3.8,
+            y: 21.0,
+            size: 2.8,
+        };
+        let glyphs = vec![small, head(0xE0A4, 5.0, 22.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(6.2, 18.0, 22.0)],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0].grace, Some(false));
+        assert_eq!(ev[1].grace, None);
+        // a full-size head with no stem is still refused
+        let glyphs = vec![head(0xE0A4, 3.0, 21.0), head(0xE0A4, 5.0, 22.0)];
+        let pg = Page {
+            glyphs: glyphs.clone(),
+            ..pg
+        };
+        assert!(read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).is_err());
     }
 }
