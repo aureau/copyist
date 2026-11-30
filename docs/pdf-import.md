@@ -291,10 +291,11 @@ come back with any new line breaking. Three faults showed. In Petaluma the
 accidental of a system's first note, set close after the clef, is lost (30 of its
 39 new wrong bars). Set tight, a head that touches the stem of the note before it
 is read on that stem too, as a chord, and again as itself (27 of 39, and
-most of the bars given up). A bracketed natural on a system's first note is taken
-for a key signature that cannot be made out, and the staff stays unread to the
-score's end (46 bars of one score, in `tight` and `large`, where the line breaks
-put it there).
+most of the bars given up). The three sharps of a chord that opens a system,
+stacked after the clef, are taken for a key signature that cannot be made out; the
+score has no signature, so nothing after it makes the key known again and the
+staff stays unread to the score's end (48 bars of one score, in `tight` and
+`large`, where the line breaks put that chord first).
 
 **The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
 ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most
