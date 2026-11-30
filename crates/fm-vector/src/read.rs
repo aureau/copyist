@@ -136,6 +136,14 @@ fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
     }
 }
 
+/// Whether a time signature's digit stands on the staff (from `top` to `bottom`): within half a
+/// space of it. A lead sheet's large time signature, its digits set larger than the noteheads
+/// (`size`: the page's notehead size), reaches under the staff: its lower digit a space further.
+fn on_staff_for_time(g: &Glyph, top: f64, bottom: f64, sp: f64, size: f64) -> bool {
+    let large = g.size > 1.15 * size;
+    top - 0.5 * sp < g.y && g.y < bottom + if large { 1.5 * sp } else { 0.5 * sp }
+}
+
 /// A multi-bar rest's bars on a staff: a thick bar along its middle line, more than four spaces
 /// long (between short strokes at its ends). Their left and right edges.
 fn multi_rests(pg: &Page, st: &Staff, sp: f64) -> Vec<(f64, f64)> {
@@ -1128,7 +1136,7 @@ fn read_system(
     let ts: Vec<&Glyph> = g0
         .iter()
         .filter(|g| smufl::is_time(g.code) && g.x0 < first_event)
-        .filter(|g| top0 - 0.5 * sp < g.y && g.y < bot0 + 0.5 * sp)
+        .filter(|g| on_staff_for_time(g, top0, bot0, sp, pg.size))
         .collect();
     if !ts.is_empty() {
         time = time_of(&ts)?;
@@ -1172,7 +1180,7 @@ fn read_system(
                 .iter()
                 // (on the staff: a multi-bar rest's count stands off it, in the same digits)
                 .filter(|g| smufl::is_time(g.code) && lo <= g.x0 && g.x0 < first_in)
-                .filter(|g| top0 - 0.5 * sp < g.y && g.y < bot0 + 0.5 * sp)
+                .filter(|g| on_staff_for_time(g, top0, bot0, sp, pg.size))
                 .collect();
             if !tg.is_empty() {
                 time = time_of(&tg)?;
@@ -3076,6 +3084,19 @@ mod tests {
         // nothing after it: no reason for the staff to run on
         pg.glyphs.clear();
         assert!(full_height_lines(&pg, &staves, 1.0, 0.0, 100.0).is_empty());
+    }
+
+    #[test]
+    fn a_large_time_signature_reaches_under_the_staff() {
+        // a staff from 10 to 14, noteheads of size 4: digits of size 5 at 11 and 15
+        let mut low = glyph(0xE084, 3.0, 4.0, 15.0);
+        assert!(!on_staff_for_time(&low, 10.0, 14.0, 1.0, 4.0));
+        low.size = 5.0;
+        assert!(on_staff_for_time(&low, 10.0, 14.0, 1.0, 4.0));
+        low.y = 16.0;
+        assert!(!on_staff_for_time(&low, 10.0, 14.0, 1.0, 4.0));
+        let ts = [glyph(0xE083, 3.0, 4.0, 11.0), glyph(0xE084, 3.0, 4.0, 15.0)];
+        assert_eq!(time_of(&ts.iter().collect::<Vec<_>>()).unwrap(), (3, 4));
     }
 
     #[test]

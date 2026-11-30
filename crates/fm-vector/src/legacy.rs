@@ -24,6 +24,9 @@ pub enum Role {
     Special,
     /// A companion of dynamics and tuplet numbers (Opus Text).
     Marks,
+    /// A companion with no name, taken for Opus Text by what it sets: Opus Special's dots and
+    /// small noteheads are read in it too (told by their size), for where the guess is wrong.
+    Companion,
     /// A companion whose glyphs the reader has no use for (figured bass, metronome marks).
     Unread,
 }
@@ -54,6 +57,8 @@ pub enum Decoding {
     Windows,
     /// The Unicode of the byte in the Mac's encoding.
     Mac,
+    /// Neither code nor Unicode says: each glyph is known by its outline (`shapes.rs`).
+    Shape,
 }
 
 pub const DECODINGS: [Decoding; 4] = [
@@ -116,6 +121,7 @@ impl Decoding {
                 .then(|| (uni - 0xF000) as u8),
             Decoding::Windows => windows_byte(uni),
             Decoding::Mac => mac_byte(uni),
+            Decoding::Shape => None,
         }
     }
 }
@@ -402,6 +408,18 @@ pub fn special_glyph(byte: u8, tall: bool) -> Option<Sym> {
     }
 }
 
+/// The SMuFL glyph of a byte of a companion with no name, `high` ems high: Opus Text's, or a dot
+/// (a tenth of an em high) or small notehead of Opus Special.
+pub fn companion_glyph(byte: u8, high: f64) -> Option<Sym> {
+    let tall = high > 0.4;
+    let dot = matches!(byte, 0xAA | 0x99 | 0x00 | 0x24) && high < 0.15;
+    let small_head = matches!(byte, 0x65 | 0x66 | 0x45 | 0x46) && high < 0.3;
+    if dot || small_head {
+        return special_glyph(byte, tall);
+    }
+    marks_glyph(byte, tall)
+}
+
 /// The SMuFL glyph of a byte of Opus Text: dynamics, and the numbers over tuplets.
 pub fn marks_glyph(byte: u8, tall: bool) -> Option<Sym> {
     match byte {
@@ -470,6 +488,18 @@ mod tests {
             0xE0A4
         );
         assert!(merged_glyph(Family::Doremi, 0xAA, 0.09).is_none());
+    }
+
+    #[test]
+    fn a_companion_with_no_name_is_read_as_either() {
+        // Opus Special's dot and small notehead, Opus Text's forte and tuplet 3
+        assert_eq!(companion_glyph(0xAA, 0.09).unwrap().code, DOT_BY_PLACE);
+        assert_eq!(companion_glyph(0x66, 0.26).unwrap().scale, 0.6);
+        assert_eq!(companion_glyph(0x66, 1.1).unwrap().code, 0xE522);
+        assert_eq!(companion_glyph(0x33, 0.68).unwrap().code, 0xE883);
+        // nothing as large as a letter is a dot, and Opus Special's small flags are not read
+        assert!(companion_glyph(0xAA, 0.5).is_none());
+        assert!(companion_glyph(0x21, 0.42).is_none());
     }
 
     #[test]

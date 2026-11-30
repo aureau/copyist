@@ -12,6 +12,7 @@ use hayro_interpret::{
 };
 
 use crate::legacy::{self, Decoding, Family, Role};
+use crate::shapes;
 use crate::smufl;
 
 /// A music font's glyph: its code point, left edge, right edge, origin height (a notehead's
@@ -145,7 +146,85 @@ struct Drawn {
     run: usize,
     /// Its outline's height, in ems.
     high: f64,
+    /// Its outline's signature (`signature`); 0 for a glyph with no outline to be had.
+    sig: u64,
 }
+
+/// An outline's signature: its on-curve points (each segment's end) to an eighth of a thousandth
+/// of the em, sorted, hashed (FNV-1a). The same whichever way round and from whichever point a
+/// contour is drawn, and whether its curves are quadratic or cubic.
+fn signature(path: &BezPath) -> u64 {
+    let mut pts: Vec<(i32, i32)> = path
+        .elements()
+        .iter()
+        .filter_map(|e| match *e {
+            PathEl::MoveTo(p)
+            | PathEl::LineTo(p)
+            | PathEl::QuadTo(_, p)
+            | PathEl::CurveTo(_, _, p) => Some(p),
+            PathEl::ClosePath => None,
+        })
+        .map(|p| ((p.x / 8.0).round() as i32, (p.y / 8.0).round() as i32))
+        .collect();
+    pts.sort();
+    pts.dedup();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (x, y) in pts {
+        for v in [x as u16, y as u16] {
+            for b in v.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+/// The fonts whose glyphs are to be known by their outlines: a font of no part yet that sets
+/// noteheads of a known shape (its codes renumbered, with no Unicode), a font whose codes name
+/// other bytes than its outlines are (the Unicode of another font's encoding), and, beside such
+/// a font, a companion most of whose glyphs are known.
+fn shape_roles(by_font: &HashMap<u128, Vec<&Drawn>>, out: &mut Fonts) {
+    let mut companions = Vec::new();
+    for (&key, gs) in by_font {
+        if key == TYPE3 {
+            continue;
+        }
+        let coded = out.get(&key).copied();
+        let (mut heads, mut known, mut differ) = (0, 0, 0);
+        for g in gs {
+            let Some((role, byte)) = shapes::by_shape(g.sig) else {
+                continue;
+            };
+            known += 1;
+            if matches!(role, Role::Main(_)) && legacy::is_head(byte) {
+                heads += 1;
+            }
+            if let Some((_, d)) = coded {
+                let uni = g.chars.first().map_or(0, |&c| c as u32);
+                if d.byte(g.code, uni) != Some(byte) {
+                    differ += 1;
+                }
+            }
+        }
+        let by_shape = match coded {
+            None => heads >= 8 && known * 2 > gs.len(),
+            Some(_) => known >= 8 && differ * 10 > known,
+        };
+        if by_shape {
+            out.insert(key, (Role::Main(Family::Either), Decoding::Shape));
+        } else if coded.is_none() && known >= 3 && known * 2 > gs.len() {
+            companions.push(key);
+        }
+    }
+    if out.values().any(|v| v.1 == Decoding::Shape) {
+        for key in companions {
+            out.insert(key, (Role::Special, Decoding::Shape));
+        }
+    }
+}
+
+/// What stands for the Unicode of a glyph that has none.
+const NO_UNICODE: char = '\0';
 
 /// The fonts with no key of their own: a Type 3 font's glyphs, and (plus four times the size) a
 /// Type 1 font's.
@@ -242,6 +321,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
         }
     }
     let Some(decoding) = doc_decoding else {
+        shape_roles(&by_font, &mut out);
         return out;
     };
     for (&key, gs) in &by_font {
@@ -268,7 +348,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
             // size (its small notes and clefs)
             None if private * 2 > gs.len() && doc_capella => Some(Role::Main(Family::Capella)),
             // no name: a symbol font beside the music font. Opus Special where it sets the dots
-            // and small heads, else Opus Text
+            // and small heads, else Opus Text (with Opus Special's dots, should it be that)
             None if private * 2 > gs.len() => {
                 let byte = |g: &&Drawn| d.byte(g.code, g.chars.first().map_or(0, |&c| c as u32));
                 let special = gs
@@ -281,7 +361,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
                 Some(if special * 2 > gs.len() {
                     Role::Special
                 } else {
-                    Role::Marks
+                    Role::Companion
                 })
             }
             None => None,
@@ -290,6 +370,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
             out.insert(key, (r, d));
         }
     }
+    shape_roles(&by_font, &mut out);
     out
 }
 
@@ -399,6 +480,9 @@ impl Collect {
         for g in std::mem::take(&mut self.drawn) {
             let Some(&c) = g.chars.first() else { continue };
             let Some(&(role, decoding)) = fonts.get(&g.font) else {
+                if c == NO_UNICODE {
+                    continue;
+                }
                 if smufl::is_music(c as u32) {
                     self.glyphs.push(Glyph {
                         code: c as u32,
@@ -423,7 +507,11 @@ impl Collect {
                 continue;
             };
             // a legacy music font's glyph, as SMuFL's; what the reader has no use for is dropped
-            let Some(byte) = decoding.byte(g.code, c as u32) else {
+            let named = match decoding {
+                Decoding::Shape => shapes::by_shape(g.sig),
+                _ => decoding.byte(g.code, c as u32).map(|b| (role, b)),
+            };
+            let Some((role, byte)) = named else {
                 continue;
             };
             let tall = g.high > 0.4;
@@ -432,6 +520,7 @@ impl Collect {
                 Role::Main(f) => legacy::main_glyph(f, byte, tall),
                 Role::Special => legacy::special_glyph(byte, tall),
                 Role::Marks => legacy::marks_glyph(byte, tall),
+                Role::Companion => legacy::companion_glyph(byte, g.high),
                 Role::Unread => None,
             };
             let Some(sym) = sym else { continue };
@@ -697,7 +786,8 @@ impl<'a> Device<'a> for Collect {
             let chars: Vec<char> = match g.as_unicode() {
                 Some(BfString::Char(c)) => vec![c],
                 Some(BfString::String(s)) => s.chars().collect(),
-                None => continue,
+                // (no Unicode to be had: a music font's glyph may yet be known by its outline)
+                None => vec![NO_UNICODE],
             };
             if chars.is_empty() {
                 continue;
@@ -705,6 +795,7 @@ impl<'a> Device<'a> for Collect {
             let o = t * Point::ZERO;
             // the glyph space is a thousandth of the font size
             let size = scale_of(&t) * 1000.0;
+            let mut sig = 0;
             let (font, advance, ink) = match &**g {
                 PdfGlyph::Outline(og) => {
                     // (a Type 1 font has no key to be had: its glyphs of one size stand for one
@@ -717,10 +808,12 @@ impl<'a> Device<'a> for Collect {
                                 .or_insert_with(|| d.postscript_name.unwrap_or_default());
                             d.cache_key
                         });
+                    let outline = og.outline();
+                    sig = signature(&outline);
                     (
                         font,
                         og.advance_width().map(f64::from),
-                        Some(og.outline().bounding_box()),
+                        Some(outline.bounding_box()),
                     )
                 }
                 PdfGlyph::Type3(t3) => (TYPE3, t3.advance_width().map(f64::from), None),
@@ -741,6 +834,7 @@ impl<'a> Device<'a> for Collect {
                 size,
                 run: self.runs,
                 high: ink.map_or(0.0, |b| b.height() / 1000.0),
+                sig,
             });
         }
     }
@@ -901,7 +995,49 @@ mod tests {
             size: 20.0,
             run: 0,
             high,
+            sig: 0,
         }
+    }
+
+    #[test]
+    fn a_font_whose_codes_say_nothing_is_known_by_its_outlines() {
+        // a notehead's outline, one way round in quadratic curves and the other in cubic
+        let mut a = BezPath::new();
+        a.move_to((112.0, -130.0));
+        a.quad_to((64.0, -130.0), (32.0, -107.5));
+        a.quad_to((0.0, -85.0), (0.0, -43.0));
+        a.line_to((342.0, 44.0));
+        a.close_path();
+        let mut b = BezPath::new();
+        b.move_to((342.0, 44.0));
+        b.line_to((0.0, -43.0));
+        b.curve_to((0.0, -70.0), (10.0, -90.0), (32.0, -107.5));
+        b.curve_to((50.0, -120.0), (80.0, -130.0), (112.0, -130.0));
+        b.close_path();
+        assert_eq!(signature(&a), signature(&b));
+        b.line_to((500.0, 0.0));
+        assert_ne!(signature(&a), signature(&b));
+        // a font renumbered from 33 up, no Unicode: its noteheads' outlines are Sibelius's
+        let (head, clef) = (0xCB90_0F35_019C_D6D1, 0x19DF_1AD5_F989_C437);
+        assert_eq!(
+            shapes::by_shape(head),
+            Some((Role::Main(Family::Opus), 0xCF))
+        );
+        let mut dev = Collect::default();
+        for _ in 0..12 {
+            let mut g = drawn(77, 0, 0.26);
+            (g.code, g.chars, g.sig) = (40, vec!['('], head);
+            dev.drawn.push(g);
+        }
+        let mut g = drawn(77, 0, 1.7);
+        (g.code, g.chars, g.sig) = (35, vec!['#'], clef);
+        dev.drawn.push(g);
+        let fonts = font_roles([&dev].into_iter());
+        assert_eq!(fonts.get(&77).map(|f| f.1), Some(Decoding::Shape));
+        dev.sort_glyphs(&fonts);
+        let codes: Vec<u32> = dev.glyphs.iter().map(|g| g.code).collect();
+        assert_eq!(codes.iter().filter(|&&c| c == 0xE0A4).count(), 12);
+        assert!(codes.contains(&0xE050));
     }
 
     #[test]
