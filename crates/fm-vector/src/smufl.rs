@@ -91,6 +91,8 @@ pub fn clef(c: u32) -> Option<&'static str> {
         0xE064 => Some("bass8"),
         0xE065 => Some("bass8va"),
         0xE05C | 0xE07B => Some("alto"),
+        // (the percussion clefs: the two bars, and the box)
+        0xE069 | 0xE06A => Some("percussion"),
         _ => None,
     }
 }
@@ -117,7 +119,8 @@ pub fn clef_on(c: u32, line: f64) -> Option<&'static str> {
 /// The diatonic step (octave × 7 + letter) of a clef's bottom line.
 pub fn clef_bottom(clef: &str) -> i32 {
     let (letter, octave) = match clef {
-        "treble" => (2, 4), // e4
+        // (a percussion staff's notes are written by their places, as a treble clef names them)
+        "treble" | "percussion" => (2, 4), // e4
         "treble8" => (2, 3),
         "treble8va" => (2, 5),
         "french" => (4, 4), // g4
@@ -280,6 +283,19 @@ mod tests {
         assert_eq!(clef(0xE053), Some("treble8va"));
         assert_eq!(clef_bottom("treble8va"), clef_bottom("treble") + 7);
         assert_eq!(clef_bottom("bass8"), clef_bottom("bass") - 7);
+        // a percussion clef: its notes are places, named as a treble clef would name them
+        assert_eq!(clef_on(0xE069, 3.0), Some("percussion"));
+        assert_eq!(clef_bottom("percussion"), clef_bottom("treble"));
+        let drums = "part D \"Drums\"
+time 4/4
+clef D percussion
+bar 1
+D: c5/4 f4 g5-head:x c5
+";
+        assert!(fm_transcribe::compile(drums)
+            .unwrap()
+            .musicxml
+            .contains("<unpitched>"));
         // and the format has each by the name it is read as
         for name in [
             "treble",
