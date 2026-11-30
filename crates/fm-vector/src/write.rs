@@ -151,7 +151,7 @@ pub fn beam_marks(events: &[Ev], beat: Q) -> Vec<String> {
 }
 
 /// One voice of one staff in one bar as tokens. `ties_in`: {place: alteration} of the notes tied
-/// over from before; `printed`: the accidentals printed on the staff in the bar, in any of its
+/// over from before (into the bar's first notes); `printed`: the accidentals printed on the staff in the bar, in any of its
 /// voices, as (onset, place, alteration): one holds from its note on, whichever voice's note
 /// comes after it. Returns the tokens and the {place: alteration} tied on.
 pub fn write_voice(
@@ -177,6 +177,9 @@ pub fn write_voice(
     for (e, bm) in events.iter().zip(marks) {
         let now = next_onset;
         next_onset += e.takes();
+        // a tie from the bar before lands on the bar's first note: a later note at its place
+        // goes by the key and the bar's accidentals again
+        let takes_ties = now.is_zero() && e.grace.is_none();
         // tuplets: close the groups this note is not in, open the ones it starts
         let ids: Vec<usize> = e.tuplets.iter().map(|t| t.2).collect();
         let keep = open.iter().zip(&ids).take_while(|(a, b)| a == b).count();
@@ -237,7 +240,10 @@ pub fn write_voice(
                                 ""
                             },
                         )
-                    } else if let Some(&alt) = ties_in.get(&place) {
+                    } else if let Some(&alt) = ties_in.get(&place).filter(|_| takes_ties) {
+                        (alt, "")
+                    } else if let Some(&alt) = out_ties.get(&place) {
+                        // tied from the voice's note before: its pitch
                         (alt, "")
                     } else {
                         (so_far(place, true), "")
@@ -295,7 +301,8 @@ pub fn write_voice(
                         t.push_str(&format!("-head:{sh}"));
                     }
                 }
-                out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
+                let on = e.tied.iter().chain(&e.tied_across);
+                out_ties = on.map(|p| (*p, alts[p])).collect();
             }
         }
         for m in &e.marks {
@@ -396,5 +403,28 @@ mod tests {
         let printed = vec![(Q::ONE, a4, 1), (Q::int(2), a4, 1)];
         let (line, _) = write_voice(&v2, 1, &printed, &BTreeMap::new(), Q::ONE).unwrap();
         assert_eq!(line, "a4/4 as4/4 as4!/4", "{line}");
+    }
+
+    #[test]
+    fn a_tie_from_the_bar_before_lands_on_the_first_note_only() {
+        let c5 = 5 * 7;
+        // c sharp tied in; the bar's c, c, c: the first is the tied one, the others the key's
+        let ties_in: BTreeMap<i32, i32> = [(c5, 1)].into_iter().collect();
+        let v: Vec<Ev> = (0..3).map(|_| ev(c5, Q::ONE)).collect();
+        let (line, _) = write_voice(&v, 0, &[], &ties_in, Q::ONE).unwrap();
+        assert_eq!(line, "cs5/4 c5/4 c5/4", "{line}");
+        // tied on within the bar, the pitch goes with the tie; the tie out says what it carries
+        let mut v = v;
+        v[0].tied.insert(c5);
+        v[1].tied.insert(c5);
+        let (line, out) = write_voice(&v[..2], 0, &[], &ties_in, Q::ONE).unwrap();
+        assert_eq!(line, "cs5/4~ cs5/4~", "{line}");
+        assert_eq!(out.get(&c5), Some(&1));
+        // a voice that starts later takes no tie
+        let mut rest = ev(c5, Q::ONE);
+        rest.rest = Rest::Blank;
+        let late = vec![rest, ev(c5, Q::ONE)];
+        let (line, _) = write_voice(&late, 0, &[], &ties_in, Q::ONE).unwrap();
+        assert_eq!(line, "s/4 c5/4", "{line}");
     }
 }
