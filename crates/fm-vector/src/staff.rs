@@ -101,6 +101,8 @@ pub struct Ev {
     /// the number's middle, whether it is this staff's: in its band and by its notes, not out
     /// between two staves). `tuplets::unnumbered` gives them their notes where the bar needs it.
     pub loose: Vec<(u32, u32, f64, bool)>,
+    /// A small note with a syllable of a verse under it (`cues.rs`): sung, no grace note.
+    pub sung_small: bool,
     /// What the reader was unsure of when it read it (`doubt.rs`).
     pub doubts: Vec<&'static str>,
 }
@@ -140,6 +142,7 @@ impl Ev {
             dots_shared: 0,
             dots_partial: false,
             loose: Vec::new(),
+            sung_small: false,
             doubts: Vec::new(),
         }
     }
@@ -1956,7 +1959,8 @@ fn voices_with(
     // (nor is a small note set over or under a full-size one, or well apart from the next)
     let in_time = small_note_in_a_column(&graces, &timed, sp)
         || small_note_set_apart(&graces, &events, sp)
-        || small_note_by_a_rest(&graces, &timed, sp);
+        || small_note_by_a_rest(&graces, &timed, sp)
+        || graces.iter().any(|g| g.sung_small);
     let first = match in_time {
         true => first.and(Err(Untaken::new(TWO_VOICES))),
         false => first,
