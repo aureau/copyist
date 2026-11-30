@@ -19,8 +19,19 @@ pub fn head(c: u32) -> Option<Q> {
         0xF4BC => Some(Q::int(4)),
         0xF4BD => Some(Q::int(2)),
         0xF4BE => Some(Q::ONE),
+        // cross heads (a shout, a spoken word): read as plain heads of their length
+        0xE0A6 => Some(Q::int(8)),
+        0xE0A7 => Some(Q::int(4)),
+        0xE0A8 => Some(Q::int(2)),
+        0xE0A9 => Some(Q::ONE),
         _ => None,
     }
+}
+
+/// A cross notehead (`noteheadX...`): the format has no head shapes, so it is read as a plain
+/// head, with a notice.
+pub fn is_cross_head(c: u32) -> bool {
+    (0xE0A6..=0xE0A9).contains(&c)
 }
 
 pub fn rest(c: u32) -> Option<Q> {
@@ -194,5 +205,7 @@ mod tests {
         assert_eq!(head(0xF4BC), Some(Q::int(4)));
         assert_eq!(head(0xF4BD), Some(Q::int(2)));
         assert_eq!(head(0xF4BE), Some(Q::ONE));
+        assert_eq!(head(0xE0A9), Some(Q::ONE));
+        assert!(is_cross_head(0xE0A9) && !is_cross_head(0xE0A4));
     }
 }

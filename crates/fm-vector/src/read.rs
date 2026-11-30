@@ -531,6 +531,39 @@ impl SystemRead {
     }
 }
 
+/// A notice for the bars with cross heads, which the format writes as plain heads.
+fn cross_heads_notice(per_bar: &[Vec<Vec<Ev>>], first_number: i64, notices: &mut Vec<String>) {
+    let bars: Vec<String> = (0..per_bar.len())
+        .filter(|&b| {
+            per_bar[b]
+                .iter()
+                .flatten()
+                .flat_map(|e| &e.heads)
+                .any(|h| smufl::is_cross_head(h.code))
+        })
+        .map(|b| (first_number + b as i64).to_string())
+        .collect();
+    if !bars.is_empty() {
+        notices.push(format!(
+            "cross noteheads written as plain notes (bar {})",
+            bars.join(", ")
+        ));
+    }
+}
+
+/// The foot of a system's last staff's band: 6 spaces under it, or halfway to the next staff
+/// down the page when that is nearer (a system set close above the next one: a note over the
+/// next system's top staff is that staff's).
+fn band_floor(pg: &Page, last: &Staff, sp: f64) -> f64 {
+    let below = pg
+        .staves()
+        .iter()
+        .map(|s| s.top())
+        .filter(|&t| t > last.bottom() + 0.5 * sp)
+        .fold(f64::MAX, f64::min);
+    (last.bottom() + 6.0 * sp).min((last.bottom() + below) / 2.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_system(
     pg: &Page,
@@ -557,7 +590,7 @@ fn read_system(
                 (mine[i - 1].bottom() + mine[i].top()) / 2.0
             };
             let hi = if i + 1 == mine.len() {
-                mine[i].bottom() + 6.0 * sp
+                band_floor(pg, &mine[i], sp)
             } else {
                 (mine[i].bottom() + mine[i + 1].top()) / 2.0
             };
@@ -1048,11 +1081,18 @@ fn read_system(
             })
             .collect();
         let a_x = a_all.iter().map(|&t| ev(t).x).fold(f64::MIN, f64::max);
+        // (of two at one height, two voices' unison set side by side: the one it starts by)
         let a = a_all
             .iter()
             .copied()
             .filter(|&t| ev(t).x > a_x - 1.0 * sp)
-            .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+            .min_by(|&p, &q| {
+                dy(p).total_cmp(&dy(q)).then(
+                    (c.x0 - ev(p).right())
+                        .abs()
+                        .total_cmp(&(c.x0 - ev(q).right()).abs()),
+                )
+            });
         let b_all: Vec<(usize, usize)> = notes
             .iter()
             .copied()
@@ -1103,7 +1143,12 @@ fn read_system(
                             && u != a
                             && ev(u).heads.iter().any(|h| (h.y - hy).abs() < 0.2 * sp)
                     })
-                    .min_by(|&p, &q| (p.0, ev(p).x).partial_cmp(&(q.0, ev(q).x)).unwrap());
+                    .min_by(|&p, &q| {
+                        (p.0, ev(p).x)
+                            .partial_cmp(&(q.0, ev(q).x))
+                            .unwrap()
+                            .then((Some(p) != bnext).cmp(&(Some(q) != bnext)))
+                    });
                 let is_tie = match bnext {
                     None => true,
                     Some(bn) => {
@@ -1292,7 +1337,8 @@ fn read_system(
         marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
-    let notices = Vec::new();
+    let mut notices = Vec::new();
+    cross_heads_notice(&per_bar, first_number, &mut notices);
 
     // the voices, and the bars as text
     let mut bars = Vec::new();
@@ -2263,6 +2309,53 @@ mod tests {
             "a slur in Q.1/1 from bar 9 never ends"
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_system_set_close_over_the_next_ends_its_band_halfway() {
+        // staves at 10 and 24 (a space apart): the first's band would reach 6 under its foot (20),
+        // past the next one's top; it stops halfway (19)
+        let line = |y: f64| crate::page::HLine {
+            x0: 0.0,
+            x1: 90.0,
+            y,
+            w: 0.1,
+        };
+        let pg = Page {
+            width: 100.0,
+            hlines: [10.0, 24.0]
+                .iter()
+                .flat_map(|&t| (0..5).map(move |k| line(t + k as f64)))
+                .collect(),
+            ..Page::default()
+        };
+        assert_eq!(band_floor(&pg, &staff(10.0), 1.0), 19.0);
+        // alone on its page: six spaces
+        let alone = Page {
+            hlines: pg.hlines[..5].to_vec(),
+            ..pg.clone()
+        };
+        assert_eq!(band_floor(&alone, &staff(10.0), 1.0), 20.0);
+    }
+
+    #[test]
+    fn cross_heads_are_noticed_by_bar() {
+        let g = |code: u32| Glyph {
+            code,
+            x0: 0.0,
+            x1: 1.2,
+            y: 0.0,
+            size: 4.0,
+        };
+        let plain = Ev::new(vec![g(0xE0A4)], None, Some(true));
+        let cross = Ev::new(vec![g(0xE0A9)], None, Some(true));
+        let per_bar = vec![vec![vec![plain.clone()]], vec![vec![plain, cross]]];
+        let mut notices = Vec::new();
+        cross_heads_notice(&per_bar, 7, &mut notices);
+        assert_eq!(
+            notices,
+            vec!["cross noteheads written as plain notes (bar 8)"]
+        );
     }
 
     #[test]

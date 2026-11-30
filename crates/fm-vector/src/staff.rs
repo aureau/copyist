@@ -220,6 +220,20 @@ pub fn poly_y_at(poly: &[(f64, f64)], x: f64) -> Option<f64> {
     Some((a + b) / 2.0)
 }
 
+/// A whole note set touching the right of another note's head at its place: two voices
+/// sounding one note (a program sets the second beside the first). It sounds with that one: its
+/// place.
+fn unison_beside(out: &[Ev], h: &Glyph, sp: f64) -> Option<f64> {
+    out.iter()
+        .find(|c| {
+            c.is_note()
+                && c.heads
+                    .iter()
+                    .any(|o| (o.y - h.y).abs() < 0.2 * sp && (h.x0 - o.x1).abs() < 0.3 * sp)
+        })
+        .map(|c| c.x)
+}
+
 /// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
 pub fn read_staff_bar(
     pg: &Page,
@@ -341,7 +355,11 @@ pub fn read_staff_bar(
         }) {
             c.heads.push(h);
         } else {
-            out.push(Ev::new(vec![h], None, None));
+            let mut e = Ev::new(vec![h], None, None);
+            if let Some(x) = unison_beside(&out, &h, sp) {
+                e.x = x;
+            }
+            out.push(e);
         }
     }
     // grace notes: smaller heads, slashed when a stroke crosses the stem
@@ -1904,6 +1922,50 @@ mod tests {
 
     fn stem(x: f64, y0: f64, y1: f64) -> VLine {
         VLine { x, y0, y1, w: 0.1 }
+    }
+
+    #[test]
+    fn a_whole_note_touching_another_at_its_place_is_a_unison() {
+        // two whole heads at one place, the second set against the first's right: two voices
+        // holding one note, at one time
+        let glyphs = vec![head(0xE0A2, 5.0, 22.0), head(0xE0A2, 6.25, 22.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0].x, ev[1].x);
+        let v = voices_of(ev, 1.0, Q::int(4), Some(30.0), false).unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|v| total(v) == Q::int(4)));
+        // two whole notes a bar of 8 apart are one after the other
+        let apart = vec![head(0xE0A2, 5.0, 22.0), head(0xE0A2, 15.0, 22.0)];
+        let pg = Page {
+            glyphs: apart.clone(),
+            ..pg
+        };
+        let ev = read_staff_bar(&pg, &apart, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ev[0].x != ev[1].x);
+    }
+
+    #[test]
+    fn a_cross_head_is_read_as_a_head() {
+        let glyphs = vec![head(0xE0A9, 5.0, 19.5)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(5.05, 19.9, 23.0)],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0].dur, ev[0].up), (Q::ONE, Some(false)));
     }
 
     #[test]
