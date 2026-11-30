@@ -1112,6 +1112,63 @@ fn short_as_its_lines_say(
     whole.then_some(read)
 }
 
+/// A note whose head another voice shares is printed without its dot by some programs (the
+/// other voice's note has none). Where such a note is beamed to the next note of its voice and
+/// the voice was given blank time between the two, half the note's length, the time is the
+/// note's dot: no rest hides inside a beam. So too where the blank time was put after the second
+/// note, and that note stands well right of what the staff's other voice has at the time it was
+/// given, and nowhere else than what it has half the first note's length later.
+fn dots_hidden_under_a_beam(voices: &mut [Vec<Ev>], sp: f64) {
+    let blank = |e: &Ev| e.rest == crate::staff::Rest::Blank;
+    let same = |a: &Glyph, b: &Glyph| a.x0 == b.x0 && a.y == b.y;
+    // where the other voices have something printed at a time
+    let others_at = |vs: &[Vec<Ev>], vi: usize, at: Q| -> Vec<f64> {
+        let mut xs = Vec::new();
+        for v in (vs.iter().enumerate()).filter(|(vj, _)| *vj != vi) {
+            let mut t = Q::ZERO;
+            for e in v.1 {
+                if t == at && !blank(e) && e.grace.is_none() {
+                    xs.push(e.x);
+                }
+                t += e.takes();
+            }
+        }
+        xs
+    };
+    for vi in 0..voices.len() {
+        let (mut k, mut t) = (0, Q::ZERO);
+        while k + 2 < voices[vi].len() {
+            let a = &voices[vi][k];
+            let half = a.dur / Q::int(2);
+            let dotless =
+                a.is_note() && a.grace.is_none() && a.tuplets.is_empty() && a.dur.is_power_of_two();
+            let shared = (voices.iter().enumerate())
+                .filter(|(vj, _)| *vj != vi)
+                .flat_map(|(_, v)| v.iter())
+                .any(|o| o.heads.iter().any(|h| a.heads.iter().any(|g| same(g, h))));
+            let beamed =
+                |b: &Ev| b.is_note() && a.beam_polys.intersection(&b.beam_polys).next().is_some();
+            let (m, n) = (&voices[vi][k + 1], &voices[vi][k + 2]);
+            // the note, blank time, the note beamed to it
+            let between = blank(m) && m.dur == half && beamed(n);
+            // the note, the note beamed to it, blank time: the second note's place says when
+            let after = beamed(m) && blank(n) && n.dur == half && {
+                let now = others_at(voices, vi, t + a.dur);
+                let then = others_at(voices, vi, t + a.dur + half);
+                now.iter().any(|x| m.x - x > 0.8 * sp)
+                    && then.iter().all(|x| (m.x - x).abs() < 0.8 * sp)
+            };
+            t += a.takes();
+            if dotless && shared && (between || after) {
+                voices[vi][k].dur += half;
+                voices[vi].remove(if between { k + 1 } else { k + 2 });
+                t += half;
+            }
+            k += 1;
+        }
+    }
+}
+
 /// A bar's rest standing for a staff's bar: one left unread, or with nothing in it.
 fn bar_rest(len: Q, x: f64) -> Ev {
     let mut rest = Ev::spacer(len, x);
@@ -2332,6 +2389,9 @@ fn read_system(
     // timed again by the other staves' columns, or left unread
     for voices in all_voices.iter_mut() {
         crate::columns::unread_misread(voices, sp);
+    }
+    for voices in all_voices.iter_mut().flatten().flatten() {
+        dots_hidden_under_a_beam(voices, sp);
     }
     untie_strays(&mut all_voices);
     let mut ties = carry.ties.clone();
@@ -4506,6 +4566,57 @@ mod tests {
         assert!(short_as_its_lines_say(&[line.clone(), two], 1.0, Q::int(3), 40.0).is_none());
         let evs = vec![line.clone(), line];
         assert!(short_as_its_lines_say(&evs, 1.0, Q::int(2), 40.0).is_none());
+    }
+
+    #[test]
+    fn a_shared_heads_dot_is_the_blank_time_under_its_beam() {
+        let (e8, s16) = (Q::new(1, 2), Q::new(1, 4));
+        let beamed = |x: f64, y: f64, dur: Q, up: bool, beam: usize| {
+            let mut e = Ev::new(vec![glyph(0xE0A4, x, x + 1.2, y)], None, Some(up));
+            e.dur = dur;
+            e.beam_polys.insert(beam);
+            e
+        };
+        // one head at x 0 for both voices: a sixteenth of the lower (beam 1), an eighth of the
+        // upper, beamed (beam 2) to a sixteenth at x 9, three sixteenths on; no dot is printed
+        let lower = vec![
+            beamed(0.0, 10.0, s16, false, 1),
+            beamed(3.0, 12.0, s16, false, 1),
+            beamed(6.0, 13.0, s16, false, 1),
+            beamed(9.0, 14.0, s16, false, 1),
+        ];
+        let upper = |gap_first: bool| {
+            let (a, b) = (
+                beamed(0.0, 10.0, e8, true, 2),
+                beamed(9.0, 8.0, s16, true, 2),
+            );
+            match gap_first {
+                true => vec![a, Ev::spacer(s16, 8.9), b],
+                false => vec![a, b, Ev::spacer(s16, 9.1)],
+            }
+        };
+        // blank time between the two beamed notes: the first's dot
+        let mut voices = vec![upper(true), lower.clone()];
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 2);
+        assert_eq!(voices[0][0].dur, Q::new(3, 4));
+        // blank time after the second, which stands over the lower voice's fourth sixteenth and
+        // three spaces right of its third: the dot again
+        let mut voices = vec![upper(false), lower.clone()];
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 2);
+        assert_eq!(voices[0][0].dur, Q::new(3, 4));
+        // set over the third sixteenth, it is where it was read, and a rest is hidden after it
+        let mut voices = vec![upper(false), lower.clone()];
+        voices[0][1].x = 6.0;
+        voices[0][1].heads[0].x0 = 6.0;
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 3);
+        // a head of its own (not the other voice's too) has its dot printed if it has one
+        let mut voices = vec![upper(true), lower];
+        voices[0][0].heads[0].y = 6.0;
+        dots_hidden_under_a_beam(&mut voices, 1.0);
+        assert_eq!(voices[0].len(), 3);
     }
 
     #[test]
