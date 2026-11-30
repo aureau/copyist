@@ -496,17 +496,20 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         let mut text = notes_text;
         if !words.is_empty() {
             let mut with = read.text(&words);
-            // (the marks left out of the notes are left out of them with their words)
+            // the bars left as rests in the notes are left so with their words, and the marks
+            // left out of the notes are left out again. Nothing more is left unread for the
+            // words' sake: words that still do not fit are left out, and the notes kept.
+            for u in &blanked {
+                rest_staff_bar(&mut with, &u.bar.to_string(), |base| base == u.staff);
+            }
             let mut tries = 0;
             while let Err(e) = check(&done, &with) {
                 tries += 1;
                 let mended = tries <= 48
                     && (unpair(&mut done, &mut with, &e).is_some()
                         || (carry.partial
-                            && (without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
-                                .is_some()
-                                || blank_bar(&mut with, &e).is_some()
-                                || blank_named(&mut done, &mut with, &e).is_some())));
+                            && without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
+                                .is_some()));
                 if !mended {
                     break;
                 }
