@@ -87,6 +87,9 @@ pub struct Ev {
     /// How many of its dots another voice's note at its place took too (one head with two
     /// stems, or two chords at one place): they may be that note's alone.
     pub dots_shared: u8,
+    /// A chord with fewer dots than heads: not every note of it is dotted, so notes of two
+    /// lengths (two voices') hang from its one stem, and its length is one of them only.
+    pub dots_partial: bool,
 }
 
 impl Ev {
@@ -119,6 +122,7 @@ impl Ev {
             gliss: false,
             tremolo: None,
             dots_shared: 0,
+            dots_partial: false,
         }
     }
 
@@ -379,8 +383,9 @@ fn heads_on_two_stems(out: &[Ev]) -> BTreeSet<(u64, u64)> {
     twice
 }
 
-/// Two notes at one place, one stemmed up and one down, that took the same dots (`dots_taken`,
-/// by event): each is marked with how many dots it has, for the dots may be the other's alone.
+/// Two notes at one place, stemmed otherwise (up and down, or one a whole note), that took the
+/// same dots (`dots_taken`, by event): each is marked with how many dots it has, for the dots
+/// may be the other's alone.
 fn mark_shared_dots(out: &mut [Ev], dots_taken: &[Vec<(u64, u64)>], sp: f64) {
     for i in 0..out.len() {
         for j in 0..out.len() {
@@ -390,8 +395,6 @@ fn mark_shared_dots(out: &mut [Ev], dots_taken: &[Vec<(u64, u64)>], sp: f64) {
                 && b.is_note()
                 && a.grace.is_none()
                 && b.grace.is_none()
-                && a.up.is_some()
-                && b.up.is_some()
                 && a.up != b.up
                 && (a.x - b.x).abs() < 1.5 * sp
                 && dots_taken[i].iter().any(|d| dots_taken[j].contains(d));
@@ -742,6 +745,10 @@ pub fn read_staff_bar(
             false => its_dots,
         };
         dots_taken.push(its_dots.iter().map(|g| head_key(g)).collect());
+        // (a dotted chord dots every head, each dot in a space of its own)
+        let first = its_dots.iter().map(|g| g.x0).fold(f64::MAX, f64::min);
+        let in_first = its_dots.iter().filter(|g| g.x0 - first < 0.3 * sp).count();
+        c.dots_partial = c.heads.len() >= 2 && in_first > 0 && in_first < c.heads.len();
         let mut ds: Vec<i64> = its_dots
             .iter()
             .map(|g| g.x0.round() as i64)
@@ -1714,28 +1721,38 @@ pub fn dots_of_one_voice(
         2 => e.dur * Q::new(4, 7),
         _ => e.dur * Q::new(2, 3),
     };
-    let mut found: Option<(Vec<Ev>, Vec<Vec<Ev>>)> = None;
-    // each pair: both dotted (0), the first alone (1), the second alone (2)
+    // each pair: both dotted (0), the first alone (1), the second alone (2). First as two
+    // voices by their stems; then, with the dots given out and so sure, as more voices too
+    // (`voices_by_a_full_one`), both dotted among the ways
     let ways = 3usize.pow(pairs.len() as u32);
-    for way in 1..ways {
-        let mut evs = events.to_vec();
-        let mut w = way;
-        for &(i, j) in &pairs {
-            match w % 3 {
-                1 => evs[j].dur = undotted(&events[j]),
-                2 => evs[i].dur = undotted(&events[i]),
-                _ => {}
+    for sure in [false, true] {
+        let mut found: Option<(Vec<Ev>, Vec<Vec<Ev>>)> = None;
+        for way in (if sure { 0 } else { 1 })..ways {
+            let mut evs = events.to_vec();
+            let mut w = way;
+            for &(i, j) in &pairs {
+                match w % 3 {
+                    1 => evs[j].dur = undotted(&events[j]),
+                    2 => evs[i].dur = undotted(&events[i]),
+                    _ => {}
+                }
+                if sure {
+                    (evs[i].dots_shared, evs[j].dots_shared) = (0, 0);
+                }
+                w /= 3;
             }
-            w /= 3;
+            if let Ok(voices) = voices_of(evs.clone(), sp, bar_len, right, short) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((evs, voices));
+            }
         }
-        if let Ok(voices) = voices_of(evs.clone(), sp, bar_len, right, short) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some((evs, voices));
+        if found.is_some() {
+            return found;
         }
     }
-    found
+    None
 }
 
 /// One voice, or two (notes sounding at once that are not one chord). In two, the upper voice
@@ -1839,6 +1856,7 @@ fn voices_with(
         }
         Err(e) => voices_set_beside(&events, sp, bar_len, right, short)
             .or_else(|| voices_by_time(&events, sp, bar_len, short))
+            .or_else(|| voices_by_a_full_one(&events, sp, bar_len, short))
             .ok_or(e),
         r => r,
     }
@@ -1930,6 +1948,147 @@ fn voices_by_time(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Vec
         }
     }
     None
+}
+
+/// Three or four voices where the stems part only two (a held note, a moving voice and an
+/// inner one that enters late): the notes stemmed one way, with some of the rests, are one
+/// voice that fills the bar with what is printed, and every other note stands at the place of
+/// one of that voice's notes or rests, so starts with it, and ends where another of them starts
+/// or with the bar. Those notes are as many more voices
+/// as sound at once, each with blank time before and after its notes. Read so only where each
+/// way of choosing the full voice that does this starts every note alike; not in a bar that
+/// may be short, nor with small notes.
+fn voices_by_a_full_one(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Option<Vec<Vec<Ev>>> {
+    // (nor with a dot that may be another note's: the lengths are then not sure)
+    let unsure =
+        |e: &Ev| e.grace.is_some() || e.rest == Rest::Blank || e.dots_shared > 0 || e.dots_partial;
+    if short || events.iter().any(unsure) {
+        return None;
+    }
+    let mut evs = events.to_vec();
+    evs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let rests: Vec<usize> = (0..evs.len()).filter(|&i| !evs[i].is_note()).collect();
+    if rests.len() > 6 {
+        return None;
+    }
+    // (set a head's width aside of the note it starts with, for the second or unison between)
+    let aside = |e: &Ev, f: &Ev| {
+        e.is_note()
+            && f.is_note()
+            && (e.x - f.x).abs() < 1.7 * sp
+            && e.heads
+                .iter()
+                .any(|p| f.heads.iter().any(|q| (p.y - q.y).abs() < 0.6 * sp))
+    };
+    // (each note's start, by its index, and the voices)
+    type Reading = (Vec<(usize, Q)>, Vec<Vec<Ev>>);
+    let mut found: Option<Reading> = None;
+    for up in [true, false] {
+        for way in 0..1u32 << rests.len() {
+            let in_full = |i: usize| match rests.iter().position(|&r| r == i) {
+                Some(k) => way >> k & 1 == 1,
+                None => evs[i].up == Some(up),
+            };
+            let full: Vec<usize> = (0..evs.len()).filter(|&i| in_full(i)).collect();
+            let others: Vec<usize> = (0..evs.len()).filter(|&i| !in_full(i)).collect();
+            let length: Q = full.iter().map(|&i| evs[i].takes()).sum();
+            let apart = full
+                .windows(2)
+                .all(|w| evs[w[1]].x - evs[w[0]].x >= 0.6 * sp);
+            if length != bar_len
+                || !apart
+                || !full.iter().any(|&i| evs[i].is_note())
+                || !others.iter().any(|&i| evs[i].is_note())
+            {
+                continue;
+            }
+            // each note's start: the full voice's by its lengths, the others' by its places
+            let mut starts: Vec<(usize, Q)> = Vec::new();
+            let mut t = Q::ZERO;
+            for &i in &full {
+                starts.push((i, t));
+                t += evs[i].takes();
+            }
+            let clock = starts.clone();
+            let placed = others.iter().all(|&i| {
+                let e = &evs[i];
+                let at = clock
+                    .iter()
+                    .filter(|&&(f, _)| (evs[f].x - e.x).abs() < 0.6 * sp || aside(e, &evs[f]))
+                    .min_by(|a, b| {
+                        (evs[a.0].x - e.x)
+                            .abs()
+                            .total_cmp(&(evs[b.0].x - e.x).abs())
+                    })
+                    .map(|&(_, t)| t);
+                // (and it ends where the full voice goes on, or with the bar: a length read
+                // too long, by a dot that is another note's, ends between its places)
+                let ends_at = |end: Q| end == bar_len || clock.iter().any(|&(_, t)| t == end);
+                match at {
+                    Some(t) if ends_at(t + e.takes()) => {
+                        starts.push((i, t));
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if !placed {
+                continue;
+            }
+            // the other voices: each note to the first whose notes so far have ended
+            let mut voices: Vec<(Vec<Ev>, Q)> = Vec::new();
+            let mut order: Vec<(usize, Q)> = starts[full.len()..].to_vec();
+            order.sort_by(|a, b| a.1.cmp(&b.1).then(evs[a.0].y().total_cmp(&evs[b.0].y())));
+            let mut fits = true;
+            for (i, at) in order {
+                let e = &evs[i];
+                let k = match voices.iter().position(|v| v.1 <= at) {
+                    Some(k) => k,
+                    None => {
+                        voices.push((Vec::new(), Q::ZERO));
+                        voices.len() - 1
+                    }
+                };
+                let v = &mut voices[k];
+                if at > v.1 {
+                    fits &= gap_writable(at - v.1);
+                    v.0.push(Ev::spacer(at - v.1, e.x - 0.01));
+                }
+                v.0.push(e.clone());
+                v.1 = at + e.takes();
+            }
+            for v in voices.iter_mut() {
+                if v.1 < bar_len {
+                    fits &= gap_writable(bar_len - v.1);
+                    let x = v.0.last().map_or(0.0, |e| e.x + 0.01);
+                    v.0.push(Ev::spacer(bar_len - v.1, x));
+                }
+            }
+            // (a voice of rests alone is no voice; the format has four)
+            let noted = voices.iter().all(|v| v.0.iter().any(|e| e.is_note()));
+            if !fits || !noted || voices.len() > 3 {
+                continue;
+            }
+            starts.retain(|&(i, _)| evs[i].is_note());
+            starts.sort();
+            match &found {
+                Some((s, _)) if *s != starts => return None,
+                Some(_) => {}
+                None => {
+                    let mut all = vec![full.iter().map(|&i| evs[i].clone()).collect()];
+                    all.extend(voices.into_iter().map(|v| v.0));
+                    found = Some((starts, all));
+                }
+            }
+        }
+    }
+    let mut voices = found?.1;
+    let height = |v: &Vec<Ev>| {
+        let ys: Vec<f64> = v.iter().filter(|e| e.is_note()).map(|e| e.y()).collect();
+        ys.iter().sum::<f64>() / ys.len().max(1) as f64
+    };
+    voices.sort_by(|a, b| height(a).total_cmp(&height(b)));
+    Some(voices)
 }
 
 /// Pairs of notes starting together in two voices whose heights cross the voices' order by
@@ -2668,10 +2827,12 @@ fn by_columns(v1: &[Ev], v2: &[Ev], sp: f64, bar_len: Q) -> Res<Vec<Vec<Ev>>> {
 /// One figure passing between a part's two staves with no rests printed (the right hand plays,
 /// then the left): each staff's notes have gaps that only the other staff's explain. Read so
 /// only where the two staves' notes and rests, taken together left to right, follow one
-/// another with nothing sounding over anything else and fill the bar exactly: each starts
-/// where the one before it ends, and each staff has blank time where the other plays. Not
-/// where a staff has two things at one place (voices of its own), or small notes.
-pub fn passed_between_staves(a: &[Ev], b: &[Ev], sp: f64, bar_len: Q) -> Option<[Vec<Ev>; 2]> {
+/// another and fill the bar exactly: each place starts where the one before it ends, and each
+/// staff has blank time where the other plays. A longer note at a place of the figure (a
+/// quarter held under its sixteenths, on one head with the figure's note or set beside it) is
+/// a second voice of its staff, held from there. Each staff's voices, the figure's first. Not
+/// with small notes.
+pub fn passed_between_staves(a: &[Ev], b: &[Ev], sp: f64, bar_len: Q) -> Option<[Vec<Vec<Ev>>; 2]> {
     let plain = |evs: &[Ev]| {
         evs.iter().any(|e| e.is_note() && e.on_staff.is_none())
             && evs.iter().all(|e| e.grace.is_none() && e.rest != Rest::Bar)
@@ -2687,61 +2848,81 @@ pub fn passed_between_staves(a: &[Ev], b: &[Ev], sp: f64, bar_len: Q) -> Option<
         .filter(|(_, e)| e.rest != Rest::Blank)
         .collect();
     all.sort_by(|p, q| p.1.x.total_cmp(&q.1.x));
-    let mut out: [Vec<Ev>; 2] = [Vec::new(), Vec::new()];
-    let mut now = [Q::ZERO, Q::ZERO];
-    // the place being read: where it stands, when it starts, how long its notes last, and
-    // which staves have something there
-    let mut place: Option<(f64, Q, Q, [bool; 2])> = None;
+    // the places: what stands at one x, or a note set a head's width aside for the second or
+    // unison between it and a note there
+    let aside = |e: &Ev, f: &Ev| {
+        e.is_note()
+            && f.is_note()
+            && e.heads
+                .iter()
+                .any(|p| f.heads.iter().any(|q| (p.y - q.y).abs() < 0.6 * sp))
+    };
+    let mut places: Vec<Vec<(usize, &Ev)>> = Vec::new();
     for (v, e) in all {
-        let at = match place {
-            Some((x, t, len, has)) if e.x - x < 0.6 * sp => {
-                // (the two staves together at one place: of one length)
-                if has[v] || e.takes() != len {
-                    return None;
-                }
-                place = Some((x, t, len, [true, true]));
-                t
-            }
-            Some((x, t, len, _)) => {
-                // (what starts later stands clear of what starts before it)
-                if e.x - x < 1.0 * sp {
-                    return None;
-                }
-                let mut has = [false, false];
-                has[v] = true;
-                place = Some((e.x, t + len, e.takes(), has));
-                t + len
-            }
-            None => {
-                let mut has = [false, false];
-                has[v] = true;
-                place = Some((e.x, Q::ZERO, e.takes(), has));
-                Q::ZERO
-            }
-        };
-        if at > now[v] {
-            if !gap_writable(at - now[v]) {
+        let joins = places.last().is_some_and(|pl| {
+            let x = pl[0].1.x;
+            e.x - x < 0.6 * sp || (e.x - x < 1.5 * sp && pl.iter().any(|(_, f)| aside(e, f)))
+        });
+        match places.last_mut() {
+            Some(pl) if joins => pl.push((v, e)),
+            // (what starts later stands clear of what starts before it)
+            Some(pl) if e.x - pl[0].1.x < 1.0 * sp => return None,
+            _ => places.push(vec![(v, e)]),
+        }
+    }
+    // each staff's figure and its held notes: the voice so far, and what it has run to
+    let mut figure: [(Vec<Ev>, Q); 2] = [(Vec::new(), Q::ZERO), (Vec::new(), Q::ZERO)];
+    let mut held: [(Vec<Ev>, Q); 2] = [(Vec::new(), Q::ZERO), (Vec::new(), Q::ZERO)];
+    let put = |voice: &mut (Vec<Ev>, Q), e: &Ev, at: Q| -> Option<()> {
+        if at < voice.1 || at + e.takes() > bar_len {
+            return None;
+        }
+        if at > voice.1 {
+            gap_writable(at - voice.1).then_some(())?;
+            voice.0.push(Ev::spacer(at - voice.1, e.x - 0.01));
+        }
+        voice.0.push(e.clone());
+        voice.1 = at + e.takes();
+        Some(())
+    };
+    let mut t = Q::ZERO;
+    for pl in &places {
+        // the figure's note or rest here is the shortest; of one staff, one of it and one held
+        let len = pl.iter().map(|(_, e)| e.takes()).min()?;
+        for v in 0..2 {
+            let short = pl.iter().filter(|(w, e)| *w == v && e.takes() == len);
+            let long = pl.iter().filter(|(w, e)| *w == v && e.takes() != len);
+            if short.clone().count() > 1 || long.clone().count() > 1 {
                 return None;
             }
-            out[v].push(Ev::spacer(at - now[v], e.x - 0.01));
+            for (_, e) in short {
+                put(&mut figure[v], e, t)?;
+            }
+            for (_, e) in long {
+                e.is_note().then_some(())?;
+                put(&mut held[v], e, t)?;
+            }
         }
-        out[v].push(e.clone());
-        now[v] = at + e.takes();
+        t += len;
     }
-    let end = place.map(|(_, t, len, _)| t + len)?;
-    if end != bar_len {
+    if t != bar_len {
         return None;
     }
+    let mut out: [Vec<Vec<Ev>>; 2] = [Vec::new(), Vec::new()];
     for v in 0..2 {
-        if now[v] < bar_len {
-            if !gap_writable(bar_len - now[v]) {
-                return None;
+        for voice in [&mut figure[v], &mut held[v]] {
+            if voice.0.is_empty() {
+                continue;
             }
-            let x = out[v].last().map_or(0.0, |e| e.x + 0.01);
-            out[v].push(Ev::spacer(bar_len - now[v], x));
+            if voice.1 < bar_len {
+                gap_writable(bar_len - voice.1).then_some(())?;
+                let x = voice.0.last().map_or(0.0, |e| e.x + 0.01);
+                voice.0.push(Ev::spacer(bar_len - voice.1, x));
+            }
+            out[v].push(std::mem::take(&mut voice.0));
         }
         // (a staff that fills the bar alone would have been read alone)
-        if !out[v].iter().any(|e| e.rest == Rest::Blank) {
+        if !out[v].iter().flatten().any(|e| e.rest == Rest::Blank) {
             return None;
         }
     }
@@ -4258,6 +4439,7 @@ mod tests {
         let upper = run(&[0.0, 2.0, 8.0, 10.0], 10.0);
         let lower = run(&[4.0, 6.0, 12.0, 14.0], 40.0);
         let [a, b] = passed_between_staves(&upper, &lower, 1.0, Q::int(2)).unwrap();
+        let (a, b) = (a[0].clone(), b[0].clone());
         let shape =
             |v: &[Ev]| -> Vec<(Q, bool)> { v.iter().map(|e| (e.dur, e.is_note())).collect() };
         let half = Q::new(1, 2);
@@ -4276,11 +4458,20 @@ mod tests {
         assert_eq!(total(&b), Q::int(2));
         // a bar they do not fill between them: notes are missing, or sound together
         assert!(passed_between_staves(&upper, &lower, 1.0, Q::int(3)).is_none());
-        // a note of one staff under a longer one of the other at its place
-        let mut held = lower.clone();
-        held[0].x = 0.0;
-        held[0].dur = Q::ONE;
-        assert!(passed_between_staves(&upper, &held, 1.0, Q::int(2)).is_none());
+        // a quarter of the lower staff held from its first sixteenth, on one head with it: a
+        // second voice of that staff
+        let mut with_held = lower.clone();
+        with_held.push(note(4.0, 40.0, Q::ONE, false));
+        let [_, b] = passed_between_staves(&upper, &with_held, 1.0, Q::int(2)).unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            shape(&b[1]),
+            vec![(half, false), (Q::ONE, true), (half, false)]
+        );
+        // two notes of one staff at one place, as long as each other: not one figure
+        let mut twice = lower.clone();
+        twice.push(note(4.0, 42.0, sixteenth, false));
+        assert!(passed_between_staves(&upper, &twice, 1.0, Q::int(2)).is_none());
     }
 
     #[test]
@@ -4312,5 +4503,75 @@ mod tests {
         let events = vec![home, moved];
         assert_eq!(height_in_voice(&events[1], &events), 22.0);
         assert_eq!(height_in_voice(&events[0], &events), 22.0);
+    }
+
+    #[test]
+    fn notes_held_at_a_full_voice_s_places_are_more_voices() {
+        // the upper voice has an eighth, an eighth rest, a quarter, a dotted eighth, a sixteenth
+        // and a quarter; under its first quarter a half note stemmed down enters, and under
+        // its dotted eighth a quarter stemmed down too, while the half still sounds
+        let eighth = Q::new(1, 2);
+        let events = vec![
+            note(1.0, 20.0, eighth, true),
+            rest(4.0, 21.0, eighth),
+            note(7.0, 20.0, Q::ONE, true),
+            note(7.0, 26.0, Q::int(2), false),
+            note(11.0, 20.0, Q::new(3, 4), true),
+            note(11.0, 23.0, Q::ONE, false),
+            note(14.0, 20.0, Q::new(1, 4), true),
+            note(17.0, 20.0, Q::ONE, true),
+        ];
+        assert!(voices_untimed(events.clone(), 1.0, Q::int(4), None, false).is_err());
+        let voices = voices_of(events.clone(), 1.0, Q::int(4), None, false).unwrap();
+        assert_eq!(voices.len(), 3);
+        let shape =
+            |v: &[Ev]| -> Vec<(Q, bool)> { v.iter().map(|e| (e.dur, e.is_note())).collect() };
+        assert_eq!(
+            shape(&voices[1]),
+            vec![(Q::int(2), false), (Q::ONE, true), (Q::ONE, false)]
+        );
+        assert_eq!(
+            shape(&voices[2]),
+            vec![(Q::ONE, false), (Q::int(2), true), (Q::ONE, false)]
+        );
+        // a held note that ends between the full voice's places was read too long
+        let mut long = events.clone();
+        long[5].dur = Q::new(1, 2);
+        assert!(voices_by_a_full_one(&long, 1.0, Q::int(4), false).is_none());
+        // and one whose dot may be another note's is not sure of its length
+        let mut unsure = events;
+        unsure[3].dots_partial = true;
+        assert!(voices_by_a_full_one(&unsure, 1.0, Q::int(4), false).is_none());
+    }
+
+    #[test]
+    fn a_chord_with_fewer_dots_than_heads_is_marked() {
+        // a second on one stem with one dot: one of its notes is dotted, not both
+        let dot = |y: f64| Glyph {
+            code: smufl::DOT,
+            x0: 7.8,
+            x1: 8.2,
+            y,
+            size: 4.0,
+        };
+        let read = |dots: &[f64]| -> Vec<Ev> {
+            let mut glyphs = vec![head(0xE0A4, 5.0, 22.0), head(0xE0A4, 6.2, 21.5)];
+            glyphs.extend(dots.iter().map(|&y| dot(y)));
+            let pg = Page {
+                width: 600.0,
+                size: 4.0,
+                glyphs: glyphs.clone(),
+                vlines: vec![stem(6.2, 18.5, 22.0)],
+                ..Page::default()
+            };
+            let clefs = [(f64::MIN, "treble")];
+            read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap()
+        };
+        let one = read(&[21.5]);
+        assert_eq!((one.len(), one[0].dots_partial), (1, true));
+        let both = read(&[21.5, 22.5]);
+        assert!(!both[0].dots_partial);
+        assert_eq!(both[0].dur, Q::new(3, 2));
+        assert!(!read(&[])[0].dots_partial);
     }
 }

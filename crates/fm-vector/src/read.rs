@@ -1992,21 +1992,20 @@ fn read_system(
             }
         }
     }
-    // one figure passing between a part's two staves, neither of which reads alone
+    // one figure passing between a part's two staves, one of which at least does not read alone
     for b in 0..groups.len() {
         let len = bar_len(bar_times[b]);
         for i in 0..mine.len().saturating_sub(1) {
             let j = i + 1;
             if part(&names[i]) != part(&names[j])
-                || all_voices[b][i].is_ok()
-                || all_voices[b][j].is_ok()
+                || (all_voices[b][i].is_ok() && all_voices[b][j].is_ok())
             {
                 continue;
             }
             let both = crate::staff::passed_between_staves(&per_bar[b][i], &per_bar[b][j], sp, len);
             if let Some([upper, lower]) = both {
-                all_voices[b][i] = Ok(vec![upper]);
-                all_voices[b][j] = Ok(vec![lower]);
+                all_voices[b][i] = Ok(upper);
+                all_voices[b][j] = Ok(lower);
             }
         }
     }
@@ -2100,7 +2099,11 @@ fn read_system(
             (first_piece && b == 0) || (last_piece && b == nb - 1) || short_bars.contains(&b);
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
-        let lost_with = lost_with_the_other_staff(&all_voices[b], &per_bar[b], names);
+        // (a staff with no key known is not read either)
+        let readable: BarVoices = (0..all_voices[b].len())
+            .map(|i| crate::key::known(keys.at[i][b], all_voices[b][i].clone()))
+            .collect();
+        let lost_with = lost_with_the_other_staff(&readable, &per_bar[b], names);
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let v = crate::key::known(keys.at[i][b], v);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
