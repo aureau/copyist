@@ -119,6 +119,29 @@ fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
     }
 }
 
+/// A multi-bar rest's bars on a staff: a thick bar along its middle line, more than four spaces
+/// long (between short strokes at its ends). Their left and right edges.
+fn multi_rests(pg: &Page, st: &Staff, sp: f64) -> Vec<(f64, f64)> {
+    let mid = (st.top() + st.bottom()) / 2.0;
+    pg.polys
+        .iter()
+        .filter(|p| p.len() == 4)
+        .filter_map(|p| {
+            let x0 = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
+            let x1 = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
+            let y0 = p.iter().map(|q| q.1).fold(f64::MAX, f64::min);
+            let y1 = p.iter().map(|q| q.1).fold(f64::MIN, f64::max);
+            (x1 - x0 > 4.0 * sp
+                && y1 - y0 > 0.5 * sp
+                && y1 - y0 < 1.5 * sp
+                && ((y0 + y1) / 2.0 - mid).abs() < 0.5 * sp
+                && st.left < x0
+                && x1 < st.right)
+                .then_some((x0, x1))
+        })
+        .collect()
+}
+
 fn bar_len(t: (i64, i64)) -> Q {
     Q::new(4 * t.0, t.1)
 }
@@ -387,6 +410,8 @@ struct BarRead {
     ending: Option<String>,
     /// Its tempo mark, as the format's `tempo` line takes it.
     tempo: Option<String>,
+    /// How many bars it stands for: a multi-bar rest's count, else one.
+    rests: i64,
 }
 
 impl SystemRead {
@@ -422,7 +447,7 @@ impl SystemRead {
             if let Some(s) = bar.start_before {
                 lines.push(format!("barline {s}"));
             }
-            if let Some(e) = bar.end {
+            if let Some(e) = bar.end.filter(|_| bar.rests == 1) {
                 lines.push(format!("barline {e}"));
             }
             if !bar.jumps.is_empty() {
@@ -454,6 +479,17 @@ impl SystemRead {
                 }
             }
             out.push(lines.join("\n"));
+            // the rest of a multi-bar rest
+            for k in 1..bar.rests {
+                let mut lines = vec![format!("bar {}", bar.number + k)];
+                if let Some(e) = bar.end.filter(|_| k == bar.rests - 1) {
+                    lines.push(format!("barline {e}"));
+                }
+                for (staff_lines, _) in &bar.staves {
+                    lines.extend(staff_lines.iter().cloned());
+                }
+                out.push(lines.join("\n"));
+            }
         }
         out.join("\n\n") + "\n"
     }
@@ -560,8 +596,10 @@ fn read_system(
             if to == from_staff {
                 continue;
             }
+            // (a dot a half space off: its head is on a line)
             let goes = |g: &Glyph| {
-                (g.y - h.y).abs() < 0.3 * sp
+                let off = if g.code == smufl::DOT { 0.7 } else { 0.3 };
+                (g.y - h.y).abs() < off * sp
                     && g.x0 > h.x0 - 4.0 * sp
                     && g.x0 < h.x1 + 2.0 * sp
                     && (g.x0 == h.x0 && g.code == h.code
@@ -582,6 +620,7 @@ fn read_system(
         .flatten()
         .filter(|g| smufl::head(g.code).is_some() || smufl::rest(g.code).is_some())
         .map(|g| g.x0)
+        .chain(multi_rests(pg, &mine[0], sp).into_iter().map(|m| m.0))
         .fold(right, f64::min);
     // barlines: thick or thin lines through the top staff
     let mut xs: Vec<f64> = pg
@@ -770,6 +809,7 @@ fn read_system(
     let ts: Vec<&Glyph> = g0
         .iter()
         .filter(|g| smufl::is_time(g.code) && g.x0 < first_event)
+        .filter(|g| top0 - 0.5 * sp < g.y && g.y < bot0 + 0.5 * sp)
         .collect();
     if !ts.is_empty() {
         time = time_of(&ts)?;
@@ -811,7 +851,9 @@ fn read_system(
                 .fold(hi, f64::min);
             let tg: Vec<&Glyph> = g0
                 .iter()
+                // (on the staff: a multi-bar rest's count stands off it, in the same digits)
                 .filter(|g| smufl::is_time(g.code) && lo <= g.x0 && g.x0 < first_in)
+                .filter(|g| top0 - 0.5 * sp < g.y && g.y < bot0 + 0.5 * sp)
                 .collect();
             if !tg.is_empty() {
                 time = time_of(&tg)?;
@@ -843,6 +885,9 @@ fn read_system(
     let end_clefs: Vec<&'static str> = clef_runs.iter().map(|r| r.last().unwrap().1).collect();
     // every staff's every bar
     let mut per_bar: Vec<Vec<Vec<Ev>>> = vec![Vec::new(); groups.len()];
+    // how many bars each bar stands for: a multi-bar rest's count, else one
+    let mut rests_of: Vec<i64> = vec![1; groups.len()];
+    let multis: Vec<Vec<(f64, f64)>> = mine.iter().map(|st| multi_rests(pg, st, sp)).collect();
     for b in 0..groups.len() {
         let l = if b > 0 {
             edges[b]
@@ -852,6 +897,46 @@ fn read_system(
         }
         .min(if b == 0 { opening_end } else { f64::MAX });
         let r = edges[b + 1];
+        // a multi-bar rest across every staff: that many bars' rests, its count in the
+        // time signature's digits over or under it
+        let multi: Vec<(f64, f64)> = multis
+            .iter()
+            .filter_map(|ms| ms.iter().find(|m| l < m.0 && m.1 < r).copied())
+            .collect();
+        if multi.len() == mine.len() {
+            let (x0, x1) = multi[0];
+            let mut digits: Vec<&Glyph> = staff_glyphs
+                .iter()
+                .flatten()
+                .filter(|g| smufl::time_digit(g.code).is_some() && x0 < g.x0 && g.x1 < x1)
+                .collect();
+            digits.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+            digits.dedup_by(|a, b| (a.x0 - b.x0).abs() < 0.3 * sp);
+            let count: String = digits
+                .iter()
+                .filter_map(|g| smufl::time_digit(g.code))
+                .filter_map(|d| char::from_digit(d, 10))
+                .collect();
+            let n: i64 = count.parse().map_err(|_| {
+                Untaken(format!(
+                    "bar {}: a multi-bar rest without its count",
+                    first_number + b as i64
+                ))
+            })?;
+            if n < 1 {
+                return Err(Untaken(format!(
+                    "bar {}: a multi-bar rest of no bars",
+                    first_number + b as i64
+                )));
+            }
+            rests_of[b] = n;
+            for _ in mine.iter() {
+                let mut rest = Ev::spacer(bar_len(bar_times[b]), x0);
+                rest.rest = crate::staff::Rest::Bar;
+                per_bar[b].push(vec![rest]);
+            }
+            continue;
+        }
         for (i, st) in mine.iter().enumerate() {
             let bar_name = |e: Untaken| {
                 Untaken(format!(
@@ -927,22 +1012,43 @@ fn read_system(
         }
         let ev = |t: (usize, usize)| -> &Ev { &per_bar[t.0][si][t.1] };
         let near_y = |e: &Ev| e.heads.iter().any(|h| (h.y - cy).abs() < 2.2 * sp);
-        let a = notes
+        // of two voices' notes at one end (stemmed up and down at one beat), the one with a head
+        // nearer the curve's height
+        let dy = |t: (usize, usize)| {
+            ev(t)
+                .heads
+                .iter()
+                .map(|h| (h.y - cy).abs())
+                .fold(f64::MAX, f64::min)
+        };
+        let a_all: Vec<(usize, usize)> = notes
             .iter()
             .copied()
             .filter(|&t| {
                 let d = c.x0 - ev(t).right();
                 -1.2 * sp < d && d < 1.5 * sp && near_y(ev(t))
             })
-            .max_by(|&p, &q| ev(p).x.total_cmp(&ev(q).x));
-        let bnext = notes
+            .collect();
+        let a_x = a_all.iter().map(|&t| ev(t).x).fold(f64::MIN, f64::max);
+        let a = a_all
+            .iter()
+            .copied()
+            .filter(|&t| ev(t).x > a_x - 1.0 * sp)
+            .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+        let b_all: Vec<(usize, usize)> = notes
             .iter()
             .copied()
             .filter(|&t| {
                 let d = ev(t).left() - c.x1;
                 -1.5 * sp < d && d < 0.8 * sp && near_y(ev(t))
             })
-            .min_by(|&p, &q| ev(p).x.total_cmp(&ev(q).x));
+            .collect();
+        let b_x = b_all.iter().map(|&t| ev(t).x).fold(f64::MAX, f64::min);
+        let bnext = b_all
+            .iter()
+            .copied()
+            .filter(|&t| ev(t).x < b_x + 1.0 * sp)
+            .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
             // one running off the system's end is a tie only if it is flat and passes over no
@@ -956,11 +1062,19 @@ fn read_system(
                     x > ev(a).x + 0.5 * sp && x < c.x1 - sp && !other_voice(u)
                 });
             if bnext.is_some() || runs_off {
+                // the head nearest its height not tied already (a chord's ties lie close); one
+                // running on into the next system takes the nearest (the voices there unknown)
+                let tied_already =
+                    |k: usize| bnext.is_some() && ev(a).tied.contains(&ev(a).place_of[k]);
                 let (hk, ha) = ev(a)
                     .heads
                     .iter()
                     .enumerate()
-                    .min_by(|p, q| (p.1.y - cy).abs().total_cmp(&(q.1.y - cy).abs()))
+                    .min_by(|p, q| {
+                        tied_already(p.0)
+                            .cmp(&tied_already(q.0))
+                            .then((p.1.y - cy).abs().total_cmp(&(q.1.y - cy).abs()))
+                    })
                     .unwrap();
                 let hy = ha.y;
                 let next = notes
@@ -1247,6 +1361,64 @@ fn read_system(
             }
         }
     }
+    // a bar shorter than its time with no new time signature printed (a 2/4 bar in 4/4): where
+    // a staff's bar does not add up, the bar is short if every staff then fills one shorter
+    // length, two of them at least with notes
+    let mut short_bars: BTreeSet<usize> = BTreeSet::new();
+    for b in 0..groups.len() {
+        let len = bar_len(bar_times[b]);
+        if all_voices[b].iter().all(|v| v.is_ok()) {
+            continue;
+        }
+        // a staff whose notes fill the whole bar says the bar is not short
+        let full = all_voices[b].iter().any(|v| {
+            v.as_ref()
+                .is_ok_and(|vs| vs.iter().flatten().any(|e| e.is_note()))
+        });
+        if full {
+            continue;
+        }
+        let tried: Vec<Res<Vec<Vec<Ev>>>> = per_bar[b]
+            .iter()
+            .map(|ev| voices_of(ev.clone(), sp, len, Some(edges[b + 1]), true))
+            .collect();
+        let Ok(tried) = tried.into_iter().collect::<Res<Vec<_>>>() else {
+            continue;
+        };
+        // each staff's length: its longest voice's, a bar's rest none
+        let lengths: Vec<Option<Q>> = tried
+            .iter()
+            .map(|vs| {
+                vs.iter()
+                    .filter(|v| v.iter().any(|e| e.is_note()))
+                    .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
+                    .max()
+            })
+            .collect();
+        // a staff's voices sound together from the bar's start: two read one after the other
+        // (a run, then a held chord) are one voice misread, not a short bar
+        let together = tried.iter().all(|vs| {
+            let starts: Vec<f64> = vs
+                .iter()
+                .filter(|v| v.iter().any(|e| e.is_note()))
+                .filter_map(|v| v.first().map(|e| e.x))
+                .collect();
+            let lo = starts.iter().copied().fold(f64::MAX, f64::min);
+            starts.iter().all(|&x| x - lo < 2.0 * sp)
+        });
+        let held: Vec<Q> = lengths.iter().flatten().copied().collect();
+        if together
+            && held.len() >= 2
+            && held
+                .iter()
+                .all(|&h| h == held[0] && h < len && !h.is_zero())
+        {
+            short_bars.insert(b);
+            for (i, v) in tried.into_iter().enumerate() {
+                all_voices[b][i] = Ok(v);
+            }
+        }
+    }
     for i in 0..mine.len() {
         let kept = carry.tupleted.entry(names[i].clone()).or_default();
         kept.extend(
@@ -1264,7 +1436,8 @@ fn read_system(
     let nb = groups.len();
     for b in 0..nb {
         let len = bar_len(bar_times[b]);
-        let may_be_short = (first_piece && b == 0) || (last_piece && b == nb - 1);
+        let may_be_short =
+            (first_piece && b == 0) || (last_piece && b == nb - 1) || short_bars.contains(&b);
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
@@ -1335,8 +1508,9 @@ fn read_system(
             jumps: Vec::new(),
             ending: None,
             tempo: placed.tempos.iter().find(|t| t.0 == b).map(|t| t.1.clone()),
+            rests: rests_of[b],
         });
-        number += 1;
+        number += rests_of[b];
     }
     let mut slurs_in_left = BTreeMap::new();
     for (k, v) in slurs_in {
@@ -1664,6 +1838,82 @@ fn untie_strays(all: &mut [BarVoices]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staff(top: f64) -> Staff {
+        Staff {
+            lines: [top, top + 1.0, top + 2.0, top + 3.0, top + 4.0],
+            left: 0.0,
+            right: 100.0,
+            breaks: Vec::new(),
+        }
+    }
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
+        vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    }
+
+    #[test]
+    fn a_multi_bar_rest_is_a_thick_bar_on_the_middle_line() {
+        let pg = Page {
+            polys: vec![
+                rect(20.0, 11.5, 40.0, 12.5), // on the middle line: a multi-bar rest
+                rect(50.0, 9.5, 60.0, 10.5),  // on the top line
+                rect(62.0, 11.6, 64.0, 12.4), // too short: a half or whole rest
+                vec![(70.0, 11.5), (80.0, 12.0), (70.0, 12.5)], // no rectangle
+            ],
+            ..Page::default()
+        };
+        assert_eq!(multi_rests(&pg, &staff(10.0), 1.0), vec![(20.0, 40.0)]);
+        // a beam is thinner and stands off the middle line
+        let pg = Page {
+            polys: vec![rect(20.0, 4.0, 40.0, 4.5)],
+            ..Page::default()
+        };
+        assert!(multi_rests(&pg, &staff(10.0), 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_multi_bar_rest_writes_its_bars() {
+        let mut rest = Ev::spacer(Q::int(4), 20.0);
+        rest.rest = crate::staff::Rest::Bar;
+        let bar = BarRead {
+            number: 3,
+            pickup: false,
+            short: false,
+            time: (4, 4),
+            end: Some("double"),
+            start_before: None,
+            staves: vec![(vec!["P: R".to_string()], vec![rest])],
+            left: 0.0,
+            right: 100.0,
+            jumps: Vec::new(),
+            ending: None,
+            tempo: None,
+            rests: 3,
+        };
+        let sys = SystemRead {
+            new_fifths: false,
+            fifths: 0,
+            time: (4, 4),
+            prev_time: (4, 4),
+            clefs: vec!["treble"],
+            clef_changes: vec![None],
+            end_clefs: vec!["treble"],
+            notices: Vec::new(),
+            last_bar: 5,
+            ends_with_start: None,
+            slurs_out: BTreeMap::new(),
+            slur_stems: BTreeMap::new(),
+            slurs_in_left: BTreeMap::new(),
+            ties_out: BTreeMap::new(),
+            opens_with: None,
+            bars: vec![bar],
+        };
+        assert_eq!(
+            sys.text(&BTreeMap::new()),
+            "bar 3 system\nP: R\n\nbar 4\nP: R\n\nbar 5\nbarline double\nP: R\n"
+        );
+    }
 
     #[test]
     fn a_tie_the_next_system_does_not_take_up_is_taken_out() {

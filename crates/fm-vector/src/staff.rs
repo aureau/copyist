@@ -312,7 +312,21 @@ pub fn read_staff_bar(
         .filter(|(_, p)| {
             let lo = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
             let hi = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
-            l - 2.0 * sp < lo && hi < r + 2.0 * sp
+            // a beam may run over the barline, joining notes either side of it: a thin
+            // four-sided shape, thin at both its ends
+            let thin_at = |x: f64| {
+                let ys: Vec<f64> = p
+                    .iter()
+                    .filter(|q| (q.0 - x).abs() < 0.3 * sp)
+                    .map(|q| q.1)
+                    .collect();
+                let (a, b) = ys
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |a, &y| (a.0.min(y), a.1.max(y)));
+                ys.len() >= 2 && b - a < 1.0 * sp
+            };
+            let over_barline = p.len() <= 5 && lo < r && hi > l && thin_at(lo) && thin_at(hi);
+            (l - 2.0 * sp < lo && hi < r + 2.0 * sp) || over_barline
         })
         // half a tuplet's bracket, drawn filled: it stops at its number, level with it
         .filter(|(_, p)| {
@@ -386,18 +400,22 @@ pub fn read_staff_bar(
             Rest::Printed(g) => (g.x1, vec![g.y]),
             _ => (c.right(), c.heads.iter().map(|h| h.y).collect()),
         };
-        let next = heads
-            .iter()
-            .filter(|h| h.x0 > right - 0.1 * sp)
-            .map(|h| h.x0)
-            .fold(1e18, f64::min);
+        // the next head at the dot's height (another voice's note lower down, just after this
+        // one, does not stand between it and its dot)
+        let next = |y: f64| {
+            heads
+                .iter()
+                .filter(|h| h.x0 > right - 0.1 * sp && (h.y - y).abs() < 1.0 * sp)
+                .map(|h| h.x0)
+                .fold(1e18, f64::min)
+        };
         let mut ds: Vec<i64> = inside
             .iter()
             .filter(|g| {
                 g.code == smufl::DOT
                     && 0.0 < g.x0 - right
                     && g.x0 - right < 1.4 * sp
-                    && g.x0 < next
+                    && g.x0 < next(g.y)
                     && ys.iter().any(|y| (g.y - y).abs() < 0.8 * sp)
             })
             .map(|g| g.x0.round() as i64)
@@ -1107,7 +1125,8 @@ pub fn voices_of(
         Err(e) if !graces.is_empty() => {
             // a cue note is another part's: its stem does not say which voice it is in
             let cued: Vec<Ev> = events
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|mut e| {
                     if e.grace.take().is_some() {
                         e.up = None;
@@ -1115,7 +1134,24 @@ pub fn voices_of(
                     e
                 })
                 .collect();
-            voices_untimed(cued, sp, bar_len, right, short).map_err(|_| e)
+            if let Ok(v) = voices_untimed(cued, sp, bar_len, right, short) {
+                return Ok(v);
+            }
+            // else small notes in time of their own: a voice set small, stemmed its own way,
+            // that starts with the bar (not a turn's notes after a held one)
+            let first_x = events.iter().map(|e| e.x).fold(f64::MAX, f64::min);
+            let small_from = graces.iter().map(|e| e.x).fold(f64::MAX, f64::min);
+            if small_from - first_x > 1.0 * sp {
+                return Err(e);
+            }
+            let small: Vec<Ev> = events
+                .into_iter()
+                .map(|mut e| {
+                    e.grace = None;
+                    e
+                })
+                .collect();
+            voices_untimed(small, sp, bar_len, right, short).map_err(|_| e)
         }
         r => r,
     }
@@ -1128,12 +1164,40 @@ fn voices_untimed(
     right: Option<f64>,
     short: bool,
 ) -> Res<Vec<Vec<Ev>>> {
-    let together = (0..events.len()).any(|i| {
-        (i + 1..events.len()).any(|j| {
-            (events[i].x - events[j].x).abs() < 0.6 * sp
-                && (events[i].is_note() || events[j].is_note())
+    let at_once = |events: &[Ev]| {
+        (0..events.len()).any(|i| {
+            (i + 1..events.len()).any(|j| {
+                (events[i].x - events[j].x).abs() < 0.6 * sp
+                    && (events[i].is_note() || events[j].is_note())
+            })
         })
-    });
+    };
+    let together = at_once(&events);
+    // a whole rest standing over or under a note of one voice that fills the bar: the other
+    // voice rests through the bar
+    if together {
+        let whole = events
+            .iter()
+            .position(|e| !e.is_note() && e.dur == Q::int(4) && e.rest != Rest::Blank);
+        if let Some(w) = whole {
+            let mut rest_of = events.clone();
+            let mut rest = rest_of.remove(w);
+            if !at_once(&rest_of)
+                && total(&rest_of) == bar_len
+                && rest_of.iter().any(|e| e.is_note())
+            {
+                let rest_y = rest.y();
+                rest.rest = Rest::Bar;
+                let rest_low =
+                    rest_y > rest_of.iter().map(|e| e.y()).sum::<f64>() / rest_of.len() as f64;
+                return Ok(if rest_low {
+                    vec![rest_of, vec![rest]]
+                } else {
+                    vec![vec![rest], rest_of]
+                });
+            }
+        }
+    }
     if !together {
         let t = total(&events);
         if t == bar_len || (short && t < bar_len && !t.is_zero()) {
@@ -1155,9 +1219,10 @@ fn voices_untimed(
         if let Some(w) = whole_rest {
             let mut rest = events.remove(w);
             if total(&events) == bar_len && events.iter().any(|e| e.is_note()) {
+                let rest_y = rest.y();
                 rest.rest = Rest::Bar;
                 let rest_low =
-                    rest.y() > events.iter().map(|e| e.y()).sum::<f64>() / events.len() as f64;
+                    rest_y > events.iter().map(|e| e.y()).sum::<f64>() / events.len() as f64;
                 return Ok(if rest_low {
                     vec![events, vec![rest]]
                 } else {
@@ -1419,6 +1484,31 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].len(), 1);
         assert_eq!(total(&v[1]), Q::int(4));
+    }
+
+    #[test]
+    fn a_whole_rest_over_a_note_is_the_other_voice_resting() {
+        // a half rest and two quarters, the upper voice's whole rest standing over the first
+        let ev = vec![
+            rest(0.0, 8.0, Q::int(2)),
+            note(6.0, 8.0, Q::int(1), false),
+            rest(6.2, 2.0, Q::int(4)),
+            note(10.0, 9.0, Q::int(1), false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(14.0), false).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].len(), 1);
+        assert_eq!(v[0][0].rest, Rest::Bar);
+        assert_eq!(total(&v[1]), Q::int(4));
+        // the rest under the notes is the lower voice's
+        let ev = vec![
+            rest(0.0, 8.0, Q::int(2)),
+            note(6.0, 8.0, Q::int(1), false),
+            rest(6.2, 14.0, Q::int(4)),
+            note(10.0, 9.0, Q::int(1), false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(14.0), false).unwrap();
+        assert_eq!(v[1][0].rest, Rest::Bar);
     }
 
     #[test]

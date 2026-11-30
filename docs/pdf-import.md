@@ -79,7 +79,12 @@ and brackets), ottava lines, glissandos, fingering, clef changes inside a
 system, cross-staff notes (beamed with the part's other staff) and
 endings whose bracket runs on into the next system. In a staff of two
 voices it tries which voice each rest and stemless note is of until both
-fill the bar; a whole rest beside notes is the other voice resting.
+fill the bar; a whole rest beside or over notes is the other voice resting.
+A multi-bar rest (the thick bar on the middle line, its count in digits
+beside it) is that many bars' rests. A bar shorter than its time with no
+time signature (a 2/4 bar in 4/4) is taken as short where every staff with
+notes falls short of the time by the same length, their voices starting
+together.
 
 It refuses, saying which system and why: a scan, a music font that is not
 SMuFL (LilyPond's, older Sibelius and Finale fonts), a bar whose voices do

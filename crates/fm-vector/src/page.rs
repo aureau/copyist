@@ -403,7 +403,13 @@ impl Page {
                 let xs = run.iter().flat_map(|(_, xs)| xs.iter());
                 let left = xs.clone().map(|x| x.0).fold(f64::MAX, f64::min);
                 let right = xs.map(|x| x.1).fold(f64::MIN, f64::max);
-                let mut top: Vec<(f64, f64)> = run[0].1.clone();
+                // the top line's pieces, short ones too (a line drawn bar by bar has short bars)
+                let mut top: Vec<(f64, f64)> = self
+                    .hlines
+                    .iter()
+                    .filter(|l| (l.y - run[0].0).abs() < 0.15 * lo && l.x1 - l.x0 > 1.0 * lo)
+                    .map(|l| (l.x0, l.x1))
+                    .collect();
                 top.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let mut breaks = Vec::new();
                 let mut reach = f64::MIN;
