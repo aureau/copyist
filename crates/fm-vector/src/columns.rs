@@ -148,19 +148,40 @@ fn doubt(voices: &[Vec<Ev>], held: Q) -> (bool, bool, usize) {
 /// contradicts itself is; then, while staves contradict each other, the one most others
 /// contradict (of several as much contradicted, the least sure; all of them where none is
 /// surer).
+#[allow(dead_code)]
 pub fn misread(staves: &[Option<&[Vec<Ev>]>], sp: f64) -> Vec<bool> {
+    misread_in(staves, sp, &[])
+}
+
+/// A staff's marks with their starts in the top staff's time: `scale` is how much longer the
+/// top staff's bar is than this staff's (staves printed in different times agree in proportion,
+/// a beat of one against a beat of the other).
+fn scaled(mut marks: Vec<Mark>, scale: Option<&Q>) -> Vec<Mark> {
+    if let Some(&k) = scale.filter(|k| **k != Q::ONE) {
+        for m in marks.iter_mut() {
+            m.at = m.at * k;
+        }
+    }
+    marks
+}
+
+/// [`misread`], each staff in its own time (`scales`: `times::scales`; none, every staff in one).
+pub fn misread_in(staves: &[Option<&[Vec<Ev>]>], sp: f64, scales: &[Q]) -> Vec<bool> {
     let all: Vec<Vec<Mark>> = staves
         .iter()
-        .map(|s| s.map(marks).unwrap_or_default())
+        .enumerate()
+        .map(|(i, s)| scaled(s.map(marks).unwrap_or_default(), scales.get(i)))
         .collect();
     let mut bad: Vec<bool> = all.iter().map(|m| contradicts_itself(m, sp)).collect();
     let cols: Vec<Vec<Mark>> = all.iter().map(|m| columns(m)).collect();
+    let scale = |i: usize| scales.get(i).copied().unwrap_or(Q::ONE);
     let held = staves
         .iter()
-        .flatten()
-        .flat_map(|vs| vs.iter())
-        .filter(|v| v.iter().any(|e| e.is_note()))
-        .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|vs| (i, vs)))
+        .flat_map(|(i, vs)| vs.iter().map(move |v| (i, v)))
+        .filter(|(_, v)| v.iter().any(|e| e.is_note()))
+        .map(|(i, v)| v.iter().map(|e| e.takes()).sum::<Q>() * scale(i))
         .max()
         .unwrap_or(Q::ZERO);
     loop {
@@ -176,7 +197,7 @@ pub fn misread(staves: &[Option<&[Vec<Ev>]>], sp: f64) -> Vec<bool> {
             return bad;
         }
         let worst: Vec<usize> = counts.iter().filter(|c| c.1 == most).map(|c| c.0).collect();
-        let doubt_of = |i: usize| staves[i].map(|vs| doubt(vs, held));
+        let doubt_of = |i: usize| staves[i].map(|vs| doubt(vs, held / scale(i)));
         let top = worst.iter().map(|&i| doubt_of(i)).max().flatten();
         for i in worst {
             if doubt_of(i) == top {
@@ -360,10 +381,37 @@ pub fn retimed(voices: &[Vec<Ev>], others: &[Mark], bar_len: Q, sp: f64) -> Opti
 /// One bar's staves as read: one misread by its columns is timed again by the columns of the
 /// staves that are not, if that makes a reading nothing contradicts in which one voice at least
 /// fills the bar with what is printed; else it is left unread.
+#[allow(dead_code)]
 pub fn unread_misread(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64) {
+    unread_misread_in(staves, sp, &[])
+}
+
+/// [`unread_misread`], each staff in its own time (`scales`: `times::scales`; none, every staff
+/// in one): the starts are held against each other in the top staff's time, and a staff is timed
+/// again by the others' columns as they fall in its own.
+pub fn unread_misread_in(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64, scales: &[Q]) {
+    let scales = match scales.iter().all(|k| *k == Q::ONE) {
+        true => &[],
+        false => scales,
+    };
+    // (a program may instead set staves in different times quarter for quarter, the shorter
+    // bar ending early: MuseScore does. The columns say which: the way fewer staves are
+    // contradicted, in proportion where they say nothing. Set so, a staff is not timed again by
+    // the others: what they hold of the bar is not what it holds)
+    let own_times = !scales.is_empty();
+    let scales = {
+        let v: Vec<Option<&[Vec<Ev>]>> = staves.iter().map(|s| s.as_deref().ok()).collect();
+        let bad = |k: &[Q]| misread_in(&v, sp, k).iter().filter(|b| **b).count();
+        match scales.is_empty() || bad(scales) <= bad(&[]) {
+            true => scales,
+            false => &[],
+        }
+    };
+    let by_quarters = own_times && scales.is_empty();
+    let scale = |i: usize| scales.get(i).copied().unwrap_or(Q::ONE);
     let views = |r: &[Option<Vec<Vec<Ev>>>]| -> Vec<bool> {
         let v: Vec<Option<&[Vec<Ev>]>> = r.iter().map(|s| s.as_deref()).collect();
-        misread(&v, sp)
+        misread_in(&v, sp, scales)
     };
     let mut now: Vec<Option<Vec<Vec<Ev>>>> =
         staves.iter().map(|s| s.as_ref().ok().cloned()).collect();
@@ -373,15 +421,16 @@ pub fn unread_misread(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64) {
     }
     let all: Vec<Vec<Mark>> = now
         .iter()
-        .map(|s| s.as_deref().map(marks).unwrap_or_default())
+        .enumerate()
+        .map(|(i, s)| scaled(s.as_deref().map(marks).unwrap_or_default(), scales.get(i)))
         .collect();
     // what the staves not misread hold of the bar, and their columns
     let held = (0..now.len())
         .filter(|&j| !bad[j])
-        .filter_map(|j| now[j].as_ref())
-        .flat_map(|vs| vs.iter())
-        .filter(|v| v.iter().any(|e| e.is_note()))
-        .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
+        .filter_map(|j| now[j].as_ref().map(|vs| (j, vs)))
+        .flat_map(|(j, vs)| vs.iter().map(move |v| (j, v)))
+        .filter(|(_, v)| v.iter().any(|e| e.is_note()))
+        .map(|(j, v)| v.iter().map(|e| e.takes()).sum::<Q>() * scale(j))
         .max();
     let mut others: Vec<Mark> = (0..now.len())
         .filter(|&j| !bad[j])
@@ -391,9 +440,12 @@ pub fn unread_misread(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64) {
         if !bad[i] {
             continue;
         }
+        // (the others' columns as they fall in this staff's own time)
+        let theirs = scaled(others.clone(), Some(&(Q::ONE / scale(i))));
         let again = held
+            .filter(|_| !by_quarters)
             .zip(now[i].as_ref())
-            .and_then(|(held, vs)| retimed(vs, &others, held, sp))
+            .and_then(|(held, vs)| retimed(vs, &theirs, held / scale(i), sp))
             // a program hides the rests of a second voice, not of a staff's only one: where
             // no voice fills the bar with what is printed, notes are missing
             .filter(|vs| vs.iter().any(|v| !v.iter().any(|e| e.rest == Rest::Blank)));
@@ -402,7 +454,7 @@ pub fn unread_misread(staves: &mut [Result<Vec<Vec<Ev>>, String>], sp: f64) {
             tried[i] = Some(vs.clone());
             let still = views(&tried);
             if (0..still.len()).all(|j| !still[j] || (bad[j] && j != i)) {
-                others.extend(columns(&marks(&vs)));
+                others.extend(columns(&scaled(marks(&vs), scales.get(i))));
                 now = tried;
                 staves[i] = Ok(vs);
                 continue;
@@ -437,6 +489,31 @@ mod tests {
 
     fn quarters(xs: &[f64]) -> Vec<Ev> {
         xs.iter().map(|&x| note(x, Q::ONE)).collect()
+    }
+
+    #[test]
+    fn staves_in_different_times_agree_in_proportion_or_quarter_for_quarter() {
+        // a voice in 2/4 (two quarters) over a staff in 6/8 (two dotted quarters)
+        let two = |x1: f64| vec![vec![note(0.0, Q::ONE), note(x1, Q::ONE)]];
+        let six = vec![vec![note(0.0, Q::new(3, 2)), note(6.0, Q::new(3, 2))]];
+        let scales = [Q::ONE, Q::new(2, 3)];
+        // a beat of one over a beat of the other: in proportion
+        let mut staves = vec![Ok(two(6.0)), Ok(six.clone())];
+        unread_misread_in(&mut staves, 1.0, &scales);
+        assert!(staves.iter().all(|s| s.is_ok()));
+        // taken quarter for quarter they would contradict each other
+        let mut staves = vec![Ok(two(6.0)), Ok(six.clone())];
+        unread_misread_in(&mut staves, 1.0, &[]);
+        assert!(staves.iter().any(|s| s.is_err()));
+        // a program that sets them quarter for quarter: the voice's second quarter stands two
+        // thirds of the way to the other staff's second beat, and both are read
+        let mut staves = vec![Ok(two(4.0)), Ok(six.clone())];
+        unread_misread_in(&mut staves, 1.0, &scales);
+        assert!(staves.iter().all(|s| s.is_ok()));
+        // neither way: the voice's second quarter stands past the other staff's second beat
+        let mut staves = vec![Ok(two(9.0)), Ok(six)];
+        unread_misread_in(&mut staves, 1.0, &scales);
+        assert!(staves.iter().any(|s| s.is_err()));
     }
 
     #[test]

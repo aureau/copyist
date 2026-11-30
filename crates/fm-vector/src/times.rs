@@ -1,0 +1,302 @@
+//! Each staff's own time. A score mostly prints one time signature on every staff, but a staff
+//! may be in a time of its own (a piano in 6/8 under a voice in 2/4): each staff's printed
+//! signature is read, and a staff that prints none where another does keeps the time it had.
+//! The score's time is its top staff's; the text says a staff's own where it differs
+//! (`time P 6/8`), and each staff's bars are as long as its own time says.
+
+use std::collections::BTreeMap;
+
+use crate::frac::Q;
+use crate::page::{Glyph, Staff};
+use crate::read::{on_staff_for_time, time_of};
+use crate::smufl;
+use crate::staff::Res;
+
+/// A time as read: its beats and beat unit.
+pub type Time = (i64, i64);
+
+/// What a system shows of its times.
+pub struct Seen<'a> {
+    pub staff_glyphs: &'a [Vec<Glyph>],
+    pub staves: &'a [Staff],
+    pub names: &'a [String],
+    /// Where the system's first note or rest stands.
+    pub first_event: f64,
+    /// The bars' edges: the system's left, then each bar's right.
+    pub edges: &'a [f64],
+    /// The right edges of every staff's notes and rests.
+    pub ev_x: &'a [f64],
+    pub sp: f64,
+    /// The page's notehead size (`on_staff_for_time`).
+    pub size: f64,
+}
+
+/// What the systems before left.
+pub struct Before<'a> {
+    pub score: Time,
+    pub staves: &'a BTreeMap<String, Time>,
+    /// Whether the score has been seen to print a time signature on every staff.
+    pub every: bool,
+    /// The score's top staff.
+    pub top: &'a str,
+}
+
+/// A system's times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Times {
+    /// staff -> bar -> its time.
+    pub at: Vec<Vec<Time>>,
+    /// bar -> the score's time.
+    pub score: Vec<Time>,
+    /// Each staff's time before the system's first bar.
+    pub before: Vec<Time>,
+    pub every: bool,
+}
+
+/// The time signature printed on staff `i` between `lo` and `hi`, if any.
+fn printed(s: &Seen, i: usize, lo: f64, hi: f64) -> Option<Res<Time>> {
+    let (top, bottom) = (s.staves[i].top(), s.staves[i].bottom());
+    let ts: Vec<&Glyph> = s.staff_glyphs[i]
+        .iter()
+        // (on the staff: a multi-bar rest's count stands off it, in the same digits)
+        .filter(|g| smufl::is_time(g.code) && lo <= g.x0 && g.x0 < hi)
+        .filter(|g| on_staff_for_time(g, top, bottom, s.sp, s.size))
+        .collect();
+    (!ts.is_empty()).then(|| time_of(&ts))
+}
+
+/// Each staff's time through a system. A signature at the system's start stands before its first
+/// note; one inside it after the last note of the bar before (perhaps before a repeat's barline)
+/// and before the bar's first note. Until the score has printed a signature on every staff at
+/// once, the top staff's is every staff's (a lead sheet's large signature is printed once).
+pub fn read(s: &Seen, was: &Before) -> Res<Times> {
+    let n = s.names.len();
+    let bars = s.edges.len().saturating_sub(1);
+    let before: Vec<Time> = (s.names.iter())
+        .map(|name| was.staves.get(name).copied().unwrap_or(was.score))
+        .collect();
+    let mut now = before.clone();
+    let mut score = was.score;
+    let mut every = was.every;
+    let mut out = Times {
+        at: vec![Vec::new(); n],
+        score: Vec::new(),
+        before,
+        every,
+    };
+    for b in 0..bars {
+        let (lo, hi) = if b == 0 {
+            (f64::MIN, s.first_event)
+        } else {
+            let within = |a: f64, z: f64| s.ev_x.iter().copied().filter(move |&x| a < x && x < z);
+            (
+                within(s.edges[b - 1], s.edges[b]).fold(s.edges[b - 1], f64::max),
+                within(s.edges[b], s.edges[b + 1]).fold(s.edges[b + 1], f64::min),
+            )
+        };
+        let mut found: Vec<Option<Time>> = Vec::new();
+        for i in 0..n {
+            found.push(match printed(s, i, lo, hi) {
+                Some(t) if i == 0 => Some(t?),
+                // (one that cannot be made out on a lower staff is as the top staff's)
+                Some(t) => t.ok().or(found[0]),
+                None => None,
+            });
+        }
+        every |= n > 1 && found.iter().all(|f| f.is_some());
+        if !every {
+            if let Some(t) = found[0] {
+                now.fill(t);
+                score = t;
+            }
+        } else {
+            for (i, f) in found.iter().enumerate() {
+                now[i] = f.unwrap_or(now[i]);
+            }
+            let alike = found.iter().all(|f| f.is_some() && *f == found[0]);
+            if s.names[0] == was.top {
+                score = now[0];
+            } else if alike {
+                // (the top staff is not printed here: a signature on every staff is the score's)
+                score = now[0];
+            }
+        }
+        for (i, t) in now.iter().enumerate() {
+            out.at[i].push(*t);
+        }
+        out.score.push(score);
+    }
+    out.every = every;
+    Ok(out)
+}
+
+/// A bar's length in a time, in quarters.
+pub fn bar_len(t: Time) -> Q {
+    Q::new(4 * t.0, t.1)
+}
+
+/// The lines that say each staff's own time in a bar: `names` the staves in order, `now` each
+/// one's time in the bar and `before` in the bar before, `score` the score's time and whether
+/// the bar says it anew (`said`: the score's line makes every staff's time the score's again,
+/// so a staff that keeps its own says it again). A part whose staves are all in one time says
+/// it once (`time P 6/8`), else each staff its own (`time P.2 6/8`).
+pub fn own_lines(
+    names: &[String],
+    now: &[Time],
+    before: &[Time],
+    score: Time,
+    said: bool,
+) -> Vec<String> {
+    let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    let needs = |i: usize| match said {
+        true => now[i] != score,
+        false => now[i] != before[i],
+    };
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < names.len() {
+        let p = part(&names[i]);
+        let end = (i..names.len())
+            .find(|&j| part(&names[j]) != p)
+            .unwrap_or(names.len());
+        if (i..end).any(needs) {
+            if (i..end).all(|j| now[j] == now[i]) {
+                lines.push(format!("time {p} {}/{}", now[i].0, now[i].1));
+            } else {
+                for j in (i..end).filter(|&j| needs(j)) {
+                    lines.push(format!("time {} {}/{}", names[j], now[j].0, now[j].1));
+                }
+            }
+        }
+        i = end;
+    }
+    lines
+}
+
+/// How much longer the top staff's bar is than staff `i`'s: a start on staff `i`, times this, is
+/// where it stands in the top staff's time (a beat of one against a beat of the other).
+pub fn scales(times: &[Time]) -> Vec<Q> {
+    (times.iter())
+        .map(|t| bar_len(times[0]) / bar_len(*t))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staff(top: f64) -> Staff {
+        Staff {
+            lines: [0.0, 10.0, 20.0, 30.0, 40.0].map(|y| top + y),
+            left: 0.0,
+            right: 400.0,
+            breaks: Vec::new(),
+        }
+    }
+
+    fn digit(d: u32, x: f64, y: f64) -> Glyph {
+        Glyph {
+            code: 0xE080 + d,
+            x0: x,
+            x1: x + 8.0,
+            y,
+            size: 10.0,
+        }
+    }
+
+    fn sig(n: u32, d: u32, x: f64, top: f64) -> Vec<Glyph> {
+        vec![digit(n, x, top + 10.0), digit(d, x, top + 30.0)]
+    }
+
+    fn seen<'a>(
+        glyphs: &'a [Vec<Glyph>],
+        staves: &'a [Staff],
+        names: &'a [String],
+        edges: &'a [f64],
+    ) -> Seen<'a> {
+        Seen {
+            staff_glyphs: glyphs,
+            staves,
+            names,
+            first_event: 60.0,
+            edges,
+            ev_x: &[100.0, 250.0],
+            sp: 10.0,
+            size: 10.0,
+        }
+    }
+
+    #[test]
+    fn a_staff_with_no_signature_where_another_changes_keeps_its_time() {
+        // every staff opens in 6/8; in the second bar the voice alone turns to 2/4
+        let staves = [staff(0.0), staff(100.0), staff(200.0)];
+        let names: Vec<String> = ["V", "P.1", "P.2"].map(String::from).to_vec();
+        let mut glyphs: Vec<Vec<Glyph>> =
+            (0..3).map(|i| sig(6, 8, 30.0, 100.0 * i as f64)).collect();
+        glyphs[0].extend(sig(2, 4, 210.0, 0.0));
+        let edges = [0.0, 200.0, 400.0];
+        let none = BTreeMap::new();
+        let was = Before {
+            score: (4, 4),
+            staves: &none,
+            every: false,
+            top: "V",
+        };
+        let t = read(&seen(&glyphs, &staves, &names, &edges), &was).unwrap();
+        assert!(t.every);
+        assert_eq!(t.score, vec![(6, 8), (2, 4)]);
+        assert_eq!(t.at[0], vec![(6, 8), (2, 4)]);
+        assert_eq!(t.at[1], vec![(6, 8), (6, 8)]);
+        assert_eq!(t.at[2], vec![(6, 8), (6, 8)]);
+        // the score's line makes every staff's time 2/4, so the piano says its own again
+        assert_eq!(
+            own_lines(
+                &names,
+                &[(2, 4), (6, 8), (6, 8)],
+                &[(6, 8); 3],
+                (2, 4),
+                true
+            ),
+            vec!["time P 6/8"]
+        );
+        // and says nothing while nothing changes
+        let held = [(2, 4), (6, 8), (6, 8)];
+        assert!(own_lines(&names, &held, &held, (2, 4), false).is_empty());
+        // a bar of the piano's is three quarters against the voice's two
+        assert_eq!(scales(&held), vec![Q::ONE, Q::new(2, 3), Q::new(2, 3)]);
+    }
+
+    #[test]
+    fn a_signature_printed_once_is_every_staffs() {
+        // a lead sheet's large signature on the top staff alone: the other staves take it
+        let staves = [staff(0.0), staff(100.0)];
+        let names: Vec<String> = ["P.1", "P.2"].map(String::from).to_vec();
+        let glyphs = vec![sig(3, 4, 30.0, 0.0), Vec::new()];
+        let edges = [0.0, 400.0];
+        let none = BTreeMap::new();
+        let was = Before {
+            score: (4, 4),
+            staves: &none,
+            every: false,
+            top: "P.1",
+        };
+        let t = read(&seen(&glyphs, &staves, &names, &edges), &was).unwrap();
+        assert!(!t.every);
+        assert_eq!(t.at, vec![vec![(3, 4)], vec![(3, 4)]]);
+    }
+
+    #[test]
+    fn one_staff_of_a_part_in_its_own_time_says_so_alone() {
+        let names: Vec<String> = ["V", "P.1", "P.2"].map(String::from).to_vec();
+        assert_eq!(
+            own_lines(
+                &names,
+                &[(2, 4), (2, 4), (6, 8)],
+                &[(2, 4); 3],
+                (2, 4),
+                false
+            ),
+            vec!["time P.2 6/8"]
+        );
+    }
+}

@@ -108,6 +108,13 @@ struct Carry {
     /// The score prints its key signature at every system's start.
     reprints: bool,
     time: (i64, i64),
+    /// staff -> its own time, as the text so far leaves it (`times::Times`).
+    staff_times: BTreeMap<String, (i64, i64)>,
+    /// The score prints its time signatures on every staff, so a staff with none where
+    /// another has one keeps its time.
+    every_staff_times: bool,
+    /// The score's top staff: its time is the score's.
+    top: String,
     clef: BTreeMap<String, &'static str>,
     /// (staff, voice) -> {place: alteration} tied over the system's end.
     ties: BTreeMap<(String, usize), BTreeMap<i32, i32>>,
@@ -164,7 +171,7 @@ fn opening_clef(gs: &[Glyph], st: &Staff, first_event: f64) -> Option<&'static s
         .map(|c| c.1)
 }
 
-fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
+pub(crate) fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
     if ts.iter().any(|g| g.code == smufl::COMMON) {
         return Ok((4, 4));
     }
@@ -201,7 +208,7 @@ fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
 /// Whether a time signature's digit stands on the staff (from `top` to `bottom`): within half a
 /// space of it. A lead sheet's large time signature, its digits set larger than the noteheads
 /// (`size`: the page's notehead size), reaches under the staff: its lower digit a space further.
-fn on_staff_for_time(g: &Glyph, top: f64, bottom: f64, sp: f64, size: f64) -> bool {
+pub(crate) fn on_staff_for_time(g: &Glyph, top: f64, bottom: f64, sp: f64, size: f64) -> bool {
     let large = g.size > 1.15 * size;
     top - 0.5 * sp < g.y && g.y < bottom + if large { 1.5 * sp } else { 0.5 * sp }
 }
@@ -322,6 +329,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         time: (4, 4),
         next_bar: 1,
         partial: max_unread > 0.0,
+        top: all_names.first().cloned().unwrap_or_default(),
         ..Carry::default()
     };
     let mut staff_bars = 0;
@@ -697,6 +705,11 @@ struct SystemRead {
     keys_out: Vec<Option<i32>>,
     reprints: bool,
     time: (i64, i64),
+    /// Each staff's time before the system, and whether the score prints its time signatures
+    /// on every staff.
+    times_before: Vec<(i64, i64)>,
+    every_staff_times: bool,
+    names: Vec<String>,
     clefs: Vec<&'static str>,
     clef_changes: Vec<Option<&'static str>>,
     bars: Vec<BarRead>,
@@ -718,6 +731,8 @@ struct BarRead {
     pickup: bool,
     short: bool,
     time: (i64, i64),
+    /// Each staff's own time.
+    times: Vec<(i64, i64)>,
     end: Option<&'static str>,
     start_before: Option<&'static str>,
     /// Per staff: its voices' lines (`V: ...`, `V/2: ...`) and the upper voice's events.
@@ -768,6 +783,17 @@ impl SystemRead {
             if bar.time != before {
                 lines.push(format!("time {}/{}", bar.time.0, bar.time.1));
             }
+            let staves_before = match b {
+                0 => &self.times_before,
+                _ => &self.bars[b - 1].times,
+            };
+            lines.extend(crate::times::own_lines(
+                &self.names,
+                &bar.times,
+                staves_before,
+                bar.time,
+                bar.time != before,
+            ));
             if let Some(t) = &bar.tempo {
                 lines.push(format!("tempo {t}"));
             }
@@ -827,7 +853,20 @@ impl SystemRead {
             carry.staff_keys.insert(n.clone(), *k);
         }
         carry.reprints |= self.reprints;
+        // (the score's time said anew is every staff's again, those not printed here too)
+        let said = (self.bars.iter()).fold((false, self.prev_time), |(said, was), b| {
+            (said || b.time != was, b.time)
+        });
+        if said.0 {
+            carry.staff_times.clear();
+        }
         carry.time = self.bars.last().map(|b| b.time).unwrap_or(carry.time);
+        if let Some(last) = self.bars.last() {
+            for (n, t) in names.iter().zip(&last.times) {
+                carry.staff_times.insert(n.clone(), *t);
+            }
+        }
+        carry.every_staff_times = self.every_staff_times;
         for (n, c) in names.iter().zip(&self.end_clefs) {
             carry.clef.insert(n.clone(), c);
         }
@@ -1339,15 +1378,6 @@ fn read_system(
     if sig.len() == 1 && beside_note(sig[0]) {
         sig.clear();
     }
-    let mut time = carry.time;
-    let ts: Vec<&Glyph> = g0
-        .iter()
-        .filter(|g| smufl::is_time(g.code) && g.x0 < first_event)
-        .filter(|g| on_staff_for_time(g, top0, bot0, sp, pg.size))
-        .collect();
-    if !ts.is_empty() {
-        time = time_of(&ts)?;
-    }
     // where the system's clefs, key and time end
     let opening_end = staff_glyphs
         .iter()
@@ -1367,34 +1397,27 @@ fn read_system(
         .filter(|g| smufl::head(g.code).is_some() || smufl::rest(g.code).is_some())
         .map(|g| g.x1)
         .collect();
-    let mut bar_times = Vec::new();
-    for b in 0..groups.len() {
-        if b > 0 {
-            // a time signature inside the system: after the last note of the bar before (perhaps
-            // before a repeat's barline), before the bar's first note
-            let lo = ev_x
-                .iter()
-                .cloned()
-                .filter(|&x| edges[b - 1] < x && x < edges[b])
-                .fold(edges[b - 1], f64::max);
-            let hi = edges[b + 1];
-            let first_in = ev_x
-                .iter()
-                .cloned()
-                .filter(|&x| edges[b] < x && x < hi)
-                .fold(hi, f64::min);
-            let tg: Vec<&Glyph> = g0
-                .iter()
-                // (on the staff: a multi-bar rest's count stands off it, in the same digits)
-                .filter(|g| smufl::is_time(g.code) && lo <= g.x0 && g.x0 < first_in)
-                .filter(|g| on_staff_for_time(g, top0, bot0, sp, pg.size))
-                .collect();
-            if !tg.is_empty() {
-                time = time_of(&tg)?;
-            }
-        }
-        bar_times.push(time);
-    }
+    // each staff's own time, bar by bar, and the score's
+    let times = crate::times::read(
+        &crate::times::Seen {
+            staff_glyphs: &staff_glyphs,
+            staves: mine,
+            names,
+            first_event,
+            edges: &edges,
+            ev_x: &ev_x,
+            sp,
+            size: pg.size,
+        },
+        &crate::times::Before {
+            score: carry.time,
+            staves: &carry.staff_times,
+            every: carry.every_staff_times,
+            top: &carry.top,
+        },
+    )?;
+    let bar_times = &times.score;
+    let len_of = |i: usize, b: usize| bar_len(times.at[i][b]);
     let first_number = if first_piece { 1 } else { carry.next_bar };
 
     // clefs changed inside the system: each staff's clef from where it stands on
@@ -1484,8 +1507,8 @@ fn read_system(
                 )));
             }
             rests_of[b] = n;
-            for _ in mine.iter() {
-                let mut rest = Ev::spacer(bar_len(bar_times[b]), x0);
+            for i in 0..mine.len() {
+                let mut rest = Ev::spacer(len_of(i, b), x0);
                 rest.rest = crate::staff::Rest::Bar;
                 per_bar[b].push(vec![rest]);
             }
@@ -1516,7 +1539,7 @@ fn read_system(
                         place: None,
                         beside: Vec::new(),
                     });
-                    let mut rest = Ev::spacer(bar_len(bar_times[b]), l);
+                    let mut rest = Ev::spacer(len_of(i, b), l);
                     rest.rest = crate::staff::Rest::Bar;
                     per_bar[b].push(vec![rest]);
                 }
@@ -1864,11 +1887,12 @@ fn read_system(
     // every bar's voices first: a tie is kept only where its voice's next note has its place
     let mut all_voices: Vec<BarVoices> = (0..groups.len())
         .map(|b| {
-            let len = bar_len(bar_times[b]);
             let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
             per_bar[b]
                 .iter()
-                .map(|ev| {
+                .enumerate()
+                .map(|(i, ev)| {
+                    let len = len_of(i, b);
                     voices_of(ev.clone(), sp, len, Some(edges[b + 1]), may_be_short)
                         .map_err(|e| e.0)
                 })
@@ -1879,15 +1903,18 @@ fn read_system(
     // add up, its rests in the gap go to the staff beside, if both then do
     let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
     for b in 0..groups.len() {
-        let len = bar_len(bar_times[b]);
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
         for i in 0..mine.len() {
             if all_voices[b][i].is_ok() {
                 continue;
             }
+            let len = len_of(i, b);
             for j in [i.wrapping_sub(1), i + 1] {
                 if j >= mine.len() || part(&names[i]) != part(&names[j]) {
                     continue;
+                }
+                if len_of(j, b) != len {
+                    continue; // (each staff in its own time: a rest of one is not the other's)
                 }
                 let toward_j = |y: f64| {
                     if j < i {
@@ -1921,12 +1948,12 @@ fn read_system(
     // tuplets marked once and then not ("simile"): where a staff's bar does not add up, its
     // unmarked runs shaped like a tuplet seen before on the staff, in this system, take its ratio
     for b in 0..groups.len() {
-        let len = bar_len(bar_times[b]);
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
         for i in 0..mine.len() {
             if all_voices[b][i].is_ok() {
                 continue;
             }
+            let len = len_of(i, b);
             let before = carry.tupleted.get(&names[i]).cloned().unwrap_or_default();
             let seen: Vec<&[Ev]> = std::iter::once(&before[..])
                 .chain((0..=b).map(|c| &per_bar[c][i][..]))
@@ -1946,10 +1973,10 @@ fn read_system(
     }
     // a 2 over notes in simple time, after triplets, that says they are plain again
     for b in 0..groups.len() {
-        let len = bar_len(bar_times[b]);
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
-        let simple = bar_times[b].0 % 3 != 0 || bar_times[b].1 < 8;
         for i in 0..mine.len() {
+            let len = len_of(i, b);
+            let simple = times.at[i][b].0 % 3 != 0 || times.at[i][b].1 < 8;
             if simple && all_voices[b][i].is_err() {
                 if let Some(plain) = without_duplets(&per_bar[b][i]) {
                     if let Ok(v) =
@@ -1967,7 +1994,6 @@ fn read_system(
     // length, two of them at least, one with notes (a staff of printed rests alone holds them)
     let mut short_bars: BTreeSet<usize> = BTreeSet::new();
     for b in 0..groups.len() {
-        let len = bar_len(bar_times[b]);
         if all_voices[b].iter().all(|v| v.is_ok()) {
             continue;
         }
@@ -1981,20 +2007,24 @@ fn read_system(
         }
         let tried: Vec<Res<Vec<Vec<Ev>>>> = per_bar[b]
             .iter()
-            .map(|ev| voices_of(ev.clone(), sp, len, Some(edges[b + 1]), true))
+            .enumerate()
+            .map(|(i, ev)| voices_of(ev.clone(), sp, len_of(i, b), Some(edges[b + 1]), true))
             .collect();
         let Ok(tried) = tried.into_iter().collect::<Res<Vec<_>>>() else {
             continue;
         };
-        // each staff's length: its longest voice's, a bar's rest none
+        // each staff's length: its longest voice's, a bar's rest none (as a share of its own
+        // time's bar: staves in different times agree in proportion)
         let lengths: Vec<Option<Q>> = tried
             .iter()
-            .map(|vs| {
+            .enumerate()
+            .map(|(i, vs)| {
                 vs.iter()
                     .filter(|v| v.iter().any(|e| e.is_note()))
                     .map(|v| v.iter().map(|e| e.takes()).sum::<Q>())
                     .max()
                     .or_else(|| rests_held(vs))
+                    .map(|h| h / len_of(i, b))
             })
             .collect();
         // a staff's voices sound together from the bar's start: two read one after the other
@@ -2018,7 +2048,7 @@ fn read_system(
             && held.len() >= 2
             && held
                 .iter()
-                .all(|&h| h == held[0] && h < len && !h.is_zero())
+                .all(|&h| h == held[0] && h < Q::ONE && !h.is_zero())
         {
             short_bars.insert(b);
             for (i, v) in tried.into_iter().enumerate() {
@@ -2039,21 +2069,22 @@ fn read_system(
     }
     // a staff's bar whose notes do not stand in the columns its starts say is misread: it is
     // timed again by the other staves' columns, or left unread
-    for voices in all_voices.iter_mut() {
-        crate::columns::unread_misread(voices, sp);
+    for (b, voices) in all_voices.iter_mut().enumerate() {
+        let now: Vec<crate::times::Time> = times.at.iter().map(|t| t[b]).collect();
+        crate::columns::unread_misread_in(voices, sp, &crate::times::scales(&now));
     }
     untie_strays(&mut all_voices);
     let mut ties = carry.ties.clone();
     let mut number = first_number;
     let nb = groups.len();
     for b in 0..nb {
-        let len = bar_len(bar_times[b]);
         let may_be_short =
             (first_piece && b == 0) || (last_piece && b == nb - 1) || short_bars.contains(&b);
         let r = edges[b + 1];
         let mut voices_per_staff = Vec::new();
         let lost_with = lost_with_the_other_staff(&all_voices[b], &per_bar[b], names);
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
+            let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
@@ -2086,13 +2117,16 @@ fn read_system(
             };
             voices_per_staff.push(v);
         }
+        // what the bar holds, as a share of each staff's own time's bar
         let held: Q = voices_per_staff
             .iter()
-            .flat_map(|vs| vs.iter())
-            .filter(|v| v.iter().all(|e| e.rest != crate::staff::Rest::Bar))
-            .map(|v| v.iter().map(|e| e.dur).sum::<Q>())
+            .enumerate()
+            .flat_map(|(i, vs)| vs.iter().map(move |v| (i, v)))
+            .filter(|(_, v)| v.iter().all(|e| e.rest != crate::staff::Rest::Bar))
+            .map(|(i, v)| v.iter().map(|e| e.dur).sum::<Q>() / len_of(i, b))
             .max()
-            .unwrap_or(len);
+            .unwrap_or(Q::ONE);
+        let len = Q::ONE;
         let pickup = first_piece && b == 0 && held < len;
         if pickup {
             number = 0;
@@ -2103,14 +2137,15 @@ fn read_system(
             }
         }
         let short = !pickup && may_be_short && held < len;
-        let beat = if bar_times[b].1 == 8 && bar_times[b].0 % 3 == 0 {
-            Q::new(3, 2)
-        } else {
-            Q::ONE
-        };
         let mut staves = Vec::new();
         for (i, vs) in voices_per_staff.into_iter().enumerate() {
             let name = &names[i];
+            let len = len_of(i, b);
+            let beat = if times.at[i][b].1 == 8 && times.at[i][b].0 % 3 == 0 {
+                Q::new(3, 2)
+            } else {
+                Q::ONE
+            };
             let mut printed: Vec<(Q, i32, i32)> = Vec::new();
             for v in &vs {
                 let mut t = Q::ZERO;
@@ -2170,7 +2205,7 @@ fn read_system(
                 x1: r,
                 y0: mine[i].top(),
                 y1: mine[i].bottom(),
-                time: bar_times[b],
+                time: times.at[i][b],
                 seen: seen_in(&per_bar[b][i], edges[b], sp),
             };
             carry.places.insert((number, name.clone()), place);
@@ -2180,6 +2215,7 @@ fn read_system(
             pickup,
             short,
             time: bar_times[b],
+            times: times.at.iter().map(|t| t[b]).collect(),
             end: styles[b].0,
             start_before: if b > 0 { styles[b - 1].1 } else { None },
             staves,
@@ -2215,6 +2251,13 @@ fn read_system(
         } else {
             carry.time
         },
+        // (the score's first system says its times in its first bar)
+        times_before: match first_piece {
+            true => vec![bar_times[0]; names.len()],
+            false => times.before.clone(),
+        },
+        every_staff_times: times.every,
+        names: names.to_vec(),
         clefs,
         clef_changes,
         end_clefs,
@@ -3654,6 +3697,7 @@ mod tests {
             pickup: false,
             short: false,
             time: (4, 4),
+            times: vec![(4, 4)],
             end: Some("double"),
             start_before: None,
             staves: vec![(vec!["P: R".to_string()], vec![rest])],
@@ -3672,6 +3716,9 @@ mod tests {
             reprints: false,
             time: (4, 4),
             prev_time: (4, 4),
+            times_before: vec![(4, 4)],
+            every_staff_times: false,
+            names: vec!["P".to_string()],
             clefs: vec!["treble"],
             clef_changes: vec![None],
             end_clefs: vec!["treble"],
@@ -3689,6 +3736,70 @@ mod tests {
             sys.text(&BTreeMap::new()),
             "bar 3 system\nP: R\n\nbar 4\nP: R\n\nbar 5\nbarline double\nP: R\n"
         );
+    }
+
+    #[test]
+    fn a_staff_in_its_own_time_says_so_and_again_after_the_scores() {
+        // a piano in 6/8 under a voice that turns from 6/8 to 2/4 in the system's second bar
+        let bar = |number: i64, time: (i64, i64)| BarRead {
+            number,
+            pickup: false,
+            short: false,
+            time,
+            times: vec![time, (6, 8), (6, 8)],
+            end: None,
+            start_before: None,
+            staves: ["V: R", "P.1: R", "P.2: R"]
+                .iter()
+                .map(|l| (vec![l.to_string()], Vec::new()))
+                .collect(),
+            left: 0.0,
+            right: 100.0,
+            jumps: Vec::new(),
+            ending: None,
+            tempo: None,
+            rests: 1,
+        };
+        let sys = SystemRead {
+            new_fifths: false,
+            fifths: 0,
+            bar_keys: Vec::new(),
+            keys_out: Vec::new(),
+            reprints: false,
+            time: (6, 8),
+            prev_time: (6, 8),
+            times_before: vec![(6, 8); 3],
+            every_staff_times: true,
+            names: ["V", "P.1", "P.2"].map(String::from).to_vec(),
+            clefs: vec!["treble"; 3],
+            clef_changes: vec![None; 3],
+            end_clefs: vec!["treble"; 3],
+            notices: Vec::new(),
+            last_bar: 3,
+            ends_with_start: None,
+            slurs_out: BTreeMap::new(),
+            slur_stems: BTreeMap::new(),
+            slurs_in_left: BTreeMap::new(),
+            ties_out: BTreeMap::new(),
+            opens_with: None,
+            bars: vec![bar(1, (6, 8)), bar(2, (2, 4)), bar(3, (2, 4))],
+        };
+        let text = sys.text(&BTreeMap::new());
+        assert_eq!(
+            text,
+            "bar 1 system\nV: R\nP.1: R\nP.2: R\n\nbar 2\ntime 2/4\ntime P 6/8\nV: R\nP.1: R\nP.2: R\n\n\
+             bar 3\nV: R\nP.1: R\nP.2: R\n"
+        );
+        // and the compiler takes each staff's bars at their own length
+        let head = "part V \"Voice\" voice\npart P \"Piano\" piano\n\nkey 0 major\ntime 6/8\n";
+        let notes = text.replace("P 6/8\nV: R\nP.1: R", "P 6/8\nV: c5/2\nP.1: c5/2.");
+        fm_transcribe::compile(&format!("{head}\n{notes}")).unwrap();
+        // the systems after know what each staff is in
+        let mut carry = Carry::default();
+        sys.commit(&mut carry, &sys.names);
+        assert_eq!(carry.time, (2, 4));
+        assert_eq!(carry.staff_times["P.2"], (6, 8));
+        assert!(carry.every_staff_times);
     }
 
     #[test]
