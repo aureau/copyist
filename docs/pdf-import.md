@@ -124,6 +124,27 @@ agree on is timed again by their columns where one reading fits, else left
 unread. This is what catches a bar filled with blank time that was not
 there.
 
+**A voice between the staves** (`passing.rs`, `between.rs`). A piano's
+line often passes from one staff to the other with no beam joining them and
+no rest printed where it left: each staff alone then has a gap. The notes
+and rests of both staves, taken in the order they stand, are read as one
+line where they follow one another and fill the bar, what each staff has
+besides is whole voices, and every such chain gives the same starts. A
+tuplet whose members stand on both staves (a rest above, two beamed eighths
+below) is found the same way, and taken only where it is the one reading.
+
+**Doubt** (`doubt.rs`). A bar that reads but leaves something on the page
+unexplained is left unread and said so: an accidental or a dot by its notes
+that none of them took, dots beside two voices' notes that fit no choice of
+them, a tie out of a bar that was not read onto a place with an accidental,
+a tuplet's number no notes were given to in a bar with time filled in,
+small notes read as taking time after time the reader filled in. Each rule
+was kept only where, measured, it caught a wrong bar for every two right
+bars it cost; some twenty others were measured and dropped (blank time in a
+voice, a head two stems share, a tie with nowhere to land: each costs 6 to
+170 right bars for a wrong one). A note placed at the wrong time has no
+such sign: it stands by its column like one placed rightly.
+
 **Keys** (`key.rs`). Each staff's key signature is its own (a transposing
 part's differs); a signature after a barline changes the key from that bar,
 its naturals cancelling the old one, and one after a system's last barline
@@ -189,12 +210,18 @@ one to work on, one kept back and read only to score a finished change.
 
 | | worked on (298 scores, 51,229 staves' bars) | kept back (197, 32,267) |
 | --- | --- | --- |
-| right | 93.9% | 93.6% |
-| unread, and said so | 5.2% | 5.5% |
-| wrong | 0.7% | 0.8% |
+| right | 98.5% | 97.9% |
+| unread, and said so | 1.1% | 1.6% |
+| wrong | 0.2% (121 bars) | 0.5% (170 bars) |
 | in a score refused whole | 0.1% | 0% |
 | a bar of the key the reading has none for | 11 bars | 12 bars |
-| of the bars given as read, right | 99.26% | 99.18% |
+| of the bars given as read, right | 99.76% | 99.46% |
+| scores whole and right | 132 | 85 |
+
+The kept-back set is the honest figure. When this measure was first taken
+the two columns stood at 93.9% and 93.6% right, 0.7% and 0.8% wrong. Work
+that fixed the worked-on set's wrong bars cause by cause did not carry over
+to the kept-back set; rules about what the page shows did (below).
 
 Where the reading has another number of bars than the key, the bars are
 paired by what they hold, so a barline missed costs its bar and not the
@@ -207,8 +234,12 @@ system; a staff's last bar dropped where its lines end in short pieces;
 voices with hidden rests timed from the bar's start; every C clef read as
 alto; a notehead two voices share read as one voice's.
 
-Unread bars are mostly rhythm that does not add up: tuplets with no number,
-notes beamed across a part's two staves, a dot a program hides. A bar of
+Unread bars are mostly rhythm that does not add up: a voice with rests the
+program hid beside a line that passes between the staves, a tuplet one of
+whose members is hidden. Of the bars still wrong on the worked-on set, about
+a third are the key's own (an ornament written out and hidden, a note under
+another's head) and a sixth are a length nothing on the page shows (a
+quarter drawn only as a head on another voice's beamed stem). A bar of
 the key with none in the reading is mostly MuseScore's own: a bar it keeps
 as two with no barline printed between them (at a key change or an ending
 inside the bar). Known and not mended: a bar so long that it runs on over a
@@ -218,9 +249,10 @@ staves' bars made of 26 bars' worth).
 **The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
 ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most
 printed through Windows' PDF printer; 64 Doremi; about 50 capella's; 30
-Finale's). 451 give a score: 99 of the SMuFL ones (78 whole) and 352 of the
-others (106 whole). Of the 193 older-font PDFs refused, about 50 draw their
-music as pictures or outlines. The older fonts have no answer keys; the
+Finale's). 464 give a score: 100 of the SMuFL ones (79 whole) and 364 of the
+others. Of the 181 older-font PDFs refused, 111 are in a font the reader
+has no table for (about 50 of them draw their music as pictures or
+outlines). The older fonts have no answer keys; the
 same song printed in two keys (73 pairs, 7,643 staves' bars) is compared
 instead, rhythm to rhythm and pitches a constant interval apart.
 

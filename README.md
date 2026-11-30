@@ -28,11 +28,11 @@ music is drawn as pictures or bare outlines, and LilyPond's and MuseScore 1's fo
 ## How well
 
 - Measured on generated answer keys (`tools/measure`): 197 songs it was never tuned on, engraved by
-  MuseScore and read back, 32,267 staves' bars. 93.6% are read right, 5.5% left unread and said
-  so, 0.8% read wrong. Of the bars it gives as read, 99.2% are right (each note's start, spelled
+  MuseScore and read back, 32,267 staves' bars. 97.9% are read right, 1.6% left unread and said
+  so, 0.5% read wrong. Of the bars it gives as read, 99.5% are right (each note's start, spelled
   pitch and length).
-- On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 451 give a score: 184
-  whole, 267 with some bars left unread. The older fonts have no answer keys: what is measured for
+- On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 464 give a score, some
+  with bars left unread. The older fonts have no answer keys: what is measured for
   them is that the same song printed in two keys reads alike.
 - A PDF takes 5 to 150 ms natively.
 
