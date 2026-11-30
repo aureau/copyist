@@ -343,6 +343,27 @@ fn shared_head(h: &Glyph, up: &VLine, down: &VLine, sp: f64) -> bool {
     (up.y1 - h.y).abs() < 0.6 * sp && (down.y0 - h.y).abs() < 0.6 * sp
 }
 
+/// A stem wholly out past six spaces from the staff that one of the staff's heads hangs from (a
+/// note far out on ledger lines, stemmed away from the staff).
+fn stem_of_a_far_head(v: &VLine, heads: &[Glyph], sp: f64) -> bool {
+    heads.iter().any(|h| {
+        v.y0 - 0.6 * sp <= h.y
+            && h.y <= v.y1 + 0.6 * sp
+            && ((v.x - h.x0).abs() < 0.25 * sp || (v.x - h.x1).abs() < 0.25 * sp)
+    })
+}
+
+/// The heads of one stem, and apart from them any set at another's height on the stem's other
+/// side: two voices sounding one note, stemmed the same way, are printed as two heads side by
+/// side on one stem (one voice's flag, the other's beam). The second is a note of its own.
+fn unison_on_a_stem(hs: Vec<Glyph>, sp: f64) -> (Vec<Glyph>, Vec<Glyph>) {
+    let twin = |h: &Glyph| {
+        hs.iter()
+            .any(|o| (o.y - h.y).abs() < 0.2 * sp && o.x0 < h.x0 - 0.5 * sp)
+    };
+    hs.iter().partition(|h| !twin(h))
+}
+
 /// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
 pub fn read_staff_bar(
     pg: &Page,
@@ -374,8 +395,8 @@ pub fn read_staff_bar(
                 && v.w < line_w
                 && !pg.in_frame(v.x, (v.y0 + v.y1) / 2.0)
                 && v.y1 - v.y0 > 1.2 * sp
-                && v.y1 > top - 6.0 * sp
-                && v.y0 < bottom + 6.0 * sp
+                && ((v.y1 > top - 6.0 * sp && v.y0 < bottom + 6.0 * sp)
+                    || stem_of_a_far_head(v, &heads, sp))
         })
         .copied()
         .collect();
@@ -452,7 +473,14 @@ pub fn read_staff_bar(
             kinds.entry(len).or_default().push(h);
         }
         for (_, hs) in kinds {
-            out.push(Ev::new(hs, Some(s), Some(up)));
+            let (hs, beside) = unison_on_a_stem(hs, sp);
+            let first = Ev::new(hs, Some(s), Some(up));
+            if !beside.is_empty() {
+                let mut second = Ev::new(beside, Some(s), Some(up));
+                second.x = first.x;
+                out.push(second);
+            }
+            out.push(first);
         }
     }
     loose.sort_by(|a, b| a.x0.total_cmp(&b.x0));
@@ -2537,6 +2565,44 @@ mod tests {
         let mut e = Ev::new(vec![g], None, Some(up));
         e.dur = dur;
         e
+    }
+
+    #[test]
+    fn two_heads_at_one_height_either_side_of_a_stem_are_two_notes() {
+        let head = |x0: f64, y: f64| Glyph {
+            code: 0xE0A4,
+            x0,
+            x1: x0 + 1.2,
+            y,
+            size: 4.0,
+        };
+        // g3 left of the stem and g3 right of it: two voices in unison
+        let (first, second) = unison_on_a_stem(vec![head(0.0, 10.0), head(1.2, 10.0)], 1.0);
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_eq!(second[0].x0, 1.2);
+        // a second (the next step, set across the stem) is one chord
+        let (first, second) = unison_on_a_stem(vec![head(0.0, 10.0), head(1.2, 9.5)], 1.0);
+        assert_eq!((first.len(), second.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_stem_far_from_the_staff_is_kept_for_the_head_it_holds() {
+        // a head eight spaces under the staff, stemmed down from its left
+        let h = Glyph {
+            code: 0xE0A3,
+            x0: 20.0,
+            x1: 21.2,
+            y: 112.0,
+            size: 4.0,
+        };
+        let stem = |x: f64| VLine {
+            x,
+            y0: 112.2,
+            y1: 115.0,
+            w: 0.1,
+        };
+        assert!(stem_of_a_far_head(&stem(20.05), &[h], 1.0));
+        assert!(!stem_of_a_far_head(&stem(30.0), &[h], 1.0));
     }
 
     #[test]

@@ -1038,6 +1038,147 @@ fn band_floor(pg: &Page, last: &Staff, sp: f64) -> f64 {
     (last.bottom() + 6.0 * sp).min((last.bottom() + below) / 2.0)
 }
 
+/// A bar's rest standing for a staff's bar: one left unread, or with nothing in it.
+fn bar_rest(len: Q, x: f64) -> Ev {
+    let mut rest = Ev::spacer(len, x);
+    rest.rest = crate::staff::Rest::Bar;
+    rest
+}
+
+/// Staff `i`'s band of the page, top and bottom: halfway to the staves either side, and for a
+/// system's outer staves six spaces out or halfway to the system beside.
+fn staff_band(
+    pg: &Page,
+    mine: &[Staff],
+    i: usize,
+    sp: f64,
+    ceiling: f64,
+    floor: f64,
+) -> (f64, f64) {
+    let lo = if i == 0 {
+        first_staff_floor(mine[0].top(), sp, ceiling)
+    } else {
+        (mine[i - 1].bottom() + mine[i].top()) / 2.0
+    };
+    let hi = if i + 1 == mine.len() {
+        last_staff_ceiling(mine[i].bottom(), sp, floor).min(band_floor(pg, &mine[i], sp))
+    } else {
+        (mine[i].bottom() + mine[i + 1].top()) / 2.0
+    };
+    (lo, hi)
+}
+
+/// The heads out past a system's outer staff's band (`band` its limit, `dir` -1 above the staff's
+/// top line `edge`, 1 below its bottom line) that the staff's ledger lines reach, a line to each
+/// space all the way: they are the staff's however far out (a low bass note seven lines under),
+/// and are added to its glyphs with their accidentals and dots.
+fn past_band(
+    pg: &Page,
+    edge: f64,
+    dir: f64,
+    band: f64,
+    sides: (f64, f64),
+    sp: f64,
+    glyphs: &mut Vec<Glyph>,
+) {
+    let heads: Vec<Glyph> = pg
+        .glyphs
+        .iter()
+        .filter(|h| {
+            smufl::head(h.code).is_some()
+                && sides.0 <= h.x0
+                && h.x0 <= sides.1
+                && (h.y - band) * dir > 0.0
+                && (h.y - edge) * dir >= 3.0 * sp
+                && (h.y - edge) * dir < 16.0 * sp
+                && !other_systems_head(pg, h, edge, dir, sp)
+        })
+        .copied()
+        .collect();
+    for h in heads {
+        let goes = |g: &Glyph| {
+            let off = if g.code == smufl::DOT { 0.7 } else { 0.3 };
+            (g.y - h.y).abs() < off * sp
+                && g.x0 > h.x0 - 4.0 * sp
+                && g.x0 < h.x1 + 2.0 * sp
+                && (g.x0 == h.x0 && g.code == h.code
+                    || smufl::accidental(g.code).is_some()
+                    || g.code == smufl::DOT)
+        };
+        for g in pg.glyphs.iter().filter(|g| goes(g)) {
+            if !glyphs
+                .iter()
+                .any(|o| o.code == g.code && o.x0 == g.x0 && o.y == g.y)
+            {
+                glyphs.push(*g);
+            }
+        }
+    }
+}
+
+/// What stands in a staff's bar that was read as holding nothing, if anything does: a notehead
+/// or a rest in the staff's `band` between the bar's two `sides` that no other staff's bar
+/// (`theirs`) took, or a stem through the staff's lines that is none of theirs. A bar with any of
+/// these is not empty: something of it was passed over (a head out past the ledger lines, a rest
+/// far off the staff, a head of a shape not known).
+fn left_in_empty_bar(
+    pg: &Page,
+    staff: &Staff,
+    band: (f64, f64),
+    sides: (f64, f64),
+    sp: f64,
+    theirs: &[&Ev],
+) -> Option<&'static str> {
+    let (l, r) = sides;
+    // any notehead, note or rest of the music font, known or not
+    let of_a_note = |c: u32| {
+        smufl::head(c).is_some()
+            || smufl::rest(c).is_some()
+            || (0xE0A0..=0xE21F).contains(&c)
+            || (0xE4E0..=0xE4FF).contains(&c)
+    };
+    let taken = |g: &Glyph| {
+        theirs.iter().any(|e| {
+            e.heads.iter().any(|h| h.x0 == g.x0 && h.y == g.y)
+                || matches!(&e.rest, crate::staff::Rest::Printed(p) if p.x0 == g.x0 && p.y == g.y)
+        })
+    };
+    let inside = |g: &&Glyph| l < g.x0 && g.x0 < r && band.0 <= g.y && g.y <= band.1;
+    if pg
+        .glyphs
+        .iter()
+        .filter(inside)
+        .any(|g| of_a_note(g.code) && !taken(g))
+    {
+        return Some("a notehead or a rest stands in it");
+    }
+    let line_w = pg.barline_width(sp);
+    let stem = pg.vlines.iter().any(|v| {
+        l + 0.3 * sp < v.x
+            && v.x < r - 0.3 * sp
+            && v.w < line_w
+            && v.y1 - v.y0 > 1.2 * sp
+            && v.y0 < staff.bottom()
+            && v.y1 > staff.top()
+            && !pg.in_frame(v.x, (v.y0 + v.y1) / 2.0)
+            && !theirs
+                .iter()
+                .any(|e| e.stem.is_some_and(|s| s.x == v.x && s.y0 == v.y0))
+    });
+    stem.then_some("a stem stands in it")
+}
+
+/// An empty staff's bar, held so far as a bar's rest, made blank time of the bar's length
+/// (where the format has lengths for it).
+fn blank_if_bar_rest(voices: &mut [Vec<Ev>], len: Q) {
+    let [v] = voices else { return };
+    let [e] = &mut v[..] else { return };
+    if e.rest == crate::staff::Rest::Bar && crate::write::plain_lengths(len).is_ok() {
+        e.rest = crate::staff::Rest::Blank;
+        e.dur = len;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_system(
     pg: &Page,
@@ -1150,6 +1291,28 @@ fn read_system(
         }
     }
     above_system(pg, &mine[0], ceiling, &mut staff_glyphs[0]);
+    // a head out past an outer staff's band on ledger lines that reach it from the staff
+    let band = staff_band(pg, mine, 0, sp, ceiling, floor).0;
+    let sides = (left - 2.0 * sp, right + sp);
+    past_band(
+        pg,
+        mine[0].top(),
+        -1.0,
+        band,
+        sides,
+        sp,
+        &mut staff_glyphs[0],
+    );
+    let band = staff_band(pg, mine, last, sp, ceiling, floor).1;
+    past_band(
+        pg,
+        mine[last].bottom(),
+        1.0,
+        band,
+        sides,
+        sp,
+        &mut staff_glyphs[last],
+    );
     let first_event = staff_glyphs
         .iter()
         .flatten()
@@ -1439,6 +1602,8 @@ fn read_system(
     // how many bars each bar stands for: a multi-bar rest's count, else one
     let mut rests_of: Vec<i64> = vec![1; groups.len()];
     let multis: Vec<Vec<(f64, f64)>> = mine.iter().map(|st| multi_rests(pg, st, sp)).collect();
+    // the staves' bars with nothing read in them, each with its left and right
+    let mut empties: BTreeMap<(usize, usize), (f64, f64)> = BTreeMap::new();
     for b in 0..groups.len() {
         let l = if b > 0 {
             edges[b]
@@ -1503,6 +1668,14 @@ fn read_system(
                     false => Ok(ev),
                 })
                 .map_err(bar_name);
+            // (whether it is empty is settled below, when the other staves' bars are read)
+            let ev = match ev {
+                Err(e) if e.0.ends_with("a staff with nothing on it") => {
+                    empties.insert((b, i), (l, r));
+                    Ok(vec![bar_rest(bar_len(bar_times[b]), l)])
+                }
+                ev => ev,
+            };
             match ev {
                 Ok(ev) => per_bar[b].push(ev),
                 Err(e) if carry.partial => {
@@ -1519,6 +1692,32 @@ fn read_system(
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    // a staff with nothing in a bar (its rest hidden: a piano's hands on one staff, a part that
+    // waits) has an empty bar, if nothing of its own was passed over there
+    for (&(b, i), &(l, r)) in empties.clone().iter() {
+        let band = staff_band(pg, mine, i, sp, ceiling, floor);
+        let others = (0..mine.len()).filter(|&j| j != i);
+        let theirs: Vec<&Ev> = others.flat_map(|j| per_bar[b][j].iter()).collect();
+        if let Some(what) = left_in_empty_bar(pg, &mine[i], band, (l, r), sp, &theirs) {
+            empties.remove(&(b, i));
+            let why = format!(
+                "bar {}, {}: a staff with nothing read on it ({what})",
+                first_number + b as i64,
+                names[i]
+            );
+            if !carry.partial {
+                return Err(Untaken(why));
+            }
+            carry.unread.push(Unread {
+                bar: first_number + b as i64,
+                staff: names[i].clone(),
+                why,
+                place: None,
+                beside: Vec::new(),
+            });
         }
     }
 
@@ -2100,6 +2299,13 @@ fn read_system(
             }
         }
         let short = !pickup && may_be_short && held < len;
+        // an empty staff's bar is blank time, as long as the bar
+        for (i, vs) in voices_per_staff.iter_mut().enumerate() {
+            let listed = |u: &Unread| u.bar == number && u.staff == names[i];
+            if empties.contains_key(&(b, i)) && !carry.unread.iter().any(listed) {
+                blank_if_bar_rest(vs, if pickup || short { held } else { len });
+            }
+        }
         let beat = if bar_times[b].1 == 8 && bar_times[b].0 % 3 == 0 {
             Q::new(3, 2)
         } else {
@@ -4026,6 +4232,105 @@ mod tests {
         untie_strays(&mut all);
         let e = &all[0][0].as_ref().unwrap()[0][0];
         assert!(e.tied.is_empty() && e.tied_across.is_empty());
+    }
+
+    #[test]
+    fn a_staff_with_nothing_in_its_bar_is_empty_unless_something_was_passed_over() {
+        // a staff at 100 to 104, its band 94 to 110, the bar from x 10 to 40
+        let st = staff(100.0);
+        let empty = |pg: &Page, theirs: &[&Ev]| {
+            left_in_empty_bar(pg, &st, (94.0, 110.0), (10.0, 40.0), 1.0, theirs)
+        };
+        assert_eq!(empty(&Page::default(), &[]), None);
+        // an accidental, a dynamic or a clef is no note; a head in the next bar is not here
+        let pg = Page {
+            glyphs: vec![
+                glyph(0xE262, 20.0, 21.0, 102.0),
+                glyph(0xE0A4, 50.0, 51.2, 102.0),
+            ],
+            ..Page::default()
+        };
+        assert_eq!(empty(&pg, &[]), None);
+        // a head no staff took (out past where the staff reads), or one of a shape not known
+        let low = glyph(0xE0A4, 20.0, 21.2, 109.5);
+        let pg = Page {
+            glyphs: vec![low],
+            ..Page::default()
+        };
+        assert!(empty(&pg, &[]).is_some());
+        let pg_odd = Page {
+            glyphs: vec![glyph(0xE0DB, 20.0, 21.2, 102.0)],
+            ..Page::default()
+        };
+        assert!(empty(&pg_odd, &[]).is_some());
+        // the same head read by the staff below (its ledger lines reach it) is that staff's
+        let stem = crate::page::VLine {
+            x: 21.2,
+            y0: 103.0,
+            y1: 109.5,
+            w: 0.05,
+        };
+        let theirs = Ev::new(vec![low], Some(stem), Some(true));
+        assert_eq!(empty(&pg, &[&theirs]), None);
+        // a stem through the staff's lines that is no other staff's note's
+        let pg = Page {
+            glyphs: vec![low],
+            vlines: vec![stem],
+            ..Page::default()
+        };
+        assert!(empty(&pg, &[]).is_some());
+        assert_eq!(empty(&pg, &[&theirs]), None);
+        // a rest hung far off the staff
+        let pg = Page {
+            glyphs: vec![glyph(0xE4E5, 20.0, 21.0, 109.0)],
+            ..Page::default()
+        };
+        assert!(empty(&pg, &[]).is_some());
+    }
+
+    #[test]
+    fn an_empty_staffs_bar_is_blank_time_of_the_bars_length() {
+        let mut voices = vec![vec![bar_rest(Q::int(4), 10.0)]];
+        // a pickup of a quarter: blank for a quarter
+        blank_if_bar_rest(&mut voices, Q::ONE);
+        assert_eq!(voices[0][0].rest, crate::staff::Rest::Blank);
+        assert_eq!(voices[0][0].dur, Q::ONE);
+        // a length with no notes to write it stays a bar's rest
+        let mut voices = vec![vec![bar_rest(Q::int(4), 10.0)]];
+        blank_if_bar_rest(&mut voices, Q::new(1, 3));
+        assert_eq!(voices[0][0].rest, crate::staff::Rest::Bar);
+    }
+
+    #[test]
+    fn a_head_past_the_band_on_the_staffs_ledger_lines_is_the_staffs() {
+        // a staff's bottom line at 104, its band to 108 (a system close below): a head on the
+        // seventh ledger line under it, a flat before it, and a head as far out with no lines
+        let ledger = |y: f64| crate::page::HLine {
+            x0: 19.5,
+            x1: 22.0,
+            y,
+            w: 0.1,
+        };
+        let low = glyph(0xE0A3, 20.0, 21.2, 111.0);
+        let flat = glyph(0xE260, 18.5, 19.4, 111.0);
+        let stray = glyph(0xE0A4, 40.0, 41.2, 111.0);
+        let pg = Page {
+            glyphs: vec![low, flat, stray],
+            hlines: (1..=7).map(|k| ledger(104.0 + k as f64)).collect(),
+            ..Page::default()
+        };
+        let mut glyphs = Vec::new();
+        past_band(&pg, 104.0, 1.0, 108.0, (0.0, 100.0), 1.0, &mut glyphs);
+        assert_eq!(glyphs.len(), 2);
+        assert!(glyphs.iter().any(|g| g.code == 0xE0A3));
+        assert!(glyphs.iter().any(|g| g.code == 0xE260));
+        // and none twice
+        past_band(&pg, 104.0, 1.0, 108.0, (0.0, 100.0), 1.0, &mut glyphs);
+        assert_eq!(glyphs.len(), 2);
+        // over the top staff the same
+        let mut glyphs = Vec::new();
+        past_band(&pg, 118.0, -1.0, 114.0, (0.0, 100.0), 1.0, &mut glyphs);
+        assert!(glyphs.is_empty());
     }
 
     #[test]
