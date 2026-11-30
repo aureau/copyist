@@ -43,7 +43,21 @@ fn main() {
                 }
             );
             for u in &r.unread {
-                println!("unread\t{}\t{}\t{}", u.bar, u.staff, u.why);
+                // (the place: page, x0, x1, y0, y1, time; then what was seen, `; ` between)
+                let place = u.place.as_ref().map_or(String::new(), |p| {
+                    format!(
+                        "\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}/{}\t{}",
+                        p.page,
+                        p.x0,
+                        p.x1,
+                        p.y0,
+                        p.y1,
+                        p.time.0,
+                        p.time.1,
+                        p.seen.join("; ")
+                    )
+                });
+                println!("unread\t{}\t{}\t{}{place}", u.bar, u.staff, u.why);
             }
             for n in r.notices {
                 println!("notice: {n}");

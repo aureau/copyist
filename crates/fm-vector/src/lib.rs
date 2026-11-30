@@ -40,7 +40,7 @@ mod staff;
 mod words;
 mod write;
 
-pub use read::{Reading, Refusal, Unread};
+pub use read::{Place, Reading, Refusal, Unread};
 
 /// Read a PDF's bytes into a score, or say why it cannot be read. A staff's bar it cannot read
 /// is left as a bar's rest and listed in [`Reading::unread`], while those are no more than an

@@ -40,6 +40,30 @@ pub struct Unread {
     /// The staff, as the score names it (`P.2`).
     pub staff: String,
     pub why: String,
+    /// Where the bar is and what was seen in it, for whoever reads it instead (a person, or a
+    /// reader of its picture). None where the bar was lost before its place was known.
+    pub place: Option<Place>,
+}
+
+/// A staff's bar on its page, and the notes and rests seen in it. Their pitches are sure (a
+/// notehead's place on its staff); what could not be made out is how they share the bar's time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// The page, from 1.
+    pub page: usize,
+    /// The bar's left and right edges and the staff's top and bottom lines, in points from the
+    /// page's top left.
+    pub x0: f64,
+    pub x1: f64,
+    pub y0: f64,
+    pub y1: f64,
+    /// The bar's time, as beats and beat unit.
+    pub time: (i64, i64),
+    /// What stands in the bar, left to right: each chord or rest with its place across the bar
+    /// (in staff spaces from its left edge), its noteheads' pitches as written on the staff
+    /// (without their accidentals), its length by head, flags, beams and dots (in quarters), and
+    /// its stem.
+    pub seen: Vec<String>,
 }
 
 /// Why a PDF, or one of its systems, could not be read from its vectors.
@@ -104,6 +128,8 @@ struct Carry {
     /// the PDF.
     partial: bool,
     unread: Vec<Unread>,
+    /// Every staff's bar read so far, by number and staff: its place.
+    places: BTreeMap<(i64, String), Place>,
 }
 
 /// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
@@ -516,6 +542,9 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 staff_bars
             ),
         });
+    }
+    for u in unread.iter_mut() {
+        u.place = carry.places.get(&(u.bar, u.staff.clone())).cloned();
     }
     for u in &unread {
         notices.push(format!("not read, left as a rest: {}", u.why));
@@ -1470,6 +1499,7 @@ fn read_system(
                         bar: first_number + b as i64,
                         staff: names[i].clone(),
                         why: e.0,
+                        place: None,
                     });
                     let mut rest = Ev::spacer(bar_len(bar_times[b]), l);
                     rest.rest = crate::staff::Rest::Bar;
@@ -2025,6 +2055,7 @@ fn read_system(
                         bar: number,
                         staff: names[i].clone(),
                         why: e.0,
+                        place: None,
                     });
                     let mut rest = Ev::spacer(len, edges[b]);
                     rest.rest = crate::staff::Rest::Bar;
@@ -2084,6 +2115,7 @@ fn read_system(
                         bar: number,
                         staff: name.clone(),
                         why: format!("bar {number}, {name}: {}", e.0),
+                        place: None,
                     });
                     let mut rest = Ev::spacer(len, edges[b]);
                     rest.rest = crate::staff::Rest::Bar;
@@ -2113,6 +2145,18 @@ fn read_system(
                 ties.insert(key, tied_on);
             }
             staves.push((lines, vs.into_iter().next().unwrap_or_default()));
+        }
+        for (i, name) in names.iter().enumerate().take(mine.len()) {
+            let place = Place {
+                page: sys.page + 1,
+                x0: if b > 0 { edges[b] } else { left },
+                x1: r,
+                y0: mine[i].top(),
+                y1: mine[i].bottom(),
+                time: bar_times[b],
+                seen: seen_in(&per_bar[b][i], edges[b], sp),
+            };
+            carry.places.insert((number, name.clone()), place);
         }
         bars.push(BarRead {
             number,
@@ -2516,6 +2560,7 @@ fn blank_bar(text: &mut String, msg: &str) -> Option<Unread> {
         bar: number,
         staff,
         why: format!("bar {number}, {}: {}", part_staff, &msg[at + 1..]),
+        place: None,
     })
 }
 
@@ -2562,6 +2607,7 @@ fn blank_named(done: &mut String, text: &mut String, msg: &str) -> Option<Vec<Un
                     bar: bar.parse().unwrap_or(0),
                     why: format!("bar {bar}, {name}: {why}"),
                     staff: name,
+                    place: None,
                 });
             }
         }
@@ -2714,10 +2760,50 @@ fn without_lines_or_bars(
                 bar: bar.parse().unwrap_or(0),
                 why: format!("bar {bar}, {name}: under an ottava line that pairs with no other"),
                 staff: name,
+                place: None,
             });
         }
     }
     Some(what)
+}
+
+/// What stands in a staff's bar, left to right, in words (`Place::seen`).
+fn seen_in(evs: &[Ev], left: f64, sp: f64) -> Vec<String> {
+    let mut order: Vec<&Ev> = evs
+        .iter()
+        .filter(|e| e.rest != crate::staff::Rest::Blank)
+        .collect();
+    order.sort_by(|a, b| a.x.total_cmp(&b.x));
+    order
+        .iter()
+        .map(|e| {
+            let at = (e.x - left) / sp;
+            let what = match &e.rest {
+                crate::staff::Rest::None => {
+                    let names: Vec<String> = e
+                        .places
+                        .iter()
+                        .map(|&p| crate::write::pitch_name(p, 0))
+                        .collect();
+                    let stem = match e.up {
+                        Some(true) => "stem up",
+                        Some(false) => "stem down",
+                        None => "no stem",
+                    };
+                    let small = if e.grace.is_some() { ", small" } else { "" };
+                    let tup = if e.tuplets.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", under a {}", e.tuplets[0].0)
+                    };
+                    format!("{} {stem}{small}{tup}", names.join(" "))
+                }
+                crate::staff::Rest::Bar => "a bar's rest".to_string(),
+                _ => "rest".to_string(),
+            };
+            format!("{at:.1}: {what}, {} quarter(s)", e.written())
+        })
+        .collect()
 }
 
 /// The span of the line of voice `voice` (as the compiler names it: `P.1/2`) in bar `bar`.
@@ -3780,6 +3866,26 @@ mod tests {
             e.grace = Some(false);
         }
         e
+    }
+
+    #[test]
+    fn an_unread_bar_says_what_was_seen_in_it() {
+        // a chord, a small note and a rest, as set: said left to right, pitches as written
+        let mut chord = ev(6.0, Q::int(2), false);
+        chord.places = vec![28, 30];
+        let mut small = ev(3.0, Q::new(1, 2), true);
+        small.places = vec![32];
+        let mut rest = printed_rest(9.0, Q::ONE);
+        rest.x = 9.0;
+        let seen = seen_in(&[chord, small, rest], 2.0, 1.0);
+        assert_eq!(
+            seen,
+            vec![
+                "1.0: g4 stem up, small, 1/2 quarter(s)",
+                "4.0: c4 e4 stem up, 2 quarter(s)",
+                "7.0: rest, 1 quarter(s)",
+            ]
+        );
     }
 
     #[test]
