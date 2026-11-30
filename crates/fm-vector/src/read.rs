@@ -314,15 +314,24 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
         };
         // a curve run off the system before that its next system does not take up as a tie (no
         // note there at its place) was a slur's or a mark's: the tie goes
+        // and a slur or tie that pairs with nothing (a curve misread, or one the format cannot
+        // carry from voice to voice) is taken out, and said
         let mut tries = 0;
         let first = read.last_bar - read.bars.len() as i64 + 1;
+        let mut notes_text = notes_text;
         while let Err(e) = check(&done, &notes_text) {
-            let all = format!("{done}\n{notes_text}");
-            let fixed = tries < 4 && unties_last(&mut done, &e, first, &all);
-            if !fixed {
+            if tries >= 24 {
                 break;
             }
             tries += 1;
+            let all = format!("{done}\n{notes_text}");
+            if unties_last(&mut done, &e, first, &all) {
+                continue;
+            }
+            match unpair(&mut done, &mut notes_text, &e) {
+                Some(what) => notices.push(format!("left out: {what}")),
+                None => break,
+            }
         }
         check(&done, &notes_text).map_err(|e| {
             #[cfg(not(target_arch = "wasm32"))]
@@ -345,7 +354,15 @@ pub fn read(pages: &[Page]) -> Result<Reading, Refusal> {
         );
         let mut text = notes_text;
         if !words.is_empty() {
-            let with = read.text(&words);
+            let mut with = read.text(&words);
+            // (the marks left out of the notes are left out of them with their words)
+            let mut tries = 0;
+            while let Err(e) = check(&done, &with) {
+                tries += 1;
+                if tries > 24 || unpair(&mut done, &mut with, &e).is_none() {
+                    break;
+                }
+            }
             match check(&done, &with) {
                 Ok(()) => text = with,
                 Err(e) => notices.push(format!(
@@ -623,11 +640,12 @@ fn read_system(
         .chain(multi_rests(pg, &mine[0], sp).into_iter().map(|m| m.0))
         .fold(right, f64::min);
     // barlines: thick or thin lines through the top staff
+    let line_w = pg.barline_width(sp);
     let mut xs: Vec<f64> = pg
         .vlines
         .iter()
         .filter(|v| {
-            v.w >= 0.13 * sp
+            v.w >= line_w
                 && v.y0 <= top0 + 0.4 * sp
                 && v.y1 >= bot0 - 0.4 * sp
                 && left - 0.2 * sp <= v.x
@@ -1786,6 +1804,337 @@ fn unties_last(done: &mut String, msg: &str, first: i64, all: &str) -> bool {
     true
 }
 
+/// The byte ranges of a text's lines, without their line ends.
+fn line_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for l in s.split_inclusive('\n') {
+        out.push((at, at + l.trim_end_matches(['\n', '\r']).len()));
+        at += l.len();
+    }
+    out
+}
+
+/// The span of the line of voice `voice` (as the compiler names it: `P.1/2`) in bar `bar`.
+fn voice_line(s: &str, bar: &str, voice: &str) -> Option<(usize, usize)> {
+    let (part_staff, v) = voice.rsplit_once('/')?;
+    let (part, staff) = part_staff.rsplit_once('.')?;
+    let tail = if v == "1" {
+        String::new()
+    } else {
+        format!("/{v}")
+    };
+    let mut labels = vec![format!("{part}.{staff}{tail}")];
+    if staff == "1" {
+        labels.push(format!("{part}{tail}"));
+    }
+    let mut in_bar = false;
+    for (a, b) in line_spans(s) {
+        let t = &s[a..b];
+        if let Some(n) = t.strip_prefix("bar ") {
+            in_bar = n.split_whitespace().next() == Some(bar);
+        } else if in_bar
+            && t.split_once(':')
+                .is_some_and(|(l, _)| labels.iter().any(|w| w == l.trim()))
+        {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+/// Where in bar `bar` the marks starting with one of `pats` stand on a staff's lines (the
+/// compiler names a staff `P.1`; a part of one staff is written `P`).
+fn staff_marks(s: &str, bar: &str, staff: &str, pats: &[&str]) -> Vec<usize> {
+    let (part, st) = staff.rsplit_once('.').unwrap_or((staff, "1"));
+    let mut out = Vec::new();
+    let mut in_bar = false;
+    for (a, b) in line_spans(s) {
+        let t = &s[a..b];
+        if let Some(n) = t.strip_prefix("bar ") {
+            in_bar = n.split_whitespace().next() == Some(bar);
+            continue;
+        }
+        let Some((label, _)) = t.split_once(':') else {
+            continue;
+        };
+        let base = label.trim().split('/').next().unwrap_or("");
+        if in_bar && (base == staff || (st == "1" && base == part)) {
+            for q in marks_in(t, '\\') {
+                if pats.iter().any(|p| t[q..].starts_with(p)) {
+                    out.push(a + q);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The byte offsets of a char in a voice line's notes, outside quoted words.
+fn marks_in(line: &str, c: char) -> Vec<usize> {
+    let start = line.find(':').map_or(0, |k| k + 1);
+    let mut quoted = false;
+    let mut out = Vec::new();
+    for (i, ch) in line.char_indices().skip_while(|&(i, _)| i < start) {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == c && !quoted {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// The last tie in a voice line on `pitch` (or on any pitch, `None`), taken out: the edited line.
+fn untie_in(line: &str, pitch: Option<&str>) -> Option<String> {
+    let start = line.find(':').map_or(0, |k| k + 1);
+    let mut best: Option<String> = None;
+    // the tokens, a chord's spaces inside one: (start, token)
+    let mut toks: Vec<(usize, &str)> = Vec::new();
+    let (mut chord, mut from) = (false, start);
+    let bytes = line.as_bytes();
+    for i in start..=line.len() {
+        let c = bytes.get(i).copied().unwrap_or(b' ');
+        if c == b'<' && (i == 0 || bytes[i - 1] != b'\\') {
+            chord = true;
+        } else if c == b'>' && chord {
+            chord = false;
+        } else if c == b' ' && !chord {
+            if i > from {
+                toks.push((from, &line[from..i]));
+            }
+            from = i + 1;
+        }
+    }
+    for (a, tok) in toks {
+        if !tok.contains('~') || tok.starts_with('"') {
+            continue;
+        }
+        // the token's pitches: (offset in the token, name, its own tie)
+        // (a chord's pitches run to its '>'; an accent `->` after the length is no chord's end)
+        let slash = tok.find('/').unwrap_or(tok.len());
+        let notes_end = match tok.find('<') {
+            Some(c) if c < slash => tok[c..].find('>').map_or(slash, |k| c + k + 1),
+            _ => slash,
+        };
+        let body = &tok[..notes_end];
+        let mut pitches: Vec<(usize, &str, bool)> = Vec::new();
+        let mut k = 0;
+        for part in body.split([' ', '<', '>']) {
+            let off = body[k..].find(part).map_or(k, |f| k + f);
+            k = off + part.len();
+            let part = part.rsplit(':').next().unwrap_or(part);
+            let name = part.trim_end_matches(['~', '!', '?']);
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| ('a'..='g').contains(&c))
+            {
+                let off = off + body[off..].find(name).unwrap_or(0);
+                pitches.push((off, name, part.contains('~')));
+            }
+        }
+        let whole = tok[notes_end..].find('~').map(|k| notes_end + k);
+        let hit = match pitch {
+            None => !pitches.is_empty(),
+            Some(p) => pitches.iter().any(|q| q.1 == p && (q.2 || whole.is_some())),
+        };
+        if !hit {
+            continue;
+        }
+        let mut t = tok.to_string();
+        match pitch {
+            None => t = t.replace('~', ""),
+            Some(p) => {
+                if let Some(w) = whole {
+                    // the chord's tie: its other pitches keep theirs
+                    t.replace_range(w..w + 1, "");
+                    for q in pitches.iter().rev().filter(|q| q.1 != p && !q.2) {
+                        t.insert(q.0 + q.1.len(), '~');
+                    }
+                } else if let Some(q) = pitches.iter().find(|q| q.1 == p && q.2) {
+                    let k = q.0 + q.1.len();
+                    if t[k..].starts_with('~') {
+                        t.replace_range(k..k + 1, "");
+                    }
+                }
+            }
+        }
+        best = Some(format!(
+            "{}{}{}",
+            &line[..a],
+            t,
+            &line[(a + tok.len()).min(line.len())..]
+        ));
+    }
+    best
+}
+
+/// A compile error naming a slur or a tie that does not pair: that mark taken out of the
+/// system's text, or of the text before it. What was taken out, or None.
+fn unpair(done: &mut String, text: &mut String, msg: &str) -> Option<String> {
+    let num_after = |key: &str| -> Option<String> {
+        let k = msg.find(key)? + key.len();
+        Some(
+            msg[k..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect(),
+        )
+    };
+    let line_no: Option<usize> = msg
+        .split(", line ")
+        .nth(1)
+        .and_then(|t| t.split(':').next())
+        .and_then(|t| t.trim().parse().ok());
+    // the line the error names, as (in the text before, start, end)
+    let named = |done: &str, text: &str| -> Option<(bool, usize, usize)> {
+        let all = format!("{done}\n{text}");
+        let spans = line_spans(&all);
+        let (a, b) = *spans.get(line_no?.checked_sub(1)?)?;
+        let split = done.len() + 1;
+        if a >= split {
+            Some((false, a - split, b - split))
+        } else if b <= done.len() {
+            Some((true, a, b))
+        } else {
+            None
+        }
+    };
+    let label_of = |done: &str, text: &str| -> Option<String> {
+        let (d, a, b) = named(done, text)?;
+        let s = if d { done } else { text };
+        Some(s[a..b].split_once(':')?.0.trim().to_string())
+    };
+    // a voice named by its line's label, as the compiler names voices
+    let voice_of = |label: &str| -> String {
+        let (staff, v) = label.split_once('/').unwrap_or((label, "1"));
+        if staff.contains('.') {
+            format!("{staff}/{v}")
+        } else {
+            format!("{staff}.1/{v}")
+        }
+    };
+    let edit = |s: &mut String, span: (usize, usize), f: &dyn Fn(&str) -> Option<String>| -> bool {
+        match f(&s[span.0..span.1]) {
+            Some(new) => {
+                s.replace_range(span.0..span.1, &new);
+                true
+            }
+            None => false,
+        }
+    };
+    let in_either = |done: &mut String,
+                     text: &mut String,
+                     bar: &str,
+                     voice: &str,
+                     f: &dyn Fn(&str) -> Option<String>|
+     -> bool {
+        if let Some(sp) = voice_line(text, bar, voice) {
+            return edit(text, sp, f);
+        }
+        if let Some(sp) = voice_line(done, bar, voice) {
+            return edit(done, sp, f);
+        }
+        false
+    };
+    if let Some(k) = msg.find(": a hairpin opens on ") {
+        // the hairpin before is closed where the new one opens
+        let bar: String = msg[..k].rsplit(' ').next()?.to_string();
+        let rest = &msg[k + ": a hairpin opens on ".len()..];
+        let (staff, rest) = rest.split_once(" while one from bar ")?;
+        let from: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let pick = |v: Vec<usize>| -> Option<usize> {
+            if from == bar {
+                v.get(1).copied()
+            } else {
+                v.first().copied()
+            }
+        };
+        let opens = ["\\<", "\\>"];
+        if let Some(k) = pick(staff_marks(text, &bar, staff, &opens)) {
+            text.insert_str(k, "\\! ");
+        } else {
+            let k = pick(staff_marks(done, &bar, staff, &opens))?;
+            done.insert_str(k, "\\! ");
+        }
+        return Some(format!("a hairpin's end (bar {bar})"));
+    }
+    if let Some(k) = msg.find(": \\! closes no hairpin on ") {
+        let bar: String = msg[..k].rsplit(' ').next()?.to_string();
+        let staff = msg[k + ": \\! closes no hairpin on ".len()..].trim();
+        let cut = |s: &mut String| -> bool {
+            match staff_marks(s, &bar, staff, &["\\!"]).first() {
+                Some(&k) => {
+                    let end = if s[k + 2..].starts_with(' ') {
+                        k + 3
+                    } else {
+                        k + 2
+                    };
+                    s.replace_range(k..end, "");
+                    true
+                }
+                None => false,
+            }
+        };
+        return (cut(text) || cut(done))
+            .then(|| format!("a hairpin's end with no start (bar {bar})"));
+    }
+    if msg.contains("a slur ends that never began") {
+        let (d, a, b) = named(done, text)?;
+        let s = if d { &mut *done } else { &mut *text };
+        let k = *marks_in(&s[a..b], ')').first()?;
+        s.replace_range(a + k..a + k + 1, "");
+        return Some(format!(
+            "a slur's end with no start (bar {})",
+            num_after("bar ")?
+        ));
+    }
+    if let Some(k) = msg.find("a slur in ") {
+        let rest = &msg[k + "a slur in ".len()..];
+        let (voice, rest) = rest.split_once(" from bar ")?;
+        let bar: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let f = |l: &str| -> Option<String> {
+            let k = *marks_in(l, '(').last()?;
+            let mut l = l.to_string();
+            l.replace_range(k..k + 1, "");
+            Some(l)
+        };
+        return in_either(done, text, &bar, voice, &f)
+            .then(|| format!("a slur with no end (bar {bar})"));
+    }
+    if let Some(k) = msg.find("a tie on ") {
+        let rest = &msg[k + "a tie on ".len()..];
+        let (pitch, rest) = rest.split_once(" in ")?;
+        let (voice, rest) = rest.split_once(" from bar ")?;
+        let bar: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let pitch = pitch.to_string();
+        let f = move |l: &str| untie_in(l, Some(&pitch));
+        return in_either(done, text, &bar, voice, &f)
+            .then(|| format!("a tie that lands nowhere (bar {bar})"));
+    }
+    if let Some(from) = num_after("the tie from bar ") {
+        let pitch = msg
+            .split(" wants ")
+            .nth(1)?
+            .split(" next")
+            .next()?
+            .to_string();
+        let voice = voice_of(&label_of(done, text)?);
+        let f = move |l: &str| untie_in(l, Some(&pitch));
+        return in_either(done, text, &from, &voice, &f)
+            .then(|| format!("a tie to another note (bar {from})"));
+    }
+    if let Some(from) = num_after("a tie from bar ") {
+        let voice = voice_of(&label_of(done, text)?);
+        let f = |l: &str| untie_in(l, None);
+        return in_either(done, text, &from, &voice, &f)
+            .then(|| format!("a tie to a rest (bar {from})"));
+    }
+    None
+}
+
 /// A bar's voices, staff by staff, or why a staff's could not be timed.
 type BarVoices = Vec<Result<Vec<Vec<Ev>>, String>>;
 
@@ -1850,6 +2199,94 @@ mod tests {
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
         vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    }
+
+    #[test]
+    fn a_slur_or_tie_that_pairs_with_nothing_is_taken_out() {
+        let mut done = "title: t".to_string();
+        // a slur's end with no start: the line the error names (the text's lines follow the
+        // text before)
+        let mut text = "bar 1\nP: c4/4 d4/4) e4/2\n".to_string();
+        let what = unpair(
+            &mut done,
+            &mut text,
+            "bar 1, line 3: a slur ends that never began",
+        );
+        assert!(what.is_some());
+        assert_eq!(text, "bar 1\nP: c4/4 d4/4 e4/2\n");
+        // a slur with no end: the last start in the voice's line of its bar
+        let mut text = "bar 2\nP.1: c4/4( d4/4( e4/2)\nP.1/2: c4/1\n".to_string();
+        unpair(
+            &mut done,
+            &mut text,
+            "a slur in P.1/1 from bar 2 never ends",
+        )
+        .unwrap();
+        assert_eq!(text, "bar 2\nP.1: c4/4( d4/4 e4/2)\nP.1/2: c4/1\n");
+        // a chord's tie on one pitch: the others keep theirs
+        let mut text = "bar 3\nP.1: r/2 <a3 cs4>/2~\n".to_string();
+        unpair(
+            &mut done,
+            &mut text,
+            "a tie on a3 in P.1/1 from bar 3 never lands",
+        )
+        .unwrap();
+        assert_eq!(text, "bar 3\nP.1: r/2 <a3 cs4~>/2\n");
+        // an accent after the length is no chord's end
+        let mut text = "bar 4\nP.1/2: gs4/2-> a4!/2~->\n".to_string();
+        unpair(
+            &mut done,
+            &mut text,
+            "a tie on a4 in P.1/2 from bar 4 never lands",
+        )
+        .unwrap();
+        assert_eq!(text, "bar 4\nP.1/2: gs4/2-> a4!/2->\n");
+        // a tie into another voice, from the system before
+        let mut before = "bar 5\nP: <c4 e4~>/1\n".to_string();
+        let mut text = "bar 6 system\nP: d4/1\n".to_string();
+        let msg = "bar 6, line 5: the tie from bar 5 wants e4 next, and this note is d4";
+        unpair(&mut before, &mut text, msg).unwrap();
+        assert_eq!(before, "bar 5\nP: <c4 e4>/1\n");
+        // a hairpin opened over one still open: the first is closed where the second opens
+        let mut text = "bar 7\nP.1: \\< c4/2 \\> d4/2\n".to_string();
+        let msg = "bar 7: a hairpin opens on P.1 while one from bar 7 is open (close it with \\!)";
+        unpair(&mut done, &mut text, msg).unwrap();
+        assert_eq!(text, "bar 7\nP.1: \\< c4/2 \\! \\> d4/2\n");
+        let mut text = "bar 8\nP.1: c4/2 \\! d4/2\n".to_string();
+        unpair(&mut done, &mut text, "bar 8: \\! closes no hairpin on P.1").unwrap();
+        assert_eq!(text, "bar 8\nP.1: c4/2 d4/2\n");
+        // what it cannot place it leaves
+        let mut text = "bar 9\nP: c4/1\n".to_string();
+        assert!(unpair(
+            &mut done,
+            &mut text,
+            "a slur in Q.1/1 from bar 9 never ends"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_page_with_thick_stems_parts_barlines_by_them() {
+        let v = |w: f64, len: f64| crate::page::VLine {
+            x: 0.0,
+            y0: 0.0,
+            y1: len,
+            w,
+        };
+        // stems 0.14 spaces wide, barlines 0.16: the stems are the commonest stem-long lines
+        let mut lines: Vec<_> = (0..20).map(|_| v(0.7, 17.0)).collect();
+        lines.extend((0..6).map(|_| v(0.8, 20.0)));
+        let pg = Page {
+            vlines: lines,
+            ..Page::default()
+        };
+        assert!((pg.barline_width(5.0) - 0.75).abs() < 1e-9);
+        // thin stems: a thirteenth of a space
+        let pg = Page {
+            vlines: (0..20).map(|_| v(0.4, 17.0)).collect(),
+            ..Page::default()
+        };
+        assert!((pg.barline_width(5.0) - 0.65).abs() < 1e-9);
     }
 
     #[test]

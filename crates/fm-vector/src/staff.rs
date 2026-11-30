@@ -18,6 +18,18 @@ impl Untaken {
 
 pub type Res<T> = Result<T, Untaken>;
 
+/// Tremolo strokes on a note.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trem {
+    /// On the note alone: slashes across its stem.
+    Single(u8),
+    /// The first of two notes alternating, the strokes between their stems: each is written at
+    /// the length of the whole and takes half.
+    Start(u8),
+    /// The second of the two.
+    Stop,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rest {
     /// A note or chord.
@@ -66,6 +78,7 @@ pub struct Ev {
     pub on_staff: Option<u8>,
     /// A glissando line runs from it to the voice's next note.
     pub gliss: bool,
+    pub tremolo: Option<Trem>,
 }
 
 impl Ev {
@@ -94,14 +107,20 @@ impl Ev {
             fingers: BTreeMap::new(),
             on_staff: None,
             gliss: false,
+            tremolo: None,
         }
     }
 
     /// Its length as printed: what it lasts, before its tuplets' ratios.
     pub fn written(&self) -> Q {
-        self.tuplets
+        let d = self
+            .tuplets
             .iter()
-            .fold(self.dur, |d, &(a, n, _)| d * Q::new(a as i64, n as i64))
+            .fold(self.dur, |d, &(a, n, _)| d * Q::new(a as i64, n as i64));
+        match self.tremolo {
+            Some(Trem::Start(_) | Trem::Stop) => d * Q::int(2),
+            _ => d,
+        }
     }
 
     /// What it takes of its bar: nothing for a grace note.
@@ -143,6 +162,30 @@ impl Ev {
             _ => 0.0,
         }
     }
+}
+
+/// A filled shape's thickness where it is crossed halfway along: a beam's (a hairpin's or a
+/// bracket's line, drawn filled, is thin; a hairpin's two lines drawn as one outline are two
+/// thin bands).
+pub fn poly_thickness(poly: &[(f64, f64)]) -> f64 {
+    let lo = poly.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    let hi = poly.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+    // (a little off the middle: through no corner, which two edges would both count)
+    let x = lo + 0.4813 * (hi - lo);
+    let mut hits = Vec::new();
+    for i in 0..poly.len() {
+        let (ax, ay) = poly[i];
+        let (bx, by) = poly[(i + 1) % poly.len()];
+        if ax != bx && ax.min(bx) <= x && x < ax.max(bx) {
+            hits.push(ay + (by - ay) * (x - ax) / (bx - ax));
+        }
+    }
+    // the bands the crossing passes through, inside and out by turns: the thickest
+    hits.sort_by(f64::total_cmp);
+    hits.chunks(2)
+        .filter(|c| c.len() == 2)
+        .map(|c| c[1] - c[0])
+        .fold(0.0, f64::max)
 }
 
 /// A beam's middle height where it crosses x, or None when it does not reach x.
@@ -198,13 +241,14 @@ pub fn read_staff_bar(
         .filter(|g| smufl::head(g.code).is_some())
         .copied()
         .collect();
+    let line_w = pg.barline_width(sp);
     let stems: Vec<VLine> = pg
         .vlines
         .iter()
         .filter(|v| {
             l < v.x
                 && v.x < r
-                && v.w < 0.13 * sp
+                && v.w < line_w
                 && !pg.in_frame(v.x, (v.y0 + v.y1) / 2.0)
                 && v.y1 - v.y0 > 1.2 * sp
                 && v.y1 > top - 6.0 * sp
@@ -216,6 +260,11 @@ pub fn read_staff_bar(
     let mut chords: BTreeMap<usize, Vec<(Glyph, Option<bool>)>> = BTreeMap::new();
     let mut loose = Vec::new();
     for h in &heads {
+        // a whole note has no stem (one beside another note's stem is not on it)
+        if smufl::head(h.code).is_some_and(|d| d >= Q::int(4)) {
+            loose.push(*h);
+            continue;
+        }
         let (x0, x1) = (h.x0, h.x1);
         // the stem it hangs from, with its side; and any stem up or down from it
         let mut best: Option<(usize, Option<bool>)> = None;
@@ -263,11 +312,19 @@ pub fn read_staff_bar(
             (_, true) => false,
             _ => hi - s.y0 > s.y1 - lo,
         };
-        out.push(Ev::new(
-            hs.into_iter().map(|(h, _)| h).collect(),
-            Some(s),
-            Some(up),
-        ));
+        // heads of two kinds on one stem (a half note and a quarter, two voices drawn on one
+        // stem): a note of each kind
+        // (by length: a program's alternate black head is a black head)
+        let mut kinds: BTreeMap<String, Vec<Glyph>> = BTreeMap::new();
+        for (h, _) in hs {
+            let len = smufl::head(h.code)
+                .map(|q| q.to_string())
+                .unwrap_or_default();
+            kinds.entry(len).or_default().push(h);
+        }
+        for (_, hs) in kinds {
+            out.push(Ev::new(hs, Some(s), Some(up)));
+        }
     }
     loose.sort_by(|a, b| a.x0.total_cmp(&b.x0));
     for h in loose {
@@ -326,7 +383,9 @@ pub fn read_staff_bar(
                 ys.len() >= 2 && b - a < 1.0 * sp
             };
             let over_barline = p.len() <= 5 && lo < r && hi > l && thin_at(lo) && thin_at(hi);
-            (l - 2.0 * sp < lo && hi < r + 2.0 * sp) || over_barline
+            // (a hairpin's line, drawn filled, is a hairline)
+            ((l - 2.0 * sp < lo && hi < r + 2.0 * sp) || over_barline)
+                && poly_thickness(p) > 0.2 * sp
         })
         // half a tuplet's bracket, drawn filled: it stops at its number, level with it
         .filter(|(_, p)| {
@@ -336,20 +395,48 @@ pub fn read_staff_bar(
             let (top, bot) = p
                 .iter()
                 .fold((f64::MAX, f64::MIN), |a, q| (a.0.min(q.1), a.1.max(q.1)));
-            !pg.glyphs.iter().any(|g| {
-                let y = g.y - 0.5 * sp;
-                smufl::is_tuplet_digit(g.code)
-                    && top - 0.8 * sp < y
-                    && y < bot + 0.8 * sp
-                    && ((g.x0 - hi > -0.2 * sp && g.x0 - hi < 1.5 * sp)
-                        || (lo - g.x1 > -0.2 * sp && lo - g.x1 < 1.5 * sp))
-            })
+            // (a beam is thicker than a bracket's line, its number by it or not)
+            poly_thickness(p) > 0.35 * sp
+                || !pg.glyphs.iter().any(|g| {
+                    let y = g.y - 0.5 * sp;
+                    smufl::is_tuplet_digit(g.code)
+                        && top - 0.8 * sp < y
+                        && y < bot + 0.8 * sp
+                        && ((g.x0 - hi > -0.2 * sp && g.x0 - hi < 1.5 * sp)
+                            || (lo - g.x1 > -0.2 * sp && lo - g.x1 < 1.5 * sp))
+                })
         })
         .collect();
+    // a tremolo's slash: short, across one stem and no other, on the stem's length
+    let slashes_on = |stem: &VLine| -> Vec<usize> {
+        beams
+            .iter()
+            .filter(|(_, p)| {
+                let lo = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
+                let hi = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
+                hi - lo < 2.2 * sp
+                    && lo < stem.x - 0.3 * sp
+                    && hi > stem.x + 0.3 * sp
+                    && poly_y_at(p, stem.x).is_some_and(|y| stem.y0 < y && y < stem.y1)
+                    && !stems.iter().any(|s| {
+                        (s.x - stem.x).abs() > 0.2 * sp
+                            && lo < s.x
+                            && s.x < hi
+                            && poly_y_at(p, s.x)
+                                .is_some_and(|y| s.y0 - 0.3 * sp < y && y < s.y1 + 0.3 * sp)
+                    })
+            })
+            .map(|(i, _)| *i)
+            .collect()
+    };
     for c in out.iter_mut() {
         let kinds: BTreeSet<u32> = c.heads.iter().map(|h| h.code).collect();
         if kinds.len() > 1 {
             return Err(Untaken::new("noteheads of two kinds on one stem"));
+        }
+        let slashes = c.stem.as_ref().map(slashes_on).unwrap_or_default();
+        if !slashes.is_empty() && c.grace.is_none() {
+            c.tremolo = Some(Trem::Single(slashes.len().min(4) as u8));
         }
         let mut base = smufl::head(*kinds.iter().next().unwrap()).unwrap();
         if let (Some(stem), true) = (c.stem, base == Q::ONE) {
@@ -364,7 +451,7 @@ pub fn read_staff_bar(
                 .max()
                 .unwrap_or(0);
             let mut crossing = BTreeSet::new();
-            for (i, p) in &beams {
+            for (i, p) in beams.iter().filter(|(i, _)| !slashes.contains(i)) {
                 if let Some(y) = poly_y_at(p, stem.x) {
                     if stem.y0 - 0.6 * sp <= y
                         && y <= stem.y1 + 0.6 * sp
@@ -436,6 +523,71 @@ pub fn read_staff_bar(
             step = step / Q::int(2);
         }
         c.dur += add;
+    }
+    // an alternating tremolo: strokes between two neighbouring notes' stems (or whole notes'
+    // heads), on neither, as long as most of the way between them; the two take half their written length each
+    let on_stem: BTreeSet<usize> = out
+        .iter()
+        .flat_map(|e| e.beam_polys.iter().copied())
+        .collect();
+    let mut order: Vec<usize> = (0..out.len())
+        .filter(|&i| out[i].is_note() && out[i].grace.is_none())
+        .collect();
+    order.sort_by(|&a, &b| out[a].x.total_cmp(&out[b].x));
+    for w in order.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if out[a].tremolo.is_some() || out[b].tremolo.is_some() {
+            continue;
+        }
+        // (a whole note's head stands for the stem it has not: its right edge, or its left)
+        let edge = |e: &Ev, right: bool| -> Option<VLine> {
+            e.stem.or_else(|| {
+                (e.dur >= Q::int(4)).then(|| VLine {
+                    x: if right { e.right() } else { e.left() },
+                    y0: e.y() - 3.0 * sp,
+                    y1: e.y() + 3.0 * sp,
+                    w: 0.0,
+                })
+            })
+        };
+        let (Some(sa), Some(sb)) = (edge(&out[a], true), edge(&out[b], false)) else {
+            continue;
+        };
+        if sb.x - sa.x < 1.5 * sp {
+            continue;
+        }
+        let strokes = beams
+            .iter()
+            .filter(|(i, p)| {
+                let lo = p.iter().map(|q| q.0).fold(f64::MAX, f64::min);
+                let hi = p.iter().map(|q| q.0).fold(f64::MIN, f64::max);
+                let (y0, y1) = p
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |a, q| (a.0.min(q.1), a.1.max(q.1)));
+                !on_stem.contains(i)
+                    && lo > sa.x - 0.6 * sp
+                    && hi < sb.x + 0.6 * sp
+                    && hi - lo > 0.4 * (sb.x - sa.x)
+                    && y1 - y0 < 0.6 * (hi - lo) + 1.0 * sp
+                    && y0 > sa.y0.min(sb.y0) - 0.5 * sp
+                    && y1 < sa.y1.max(sb.y1) + 0.5 * sp
+                    // touching no stem but its two notes' (a beam of the staff above or below)
+                    && !pg.vlines.iter().any(|v| {
+                        (v.x - sa.x).abs() > 0.2 * sp
+                            && (v.x - sb.x).abs() > 0.2 * sp
+                            && lo - 0.2 * sp < v.x
+                            && v.x < hi + 0.2 * sp
+                            && poly_y_at(p, v.x.clamp(lo, hi))
+                                .is_some_and(|y| v.y0 - 0.5 * sp < y && y < v.y1 + 0.5 * sp)
+                    })
+            })
+            .count();
+        if strokes > 0 {
+            out[a].tremolo = Some(Trem::Start(strokes.min(4) as u8));
+            out[b].tremolo = Some(Trem::Stop);
+            out[a].dur = out[a].dur / Q::int(2);
+            out[b].dur = out[b].dur / Q::int(2);
+        }
     }
     // pitches: the place on the staff, counted from the bottom line, by the clef the head stands
     // after
@@ -1333,7 +1485,38 @@ fn fill_two(
         }
         let mut padded: Vec<Ev> = Vec::new();
         let mut now = Q::ZERO;
-        for e in short_v {
+        // the voice's notes from here on, set one after another to end with the bar, where each
+        // then stands between the full voice's notes either side of it (spacing is not even:
+        // under a long note the guess by place falls between the grid's points)
+        let bracket = |x: f64| -> Option<(Q, Q)> {
+            anchors
+                .windows(2)
+                .find(|w| w[0].0 <= x + 0.5 * sp && x < w[1].0)
+                .map(|w| (w[0].1, w[1].1))
+        };
+        let end_aligned = |k: usize, now: Q| -> Option<Q> {
+            let rest: Q = short_v[k..].iter().map(|e| e.takes()).sum();
+            let start = full_len - rest;
+            if start < now {
+                return None;
+            }
+            let mut t = start;
+            for e in &short_v[k..] {
+                let (ta, tb) = bracket(e.x)?;
+                if t < ta || t >= tb {
+                    return None;
+                }
+                t += e.takes();
+            }
+            Some(start)
+        };
+        let mut aligned = false;
+        for (k, e) in short_v.iter().enumerate() {
+            if aligned {
+                padded.push(e.clone());
+                now += e.takes();
+                continue;
+            }
             // with a note of the full voice: at its place, or a head's width beside it (a
             // second, or a stem down set left of a stem up)
             let mut at = onsets
@@ -1369,7 +1552,13 @@ fn fill_two(
             }
             let at = match at {
                 Some(a) if a >= now => a,
-                _ => return Err(Untaken::new(TWO_VOICES)),
+                _ => match end_aligned(k, now) {
+                    Some(a) => {
+                        aligned = true;
+                        a
+                    }
+                    None => return Err(Untaken::new(TWO_VOICES)),
+                },
             };
             if at > now {
                 padded.push(Ev::spacer(at - now, e.x));
@@ -1484,6 +1673,23 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].len(), 1);
         assert_eq!(total(&v[1]), Q::int(4));
+    }
+
+    #[test]
+    fn a_voice_entering_under_a_long_note_ends_with_the_bar() {
+        // two eighths and a dotted half over two quarters set in after two hidden beats: by
+        // place the first quarter falls nearer 1.8 beats than 2
+        let ev = vec![
+            note(2.18, 3.0, Q::new(1, 2), true),
+            note(8.08, 3.5, Q::new(1, 2), true),
+            note(13.97, 3.5, Q::int(3), true),
+            note(20.61, 5.27, Q::int(1), false),
+            note(29.46, 7.03, Q::int(1), false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(38.4), false).unwrap();
+        let lens: Vec<Q> = v[1].iter().map(|e| e.dur).collect();
+        assert_eq!(lens, vec![Q::int(2), Q::int(1), Q::int(1)]);
+        assert_eq!(v[1][0].rest, Rest::Blank);
     }
 
     #[test]
@@ -1675,6 +1881,119 @@ mod tests {
         assert_eq!(tuplet_ratio("6"), Some((6, 4)));
         assert_eq!(tuplet_ratio("2"), Some((2, 3)));
         assert_eq!(tuplet_ratio("3:2"), Some((3, 2)));
+    }
+
+    fn head(code: u32, x: f64, y: f64) -> Glyph {
+        Glyph {
+            code,
+            x0: x,
+            x1: x + 1.2,
+            y,
+            size: 4.0,
+        }
+    }
+
+    fn band(x0: f64, x1: f64, y: f64, thick: f64) -> Vec<(f64, f64)> {
+        vec![
+            (x0, y),
+            (x1, y - 1.0),
+            (x1, y - 1.0 + thick),
+            (x0, y + thick),
+        ]
+    }
+
+    fn stem(x: f64, y0: f64, y1: f64) -> VLine {
+        VLine { x, y0, y1, w: 0.1 }
+    }
+
+    #[test]
+    fn strokes_between_two_notes_are_a_tremolo() {
+        // two half notes, three thick strokes floating between their stems: each half note
+        // takes a quarter
+        let glyphs = vec![head(0xE0A3, 5.0, 22.0), head(0xE0A3, 15.0, 23.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(6.2, 15.0, 22.0), stem(16.2, 16.0, 23.0)],
+            polys: vec![
+                band(7.0, 15.4, 17.0, 0.5),
+                band(7.0, 15.4, 18.0, 0.5),
+                band(7.0, 15.4, 19.0, 0.5),
+            ],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0].tremolo, Some(Trem::Start(3)));
+        assert_eq!(ev[1].tremolo, Some(Trem::Stop));
+        assert_eq!(ev[0].dur, Q::ONE);
+        assert_eq!(ev[0].written(), Q::int(2));
+        // a hairline (a hairpin drawn filled) is no stroke
+        let thin = Page {
+            polys: vec![band(7.0, 15.4, 17.0, 0.05)],
+            ..pg.clone()
+        };
+        let ev = read_staff_bar(&thin, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ev.iter().all(|e| e.tremolo.is_none() && e.dur == Q::int(2)));
+        // a stroke touching a third stem (another staff's beam) is none either
+        let crossed = Page {
+            vlines: vec![
+                stem(6.2, 15.0, 22.0),
+                stem(16.2, 16.0, 23.0),
+                stem(11.0, 10.0, 17.0),
+            ],
+            polys: vec![band(7.0, 15.4, 17.0, 0.5)],
+            ..pg.clone()
+        };
+        let ev = read_staff_bar(&crossed, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ev.iter().all(|e| e.tremolo.is_none()));
+    }
+
+    #[test]
+    fn a_slash_across_one_stem_is_a_tremolo_not_a_beam() {
+        let glyphs = vec![head(0xE0A4, 5.0, 22.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(6.2, 16.0, 22.0)],
+            polys: vec![band(5.4, 7.0, 18.5, 0.5), band(5.4, 7.0, 19.5, 0.5)],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(ev[0].tremolo, Some(Trem::Single(2)));
+        assert_eq!(ev[0].dur, Q::ONE);
+    }
+
+    #[test]
+    fn heads_of_two_kinds_on_one_stem_are_two_notes() {
+        // a half note and a quarter on one stem; and a whole note beside the stem is not on it
+        let glyphs = vec![
+            head(0xE0A3, 5.0, 21.0),
+            head(0xE0A4, 5.0, 23.0),
+            head(0xE0A2, 6.3, 24.0),
+        ];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines: vec![stem(6.2, 16.0, 23.0)],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let ev = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        let mut lens: Vec<Q> = ev.iter().map(|e| e.dur).collect();
+        lens.sort();
+        assert_eq!(lens, vec![Q::ONE, Q::int(2), Q::int(4)]);
+        assert!(ev
+            .iter()
+            .find(|e| e.dur == Q::int(4))
+            .unwrap()
+            .stem
+            .is_none());
     }
 
     fn staff_at_20() -> Staff {

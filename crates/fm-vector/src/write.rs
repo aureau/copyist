@@ -275,6 +275,11 @@ pub fn write_voice(
                 if e.gliss {
                     t.push_str("-gliss");
                 }
+                match e.tremolo {
+                    Some(crate::staff::Trem::Single(k)) => t.push_str(&format!("-trem{k}")),
+                    Some(crate::staff::Trem::Start(k)) => t.push_str(&format!("-trem{k}=")),
+                    _ => {}
+                }
                 out_ties = e.tied.iter().map(|p| (*p, alts[p])).collect();
             }
         }

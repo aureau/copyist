@@ -1,7 +1,7 @@
 //! One PDF page as the reader sees it: the music font's glyphs at their places, the text's letters,
 //! and the drawn lines, beams and curves. Coordinates are the page's, y growing downwards.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hayro_interpret::font::{Glyph as PdfGlyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
@@ -239,6 +239,26 @@ fn frames_of(vlines: &[VLine]) -> Vec<(f64, f64, f64, f64)> {
 }
 
 impl Page {
+    /// The width that parts a stem from a barline: a barline is drawn at least this wide, a stem
+    /// thinner. A thirteenth of a staff space, or more where the page's stems (its commonest
+    /// upright lines of a stem's length) are drawn that wide or wider.
+    pub fn barline_width(&self, sp: f64) -> f64 {
+        let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+        // (as long as a stem: a barline drawn staff by staff is as tall as the staff)
+        for v in self
+            .vlines
+            .iter()
+            .filter(|v| v.y1 - v.y0 > 2.0 * sp && v.y1 - v.y0 < 3.9 * sp)
+        {
+            *counts.entry((v.w * 100.0).round() as i64).or_default() += 1;
+        }
+        let stem = counts
+            .iter()
+            .max_by_key(|(w, n)| (**n, -**w))
+            .map_or(0.0, |(w, _)| *w as f64 / 100.0);
+        (0.13 * sp).max(stem + 0.05)
+    }
+
     /// Whether a point stands in a guitar chord frame.
     pub fn in_frame(&self, x: f64, y: f64) -> bool {
         self.frames

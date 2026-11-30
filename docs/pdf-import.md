@@ -72,14 +72,19 @@ as digits of the music font or of the text, over a bracket or a beam;
 nested ones too), grace notes and acciaccaturas (heads smaller than the
 staff's own; small notes the bar needs the time of are cue notes and
 played), the ornaments (trill, turn, mordent, prall, arpeggio, breath),
-tremolo strokes, hairpins (over systems too), words above and below the
+tremolos (strokes across one stem, or between two notes' stems or whole
+notes' heads, each note then sounding half its length), hairpins (over
+systems too), words above and below the
 staves, a tempo mark with its metronome note, rehearsal marks (boxed
 words), chord symbols (guitar frames are passed over), the pedal (signs
 and brackets), ottava lines, glissandos, fingering, clef changes inside a
 system, cross-staff notes (beamed with the part's other staff) and
 endings whose bracket runs on into the next system. In a staff of two
 voices it tries which voice each rest and stemless note is of until both
-fill the bar; a whole rest beside or over notes is the other voice resting.
+fill the bar; a whole rest beside or over notes is the other voice resting,
+and a voice that enters late under a long note may end with the bar. Heads
+of two kinds on one stem (a half note and a quarter) are two notes, and a
+whole note beside a stem is not on it.
 A multi-bar rest (the thick bar on the middle line, its count in digits
 beside it) is that many bars' rests. A bar shorter than its time with no
 time signature (a 2/4 bar in 4/4) is taken as short where every staff with
@@ -89,7 +94,13 @@ together.
 It refuses, saying which system and why: a scan, a music font that is not
 SMuFL (LilyPond's, older Sibelius and Finale fonts), a bar whose voices do
 not add up however its rests are given out, and a notehead without its
-stem. Figured bass is not read.
+stem. Figured bass is not read. A slur, tie or hairpin that pairs with
+nothing (a slur's end with no start, a tie to a note that is not there, a
+hairpin opened over another) is left out with a notice, and the bar kept.
+
+Stems and barlines are told apart by width: a barline is wider than the
+page's commonest stem, so an engraver's thin barlines and thick stems both
+read.
 
 Dorico sets Bravura's own alternate noteheads (U+F4BC to F4BE), which are
 read as the standard ones.
@@ -118,10 +129,10 @@ before, like the note it left) is taken, then the one nearer its height.
 
 On the library of about 2,800 PDFs it was tried on, 2,100 are scans and
 545 use a music font that is not SMuFL (mostly Sibelius's Opus and
-Finale's Maestro); of the 102 SMuFL PDFs it reads 28 whole (12 before the
-answer measure below, 2 before these marks), and refuses the rest at one
-bar, most often a bar that does not add up (28) or two voices it cannot
-time (17).
+Finale's Maestro); of the 102 SMuFL PDFs it reads 59 whole (12 before the
+answer measure below, 39 before tremolos and the mending of unpaired
+marks), and refuses the rest at one bar, most often a bar whose rhythm it
+cannot make add up.
 
 **Measured against answers.** Six of the PDFs have the MusicXML their
 program exported beside them (four songs, two in two keys). Compared bar
