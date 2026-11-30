@@ -94,11 +94,6 @@ fn refuse(why: impl Into<String>) -> Refusal {
     }
 }
 
-const DYNAMICS: &[&str] = &[
-    "pppp", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "ffff", "sf", "sfz", "sfp", "fp", "fz",
-    "rfz", "rf", "sffz", "mfp", "pf", "sfpp",
-];
-
 /// What carries from one system to the next.
 #[derive(Default)]
 struct Carry {
@@ -113,6 +108,8 @@ struct Carry {
     time: (i64, i64),
     /// staff -> its own time, as the text so far leaves it (`times::Times`).
     staff_times: BTreeMap<String, (i64, i64)>,
+    /// staff -> the sign its time is printed as (`common`, `cut`); the score's under no name.
+    time_signs: BTreeMap<String, &'static str>,
     /// The score prints its time signatures on every staff, so a staff with none where
     /// another has one keeps its time.
     every_staff_times: bool,
@@ -391,11 +388,12 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         notices.append(&mut read.notices);
         if first_piece {
             header.push_str(&format!(
-                "\nkey {} major\ntime {}/{}\n",
-                read.fifths, read.time.0, read.time.1
+                "\nkey {} major\ntime {}\n",
+                read.fifths,
+                crate::times::said(read.time, read.time_sign)
             ));
             for (name, clef) in names.iter().zip(&read.clefs) {
-                header.push_str(&format!("clef {name} {}\n", smufl::clef_written(clef)));
+                header.push_str(&format!("clef {name} {clef}\n"));
             }
             done = header.clone();
         }
@@ -697,6 +695,8 @@ struct SystemRead {
     own_keys: Vec<Option<i32>>,
     reprints: bool,
     time: (i64, i64),
+    /// The sign the system's first time is printed as (`common`, `cut`), where it is.
+    time_sign: crate::times::Sign,
     /// Each staff's time before the system, and whether the score prints its time signatures
     /// on every staff.
     times_before: Vec<(i64, i64)>,
@@ -725,8 +725,10 @@ struct BarRead {
     pickup: bool,
     short: bool,
     time: (i64, i64),
-    /// Each staff's own time.
+    /// Each staff's own time; and the signs they are printed as, the score's and each staff's.
     times: Vec<(i64, i64)>,
+    time_sign: crate::times::Sign,
+    time_signs: Vec<crate::times::Sign>,
     /// Each staff's own key as the bar starts (`None`: not made out), and the key a signature
     /// inside the bar turns it to.
     keys: Vec<Option<i32>>,
@@ -770,7 +772,8 @@ impl SystemRead {
                 self.prev_time
             };
             if bar.time != before {
-                lines.push(format!("time {}/{}", bar.time.0, bar.time.1));
+                let time = crate::times::said(bar.time, bar.time_sign);
+                lines.push(format!("time {time}"));
             }
             let staves_before = match b {
                 0 => &self.times_before,
@@ -778,7 +781,7 @@ impl SystemRead {
             };
             lines.extend(crate::times::own_lines(
                 &self.names,
-                &bar.times,
+                (&bar.times, &bar.time_signs),
                 staves_before,
                 bar.time,
                 bar.time != before,
@@ -807,7 +810,7 @@ impl SystemRead {
                 if b == 0 {
                     if let Some(c) = self.clef_changes[i] {
                         let name = staff_lines[0].split(':').next().unwrap_or("").to_string();
-                        lines.push(format!("clef {name} {}", smufl::clef_written(c)));
+                        lines.push(format!("clef {name} {c}"));
                     }
                 }
                 for l in staff_lines {
@@ -894,11 +897,19 @@ impl SystemRead {
         });
         if said.0 {
             carry.staff_times.clear();
+            carry.time_signs.clear();
         }
         carry.time = self.bars.last().map(|b| b.time).unwrap_or(carry.time);
         if let Some(last) = self.bars.last() {
             for (n, t) in names.iter().zip(&last.times) {
                 carry.staff_times.insert(n.clone(), *t);
+            }
+            let signs = (names.iter().cloned()).zip(last.time_signs.iter().copied());
+            for (n, sign) in signs.chain([(String::new(), last.time_sign)]) {
+                match sign {
+                    Some(sign) => carry.time_signs.insert(n, sign),
+                    None => carry.time_signs.remove(&n),
+                };
             }
         }
         carry.every_staff_times = self.every_staff_times;
@@ -1447,6 +1458,7 @@ fn read_system(
         &crate::times::Before {
             score: carry.time,
             staves: &carry.staff_times,
+            signs: &carry.time_signs,
             every: carry.every_staff_times,
             top: &carry.top,
         },
@@ -1808,7 +1820,7 @@ fn read_system(
     }
 
     // dynamics: on the nearest chord of the staff above them
-    let mut left_out: Vec<String> = Vec::new();
+    let left_out: Vec<String> = Vec::new();
     let dyn_glyphs: Vec<Glyph> = {
         let mut v: Vec<Glyph> = staff_glyphs
             .iter()
@@ -1837,16 +1849,7 @@ fn read_system(
                 .filter_map(|g| smufl::dynamic_text(g.code))
                 .collect();
             let x = (w[0].x0 + w.last().unwrap().x1) / 2.0;
-            if !DYNAMICS.contains(&text.as_str()) {
-                // a mark, not a note: left out and said, the bar kept
-                let b = edges[1..].iter().position(|&e| x < e);
-                left_out.push(format!(
-                    "left out: a dynamic the format may not have ({} letters) (bar {})",
-                    text.len(),
-                    first_number + b.unwrap_or(groups.len() - 1) as i64
-                ));
-                continue;
-            }
+            // (whatever its letters: the format writes any run of p m f s z r n)
             if let Some((b, k)) = (0..groups.len())
                 .flat_map(|b| (0..per_bar[b][i].len()).map(move |k| (b, k)))
                 .min_by(|&(b, k), &(c, l)| {
@@ -1906,13 +1909,7 @@ fn read_system(
         sung,
     };
     for &(i, x, c) in &clef_marks {
-        marks::put(
-            &mut per_bar,
-            &msys,
-            i,
-            x,
-            format!("\\clef:{}", smufl::clef_written(c)),
-        );
+        marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
     let notices = left_out;
@@ -2271,6 +2268,8 @@ fn read_system(
             short,
             time: bar_times[b],
             times: times.at.iter().map(|t| t[b]).collect(),
+            time_sign: times.score_signs[b],
+            time_signs: times.signs.iter().map(|t| t[b]).collect(),
             keys: keys.at.iter().map(|k| k[b]).collect(),
             key_changes: (keys.mid.iter()).map(|m| m[b].map(|(_, k)| k)).collect(),
             end: styles[b].0,
@@ -2313,6 +2312,7 @@ fn read_system(
         },
         reprints: !first_piece && keys.at_start,
         time: bar_times[0],
+        time_sign: times.score_signs[0],
         prev_time: if first_piece {
             bar_times[0]
         } else {
@@ -3747,6 +3747,8 @@ mod tests {
             short: false,
             time: (4, 4),
             times: vec![(4, 4)],
+            time_sign: None,
+            time_signs: vec![None],
             keys: vec![Some(0)],
             key_changes: vec![None],
             end: Some("double"),
@@ -3767,6 +3769,7 @@ mod tests {
             own_keys: vec![None],
             reprints: false,
             time: (4, 4),
+            time_sign: None,
             prev_time: (4, 4),
             times_before: vec![(4, 4)],
             every_staff_times: false,
@@ -3800,6 +3803,8 @@ mod tests {
             short: false,
             time,
             times: vec![time, (6, 8), (6, 8)],
+            time_sign: None,
+            time_signs: vec![None; 3],
             keys: vec![Some(0); 3],
             key_changes: vec![None; 3],
             end: None,
@@ -3823,6 +3828,7 @@ mod tests {
             own_keys: vec![None; 3],
             reprints: false,
             time: (6, 8),
+            time_sign: None,
             prev_time: (6, 8),
             times_before: vec![(6, 8); 3],
             every_staff_times: true,

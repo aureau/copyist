@@ -114,17 +114,6 @@ pub fn clef_on(c: u32, line: f64) -> Option<&'static str> {
     })
 }
 
-/// The clef the format has for one read: its own name, or for a clef the format has not (a G
-/// clef an octave up or on the bottom line, an F clef on the middle line) the nearest it has;
-/// the notes are written at their own pitches either way.
-pub fn clef_written(clef: &'static str) -> &'static str {
-    match clef {
-        "treble8va" | "french" => "treble",
-        "baritone" | "baritoneC" | "bass8" | "bass8va" => "bass",
-        c => c,
-    }
-}
-
 /// The diatonic step (octave × 7 + letter) of a clef's bottom line.
 pub fn clef_bottom(clef: &str) -> i32 {
     let (letter, octave) = match clef {
@@ -281,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn clefs_the_format_has_not_are_read_at_their_pitches_and_written_as_the_nearest() {
+    fn clefs_are_read_at_their_pitches_by_their_own_names() {
         // a G clef on the bottom line (g4 there), an F clef on the middle line (f3 there)
         assert_eq!(clef_on(0xE050, 1.0), Some("french"));
         assert_eq!(clef_bottom("french"), 4 * 7 + 4);
@@ -291,10 +280,27 @@ mod tests {
         assert_eq!(clef(0xE053), Some("treble8va"));
         assert_eq!(clef_bottom("treble8va"), clef_bottom("treble") + 7);
         assert_eq!(clef_bottom("bass8"), clef_bottom("bass") - 7);
-        assert_eq!(clef_written("french"), "treble");
-        assert_eq!(clef_written("treble8va"), "treble");
-        assert_eq!(clef_written("baritone"), "bass");
-        assert_eq!(clef_written("tenor"), "tenor");
+        // and the format has each by the name it is read as
+        for name in [
+            "treble",
+            "treble8",
+            "treble8va",
+            "bass",
+            "bass8",
+            "bass8va",
+            "alto",
+            "tenor",
+            "soprano",
+            "mezzo",
+            "baritoneC",
+            "french",
+            "baritone",
+        ] {
+            let text = format!(
+                "part V \"V\" voice\ntime 4/4\nclef V {name}\nbar 1\nV: \\clef:{name} c4/1\n"
+            );
+            fm_transcribe::compile(&text).unwrap();
+        }
     }
 
     #[test]

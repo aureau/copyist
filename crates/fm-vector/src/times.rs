@@ -31,10 +31,23 @@ pub struct Seen<'a> {
     pub size: f64,
 }
 
+/// A time printed as a sign: `common` (the C) or `cut` (the cut C); none where as numbers.
+pub type Sign = Option<&'static str>;
+
+/// A time as the format writes it: its sign's name, or its numbers.
+pub fn said(t: Time, sign: Sign) -> String {
+    match sign {
+        Some(name) => name.to_string(),
+        None => format!("{}/{}", t.0, t.1),
+    }
+}
+
 /// What the systems before left.
 pub struct Before<'a> {
     pub score: Time,
     pub staves: &'a BTreeMap<String, Time>,
+    /// staff -> the sign its time is printed as, where it is (the score's under no name).
+    pub signs: &'a BTreeMap<String, &'static str>,
     /// Whether the score has been seen to print a time signature on every staff.
     pub every: bool,
     /// The score's top staff.
@@ -51,10 +64,13 @@ pub struct Times {
     /// Each staff's time before the system's first bar.
     pub before: Vec<Time>,
     pub every: bool,
+    /// staff -> bar -> the sign its time is printed as; bar -> the score's.
+    pub signs: Vec<Vec<Sign>>,
+    pub score_signs: Vec<Sign>,
 }
 
 /// The time signature printed on staff `i` between `lo` and `hi`, if any.
-fn printed(s: &Seen, i: usize, lo: f64, hi: f64) -> Option<Res<Time>> {
+fn printed(s: &Seen, i: usize, lo: f64, hi: f64) -> Option<Res<(Time, Sign)>> {
     let (top, bottom) = (s.staves[i].top(), s.staves[i].bottom());
     let ts: Vec<&Glyph> = s.staff_glyphs[i]
         .iter()
@@ -62,7 +78,12 @@ fn printed(s: &Seen, i: usize, lo: f64, hi: f64) -> Option<Res<Time>> {
         .filter(|g| smufl::is_time(g.code) && lo <= g.x0 && g.x0 < hi)
         .filter(|g| on_staff_for_time(g, top, bottom, s.sp, s.size))
         .collect();
-    (!ts.is_empty()).then(|| time_of(&ts))
+    let sign = (ts
+        .iter()
+        .find(|g| g.code == smufl::COMMON)
+        .map(|_| "common"))
+    .or_else(|| ts.iter().find(|g| g.code == smufl::CUT).map(|_| "cut"));
+    (!ts.is_empty()).then(|| time_of(&ts).map(|t| (t, sign)))
 }
 
 /// Each staff's time through a system. A signature at the system's start stands before its first
@@ -75,14 +96,25 @@ pub fn read(s: &Seen, was: &Before) -> Res<Times> {
     let before: Vec<Time> = (s.names.iter())
         .map(|name| was.staves.get(name).copied().unwrap_or(was.score))
         .collect();
-    let mut now = before.clone();
-    let mut score = was.score;
+    // (a staff with no time of its own so far has the score's, and its sign)
+    let mut now: Vec<(Time, Sign)> = (s.names.iter().zip(&before))
+        .map(|(name, t)| {
+            let whose = match was.staves.contains_key(name) {
+                true => name.as_str(),
+                false => "",
+            };
+            (*t, was.signs.get(whose).copied())
+        })
+        .collect();
+    let mut score = (was.score, was.signs.get("").copied());
     let mut every = was.every;
     let mut out = Times {
         at: vec![Vec::new(); n],
         score: Vec::new(),
         before,
         every,
+        signs: vec![Vec::new(); n],
+        score_signs: Vec::new(),
     };
     for b in 0..bars {
         let (lo, hi) = if b == 0 {
@@ -94,7 +126,7 @@ pub fn read(s: &Seen, was: &Before) -> Res<Times> {
                 within(s.edges[b], s.edges[b + 1]).fold(s.edges[b + 1], f64::min),
             )
         };
-        let mut found: Vec<Option<Time>> = Vec::new();
+        let mut found: Vec<Option<(Time, Sign)>> = Vec::new();
         for i in 0..n {
             found.push(match printed(s, i, lo, hi) {
                 Some(t) if i == 0 => Some(t?),
@@ -113,7 +145,8 @@ pub fn read(s: &Seen, was: &Before) -> Res<Times> {
             for (i, f) in found.iter().enumerate() {
                 now[i] = f.unwrap_or(now[i]);
             }
-            let alike = found.iter().all(|f| f.is_some() && *f == found[0]);
+            let alike =
+                (found.iter()).all(|f| f.is_some() && f.map(|t| t.0) == found[0].map(|t| t.0));
             if s.names[0] == was.top {
                 score = now[0];
             } else if alike {
@@ -122,9 +155,11 @@ pub fn read(s: &Seen, was: &Before) -> Res<Times> {
             }
         }
         for (i, t) in now.iter().enumerate() {
-            out.at[i].push(*t);
+            out.at[i].push(t.0);
+            out.signs[i].push(t.1);
         }
-        out.score.push(score);
+        out.score.push(score.0);
+        out.score_signs.push(score.1);
     }
     out.every = every;
     Ok(out)
@@ -142,11 +177,12 @@ pub fn bar_len(t: Time) -> Q {
 /// it once (`time P 6/8`), else each staff its own (`time P.2 6/8`).
 pub fn own_lines(
     names: &[String],
-    now: &[Time],
+    (now, signs): (&[Time], &[Sign]),
     before: &[Time],
     score: Time,
     said: bool,
 ) -> Vec<String> {
+    let sign = |i: usize| signs.get(i).copied().flatten();
     let part = |n: &str| n.split('.').next().unwrap_or(n).to_string();
     let needs = |i: usize| match said {
         true => now[i] != score,
@@ -161,10 +197,10 @@ pub fn own_lines(
             .unwrap_or(names.len());
         if (i..end).any(needs) {
             if (i..end).all(|j| now[j] == now[i]) {
-                lines.push(format!("time {p} {}/{}", now[i].0, now[i].1));
+                lines.push(format!("time {p} {}", self::said(now[i], sign(i))));
             } else {
                 for j in (i..end).filter(|&j| needs(j)) {
-                    lines.push(format!("time {} {}/{}", names[j], now[j].0, now[j].1));
+                    lines.push(format!("time {} {}", names[j], self::said(now[j], sign(j))));
                 }
             }
         }
@@ -290,6 +326,7 @@ mod tests {
         let was = Before {
             score: (4, 4),
             staves: &none,
+            signs: &BTreeMap::new(),
             every: false,
             top: "V",
         };
@@ -303,7 +340,7 @@ mod tests {
         assert_eq!(
             own_lines(
                 &names,
-                &[(2, 4), (6, 8), (6, 8)],
+                (&[(2, 4), (6, 8), (6, 8)], &[]),
                 &[(6, 8); 3],
                 (2, 4),
                 true
@@ -312,7 +349,7 @@ mod tests {
         );
         // and says nothing while nothing changes
         let held = [(2, 4), (6, 8), (6, 8)];
-        assert!(own_lines(&names, &held, &held, (2, 4), false).is_empty());
+        assert!(own_lines(&names, (&held, &[]), &held, (2, 4), false).is_empty());
         // a bar of the piano's is three quarters against the voice's two
         assert_eq!(scales(&held), vec![Q::ONE, Q::new(2, 3), Q::new(2, 3)]);
     }
@@ -328,6 +365,7 @@ mod tests {
         let was = Before {
             score: (4, 4),
             staves: &none,
+            signs: &BTreeMap::new(),
             every: false,
             top: "P.1",
         };
@@ -375,12 +413,61 @@ mod tests {
     }
 
     #[test]
+    fn a_time_printed_as_a_sign_is_said_by_its_name() {
+        // the C on both staves, then the cut C on both in the second bar
+        let staves = [staff(0.0), staff(100.0)];
+        let names: Vec<String> = ["P.1", "P.2"].map(String::from).to_vec();
+        let sign = |code: u32, x: f64, top: f64| Glyph {
+            code,
+            x0: x,
+            x1: x + 8.0,
+            y: top + 20.0,
+            size: 10.0,
+        };
+        let glyphs: Vec<Vec<Glyph>> = [0.0, 100.0]
+            .iter()
+            .map(|&top| vec![sign(smufl::COMMON, 30.0, top), sign(smufl::CUT, 210.0, top)])
+            .collect();
+        let edges = [0.0, 200.0, 400.0];
+        let none = BTreeMap::new();
+        let was = Before {
+            score: (4, 4),
+            staves: &none,
+            signs: &BTreeMap::new(),
+            every: false,
+            top: "P.1",
+        };
+        let t = read(&seen(&glyphs, &staves, &names, &edges), &was).unwrap();
+        assert_eq!(t.score, vec![(4, 4), (2, 2)]);
+        assert_eq!(t.score_signs, vec![Some("common"), Some("cut")]);
+        assert_eq!(said(t.score[0], t.score_signs[0]), "common");
+        assert_eq!(said(t.score[1], t.score_signs[1]), "cut");
+        assert_eq!(said((3, 4), None), "3/4");
+        // the system after is in the cut C still, though it prints nothing
+        let signs: BTreeMap<String, &'static str> = [(String::new(), "cut")].into_iter().collect();
+        let was = Before {
+            score: (2, 2),
+            staves: &none,
+            signs: &signs,
+            every: true,
+            top: "P.1",
+        };
+        let t = read(
+            &seen(&[Vec::new(), Vec::new()], &staves, &names, &edges),
+            &was,
+        )
+        .unwrap();
+        assert_eq!(t.score_signs, vec![Some("cut"), Some("cut")]);
+        assert_eq!(t.signs[1], vec![Some("cut"), Some("cut")]);
+    }
+
+    #[test]
     fn one_staff_of_a_part_in_its_own_time_says_so_alone() {
         let names: Vec<String> = ["V", "P.1", "P.2"].map(String::from).to_vec();
         assert_eq!(
             own_lines(
                 &names,
-                &[(2, 4), (2, 4), (6, 8)],
+                (&[(2, 4), (2, 4), (6, 8)], &[]),
                 &[(2, 4); 3],
                 (2, 4),
                 false

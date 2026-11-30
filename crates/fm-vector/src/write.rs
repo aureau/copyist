@@ -6,19 +6,23 @@ use crate::frac::Q;
 use crate::smufl::STEPS;
 use crate::staff::{Ev, Res, Rest, Untaken};
 
-/// A length as the format writes it: 1 2 4 8 16, dots after.
+/// A length as the format writes it: 1 2 4 8 16 32 64 128 256, `0` a double whole note and
+/// `00` a long, and its dots after, as many as printed (four at most).
 pub fn dur_token(d: Q) -> Res<String> {
-    for (base, name) in [(8, 0), (4, 1), (2, 2), (1, 4)]
-        .map(|(n, t)| (Q::int(n), t))
-        .into_iter()
-        .chain([(2, 8), (4, 16), (8, 32), (16, 64)].map(|(d, t)| (Q::new(1, d), t)))
-    {
+    let longer = [(16, "00"), (8, "0"), (4, "1"), (2, "2"), (1, "4")].map(|(n, t)| (Q::int(n), t));
+    let shorter = [
+        (2, "8"),
+        (4, "16"),
+        (8, "32"),
+        (16, "64"),
+        (32, "128"),
+        (64, "256"),
+    ]
+    .map(|(d, t)| (Q::new(1, d), t));
+    for (base, name) in longer.into_iter().chain(shorter) {
         let (mut v, mut step) = (base, base / Q::int(2));
-        for dots in 0..3 {
+        for dots in 0..5 {
             if v == d {
-                if name == 0 {
-                    return Err(Untaken::new("a double whole note"));
-                }
                 return Ok(format!("{name}{}", ".".repeat(dots)));
             }
             v += step;
@@ -421,6 +425,14 @@ mod tests {
         assert_eq!(dur_token(Q::new(3, 2)).unwrap(), "4.");
         assert_eq!(dur_token(Q::new(1, 4)).unwrap(), "16");
         assert_eq!(dur_token(Q::new(7, 2)).unwrap(), "2..");
+        // a double whole note, a long, a note of three dots, a 128th
+        assert_eq!(dur_token(Q::int(8)).unwrap(), "0");
+        assert_eq!(dur_token(Q::int(12)).unwrap(), "0.");
+        assert_eq!(dur_token(Q::int(16)).unwrap(), "00");
+        assert_eq!(dur_token(Q::new(15, 8)).unwrap(), "4...");
+        assert_eq!(dur_token(Q::new(1, 32)).unwrap(), "128");
+        let text = "part V \"V\" voice\ntime 4/2\nbar 1\nV: c5/0\nbar 2\nV: c5/4... d5/32 e5/1.\n";
+        fm_transcribe::compile(text).unwrap();
         assert!(dur_token(Q::new(5, 4)).is_err());
         assert_eq!(
             plain_lengths(Q::new(5, 4)).unwrap(),
