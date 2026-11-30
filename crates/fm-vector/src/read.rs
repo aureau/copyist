@@ -2514,6 +2514,7 @@ fn read_system(
                 .collect()
         })
         .collect();
+    let judged_first = crate::judge::stamps(&all_voices);
     // a first or last bar that a staff's notes fill is not short: a staff read as shorter there
     // (its rests hidden) is read as any bar's
     for b in 0..groups.len() {
@@ -2835,6 +2836,7 @@ fn read_system(
         let over = kept.len().saturating_sub(64);
         kept.drain(..over);
     }
+    let judged_mid = crate::judge::stamps(&all_voices);
     // a staff's bar whose notes do not stand in the columns its starts say is misread: it is
     // timed again by the other staves' columns, or left unread
     for (b, voices) in all_voices.iter_mut().enumerate() {
@@ -2899,10 +2901,31 @@ fn read_system(
                 }
             }
         }
+        let mut judged = Vec::new();
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
             let v = crate::doubt::sure(&per_bar[b][i], &bar_doubts[i], v);
+            if let (true, Ok(vs)) = (crate::judge::traced(), &v) {
+                let before = |u: &Unread| u.bar == number - 1 && u.staff == names[i];
+                let after = all_voices.get(b + 1).is_some_and(|n| n[i].is_err());
+                let bar = crate::judge::Bar {
+                    evs: &per_bar[b][i],
+                    of_bar: &bar_doubts[i],
+                    read: &readable,
+                    staff: i,
+                    names,
+                    sp,
+                    len,
+                    edges: (edges[b], r),
+                    at: (b, nb),
+                    may_be_short,
+                    unread_about: (carry.unread.iter().any(before), after),
+                    first: &judged_first[b][i],
+                    mid: &judged_mid[b][i],
+                };
+                judged.push((i, crate::judge::features(&bar, vs)));
+            }
             let v = rests_only(&per_bar[b][i], v, len, edges[b]);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
@@ -2954,6 +2977,9 @@ fn read_system(
             for u in carry.unread.iter_mut() {
                 u.bar -= 1;
             }
+        }
+        for (i, f) in &judged {
+            crate::judge::trace(number, &names[*i], f);
         }
         let short = !pickup && may_be_short && held < len;
         // an empty staff's bar is blank time, as long as the bar
