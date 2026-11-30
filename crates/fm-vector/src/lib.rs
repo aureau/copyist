@@ -17,9 +17,12 @@
 //! barlines (double, final, repeats), endings, the segno and coda, To Coda, Fine, D.S. and D.C.,
 //! printed beams that differ from the beat, and the words of each voice, hyphens and held
 //! syllables included; and over and under the staves (`marks.rs`) hairpins, words, a tempo and
-//! its metronome mark, rehearsal marks, chord symbols, the pedal and ottava lines. A bar it cannot
-//! time (two voices that do not add up however its rests are given out) is refused, saying where
-//! and why; so is a scan, or a PDF in a music font that is not SMuFL.
+//! its metronome mark, rehearsal marks, chord symbols, the pedal and ottava lines. The music
+//! fonts before SMuFL (Sibelius's, Finale's, capella's, Doremi) are read as SMuFL (`legacy.rs`).
+//! A staff's bar it cannot time (two voices that do not add up however its rests are given out),
+//! or whose notes do not stand where the other staves' say they start (`columns.rs`), is left as
+//! a bar's rest and listed, saying where and why; a scan, or a PDF in a music font it does not
+//! know, is refused.
 
 mod columns;
 mod frac;

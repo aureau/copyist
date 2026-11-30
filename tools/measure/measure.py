@@ -1,0 +1,307 @@
+"""Generated answer keys: MusicXML scores engraved to PDF by MuseScore, read back by the PDF reader,
+and compared with what MuseScore engraved, one staff's bar at a time (docs/pdf-import.md, "Measured").
+
+  measure.py pick N SEED     choose N scores from FMV_SOURCES into the set's src/, write its set.tsv
+  measure.py engrave         MuseScore: src/* -> pdf/*.pdf, and back/*.musicxml (the key: the score
+                             as MuseScore took it in and engraved it)
+  measure.py read            the reader on every PDF -> out/ID.fmn, ID.musicxml and ID.log
+  measure.py score           compare, print the measure, write score.tsv and wrong.tsv
+
+From the environment:
+  MUSESCORE     MuseScore 4's executable (to engrave)
+  FMV_SOURCES   folders of .mxl/.musicxml to pick from, separated by the path separator
+  READER        the reader (default: target/release/examples/read_pdf of this repo; build it with
+                cargo build --release --examples)
+  GENDIR        the set's folder (default: target/measure/set)
+  GENOUT        where this run's readings and scores go (default: GENDIR), so several readers can be
+                measured on one set
+  EXCLUDE       with pick: another set's set.tsv, whose scores are left out (a set kept back)
+
+A staff's bar is right when its notes (each one's start, pitch as spelled and length; grace notes
+and rests apart) are the key's; unread when the reader left it as a rest and said so; wrong
+otherwise. A score the reader refuses, or reads with another number of bars or staves than the
+key, counts all its staves' bars as refused or misaligned.
+
+Keep two sets: one to work on and one kept back (EXCLUDE), read only to score a finished change.
+A fix made by looking at a set's wrong bars says little about that set."""
+import collections, json, os, random, re, shutil, subprocess, sys, zipfile
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction as F
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+EXE = ".exe" if os.name == "nt" else ""
+MSCORE = os.environ.get("MUSESCORE", "")
+READER = os.environ.get("READER", os.path.join(REPO, "target", "release", "examples", "read_pdf" + EXE))
+SOURCES = [d for d in os.environ.get("FMV_SOURCES", "").split(os.pathsep) if d]
+G = os.path.join(REPO, "target", "measure", "set")
+STEPS = "cdefgab"
+
+
+# GENDIR: another set's folder (its src, pdf, back, set.tsv). GENOUT: where this run's readings and
+# scores go (out, score.tsv, wrong.tsv), so several readers can be measured on one set at once.
+G = os.environ.get("GENDIR", G)
+OUT = os.environ.get("GENOUT", G)
+
+
+def sub(name, style):
+    base = OUT if name in ("out", "score", "wrong") else G
+    return os.path.join(base, name + ("-" + style if style else ""))
+
+
+def pick(n, seed):
+    if not SOURCES:
+        sys.exit("FMV_SOURCES names no folder of scores")
+    os.makedirs(os.path.join(G, "src"), exist_ok=True)
+    rnd = random.Random(seed)
+    taken = set()
+    if os.environ.get("EXCLUDE"):
+        taken = {os.path.basename(l.split(chr(9))[2].strip()) for l in open(os.environ["EXCLUDE"], encoding="utf-8")}
+    found = []
+    for d in SOURCES:
+        for f in sorted(os.listdir(d)):
+            if f.endswith((".mxl", ".musicxml")) and f not in taken:
+                found.append((os.path.join(d, f), os.path.basename(d)))
+    chosen = rnd.sample(found, min(n, len(found)))
+    with open(os.path.join(G, "set.tsv"), "w", encoding="utf-8") as o:
+        for i, (p, kind) in enumerate(chosen):
+            ext = os.path.splitext(p)[1]
+            shutil.copy(p, os.path.join(G, "src", f"{i:04}{ext}"))
+            o.write(f"{i:04}\t{kind}\t{p}\n")
+    print("picked", len(chosen))
+
+
+def ids():
+    return [l.split("\t")[0] for l in open(os.path.join(G, "set.tsv"), encoding="utf-8")]
+
+
+def src_of(i):
+    for ext in (".mxl", ".musicxml"):
+        p = os.path.join(G, "src", i + ext)
+        if os.path.exists(p):
+            return p
+
+
+def engrave(style):
+    if not MSCORE:
+        sys.exit("MUSESCORE names no MuseScore to engrave with")
+    out = sub("pdf", style)
+    back = sub("back", style)
+    os.makedirs(out, exist_ok=True)
+    os.makedirs(back, exist_ok=True)
+    jobs = []
+    for i in ids():
+        pdf = os.path.join(out, i + ".pdf")
+        if not os.path.exists(pdf):
+            # the PDF, and the score as MuseScore took it in, written out again
+            jobs.append({"in": src_of(i), "out": [pdf, os.path.join(back, i + ".musicxml")]})
+    for k in range(0, len(jobs), 40):
+        job = os.path.join(G, "job.json")
+        json.dump(jobs[k:k + 40], open(job, "w"))
+        cmd = [MSCORE, "-j", job]
+        if style:
+            cmd += ["-S", os.path.join(G, style + ".mss")]
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            print("timeout at", k)
+        print("engraved", min(k + 40, len(jobs)), "of", len(jobs), flush=True)
+    print("pdfs:", len([f for f in os.listdir(out) if f.endswith(".pdf")]))
+
+
+def read(style):
+    pdfs, out = sub("pdf", style), sub("out", style)
+    os.makedirs(out, exist_ok=True)
+
+    def one(i):
+        pdf = os.path.join(pdfs, i + ".pdf")
+        if not os.path.exists(pdf):
+            return
+        env = dict(os.environ, FMV_UNREAD="1")
+        text = "refused: the reader could not be run"
+        # (Windows may hold a newly built reader back while it scans it: wait and try again)
+        for attempt in range(6):
+            try:
+                r = subprocess.run([READER, pdf, os.path.join(out, i + ".fmn"), os.path.join(out, i + ".musicxml")],
+                                   capture_output=True, timeout=300, env=env)
+                text = (r.stdout + r.stderr).decode("utf-8", "replace")
+                break
+            except subprocess.TimeoutExpired:
+                text = "refused: timeout"
+                break
+            except OSError:
+                import time
+                time.sleep(10)
+        open(os.path.join(out, i + ".log"), "w", encoding="utf-8").write(text)
+
+    for f in os.listdir(out):
+        os.remove(os.path.join(out, f))
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(one, ids()))
+    print("read", len([f for f in os.listdir(out) if f.endswith(".log")]))
+
+
+def load_xml(path):
+    if path.endswith(".mxl"):
+        z = zipfile.ZipFile(path)
+        name = next(n for n in z.namelist() if n.endswith((".xml", ".musicxml")) and "META-INF" not in n)
+        return ET.fromstring(z.read(name))
+    return ET.parse(path).getroot()
+
+
+def xml_bars(root):
+    """(staff keys top to bottom, [per measure {staff key: sorted notes}], [measure numbers]); a note is
+    (start, (step, alter, octave), length), grace notes and rests left out."""
+    staff_keys, per_part, numbers = [], [], []
+    for pi, part in enumerate(root.findall("part")):
+        nstaves, div, bars = 1, 1, []
+        nums = []
+        for m in part.findall("measure"):
+            t = last = F(0)
+            notes = collections.defaultdict(list)
+            for el in m:
+                if el.tag == "attributes":
+                    if el.find("divisions") is not None:
+                        div = int(el.find("divisions").text)
+                    if el.find("staves") is not None:
+                        nstaves = max(nstaves, int(el.find("staves").text))
+                elif el.tag == "backup":
+                    t -= F(int(el.find("duration").text), div)
+                elif el.tag == "forward":
+                    t += F(int(el.find("duration").text), div)
+                elif el.tag == "note":
+                    grace = el.find("grace") is not None
+                    chord = el.find("chord") is not None
+                    d = el.find("duration")
+                    dur = F(int(d.text), div) if d is not None else F(0)
+                    onset = last if chord else t
+                    st = int(el.find("staff").text) if el.find("staff") is not None else 1
+                    p = el.find("pitch")
+                    if p is not None and not grace and el.get("print-object") != "no":
+                        alter = p.find("alter")
+                        notes[(pi, st)].append((onset, (STEPS.index(p.find("step").text.lower()),
+                                                        int(float(alter.text)) if alter is not None else 0,
+                                                        int(p.find("octave").text)), dur))
+                    if not chord and not grace:
+                        last = t
+                        t += dur
+            bars.append(notes)
+            nums.append(m.get("number"))
+        per_part.append(bars)
+        numbers = numbers or nums
+        staff_keys += [(pi, s) for s in range(1, nstaves + 1)]
+    n = min((len(b) for b in per_part), default=0)
+    out = []
+    for i in range(n):
+        merged = {}
+        for bars in per_part:
+            for k, v in bars[i].items():
+                merged[k] = sorted(v)
+        out.append(merged)
+    return staff_keys, out, numbers[:n]
+
+
+def score(style):
+    out, back = sub("out", style), sub("back", style)
+    kinds = {l.split("\t")[0]: l.split("\t")[1] for l in open(os.path.join(G, "set.tsv"), encoding="utf-8")}
+    tot = collections.Counter()
+    per_kind = collections.defaultdict(collections.Counter)
+    rows, wrong, why = [], [], collections.Counter()
+    for i in ids():
+        log = os.path.join(out, i + ".log")
+        key = os.path.join(back, i + ".musicxml")
+        if not os.path.exists(log) or not os.path.exists(key):
+            tot["scores not engraved"] += 1
+            continue
+        text = open(log, encoding="utf-8").read()
+        try:
+            ks, kbars, knums = xml_bars(load_xml(key))
+        except Exception as e:
+            tot["keys unreadable"] += 1
+            continue
+        nsb = len(kbars) * len(ks)
+        c = collections.Counter()
+        line = next((l for l in text.splitlines() if l.startswith(("read", "refused"))), "crash")
+        if not line.startswith("read"):
+            c["refused"] = nsb
+            w = re.sub(r"refused after [\d.]+m?s: ", "", line)
+            w = re.sub(r"system \d+ \(page \d+\): ", "", w)
+            w = re.sub(r"bar -?\d+,? ?[\w.]*: ", "", w)
+            why[re.sub(r"\d+", "N", w)[:80]] += 1
+            status = "refused"
+        else:
+            unread = set()
+            for l in text.splitlines():
+                if l.startswith("unread\t"):
+                    _, b, st, _ = l.split("\t", 3)
+                    unread.add((b, st))
+            rs, rbars, rnums = xml_bars(load_xml(os.path.join(out, i + ".musicxml")))
+            fmn_staves = staves_of(os.path.join(out, i + ".fmn"))
+            if len(rs) != len(ks) or len(rbars) != len(kbars):
+                c["misaligned"] = nsb
+                status = f"misaligned: {len(rs)} staves {len(rbars)} bars, key {len(ks)} staves {len(kbars)} bars"
+            else:
+                status = "read"
+                for b in range(len(kbars)):
+                    for si, (kk, rk) in enumerate(zip(ks, rs)):
+                        name = fmn_staves[si] if si < len(fmn_staves) else "?"
+                        if (rnums[b], name) in unread:
+                            c["unread"] += 1
+                        elif kbars[b].get(kk, []) == rbars[b].get(rk, []):
+                            c["right"] += 1
+                        else:
+                            c["wrong"] += 1
+                            wrong.append((i, rnums[b], name, fmt(kbars[b].get(kk, [])), fmt(rbars[b].get(rk, []))))
+        tot.update(c)
+        tot["scores"] += 1
+        tot["scores " + status.split(":")[0]] += 1
+        if status == "read" and not c["wrong"] and not c["unread"]:
+            tot["scores whole and right"] += 1
+        per_kind[kinds[i]].update(c)
+        rows.append((i, kinds[i], status, c["right"], c["wrong"], c["unread"], c["refused"] + c["misaligned"]))
+    with open(sub("score", style) + ".tsv", "w", encoding="utf-8") as o:
+        for r in rows:
+            o.write("\t".join(str(x) for x in r) + "\n")
+    with open(sub("wrong", style) + ".tsv", "w", encoding="utf-8") as o:
+        for r in wrong:
+            o.write("\t".join(str(x) for x in r) + "\n")
+    sb = tot["right"] + tot["wrong"] + tot["unread"] + tot["refused"] + tot["misaligned"]
+    given = tot["right"] + tot["wrong"]
+    print(f"scores: {tot['scores']} ({tot['scores read']} read, {tot['scores whole and right']} whole and right, "
+          f"{tot['scores refused']} refused, {tot['scores misaligned']} misaligned)")
+    print(f"staves' bars: {sb}")
+    if sb:
+        print(f"  right      {tot['right']:6}  {100 * tot['right'] / sb:5.1f}%")
+        print(f"  wrong      {tot['wrong']:6}  {100 * tot['wrong'] / sb:5.1f}%")
+        print(f"  unread     {tot['unread']:6}  {100 * tot['unread'] / sb:5.1f}%  (flagged, left as a rest)")
+        print(f"  refused    {tot['refused']:6}  {100 * tot['refused'] / sb:5.1f}%  (the whole score refused)")
+        print(f"  misaligned {tot['misaligned']:6}  {100 * tot['misaligned'] / sb:5.1f}%  (bars or staves counted otherwise)")
+    if given:
+        print(f"of the bars it gave as read: {100 * tot['right'] / given:.2f}% right ({tot['wrong']} wrong of {given})")
+    for w, n in why.most_common(12):
+        print(f"  refused {n:3}: {w}")
+
+
+def staves_of(fmn):
+    """The staves' names in score order, from the .fmn's parts."""
+    names = []
+    text = open(fmn, encoding="utf-8").read()
+    parts = re.findall(r"^part (\S+) \"[^\"]*\"( piano)?", text, re.M)
+    used = set(re.findall(r"^([A-Za-z0-9]+(?:\.\d)?)(?:/\d)?:", text, re.M))
+    for pid, piano in parts:
+        n = max([int(u.split(".")[1]) for u in used if u.startswith(pid + ".")] + [2 if piano else 1])
+        names += [pid] if n == 1 and pid in used or n == 1 else [f"{pid}.{k}" for k in range(1, n + 1)]
+    return names
+
+
+def fmt(notes):
+    return " ".join(f"{float(o):g}:{STEPS[p[0]]}{'s' * p[1] if p[1] > 0 else 'f' * -p[1]}{p[2]}/{float(d):g}" for o, p, d in notes)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    if cmd == "pick":
+        pick(int(sys.argv[2]), int(sys.argv[3]))
+    else:
+        style = sys.argv[2] if len(sys.argv) > 2 else ""
+        {"engrave": engrave, "read": read, "score": score}[cmd](style)

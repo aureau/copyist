@@ -93,10 +93,47 @@ time signature (a 2/4 bar in 4/4) is taken as short where every staff with
 notes falls short of the time by the same length, their voices starting
 together.
 
-It refuses, saying which system and why: a scan, a music font that is not
-SMuFL (LilyPond's, older Sibelius and Finale fonts), a bar whose voices do
-not add up however its rests are given out, and a notehead without its
-stem. Figured bass is not read. A slur, tie or hairpin that pairs with
+**Older fonts** (`legacy.rs`, `shapes.rs`). The music fonts before SMuFL
+are read as SMuFL: Sibelius's (Opus, Helsinki, Inkpen, Reprise and their
+Special and Text companions), Finale's (Maestro, Petrucci, Engraver),
+capella's and Doremi. Most share the layout of Adobe's Sonata for what
+every score has (a black notehead at 0xCF, `&` and `?` the clefs, `j` and
+`J` the flags). A font is known by its name; where a PDF printer took the
+name away ("Microsoft Print to PDF" calls every font CIDFont+F1) or the
+font is a Type 1 with no name to be had, by what it sets (a font a good
+part of whose glyphs are noteheads), and where its codes say nothing, by
+its glyphs' outlines. Each glyph is given the SMuFL code point the rest of
+the reader knows, moved where its origin differs (a flag's is a space
+inside the stem's end). A dot is an augmentation dot beside a notehead and
+a staccato dot over or under one. A 32nd is a 16th's flag with one added.
+
+**Read in part.** A staff's bar that cannot be read (its voices do not add
+up however its rests are given out, a notehead has no stem, the compiler
+will not have it) is left as a bar's rest and listed in `Reading::unread`
+with its bar, staff and why, and the rest of the score is kept. Past an
+eighth of the staves' bars the PDF is refused for the first of them
+(`read_pdf_leaving` sets the share; 0 refuses at the first). Hairpins and
+ottava lines that pair with nothing are left out a system at a time, and a
+dynamic the format has not is left out, each with a notice.
+
+**Checked by columns** (`columns.rs`). An engraver sets notes that sound
+together one above the other across all the staves of a system, and what
+starts later further right. Each bar's starts as read are held against
+where its notes stand: a staff whose reading contradicts what the others
+agree on is timed again by their columns where one reading fits, else left
+unread. This is what catches a bar filled with blank time that was not
+there.
+
+**Keys** (`key.rs`). Each staff's key signature is its own (a transposing
+part's differs); a signature after a barline changes the key from that bar,
+its naturals cancelling the old one, and one after a system's last barline
+is the next system's. Accidentals set like a signature that are not one
+leave the staff's key unknown and its bars unread.
+
+It refuses, saying which system and why: a scan, a PDF whose music is
+pictures or bare outlines, a music font it does not know (LilyPond's,
+MuseScore 1's), no barlines found, and more than an eighth of the staves'
+bars unread. Figured bass is not read. A slur, tie or hairpin that pairs with
 nothing (a slur's end with no start, a tie to a note that is not there, a
 hairpin opened over another) is left out with a notice, and the bar kept.
 
@@ -141,13 +178,46 @@ taken out of the system before. Of two voices' notes at a slur's end, the
 one stemmed like the note at its other end (or, coming from the system
 before, like the note it left) is taken, then the one nearer its height.
 
-On the library of about 2,800 PDFs it was tried on, 2,100 are scans and
-545 use a music font that is not SMuFL (mostly Sibelius's Opus and
-Finale's Maestro); of the 102 SMuFL PDFs it reads 85 whole (12 before the
-answer measure below, 39 before tremolos and the mending of unpaired
-marks, 59 before the system-edge, voice and bracket rules above), and
-refuses the rest at one bar, most often a bar whose rhythm it
-cannot make add up.
+## Measured
+
+**Generated answer keys** (`tools/measure`). MuseScore engraves MusicXML
+scores to PDF and writes out what it engraved; the reader reads the PDF;
+the two are compared one staff's bar at a time. A staff's bar is right when
+its notes (start, pitch as spelled, length; grace notes and rests apart)
+are the key's. Two sets of songs for voice and piano (and some choral):
+one to work on, one kept back and read only to score a finished change.
+
+| | worked on (298 scores, 51,229 staves' bars) | kept back (197, 32,267) |
+| --- | --- | --- |
+| right | 92.5% | 91.3% |
+| unread, and said so | 5.2% | 5.4% |
+| wrong | 0.7% | 0.7% |
+| in a score refused whole | 0.1% | 0% |
+| in a score whose bars are counted otherwise | 1.5% | 2.7% |
+| of the bars given as read, right | 99.27% | 99.29% |
+
+Before this measure the same reader scored 73% right and 3.1% wrong on the
+kept-back set, with 12% in scores refused whole: reading 85 of 102 library
+PDFs "whole" had said little about whether they were read right. What the
+measure found, by weight: one key taken for every staff and for the whole
+system; a staff's last bar dropped where its lines end in short pieces;
+voices with hidden rests timed from the bar's start; every C clef read as
+alto; a notehead two voices share read as one voice's.
+
+Unread bars are mostly rhythm that does not add up: tuplets with no number,
+notes beamed across a part's two staves, a dot a program hides. A score
+whose bars are "counted otherwise" has a barline the reader does not see
+(MuseScore's invisible one at a key change or an ending inside a bar): its
+notes may be right but are not measured.
+
+**The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
+ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most
+printed through Windows' PDF printer; 64 Doremi; about 50 capella's; 30
+Finale's). 451 give a score: 99 of the SMuFL ones (78 whole) and 352 of the
+others (106 whole). Of the 193 older-font PDFs refused, about 50 draw their
+music as pictures or outlines. The older fonts have no answer keys; the
+same song printed in two keys (73 pairs, 7,643 staves' bars) is compared
+instead, rhythm to rhythm and pitches a constant interval apart.
 
 **Measured against answers.** Six of the PDFs have the MusicXML their
 program exported beside them (four songs, two in two keys). Compared bar

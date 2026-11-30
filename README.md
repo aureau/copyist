@@ -7,8 +7,10 @@ on the staff, a note's length is its head, flags or beams and dots, and the word
 text. Nothing is guessed from a picture, and a scan is refused as a scan.
 
 It writes the score as `.fmn` (a text format for scores, `docs/transcribing.md`), and every system
-it reads is compiled bar by bar before it is kept: a bar whose rhythm does not add up is refused
-with where and why, never written wrong. The compiled score comes out as MusicXML. It is Rust with
+it reads is compiled bar by bar before it is kept. A staff's bar it cannot read (its rhythm does
+not add up, or its notes do not stand where the other staves' say they start) is left as a bar's
+rest and listed with where and why, for a person or another reader to fill in; past an eighth of
+the staves' bars the PDF is refused. The compiled score comes out as MusicXML. It is Rust with
 no server and no model, and builds to WebAssembly to run in a browser.
 
 ## What it reads
@@ -18,15 +20,20 @@ accidentals, key and time signatures and their changes, clefs; dynamics, hairpin
 ornaments, fermatas, fingering, pedal, ottavas, tremolos, glissandos, chord symbols, cross-staff
 notes; repeats, endings, segno, coda, D.S. and D.C.; the words under the voice, verse by verse.
 
-It needs a SMuFL music font (Bravura, Leland, Petaluma and the like, as MuseScore 4 and Dorico
-set). PDFs in older fonts that are not SMuFL (Sibelius's Opus, Finale's Maestro) are refused.
+It reads SMuFL music fonts (Bravura, Leland, Petaluma and the like, as MuseScore 4 and Dorico
+set) and the older ones of Sibelius (Opus, Helsinki, Inkpen), Finale (Maestro, Petrucci,
+Engraver), capella and Doremi, also where a PDF printer has taken the font's name away. A PDF whose
+music is drawn as pictures or bare outlines, and LilyPond's and MuseScore 1's fonts, are refused.
 
 ## How well
 
-- Against six PDFs with the MusicXML their program exported beside them, every one of the 607
-  staff-bars is read right (each note's pitch, onset and length), and all six read whole.
-- Of 102 SMuFL PDFs tried, 85 read whole; the rest are refused at a named bar, most often a bar
-  whose notes do not add up or two voices it cannot time.
+- Measured on generated answer keys (`tools/measure`): 197 songs it was never tuned on, engraved by
+  MuseScore and read back, 32,267 staves' bars. 91.3% are read right, 5.4% left unread and said
+  so, 0.7% read wrong, 2.7% in scores whose bars it counts otherwise. Of the bars it gives as
+  read, 99.3% are right (each note's start, spelled pitch and length).
+- On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 451 give a score: 184
+  whole, 267 with some bars left unread. The older fonts have no answer keys: what is measured for
+  them is that the same song printed in two keys reads alike.
 - A PDF takes 5 to 150 ms natively.
 
 `docs/pdf-import.md` says how it reads and what it refuses.
