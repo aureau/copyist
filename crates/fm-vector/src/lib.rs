@@ -39,6 +39,7 @@ mod page;
 mod passing;
 mod read;
 mod shapes;
+mod shown;
 mod smufl;
 mod staff;
 mod ties;
