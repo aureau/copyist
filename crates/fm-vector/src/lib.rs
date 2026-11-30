@@ -23,6 +23,7 @@
 
 mod frac;
 mod jumps;
+mod key;
 mod layout;
 mod legacy;
 mod lyrics;
