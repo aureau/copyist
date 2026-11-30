@@ -788,7 +788,7 @@ fn place_tuplets(
     // each number's notes; the widest group first (an outer tuplet holds the inner)
     let mut groups: Vec<Group> = Vec::new();
     // notes whose voice is not the one their stem says (turned in a tuplet of the other's)
-    let mut turned: Vec<(usize, bool)> = Vec::new();
+    let mut turned: Vec<(usize, bool, usize)> = Vec::new();
     // the numbers standing on a beam: (beam, text, left edge, height)
     let mut on_beam: Vec<(usize, String, f64, f64)> = Vec::new();
     // each group's beam, where it is a beam's
@@ -796,6 +796,7 @@ fn place_tuplets(
     for n in nums {
         let ratio = tuplet_ratio(&n.text);
         let span = tuplet_span(pg, &n, l, r, sp, out);
+        let mut pending: Vec<(usize, bool)> = Vec::new();
         if let Some((_, Some(b))) = span {
             on_beam.push((b, n.text.clone(), n.x0, n.y));
         }
@@ -833,7 +834,7 @@ fn place_tuplets(
                     && out[j].up == Some(false)
                     && (out[i].x - out[j].x).abs() < 1.6 * sp
             })
-        });
+        }) || members.iter().any(|&i| rest_on(out, &members, i, sp));
         if ups > 0 && downs > 0 && together {
             let heads_y = members
                 .iter()
@@ -855,10 +856,15 @@ fn place_tuplets(
             };
             members.retain(|&i| match out[i].up {
                 // (a beamed note's beam says its voice)
-                Some(u) => u == want || (!partnered(i) && out[i].beam_polys.is_empty()),
+                Some(u) => {
+                    u == want
+                        || (!partnered(i)
+                            && !rest_on(out, &all, i, sp)
+                            && out[i].beam_polys.is_empty())
+                }
                 None => out[i].is_note() || (out[i].y() < heads_y) == want,
             });
-            turned.extend(
+            pending.extend(
                 members
                     .iter()
                     .copied()
@@ -894,6 +900,8 @@ fn place_tuplets(
         if n.borrowed && gap > 2.5 * sp {
             continue;
         }
+        // (a note is turned only by a group that is kept)
+        turned.extend(pending.into_iter().map(|(i, u)| (i, u, groups.len())));
         groups.push((ratio, members, span.1 - span.0, gap));
         group_beam.push(beam);
     }
@@ -937,6 +945,8 @@ fn place_tuplets(
             keep[g] = false;
         }
     }
+    // (each kept group's place among the groups first found)
+    let mut ids: Vec<usize> = (0..groups.len()).filter(|&g| keep[g]).collect();
     let groups: Vec<Group> = groups
         .into_iter()
         .zip(keep)
@@ -958,6 +968,8 @@ fn place_tuplets(
             }
         }
     }
+    let mut kept = keep.iter();
+    ids.retain(|_| *kept.next().unwrap_or(&false));
     let mut groups: Vec<_> = groups
         .into_iter()
         .zip(keep)
@@ -965,8 +977,10 @@ fn place_tuplets(
         .map(|g| g.0)
         .collect();
     groups.sort_by(|a, b| b.2.total_cmp(&a.2));
-    for (i, up) in turned {
-        out[i].up = Some(up);
+    for (i, up, g) in turned {
+        if ids.contains(&g) {
+            out[i].up = Some(up);
+        }
     }
     for (ratio, members, _, _) in groups {
         let id = NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -976,6 +990,15 @@ fn place_tuplets(
             e.dur = e.dur * Q::new(ratio.1 as i64, ratio.0 as i64);
         }
     }
+}
+
+/// A stemmed note of `members` with a printed rest at its place: two voices, the rest the other's.
+fn rest_on(out: &[Ev], members: &[usize], i: usize, sp: f64) -> bool {
+    out[i].is_note()
+        && out[i].up.is_some()
+        && members.iter().any(|&j| {
+            matches!(out[j].rest, Rest::Printed(_)) && (out[j].x - out[i].x).abs() < 0.6 * sp
+        })
 }
 
 /// The stretch of the bar a tuplet's number covers: its bracket's, or its beam's notes'.
@@ -1197,8 +1220,18 @@ pub fn simile(
     }
     shapes.sort_by_key(|s| std::cmp::Reverse(s.2.len()));
     let mut evs = events.to_vec();
-    let timed: Vec<usize> = (0..evs.len())
-        .filter(|&i| evs[i].grace.is_none() && evs[i].rest != Rest::Blank)
+    // all the bar's notes in turn, then each stem's voice alone (a run of one voice's notes with
+    // the other voice's note among them)
+    let all: &[Ev] = &evs;
+    let timed: Vec<usize> = [None, Some(true), Some(false)]
+        .into_iter()
+        .flat_map(|lane: Option<bool>| {
+            (0..all.len()).filter(move |&i| {
+                all[i].grace.is_none()
+                    && all[i].rest != Rest::Blank
+                    && (lane.is_none() || all[i].up != lane.map(|u| !u))
+            })
+        })
         .collect();
     let mut changed = false;
     let mut k = 0;
@@ -1207,7 +1240,7 @@ pub fn simile(
             let run = timed.get(k..k + s.2.len())?;
             let ok = run.iter().zip(&s.2).all(|(&i, &(d, note))| {
                 evs[i].tuplets.is_empty() && evs[i].dur == d && evs[i].is_note() == note
-            });
+            }) && run.windows(2).all(|w| evs[w[0]].x <= evs[w[1]].x);
             // its notes on one beam
             let beams: Vec<&BTreeSet<usize>> = run
                 .iter()
@@ -1253,7 +1286,9 @@ pub fn voices_of(
     // note it leads to
     let (graces, timed): (Vec<Ev>, Vec<Ev>) =
         events.iter().cloned().partition(|e| e.grace.is_some());
-    let first = voices_untimed(timed, sp, bar_len, right, short).and_then(|mut voices| {
+    let untimed = voices_untimed(timed.clone(), sp, bar_len, right, short)
+        .or_else(|e| turned_tail(&timed, sp, bar_len, right, short).ok_or(e));
+    let first = untimed.and_then(|mut voices| {
         for g in graces.iter().cloned() {
             let gy = g.y();
             let best = (0..voices.len())
@@ -1307,6 +1342,52 @@ pub fn voices_of(
         }
         r => r,
     }
+}
+
+/// Unbeamed notes ending the bar with nothing of the other voice beside them, stemmed the other
+/// voice's way (a chord turned for room, a line passing between the registers): where the stems split
+/// the bar into voices that do not fill it, a run of them at the end is tried in the other
+/// voice, the shortest run first.
+fn turned_tail(
+    events: &[Ev],
+    sp: f64,
+    bar_len: Q,
+    right: Option<f64>,
+    short: bool,
+) -> Option<Vec<Vec<Ev>>> {
+    // (two voices by their stems to begin with)
+    let stems = |up: bool| events.iter().any(|e| e.is_note() && e.up == Some(up));
+    if !(stems(true) && stems(false)) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| events[a].x.total_cmp(&events[b].x));
+    // (unbeamed: a beamed note's beam says its voice)
+    let lone = |i: usize| {
+        events[i].is_note()
+            && events[i].up.is_some()
+            && events[i].beam_polys.is_empty()
+            && !(0..events.len()).any(|j| j != i && (events[j].x - events[i].x).abs() < 1.5 * sp)
+    };
+    for k in 1..order.len() {
+        let tail = &order[order.len() - k..];
+        if !lone(tail[0]) {
+            break;
+        }
+        for up in [true, false] {
+            if tail.iter().all(|&j| events[j].up == Some(up)) {
+                continue;
+            }
+            let mut evs = events.to_vec();
+            for &j in tail {
+                evs[j].up = Some(up);
+            }
+            if let Ok(v) = voices_untimed(evs, sp, bar_len, right, short) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn voices_untimed(
@@ -1461,13 +1542,17 @@ fn fill_two(
     v1.sort_by(|a, b| a.x.total_cmp(&b.x));
     v2.sort_by(|a, b| a.x.total_cmp(&b.x));
     let full_len = if short {
-        total(&v1).max(total(&v2))
+        // (a short bar is no longer than the time)
+        total(&v1).max(total(&v2)).min(bar_len)
     } else {
         bar_len
     };
     if total(&v1) != full_len || total(&v2) != full_len {
         // time the other's notes by the notes of the full one they stand with, and fill what
         // is left with blank time
+        if !short && total(&v1) < full_len && total(&v2) < full_len {
+            return by_columns(&v1, &v2, sp, full_len);
+        }
         let v1_full = total(&v1) == full_len;
         let (full, short_v) = if v1_full { (&v1, &v2) } else { (&v2, &v1) };
         if total(full) != full_len || total(short_v) > full_len {
@@ -1580,6 +1665,76 @@ fn fill_two(
         }
     }
     Ok(vec![v1, v2])
+}
+
+/// Two voices neither of which fills the bar, each with time where nothing of it is printed (a
+/// voice entering later, or resting unseen while the other moves): the two are timed together,
+/// left to right, each place starting where the first of the notes sounding before it ends; what
+/// a voice then leaves untold is blank time. Read so only where the two together fill the bar
+/// exactly and neither voice's notes overlap.
+fn by_columns(v1: &[Ev], v2: &[Ev], sp: f64, bar_len: Q) -> Res<Vec<Vec<Ev>>> {
+    let mut all: Vec<(usize, &Ev)> = v1
+        .iter()
+        .map(|e| (0, e))
+        .chain(v2.iter().map(|e| (1, e)))
+        .collect();
+    all.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    // the places: what stands at one x, or, of the two voices, notes a head's width apart a step
+    // or less apart in height (a second, or a stem down set left of a stem up)
+    let mut cols: Vec<Vec<(usize, &Ev)>> = Vec::new();
+    for (v, e) in all {
+        let joins = cols.last().is_some_and(|c| {
+            c.iter().any(|&(w, f)| {
+                let dx = (f.x - e.x).abs();
+                dx < 0.6 * sp
+                    || (w != v
+                        && dx < 1.5 * sp
+                        && f.is_note()
+                        && e.is_note()
+                        && (f.y() - e.y()).abs() < 1.0 * sp)
+            })
+        });
+        match cols.last_mut() {
+            Some(c) if joins => {
+                if c.iter().any(|&(w, _)| w == v) {
+                    return Err(Untaken::new(TWO_VOICES)); // one voice twice at one place
+                }
+                c.push((v, e));
+            }
+            _ => cols.push(vec![(v, e)]),
+        }
+    }
+    let mut voices: Vec<Vec<Ev>> = vec![Vec::new(), Vec::new()];
+    let mut now = [Q::ZERO, Q::ZERO];
+    let mut t = Q::ZERO;
+    let mut end = Q::ZERO;
+    for c in &cols {
+        for &(v, e) in c {
+            if t < now[v] {
+                return Err(Untaken::new(TWO_VOICES)); // the voice's note before still sounds
+            }
+            if t > now[v] {
+                voices[v].push(Ev::spacer(t - now[v], e.x - 0.01));
+            }
+            voices[v].push(e.clone());
+            now[v] = t + e.takes();
+            end = end.max(now[v]);
+        }
+        t = match now.iter().filter(|&&n| n > t).min() {
+            Some(&n) => n,
+            None => return Err(Untaken::new(TWO_VOICES)),
+        };
+    }
+    if end != bar_len {
+        return Err(Untaken::new(TWO_VOICES));
+    }
+    for v in 0..2 {
+        if now[v] < bar_len {
+            let x = voices[v].last().map(|e| e.x + 0.01).unwrap_or(0.0);
+            voices[v].push(Ev::spacer(bar_len - now[v], x));
+        }
+    }
+    Ok(voices)
 }
 
 #[cfg(test)]
@@ -2135,5 +2290,186 @@ mod tests {
         let mut apart = bar.clone();
         apart[4].beam_polys = BTreeSet::from([2]);
         assert!(simile(&apart, &[&apart[..]], 1.0, Q::int(2), Some(16.0), false).is_none());
+    }
+
+    #[test]
+    fn a_short_last_bar_holds_no_more_than_its_time() {
+        // a last bar (it may be short): above, a rest, two quarters and a rest; below, a dotted
+        // half and a quarter. The first rest, standing low, is the upper voice's all the same:
+        // given to the lower it would make that voice five beats long
+        let ev = vec![
+            rest(0.0, 3.0, Q::ONE),
+            note(0.0, 5.5, Q::int(3), false),
+            note(3.0, 0.0, Q::ONE, true),
+            note(6.0, 0.0, Q::ONE, true),
+            rest(9.0, -1.0, Q::ONE),
+            note(9.0, 2.0, Q::ONE, false),
+        ];
+        let v = voices_of(ev, 1.0, Q::int(4), Some(12.0), true).unwrap();
+        assert_eq!(total(&v[0]), Q::int(4));
+        assert_eq!(total(&v[1]), Q::int(4));
+        assert!(v[1].iter().all(|e| e.is_note()));
+    }
+
+    #[test]
+    fn two_voices_each_resting_unseen_are_timed_together() {
+        // a quarter stemmed up, then a half rest under the third beat; quarters stemmed down on
+        // beats two, three and four: each voice leaves a beat unprinted
+        let ev = vec![
+            note(0.0, 8.0, Q::ONE, true),
+            note(4.0, 2.0, Q::ONE, false),
+            note(8.0, 1.5, Q::ONE, false),
+            rest(8.0, 10.0, Q::int(2)),
+            note(12.0, 1.0, Q::ONE, false),
+        ];
+        let v = voices_of(ev.clone(), 1.0, Q::int(4), Some(16.0), false).unwrap();
+        let lens = |v: &[Ev]| -> Vec<(Q, bool)> {
+            v.iter().map(|e| (e.dur, e.rest == Rest::Blank)).collect()
+        };
+        assert_eq!(
+            lens(&v[0]),
+            vec![(Q::ONE, false), (Q::ONE, true), (Q::int(2), false)]
+        );
+        assert_eq!(
+            lens(&v[1]),
+            vec![
+                (Q::ONE, true),
+                (Q::ONE, false),
+                (Q::ONE, false),
+                (Q::ONE, false)
+            ]
+        );
+        // with nothing from the third beat on, the two do not fill the bar: no reading
+        assert!(voices_of(ev[..3].to_vec(), 1.0, Q::int(4), Some(16.0), false).is_err());
+    }
+
+    #[test]
+    fn a_last_note_stemmed_the_other_way_ends_its_voice() {
+        // above, three quarters; below, a half and a half rest; and on the fourth beat, alone, a
+        // chord stemmed down that only the upper voice has room for
+        let ev = vec![
+            note(0.0, 2.0, Q::ONE, true),
+            note(0.0, 8.0, Q::int(2), false),
+            note(3.0, 2.0, Q::ONE, true),
+            note(6.0, 3.0, Q::ONE, true),
+            rest(6.0, 9.0, Q::int(2)),
+            note(9.0, 1.0, Q::ONE, false),
+        ];
+        let v = voices_of(ev.clone(), 1.0, Q::int(4), Some(12.0), false).unwrap();
+        assert_eq!(total(&v[0]), Q::int(4));
+        assert_eq!(v[0].last().unwrap().x, 9.0);
+        assert_eq!(v[1].len(), 2);
+        // a beamed note's beam says its voice: it stays where its stem puts it
+        let mut beamed = ev;
+        beamed[5].beam_polys.insert(0);
+        assert!(voices_of(beamed, 1.0, Q::int(4), Some(12.0), false).is_err());
+    }
+
+    /// A "3" over or under the staff, between the two halves of a filled bracket from x 9 to 19.
+    fn bracketed_three(y: f64, below: bool) -> (Glyph, Page) {
+        let three = Glyph {
+            code: 0xE883,
+            x0: 13.5,
+            x1: 14.5,
+            y: y + 0.5,
+            size: 1.0,
+        };
+        // each half's hook at its outer end, toward the notes
+        let (a, b) = if below {
+            (y - 0.8, y - 0.2)
+        } else {
+            (y + 0.6, y - 0.2)
+        };
+        let pg = Page {
+            width: 600.0,
+            glyphs: vec![three],
+            polys: vec![
+                vec![
+                    (9.0, a),
+                    (9.0, b),
+                    (13.2, b),
+                    (13.2, b + 0.3),
+                    (9.3, b + 0.3),
+                    (9.3, a),
+                ],
+                vec![
+                    (14.8, b),
+                    (19.0, b),
+                    (19.0, a),
+                    (18.7, a),
+                    (18.7, b + 0.3),
+                    (14.8, b + 0.3),
+                ],
+            ],
+            ..Page::default()
+        };
+        (three, pg)
+    }
+
+    #[test]
+    fn a_number_that_is_no_tuplet_turns_no_stems() {
+        // a 3 under the staff over a half stemmed down and three chords stemmed up: its notes
+        // (the half and the two chords beside no other voice's) are no three of one value, so
+        // it is no tuplet, and the chords keep their stems
+        let (three, pg) = bracketed_three(28.0, true);
+        let mut out = vec![
+            note(10.0, 22.0, Q::ONE, true),
+            note(10.0, 23.0, Q::int(2), false),
+            note(14.0, 22.0, Q::ONE, true),
+            note(18.0, 22.0, Q::ONE, true),
+        ];
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert!(out.iter().all(|e| e.tuplets.is_empty()));
+        assert_eq!(out[2].up, Some(true));
+        assert_eq!(out[3].up, Some(true));
+    }
+
+    #[test]
+    fn a_rest_over_the_other_voice_s_note_starts_the_tuplet() {
+        // a bracketed 3 over an eighth rest and two eighths; under the rest, the lower voice's
+        // half: the rest is the tuplet's, the half is not
+        let (three, pg) = bracketed_three(17.0, false);
+        let half = Q::new(1, 2);
+        let mut out = vec![
+            rest(10.0, 21.0, half),
+            note(10.0, 23.5, Q::int(2), false),
+            note(13.0, 22.0, half, true),
+            note(16.0, 22.0, half, true),
+        ];
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert_eq!(out[1].dur, Q::int(2));
+        for i in [0, 2, 3] {
+            assert_eq!(out[i].dur, Q::new(1, 3));
+        }
+    }
+
+    #[test]
+    fn an_unmarked_tuplet_is_found_past_the_other_voice_s_note() {
+        // triplet sixteenths marked before; here two runs of three unmarked, the first starting
+        // with a quarter of the lower voice set just after its first note
+        let q = Q::new(1, 4);
+        let mut marked: Vec<Ev> = [0.0, 1.0, 2.0]
+            .iter()
+            .map(|&x| note(x, 22.0, q, true))
+            .collect();
+        for e in &mut marked {
+            e.tuplets.push((3, 2, 9998));
+            e.dur = Q::new(1, 6);
+            e.beam_polys.insert(0);
+        }
+        let mut bar = Vec::new();
+        for (k, x) in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0].into_iter().enumerate() {
+            let mut e = note(x, 22.0, q, true);
+            e.beam_polys.insert(1 + k / 3);
+            bar.push(e);
+        }
+        bar.insert(1, note(0.5, 24.0, Q::ONE, false));
+        let (evs, voices) = simile(&bar, &[&marked[..]], 1.0, Q::ONE, Some(12.0), false).unwrap();
+        assert_eq!(voices.len(), 2);
+        assert!(evs
+            .iter()
+            .filter(|e| e.up == Some(true))
+            .all(|e| e.dur == Q::new(1, 6)));
+        assert_eq!(evs[1].dur, Q::ONE);
     }
 }
