@@ -776,6 +776,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-f1` `-f135` | fingering: one digit a note, a chord's low to high |
 | `-trem3` | a tremolo of three strokes on the note; `-trem2=` joins it to the next note (a two-note tremolo: each is written at the whole length, and takes half) |
 | `-gliss` | a glissando to the voice's next note |
+| `-cue` | a note or rest printed small, its time still its own (a second verse's other rhythm, an optional note, an ossia); MusicXML's `<type size="cue">`, as MuseScore writes a small sung note. Per note or chord |
 | `-head:x` | the notehead's shape: `x` `diamond` `triangle` `slash` `square` `cross` `circlex` |
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |

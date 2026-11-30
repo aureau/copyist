@@ -417,6 +417,10 @@ pub fn write_voice_held(
                     Some(crate::staff::Trem::Start(k)) => t.push_str(&format!("-trem{k}=")),
                     _ => {}
                 }
+                // a small note read as taking its time (a second verse's other rhythm)
+                if e.sung_small {
+                    t.push_str("-cue");
+                }
                 // a shape every head of it has (x heads)
                 let shape = e
                     .heads

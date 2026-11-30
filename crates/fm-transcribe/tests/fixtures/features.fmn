@@ -43,7 +43,7 @@ key Cl 3 major
 V: c5/8-stress d5-unstress \key:-3:minor ef5-softaccent f5-spiccato g5-portato
 P.1: <c4 e4 g4>/8-lv \key:2 d4/16[ e4] fs4/8[ g4 a4]
 P.2: \clef:tenor c4/4. \clef:baritone c3/4
-Cl: d5/4. e5/4
+Cl: d5/4.-cue e5/4
 
 bar 5
 time none

@@ -166,6 +166,8 @@ struct NoteEv {
     steal: u32,
     /// The notehead's shape when not the usual (`x`, `diamond`, ...).
     notehead: Option<&'static str>,
+    /// Printed small (a cue note: `<type size="cue">`), the time it takes still its own.
+    cue: bool,
     slur_starts: u32,
     slur_stops: u32,
     /// The numbers its slurs take, unique among the slurs open at once in
@@ -1632,6 +1634,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             grace,
             steal: 0,
             notehead: None,
+            cue: false,
             slur_starts: 0,
             slur_stops: 0,
             slur_start_nums: Vec::new(),
@@ -1745,6 +1748,16 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                     bail!("{t}: a rest has no notehead");
                 }
                 cs = &r[w.len()..];
+            } else if let Some(r) = cs
+                .strip_prefix("-cue")
+                .filter(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            {
+                // printed small, taking its time (a second verse's other rhythm, an ossia)
+                if matches!(ev.kind, Kind::Space | Kind::BarRest) {
+                    bail!("{t}: only a note or a rest is printed small");
+                }
+                ev.cue = true;
+                cs = r;
             } else if let Some(r) = cs.strip_prefix("-gliss") {
                 ev.gliss_start = true;
                 cs = r;
@@ -2198,6 +2211,7 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                         grace: None,
                         steal: 0,
                         notehead: None,
+                        cue: false,
                         slur_starts: 0,
                         slur_stops: 0,
                         slur_start_nums: Vec::new(),
@@ -4707,7 +4721,12 @@ fn write_note(
                 .unwrap_or(own);
             let _ = write!(s, "<instrument id=\"{}\"/>", drum.1);
         }
-        let _ = write!(s, "<voice>{mv}</voice><type>{}</type>", type_name(ev.base));
+        let size = if ev.cue { " size=\"cue\"" } else { "" };
+        let _ = write!(
+            s,
+            "<voice>{mv}</voice><type{size}>{}</type>",
+            type_name(ev.base)
+        );
         for _ in 0..ev.dots {
             s.push_str("<dot/>");
         }
@@ -5318,6 +5337,25 @@ mod tests {
         // the pickup is an eighth long in every voice, the rest's too
         assert!(x.contains("<rest measure=\"yes\"/><duration>"));
         assert!(err("bar 0 pickup\nV: c5/8\nP.1: c4/4\nP.2: R\n").contains("other voices"));
+    }
+
+    #[test]
+    fn a_note_or_rest_may_be_printed_small() {
+        let x = ok("bar 1
+V: c5/8-cue <d5 f5>/8-cue r/4-cue
+bar 2
+V: e5/4 g5/4-cue
+");
+        assert_eq!(x.matches("<type size=\"cue\">eighth</type>").count(), 3);
+        assert_eq!(x.matches("<type size=\"cue\">quarter</type>").count(), 2);
+        assert_eq!(x.matches("<type>quarter</type>").count(), 1);
+        assert!(x.contains(
+            "<rest/><duration>2</duration><voice>1</voice><type size=\"cue\">quarter</type>"
+        ));
+        assert!(err("bar 1
+V: c5/4 s/4-cue
+")
+        .contains("only a note or a rest"));
     }
 
     #[test]
