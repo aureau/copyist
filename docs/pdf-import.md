@@ -210,13 +210,16 @@ one to work on, one kept back and read only to score a finished change.
 
 | | worked on (298 scores, 51,229 staves' bars) | kept back (197, 32,267) |
 | --- | --- | --- |
-| right | 98.5% | 97.9% |
-| unread, and said so | 1.1% | 1.6% |
-| wrong | 0.2% (121 bars) | 0.5% (170 bars) |
-| in a score refused whole | 0.1% | 0% |
-| a bar of the key the reading has none for | 11 bars | 12 bars |
-| of the bars given as read, right | 99.76% | 99.46% |
-| scores whole and right | 132 | 85 |
+| right | 98.8% | 98.1% |
+| unread, and said so | 1.0% | 1.3% |
+| wrong | 0.2% (116 bars) | 0.5% (168 bars) |
+| in a score refused whole | 0% | 0% |
+| a bar of the key the reading has none for | 0 bars | 9 bars |
+| of the bars given as read, right | 99.77% | 99.47% |
+| scores whole and right | 148 | 90 |
+
+(A bar the key keeps as two with no barline printed between them is now
+counted as the one bar the page shows.)
 
 The kept-back set is the honest figure. When this measure was first taken
 the two columns stood at 93.9% and 93.6% right, 0.7% and 0.8% wrong. Work
@@ -258,6 +261,12 @@ times, so a third was picked from songs neither had (`measure.py pick` with
 | staves counted otherwise, or a bar with none in the reading | 0.8% | 0.1% |
 | of the bars given as read, right | 98.53% | 99.62% |
 | scores whole and right | 105 | 105 |
+
+After round 6 (main 2bb4d4e), scored once more: right 96.9%, unread 1.3%,
+wrong 0.9% (544 bars), of the bars given as read 99.04% right, 117 scores
+whole and right. Of the 290 bars the wrong count fell by, nearly all are in
+the scores that hide staves (the fix below); the other scores' wrong bars,
+about 210, did not move.
 
 Three scores hold 628 of the 829 wrong bars, and a fourth is read with a staff too
 few: all four leave empty staves out of some systems (2 to 6 staves a system), and
