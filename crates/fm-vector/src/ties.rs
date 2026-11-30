@@ -236,6 +236,57 @@ fn held_landing(
     None
 }
 
+/// Which head of a chord each of the curves that end at it is by (`cys`: the curves' heights;
+/// `ys`: the heads'): the curves in order of height take heads in order of height, no two the
+/// same one, each within `reach` of its head, with the least distance in all. A chord's ties
+/// lie between its heads' own, so one alone may stand nearer its neighbour's head than its own;
+/// together they do not. None for a curve where no such choice takes them all (then each takes
+/// the head nearest it, if within reach).
+pub fn heads_in_order(cys: &[f64], ys: &[f64], reach: f64) -> Vec<Option<usize>> {
+    let mut curves: Vec<usize> = (0..cys.len()).collect();
+    curves.sort_by(|&a, &b| cys[a].total_cmp(&cys[b]));
+    let mut heads: Vec<usize> = (0..ys.len()).collect();
+    heads.sort_by(|&a, &b| ys[a].total_cmp(&ys[b]));
+    // best[i][j]: the least distance for the first i curves among the first j heads
+    let (n, m) = (curves.len(), heads.len());
+    let far = f64::MAX / 4.0;
+    let off = |i: usize, j: usize| {
+        let d = (cys[curves[i]] - ys[heads[j]]).abs();
+        if d <= reach {
+            d
+        } else {
+            far
+        }
+    };
+    let mut best = vec![vec![far; m + 1]; n + 1];
+    best[0] = vec![0.0; m + 1];
+    for i in 1..=n {
+        for j in i..=m {
+            best[i][j] = best[i][j - 1].min(best[i - 1][j - 1] + off(i - 1, j - 1));
+        }
+    }
+    let mut out = vec![None; n];
+    if n <= m && best[n][m] < far {
+        let (mut i, mut j) = (n, m);
+        while i > 0 {
+            if best[i][j] == best[i][j - 1] {
+                j -= 1;
+            } else {
+                out[curves[i - 1]] = Some(heads[j - 1]);
+                i -= 1;
+                j -= 1;
+            }
+        }
+        return out;
+    }
+    for (c, o) in out.iter_mut().enumerate() {
+        *o = (0..m)
+            .min_by(|&a, &b| (ys[a] - cys[c]).abs().total_cmp(&(ys[b] - cys[c]).abs()))
+            .filter(|&k| (ys[k] - cys[c]).abs() <= reach);
+    }
+    out
+}
+
 /// Whether a note is reached by ties alone: every one of its places has a tie landing on it
 /// (`carried`: the places tied over from the system before, for a system's first note).
 pub fn tied_into(e: &Ev, carried: &BTreeSet<i32>) -> bool {
@@ -281,6 +332,24 @@ mod tests {
 
     fn names() -> Vec<String> {
         vec!["P.1".to_string(), "P.2".to_string()]
+    }
+
+    #[test]
+    fn the_ties_into_a_close_chord_take_its_heads_in_order() {
+        // three heads 5 apart; the middle tie stands nearer the top head than its own
+        let ys = [20.0, 15.0, 27.5];
+        assert_eq!(
+            heads_in_order(&[32.0, 10.0, 15.2], &ys, 15.0),
+            vec![Some(2), Some(1), Some(0)]
+        );
+        // one curve alone takes the nearest head, and none too far off
+        assert_eq!(heads_in_order(&[15.2], &ys, 15.0), vec![Some(1)]);
+        assert_eq!(heads_in_order(&[60.0], &ys, 15.0), vec![None]);
+        // more curves than heads: each its nearest
+        assert_eq!(
+            heads_in_order(&[14.0, 16.0], &[15.0], 15.0),
+            vec![Some(0); 2]
+        );
     }
 
     #[test]

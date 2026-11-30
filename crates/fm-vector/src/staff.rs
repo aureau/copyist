@@ -287,6 +287,56 @@ fn beam_of_another(p: &[(f64, f64)], stem: &VLine, up: bool, stems: &[VLine], sp
     !at_tip(stem) && end_at(lo) && end_at(hi)
 }
 
+/// Whole notes in one column of which some are dotted and some not are two voices' notes: a
+/// dotted chord dots every head, and whole notes have no stems to part the voices. The column
+/// is split into the dotted notes and the others, where each dot is plainly one head's: at its
+/// height (a head in a space) or half a space off it (a head on a line), with no other head of
+/// the column within a space of the dot.
+fn whole_notes_part_dotted(out: &mut Vec<Ev>, inside: &[Glyph], sp: f64) {
+    for i in 0..out.len() {
+        let c = &out[i];
+        if !c.is_note() || c.stem.is_some() || c.heads.len() < 2 || c.dur < Q::int(4) {
+            continue;
+        }
+        let right = c.right();
+        let dots: Vec<&Glyph> = inside
+            .iter()
+            .filter(|g| g.code == smufl::DOT && 0.0 < g.x0 - right && g.x0 - right < 1.4 * sp)
+            .collect();
+        let first = dots.iter().map(|g| g.x0).fold(f64::MAX, f64::min);
+        let mut dotted: BTreeSet<usize> = BTreeSet::new();
+        let mut plain = true;
+        for d in dots.iter().filter(|d| d.x0 - first < 0.3 * sp) {
+            let by: Vec<usize> = (0..c.heads.len())
+                .filter(|&k| (c.heads[k].y - d.y).abs() < 1.0 * sp)
+                .collect();
+            match by[..] {
+                [k] if (c.heads[k].y - d.y).abs() < 0.7 * sp => {
+                    dotted.insert(k);
+                }
+                [] => {}
+                _ => plain = false,
+            }
+        }
+        if !plain || dotted.is_empty() || dotted.len() == c.heads.len() {
+            continue;
+        }
+        let part = |keep: bool| -> Vec<Glyph> {
+            (0..c.heads.len())
+                .filter(|k| dotted.contains(k) == keep)
+                .map(|k| c.heads[k])
+                .collect()
+        };
+        let mut other = c.clone();
+        other.heads = part(false);
+        other.x = other.heads.iter().map(|h| h.x0).fold(f64::MAX, f64::min);
+        let mine = part(true);
+        out[i].heads = mine;
+        out[i].x = out[i].heads.iter().map(|h| h.x0).fold(f64::MAX, f64::min);
+        out.push(other);
+    }
+}
+
 /// A dot that a chord set just right of this one (another voice's, shifted) stands by, where this
 /// chord's heads do not each have a dot in its column: the nearer chord's dot. (A dotted chord
 /// dots every head.)
@@ -401,6 +451,23 @@ fn small_note_in_a_column(small: &[Ev], full: &[Ev], sp: f64) -> bool {
             && full
                 .iter()
                 .any(|e| e.is_note() && e.dur <= c.dur && (e.left() - c.left()).abs() < 0.45 * sp)
+    })
+}
+
+/// Whether a small note stands at the place of a full-size rest of its staff (over or under
+/// it): it sounds where the other verse rests, a note of another verse's rhythm, and is no
+/// grace note, which stands before the note it leads to.
+fn small_note_by_a_rest(small: &[Ev], full: &[Ev], sp: f64) -> bool {
+    small.iter().any(|c| {
+        c.grace == Some(false)
+            && c.stem.is_some()
+            && full.iter().any(|e| match &e.rest {
+                Rest::Printed(g) => {
+                    (g.x0 - c.left()).abs() < 0.7 * sp
+                        && c.heads.iter().all(|h| h.size < 0.8 * g.size)
+                }
+                _ => false,
+            })
     })
 }
 
@@ -776,6 +843,7 @@ pub fn read_staff_bar(
             }
         }
     }
+    whole_notes_part_dotted(&mut out, &inside, sp);
     // dots: right of the rightmost head (or the rest), before the next head, up to two
     let chords_now: Vec<(f64, Vec<f64>)> = out
         .iter()
@@ -1877,8 +1945,9 @@ fn voices_with(
         Ok(voices)
     });
     // (nor is a small note set over or under a full-size one, or well apart from the next)
-    let in_time =
-        small_note_in_a_column(&graces, &timed, sp) || small_note_set_apart(&graces, &events, sp);
+    let in_time = small_note_in_a_column(&graces, &timed, sp)
+        || small_note_set_apart(&graces, &events, sp)
+        || small_note_by_a_rest(&graces, &timed, sp);
     let first = match in_time {
         true => first.and(Err(Untaken::new(TWO_VOICES))),
         false => first,
@@ -3766,6 +3835,31 @@ mod tests {
     }
 
     #[test]
+    fn a_small_note_at_a_rest_s_place_is_no_grace_note() {
+        // a quarter rest with a small eighth over it (another verse's note), then a quarter
+        let h = Q::new(1, 2);
+        let mut small = note(0.2, 6.0, h, true);
+        small.heads[0].size = 0.6;
+        small.grace = Some(false);
+        small.stem = Some(VLine {
+            x: 1.0,
+            y0: 2.5,
+            y1: 6.0,
+            w: 0.1,
+        });
+        let full = [rest(0.0, 10.0, Q::ONE), note(4.0, 6.0, Q::ONE, true)];
+        assert!(small_note_by_a_rest(&[small.clone()], &full, 1.0));
+        // (not one before a note with no rest there, nor one a rest's own size)
+        assert!(!small_note_by_a_rest(&[small.clone()], &full[1..], 1.0));
+        let mut far = small.clone();
+        far.heads[0].x0 += 3.0;
+        far.heads[0].x1 += 3.0;
+        assert!(!small_note_by_a_rest(&[far], &full, 1.0));
+        small.heads[0].size = 1.0;
+        assert!(!small_note_by_a_rest(&[small], &full, 1.0));
+    }
+
+    #[test]
     fn a_tuplet_ratio_is_read_from_its_number() {
         assert_eq!(tuplet_ratio("3"), Some((3, 2)));
         assert_eq!(tuplet_ratio("5"), Some((5, 4)));
@@ -4928,5 +5022,56 @@ mod tests {
         assert!(!both[0].dots_partial);
         assert_eq!(both[0].dur, Q::new(3, 2));
         assert!(!read(&[])[0].dots_partial);
+    }
+
+    #[test]
+    fn whole_notes_of_which_one_is_dotted_are_two_voices() {
+        // three whole notes in a column, a dot by the top one alone (a head in a space)
+        let glyphs = vec![
+            head(0xE0A2, 5.0, 19.5),
+            head(0xE0A2, 5.0, 21.0),
+            head(0xE0A2, 5.0, 23.0),
+        ];
+        let right = glyphs[0].x1;
+        let dot = |y: f64| Glyph {
+            code: smufl::DOT,
+            x0: right + 0.5,
+            x1: right + 0.9,
+            y,
+            size: 4.0,
+        };
+        let read = |dots: &[f64]| -> Vec<Ev> {
+            let mut glyphs = glyphs.clone();
+            glyphs.extend(dots.iter().map(|&y| dot(y)));
+            let pg = Page {
+                width: 600.0,
+                size: 4.0,
+                glyphs: glyphs.clone(),
+                ..Page::default()
+            };
+            let clefs = [(f64::MIN, "treble")];
+            read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap()
+        };
+        let mut two = read(&[19.5]);
+        two.sort_by_key(|e| e.heads.len());
+        assert_eq!(two.len(), 2);
+        assert_eq!((two[0].heads.len(), two[0].dur), (1, Q::int(6)));
+        assert_eq!((two[1].heads.len(), two[1].dur), (2, Q::int(4)));
+        // every head dotted, or none: one chord
+        assert_eq!(read(&[19.5, 20.5, 22.5]).len(), 1);
+        assert_eq!(read(&[]).len(), 1);
+        // a dot between two heads a third apart may be either's: left as it was
+        let pg_glyphs = vec![head(0xE0A2, 5.0, 21.0), head(0xE0A2, 5.0, 22.0)];
+        let mut with = pg_glyphs.clone();
+        with.push(dot(21.5));
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: with.clone(),
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let one = read_staff_bar(&pg, &with, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert_eq!(one.len(), 1);
     }
 }
