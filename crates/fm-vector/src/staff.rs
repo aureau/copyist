@@ -364,6 +364,34 @@ fn unison_on_a_stem(hs: Vec<Glyph>, sp: f64) -> (Vec<Glyph>, Vec<Glyph>) {
     hs.iter().partition(|h| !twin(h))
 }
 
+/// Whether a small note stands in the column of a full-size one no longer than it (over or
+/// under it, its head at the same place across the staff): it sounds with it, another voice's
+/// note printed small (an alternative for the singer, a cue), and is no grace note, which stands
+/// before the note it leads to. (A run of grace notes may start over another voice's note: they
+/// are shorter than it.)
+fn small_note_in_a_column(small: &[Ev], full: &[Ev], sp: f64) -> bool {
+    small.iter().any(|c| {
+        c.grace == Some(false)
+            && full
+                .iter()
+                .any(|e| e.is_note() && e.dur <= c.dur && (e.left() - c.left()).abs() < 0.45 * sp)
+    })
+}
+
+/// Whether a small note of a quarter or longer stands well apart from the staff's next note
+/// (three spaces clear, or no note after it): a grace note is set close before the note it
+/// leads to, so this one has time of its own (an alternative rhythm printed small).
+fn small_note_set_apart(small: &[Ev], all: &[Ev], sp: f64) -> bool {
+    small.iter().any(|c| {
+        let next = all
+            .iter()
+            .filter(|e| e.is_note() && e.left() > c.left() + 0.2 * sp)
+            .map(|e| e.left())
+            .fold(f64::MAX, f64::min);
+        c.grace == Some(false) && c.dur >= Q::ONE && next - c.right() > 3.0 * sp
+    })
+}
+
 /// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
 pub fn read_staff_bar(
     pg: &Page,
@@ -1679,6 +1707,13 @@ fn voices_with(
         }
         Ok(voices)
     });
+    // (nor is a small note set over or under a full-size one, or well apart from the next)
+    let in_time =
+        small_note_in_a_column(&graces, &timed, sp) || small_note_set_apart(&graces, &events, sp);
+    let first = match in_time {
+        true => first.and(Err(Untaken::new(TWO_VOICES))),
+        false => first,
+    };
     match first {
         // small notes that the bar needs the time of (or that lead to nothing) are cue notes,
         // not grace notes
@@ -2590,6 +2625,62 @@ mod tests {
         // is four quarters
         assert!(!whole_rest_alone(&[rest(10.0, 2.0, Q::int(2))], len));
         assert!(!whole_rest_alone(&[rest(10.0, 2.0, Q::int(4))], Q::int(4)));
+    }
+
+    #[test]
+    fn a_small_note_under_a_full_one_or_set_apart_is_no_grace_note() {
+        let small = |x: f64, dur: Q| {
+            let mut e = note(x, 12.0, dur, false);
+            e.grace = Some(false);
+            e
+        };
+        let (q, e8) = (Q::ONE, Q::new(1, 2));
+        let full = [note(0.0, 8.0, q, true), note(10.0, 8.0, q, true)];
+        // a small quarter under the second quarter (its head a little aside): sung with it
+        assert!(small_note_in_a_column(&[small(10.2, q)], &full, 1.0));
+        // a small eighth set before the second quarter leads to it
+        assert!(!small_note_in_a_column(&[small(8.3, e8)], &full, 1.0));
+        // the first of a run of small sixteenths over a bass eighth is shorter than it
+        let bass = [note(0.0, 14.0, e8, true)];
+        assert!(!small_note_in_a_column(
+            &[small(0.2, Q::new(1, 4))],
+            &bass,
+            1.0
+        ));
+        // a slashed one is a grace note wherever it stands
+        let mut slashed = small(10.2, q);
+        slashed.grace = Some(true);
+        assert!(!small_note_in_a_column(&[slashed], &full, 1.0));
+
+        // a small quarter four spaces clear of the next note has time of its own
+        let all = [full[0].clone(), small(4.0, q), full[1].clone()];
+        assert!(small_note_set_apart(&[small(4.0, q)], &all, 1.0));
+        // close before its note it is a grace note; an eighth is one even set apart
+        let all = [full[0].clone(), small(8.0, q), full[1].clone()];
+        assert!(!small_note_set_apart(&[small(8.0, q)], &all, 1.0));
+        let all = [full[0].clone(), small(4.0, e8), full[1].clone()];
+        assert!(!small_note_set_apart(&[small(4.0, e8)], &all, 1.0));
+    }
+
+    #[test]
+    fn a_bar_with_a_small_note_under_a_full_one_has_two_voices() {
+        // three quarters stemmed up, and under the second a small quarter stemmed down: the
+        // singer's other note, not a grace note before the third
+        let mut alt = note(10.2, 12.0, Q::ONE, false);
+        alt.grace = Some(false);
+        let evs = vec![
+            note(0.0, 8.0, Q::ONE, true),
+            note(10.0, 8.0, Q::ONE, true),
+            alt,
+            note(20.0, 8.0, Q::ONE, true),
+        ];
+        // the small note is in time, at the second quarter: never a grace note dropped out
+        // of the bar's time
+        let v = voices_of(evs, 1.0, Q::int(3), Some(30.0), false).unwrap();
+        let small: Vec<&Ev> = v.iter().flatten().filter(|e| e.y() == 12.0).collect();
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].grace, None);
+        assert_eq!(small[0].takes(), Q::ONE);
     }
 
     #[test]
