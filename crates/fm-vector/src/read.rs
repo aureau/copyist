@@ -153,10 +153,24 @@ fn multi_rests(pg: &Page, st: &Staff, sp: f64) -> Vec<(f64, f64)> {
                 && y1 - y0 < 1.5 * sp
                 && ((y0 + y1) / 2.0 - mid).abs() < 0.5 * sp
                 && st.left < x0
-                && x1 < st.right)
-                .then_some((x0, x1))
+                && x1 < st.right
+                && !stemmed(pg, (x0, y0, x1, y1), sp))
+            .then_some((x0, x1))
         })
         .collect()
+}
+
+/// Whether a stem ends at a shape (its box given): an upright line that meets it and runs on well
+/// past it above or below. Such a shape is a beam through the middle of the staff (low notes
+/// stemmed up), not a multi-bar rest, whose end strokes reach a space either side.
+fn stemmed(pg: &Page, (x0, y0, x1, y1): (f64, f64, f64, f64), sp: f64) -> bool {
+    pg.vlines.iter().any(|v| {
+        x0 - 0.2 * sp <= v.x
+            && v.x <= x1 + 0.2 * sp
+            && v.y0 <= y1 + 0.2 * sp
+            && v.y1 >= y0 - 0.2 * sp
+            && (y0 - v.y0).max(v.y1 - y1) > 1.0 * sp
+    })
 }
 
 fn bar_len(t: (i64, i64)) -> Q {
@@ -656,7 +670,8 @@ fn full_height_lines(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64
     let at_bottom = |y: f64| staves.iter().any(|s| (s.bottom() - y).abs() <= near);
     let mut by_x: BTreeMap<i64, Vec<&crate::page::VLine>> = BTreeMap::new();
     for v in pg.vlines.iter().filter(|v| {
-        at_top(v.y0) && at_bottom(v.y1) && left - 0.2 * sp <= v.x && v.x <= right + 0.2 * sp
+        // (the closing barline may stand a little past the staff lines' end)
+        at_top(v.y0) && at_bottom(v.y1) && left - 0.2 * sp <= v.x && v.x <= right + 0.4 * sp
     }) {
         by_x.entry((v.x * 10.0).round() as i64).or_default().push(v);
     }
@@ -675,6 +690,36 @@ fn full_height_lines(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64
     } else {
         Vec::new()
     }
+}
+
+/// Barlines drawn thinner than the stems (capella's): the lines thinner than the page's stems that
+/// run from a staff's top line to a staff's bottom line through every staff of the system. No stem
+/// is thinner than the stems, so these are told from them where `full_height_lines` cannot be
+/// (a thick closing barline is there too, and the width test finds only that).
+fn thinner_than_stems(pg: &Page, staves: &[Staff], sp: f64, left: f64, right: f64) -> Vec<f64> {
+    let stem = pg.stem_width(sp);
+    let near = 0.15 * sp;
+    let at_top = |y: f64| staves.iter().any(|s| (s.top() - y).abs() <= near);
+    let at_bottom = |y: f64| staves.iter().any(|s| (s.bottom() - y).abs() <= near);
+    let mut by_x: BTreeMap<i64, Vec<&crate::page::VLine>> = BTreeMap::new();
+    for v in pg.vlines.iter().filter(|v| {
+        v.w < stem - 0.04
+            && at_top(v.y0)
+            && at_bottom(v.y1)
+            && left - 0.2 * sp <= v.x
+            && v.x <= right + 0.4 * sp
+    }) {
+        by_x.entry((v.x * 10.0).round() as i64).or_default().push(v);
+    }
+    by_x.into_iter()
+        .filter(|(_, vs)| {
+            staves.iter().all(|s| {
+                vs.iter()
+                    .any(|v| v.y0 <= s.top() + near && s.bottom() - near <= v.y1)
+            })
+        })
+        .map(|(x, _)| x as f64 / 10.0)
+        .collect()
 }
 
 /// Whether a glyph is a notehead well out past a staff's outer line `edge` (`dir` -1 above, 1
@@ -878,9 +923,11 @@ fn read_system(
         })
         .map(|v| (v.x * 10.0).round() / 10.0)
         .collect();
-    if xs.is_empty() {
-        xs = full_height_lines(pg, mine, sp, left, right);
+    // (none past the first note: the only wide line is the system's opening repeat sign)
+    if !xs.iter().any(|&x| x - left > 3.0 * sp && x >= first_event) {
+        xs.extend(full_height_lines(pg, mine, sp, left, right));
     }
+    xs.extend(thinner_than_stems(pg, mine, sp, left, right));
     xs.sort_by(f64::total_cmp);
     xs.dedup();
     let mut groups: Vec<Vec<f64>> = Vec::new();
@@ -2980,6 +3027,49 @@ mod tests {
         );
         // with no line at the staves' end, these are not the barlines
         assert!(full_height_lines(&pg, &staves, 1.0, 0.0, 90.0).is_empty());
+    }
+
+    #[test]
+    fn lines_thinner_than_the_stems_are_barlines() {
+        // stems 0.24 wide, barlines 0.12 (a voice's staff at 10, a piano's at 20 and 30), and a
+        // thick closing line: the width test finds only that one
+        let v = |x: f64, y0: f64, y1: f64, w: f64| crate::page::VLine { x, y0, y1, w };
+        let pg = Page {
+            vlines: vec![
+                v(22.0, 7.0, 10.5, 0.24),
+                v(26.0, 13.0, 16.5, 0.24),
+                v(28.0, 21.0, 24.5, 0.24),
+                // a stem as long as the staff is high is no barline: it is as wide as the stems
+                v(34.0, 10.0, 14.0, 0.24),
+                v(40.0, 10.0, 14.0, 0.12),
+                v(40.0, 20.0, 34.0, 0.12),
+                // through the piano only: a line of its own
+                v(60.0, 20.0, 34.0, 0.12),
+                v(100.3, 10.0, 34.0, 0.12),
+            ],
+            ..Page::default()
+        };
+        let staves = [staff(10.0), staff(20.0), staff(30.0)];
+        assert_eq!(
+            thinner_than_stems(&pg, &staves, 1.0, 0.0, 100.0),
+            vec![40.0, 100.3]
+        );
+    }
+
+    #[test]
+    fn a_beam_through_the_middle_of_the_staff_is_no_multi_bar_rest() {
+        // low notes stemmed up: their beam lies on the middle line, a stem at each end running
+        // on down to its note
+        let v = |x: f64, y0: f64, y1: f64| crate::page::VLine { x, y0, y1, w: 0.1 };
+        let mut pg = Page {
+            polys: vec![rect(20.0, 11.6, 25.0, 12.4)],
+            vlines: vec![v(20.0, 11.6, 15.0), v(25.0, 11.6, 14.5)],
+            ..Page::default()
+        };
+        assert!(multi_rests(&pg, &staff(10.0), 1.0).is_empty());
+        // a multi-bar rest's end strokes reach a space over and under the middle line
+        pg.vlines = vec![v(20.0, 11.0, 13.0), v(25.0, 11.0, 13.0)];
+        assert_eq!(multi_rests(&pg, &staff(10.0), 1.0), vec![(20.0, 25.0)]);
     }
 
     fn ev(x: f64, dur: Q, grace: bool) -> Ev {
