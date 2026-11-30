@@ -1,0 +1,43 @@
+# Percussion, tablature, a string part's marks, figured bass, every clef and notehead.
+title: Instruments
+part D "Drums" drums
+part G "Guitar" staves=1 program=25 in=c3
+part Vn "Violin" program=41 sound=strings.violin
+part Bc "Continuo" program=7
+
+time common
+key 0 major
+drum D f4 36 "Bass Drum"
+drum D c5 38 "Snare"
+drum D g5:x 42 "Hi-hat"
+drum D g5 49 "Cymbal"
+staff D.1 lines=5
+staff G.1 tuning=e2,a2,d3,g3,b3,e4
+clef G tab
+clef Bc bass
+
+bar 1
+D: f4/4 <f4 c5>/4 g5/8-head:x g5 c5/4-head:diamond
+G: e3/4-string4-fret2 <e3 b3 e4>/4-string432-fret2,0,0 r/2
+Vn: g4/4-upbow a4-downbow d4-open b4-stopped
+Bc: \fig:6/4 c3/2 \fig:#6/_ d3/4 \fig:b7/4+ e3
+
+bar 2
+time cut
+D: f4/2-head:triangle c5/4-head:slash c5-head:square
+G: a3/2-head:cross b3-head:circlex
+Vn: a4/4-harm <d4 g4>/4-aharm <d4 g4 d6>/4-aharm e5-snap
+Bc: \clef:alto c4/4 \clef:soprano c4 \clef:mezzo c4 \clef:baritoneC c4
+
+bar 3
+D: \clef:percussion R
+G: R
+Vn: \clef:french g4/4-thumb \clef:treble8va g5-doubletongue \clef:treble15ma g6-tripletongue \clef:treble15 g4-heel
+Bc: \clef:subbass c2/4-toe \clef:bass8 c2 \clef:bass15 c1 \clef:bass8va c4
+
+bar 4
+barline final
+D: R
+G: R
+Vn: \clef:treble a4/4-turnsharp b4-flatturn c5-schleifer d5-haydn
+Bc: \clef:bass15ma c5/1

@@ -1,0 +1,88 @@
+# A song for voice and piano: the header, words, jumps and endings, the marks of every day.
+title: A song
+subtitle: for the checks
+work: Songs
+number: 3
+composer: Nobody
+lyricist: No one
+arranger: Someone
+source: none
+rights: CC0 1.0
+transcriber: the tests
+transcribed: 2026-11-30
+notes: every feature of a song
+
+part V "Voice" voice lang=it
+part P "Piano" piano
+
+key -2 major
+time 2/4
+clef V treble
+clef P.1 treble
+clef P.2 bass
+tempo "Andante con moto" 4=72
+
+bar 0 pickup
+V: f4/8
+V lyrics: Voi
+V lyrics2 lang=en: You
+P.1: r/8
+P.2: r/8
+
+bar 1 system
+barline repeat-start
+V: \mark:A \chord:Bb bf4/8.( c5/16) d5/8 ef5
+V lyrics: che _ sa- pe-
+V lyrics2: who _ do *
+P.1: \p bf3/16 d4 f4 d4 \< bf3 d4 f4 d4 \!
+P.1/2: s/4 \> r/8 f4 \!
+P.2: \ped bf2/4-. \ped^ r \ped*
+
+bar 2
+ending 1
+barline repeat-end
+V: \chord:F7/A f5/4~ \tempo:"Più mosso":4=96! f5/8 r
+V lyrics: te
+V lyrics2: know
+P.1: <a3 c4 f4>/4-> ^"dolce" _"cresc."-- <a3 c4 ef4>/8-_ r \--
+P.2: \sf <f2 f3>/4-^ \fp f3/8-' r
+
+bar 3 page
+ending 2
+key 1 major
+time 3/4
+V: g:d5/16 d5/4-fermata gs:e5/8 d5/8-tr c5 3:2{ b4/8 a4 g4 }
+V lyrics: s'io l'ho_è nel cor _ _
+P.1: \clef:bass <g3 b3 d4>/2.-arp
+P.1/2: s/2.
+P.2: \8vb g2/4-f1 d2-f2 \loco g2/4-lv
+
+bar 4
+jump segno
+V: \chord:N.C. d5/2.~
+V lyrics: don-
+P.1: \clef:treble \pppppp R
+P.2: \n g2/2. \sfzp
+
+bar 5
+jump to-coda
+V: d5/4 c5!/4 b4?/4
+V lyrics: ve- de-
+P.1: b4/4-turn c5-mordent d5-prall
+P.2: g2/4-breath a2-caesura b2-trem3
+
+bar 6
+jump ds-al-coda
+barline double
+V: g4/2.-longfermata
+V lyrics: te
+P.1: <b3 d4 g4>/2.-shortfermata
+P.2: g2/2.-fermatabelow
+
+bar 7
+jump coda
+barline final
+V: g4/2. \tempo:"Lento"
+V lyrics: \*to\ the\#
+P.1: g4/2-trem2= b4/2 r/4
+P.2: g2/2-gliss g3/4
