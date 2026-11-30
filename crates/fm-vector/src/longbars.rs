@@ -36,24 +36,35 @@ pub struct RunsOn {
     /// How many systems had a barline through them, and how many none.
     pub barred: usize,
     pub barless: usize,
+    /// The page of the system read last.
+    pub page: Option<usize>,
 }
 
 /// Why a score with no barline in any system is refused.
 pub const NO_BARLINES: &str = "no barlines found through its top staff";
 
 /// Whether a system with no barline through it is one piece of a bar that runs on (its start,
-/// with the next system going on, or its middle): it has notes or rests. Counted either way: a
-/// score with no barline in any of its systems is one whose barlines were not found.
+/// with the next system going on, or its middle): it has notes or rests, and it is the score's
+/// first system or stands on the page of the system before it or the next page (`page`: its
+/// page's index). A bar runs on from a system to the next one on the page or to the next page's
+/// first, so a barless system pages away from the system before (a book of prose with music
+/// examples) has nothing to say it is a bar's piece: the score is refused there, as it was
+/// before bars that run on were read, rather than read on through pages that are not a score.
+/// Counted either way: a score with no barline in any of its systems is one whose barlines were
+/// not found.
 pub fn all_one_piece(
     runs: &mut RunsOn,
     barlines: usize,
+    page: usize,
     staff_glyphs: &[Vec<crate::page::Glyph>],
 ) -> bool {
     match barlines {
         0 => runs.barless += 1,
         _ => runs.barred += 1,
     }
-    staff_glyphs
+    let near = runs.page.is_none_or(|before| page <= before + 1);
+    runs.page = Some(page);
+    near && staff_glyphs
         .iter()
         .flatten()
         .any(|g| smufl::head(g.code).is_some() || smufl::rest(g.code).is_some())
@@ -908,6 +919,30 @@ V: c5/4 d5/4",
         let mut voices = vec![ok(&six), ok(&six)];
         as_its_staves_agree(&mut voices, &[Vec::new(), Vec::new()], 1.0, &lens, 100.0);
         assert!(voices.iter().all(|v| v.is_ok()));
+    }
+
+    #[test]
+    fn a_barless_system_is_a_piece_only_next_to_the_system_before() {
+        let head = crate::page::Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y: 10.0,
+            size: 4.0,
+        };
+        let noted = vec![vec![head]];
+        let runs = &mut RunsOn::default();
+        // a score's first system, then one on its page, then the next page's
+        assert!(all_one_piece(runs, 0, 4, &noted));
+        assert!(all_one_piece(runs, 0, 4, &noted));
+        assert!(all_one_piece(runs, 0, 5, &noted));
+        // pages away from the system before (a book's music example): not a bar's piece
+        assert!(!all_one_piece(runs, 0, 20, &noted));
+        // nor a system with nothing in it
+        assert!(!all_one_piece(runs, 0, 20, &[Vec::new()]));
+        assert_eq!((runs.barred, runs.barless), (0, 5));
+        all_one_piece(runs, 3, 21, &noted);
+        assert_eq!(runs.barred, 1);
     }
 
     #[test]
