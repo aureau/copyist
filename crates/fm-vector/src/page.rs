@@ -630,6 +630,23 @@ impl<'a> Device<'a> for Collect {
     fn pop_transparency_group(&mut self) {}
 }
 
+/// Whether five rows of long lines start and end together, as a staff's lines do: the lines
+/// drawn after held syllables under a voice's staff, one a verse and evenly set, are long too,
+/// but each ends where its syllable does (and with the staff's top line under them made five).
+fn same_ends(run: &[(f64, Vec<(f64, f64)>)], gap: f64) -> bool {
+    let ends = |xs: &Vec<(f64, f64)>| {
+        (
+            xs.iter().map(|x| x.0).fold(f64::MAX, f64::min),
+            xs.iter().map(|x| x.1).fold(f64::MIN, f64::max),
+        )
+    };
+    let (l0, r0) = ends(&run[0].1);
+    run.iter().all(|(_, xs)| {
+        let (l, r) = ends(xs);
+        (l - l0).abs() < gap && (r - r0).abs() < gap
+    })
+}
+
 impl Page {
     /// Five-line staves, top to bottom.
     pub fn staves(&self) -> Vec<Staff> {
@@ -655,7 +672,7 @@ impl Page {
             let gaps: Vec<f64> = (0..4).map(|j| run[j + 1].0 - run[j].0).collect();
             let lo = gaps.iter().cloned().fold(f64::MAX, f64::min);
             let hi = gaps.iter().cloned().fold(f64::MIN, f64::max);
-            if lo > 0.0 && lo < 0.03 * self.width && hi - lo < 0.1 * lo {
+            if lo > 0.0 && lo < 0.03 * self.width && hi - lo < 0.1 * lo && same_ends(run, lo) {
                 let xs = run.iter().flat_map(|(_, xs)| xs.iter());
                 let left = xs.clone().map(|x| x.0).fold(f64::MAX, f64::min);
                 let right = xs.map(|x| x.1).fold(f64::MIN, f64::max);
@@ -693,6 +710,31 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_after_held_syllables_over_a_staff_are_no_staff_with_its_top_line() {
+        // four verses' lines after a held syllable, a staff's space apart, end where the
+        // syllables do; the piano's staff under them starts a space under the last
+        let line = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.5 };
+        let mut hlines = vec![
+            line(300.0, 380.0, 100.0),
+            line(310.0, 370.0, 109.0),
+            line(305.0, 390.0, 118.0),
+            line(300.0, 350.0, 127.0),
+        ];
+        for k in 0..5 {
+            hlines.push(line(70.0, 500.0, 136.0 + 9.0 * k as f64));
+        }
+        let pg = Page {
+            width: 600.0,
+            hlines,
+            ..Page::default()
+        };
+        let staves = pg.staves();
+        assert_eq!(staves.len(), 1);
+        assert_eq!(staves[0].top(), 136.0);
+        assert_eq!(staves[0].bottom(), 172.0);
+    }
 
     #[test]
     fn a_staff_s_lines_stopped_and_started_again_are_a_break() {

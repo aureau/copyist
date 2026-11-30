@@ -80,9 +80,42 @@ pub fn clef(c: u32) -> Option<&'static str> {
         0xE050 | 0xE07A => Some("treble"),
         // (an octave lower: plain, the old way, with a C clef, or in parentheses, optional)
         0xE052 | 0xE055 | 0xE056 | 0xE057 => Some("treble8"),
+        0xE053 => Some("treble8va"),
         0xE062 | 0xE07C => Some("bass"),
+        0xE064 => Some("bass8"),
+        0xE065 => Some("bass8va"),
         0xE05C | 0xE07B => Some("alto"),
         _ => None,
+    }
+}
+
+/// A clef by its glyph and the staff line it is set on (1: the bottom line; the glyph's own
+/// origin is on the line it names: a G clef's on the G line, a C clef's on the C line). A C clef
+/// is the soprano, mezzo-soprano, alto or tenor clef by its line; a G clef on the bottom line and
+/// an F clef on the middle line are the old French violin and baritone clefs. Off any line (a
+/// font that sets its clefs otherwise), each is the usual one.
+pub fn clef_on(c: u32, line: f64) -> Option<&'static str> {
+    let usual = clef(c)?;
+    let on = |n: f64| (line - n).abs() < 0.25;
+    Some(match usual {
+        "alto" if on(1.0) => "soprano",
+        "alto" if on(2.0) => "mezzo",
+        "alto" if on(4.0) => "tenor",
+        "alto" if on(5.0) => "baritoneC",
+        "treble" if on(1.0) => "french",
+        "bass" if on(3.0) => "baritone",
+        u => u,
+    })
+}
+
+/// The clef the format has for one read: its own name, or for a clef the format has not (a G
+/// clef an octave up or on the bottom line, an F clef on the middle line) the nearest it has;
+/// the notes are written at their own pitches either way.
+pub fn clef_written(clef: &'static str) -> &'static str {
+    match clef {
+        "treble8va" | "french" => "treble",
+        "baritone" | "baritoneC" | "bass8" | "bass8va" => "bass",
+        c => c,
     }
 }
 
@@ -91,9 +124,16 @@ pub fn clef_bottom(clef: &str) -> i32 {
     let (letter, octave) = match clef {
         "treble" => (2, 4), // e4
         "treble8" => (2, 3),
-        "bass" => (4, 2), // g2
-        "alto" => (3, 3), // f3
-        _ => (1, 3),      // tenor: d3
+        "treble8va" => (2, 5),
+        "french" => (4, 4), // g4
+        "bass" => (4, 2),   // g2
+        "bass8" => (4, 1),
+        "bass8va" => (4, 3),
+        "baritone" | "baritoneC" => (6, 2), // b2
+        "alto" => (3, 3),                   // f3
+        "soprano" => (0, 4),                // c4
+        "mezzo" => (5, 3),                  // a3
+        _ => (1, 3),                        // tenor: d3
     };
     octave * 7 + letter
 }
@@ -214,6 +254,41 @@ mod tests {
         // the 8 in parentheses (optional) too
         assert_eq!(clef(0xE052), Some("treble8"));
         assert_eq!(clef(0xE057), Some("treble8"));
+    }
+
+    #[test]
+    fn a_c_clef_is_named_by_the_line_it_is_set_on() {
+        assert_eq!(clef_on(0xE05C, 3.0), Some("alto"));
+        assert_eq!(clef_on(0xE05C, 4.02), Some("tenor"));
+        assert_eq!(clef_on(0xE07B, 3.98), Some("tenor"));
+        assert_eq!(clef_on(0xE05C, 1.0), Some("soprano"));
+        assert_eq!(clef_on(0xE05C, 2.0), Some("mezzo"));
+        // middle c is on the clef's line
+        for (name, line) in [("soprano", 1), ("mezzo", 2), ("alto", 3), ("tenor", 4)] {
+            assert_eq!(clef_bottom(name) + 2 * (line - 1), 4 * 7, "{name}");
+        }
+        // off every line (a font that sets it otherwise): the usual clef
+        assert_eq!(clef_on(0xE05C, 2.5), Some("alto"));
+        assert_eq!(clef_on(0xE050, 2.0), Some("treble"));
+        assert_eq!(clef_on(0xE062, 4.0), Some("bass"));
+        assert_eq!(clef_on(0xE0A4, 2.0), None);
+    }
+
+    #[test]
+    fn clefs_the_format_has_not_are_read_at_their_pitches_and_written_as_the_nearest() {
+        // a G clef on the bottom line (g4 there), an F clef on the middle line (f3 there)
+        assert_eq!(clef_on(0xE050, 1.0), Some("french"));
+        assert_eq!(clef_bottom("french"), 4 * 7 + 4);
+        assert_eq!(clef_on(0xE062, 3.0), Some("baritone"));
+        assert_eq!(clef_bottom("baritone") + 4, 3 * 7 + 3);
+        // a G clef with an 8 over it: an octave up
+        assert_eq!(clef(0xE053), Some("treble8va"));
+        assert_eq!(clef_bottom("treble8va"), clef_bottom("treble") + 7);
+        assert_eq!(clef_bottom("bass8"), clef_bottom("bass") - 7);
+        assert_eq!(clef_written("french"), "treble");
+        assert_eq!(clef_written("treble8va"), "treble");
+        assert_eq!(clef_written("baritone"), "bass");
+        assert_eq!(clef_written("tenor"), "tenor");
     }
 
     #[test]

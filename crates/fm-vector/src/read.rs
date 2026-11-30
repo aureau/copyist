@@ -102,6 +102,21 @@ struct Carry {
     unread: Vec<Unread>,
 }
 
+/// A clef glyph's clef on its staff, by the line it is set on (`smufl::clef_on`).
+fn clef_of(g: &Glyph, st: &Staff) -> Option<&'static str> {
+    smufl::clef_on(g.code, (st.bottom() - g.y) / st.sp() + 1.0)
+}
+
+/// The clef a staff's first note is read in: the last clef before the system's first note or
+/// rest (a clef changed at once is set after the staff's opening clef, before the first note).
+fn opening_clef(gs: &[Glyph], st: &Staff, first_event: f64) -> Option<&'static str> {
+    gs.iter()
+        .filter(|g| g.x0 < first_event)
+        .filter_map(|g| Some((g.x0, clef_of(g, st)?)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|c| c.1)
+}
+
 fn time_of(ts: &[&Glyph]) -> Res<(i64, i64)> {
     if ts.iter().any(|g| g.code == smufl::COMMON) {
         return Ok((4, 4));
@@ -293,7 +308,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 read.fifths, read.time.0, read.time.1
             ));
             for (name, clef) in names.iter().zip(&read.clefs) {
-                header.push_str(&format!("clef {name} {clef}\n"));
+                header.push_str(&format!("clef {name} {}\n", smufl::clef_written(clef)));
             }
             done = header.clone();
         }
@@ -361,7 +376,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             let stuck =
                 carry.partial && tries > 6 && (e.contains("hairpin") || e.contains("ottava"));
             if let Some(what) = stuck
-                .then(|| without_lines(&mut done, &mut notes_text, &e))
+                .then(|| without_lines_or_bars(&mut done, &mut notes_text, &e, &mut blanked))
                 .flatten()
             {
                 notices.push(format!("left out: {what} (system {})", si + 1));
@@ -369,7 +384,9 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 notices.push(format!("left out: {what}"));
             } else if !carry.partial {
                 break;
-            } else if let Some(what) = without_lines(&mut done, &mut notes_text, &e) {
+            } else if let Some(what) =
+                without_lines_or_bars(&mut done, &mut notes_text, &e, &mut blanked)
+            {
                 notices.push(format!("left out: {what} (system {})", si + 1));
             } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < 8) {
                 blanked.push(u);
@@ -406,7 +423,8 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 let mended = tries <= 48
                     && (unpair(&mut done, &mut with, &e).is_some()
                         || (carry.partial
-                            && (without_lines(&mut done, &mut with, &e).is_some()
+                            && (without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
+                                .is_some()
                                 || blank_bar(&mut with, &e).is_some())));
                 if !mended {
                     break;
@@ -557,7 +575,7 @@ impl SystemRead {
                 if b == 0 {
                     if let Some(c) = self.clef_changes[i] {
                         let name = staff_lines[0].split(':').next().unwrap_or("").to_string();
-                        lines.push(format!("clef {name} {c}"));
+                        lines.push(format!("clef {name} {}", smufl::clef_written(c)));
                     }
                 }
                 for l in staff_lines {
@@ -982,12 +1000,11 @@ fn read_system(
     let mut clefs = Vec::new();
     let mut clef_changes = Vec::new();
     for (i, gs) in staff_glyphs.iter().enumerate() {
-        let at_start = gs
-            .iter()
-            .filter(|g| smufl::clef(g.code).is_some() && g.x0 < first_event)
-            .min_by(|a, b| a.x0.total_cmp(&b.x0));
-        let clef = match (at_start, carry.clef.get(&names[i])) {
-            (Some(g), _) => smufl::clef(g.code).unwrap(),
+        let clef = match (
+            opening_clef(gs, &mine[i], first_event),
+            carry.clef.get(&names[i]),
+        ) {
+            (Some(c), _) => c,
             (None, Some(c)) => c,
             (None, None) => return Err(Untaken::new("a staff with no clef at the start")),
         };
@@ -1116,11 +1133,11 @@ fn read_system(
         let mut run = vec![(f64::MIN, clefs[i])];
         let mut inner: Vec<&Glyph> = gs
             .iter()
-            .filter(|g| smufl::clef(g.code).is_some() && g.x0 > first_event)
+            .filter(|g| clef_of(g, &mine[i]).is_some() && g.x0 > first_event)
             .collect();
         inner.sort_by(|a, b| a.x0.total_cmp(&b.x0));
         for g in inner {
-            let c = smufl::clef(g.code).unwrap();
+            let c = clef_of(g, &mine[i]).unwrap();
             if c != run.last().unwrap().1 {
                 run.push((g.x0, c));
                 clef_marks.push((i, g.x1, c));
@@ -1531,7 +1548,13 @@ fn read_system(
         sung,
     };
     for &(i, x, c) in &clef_marks {
-        marks::put(&mut per_bar, &msys, i, x, format!("\\clef:{c}"));
+        marks::put(
+            &mut per_bar,
+            &msys,
+            i,
+            x,
+            format!("\\clef:{}", smufl::clef_written(c)),
+        );
     }
     let placed = marks::place(&msys, &mut per_bar, &mut carry.open);
     let notices = Vec::new();
@@ -1736,6 +1759,11 @@ fn read_system(
                     });
                     let mut rest = Ev::spacer(len, edges[b]);
                     rest.rest = crate::staff::Rest::Bar;
+                    // (an ottava line that starts or ends in it still does)
+                    let marks = per_bar[b][i]
+                        .iter()
+                        .flat_map(|e| e.before.iter().chain(&e.after));
+                    rest.before = ottava_marks_kept(marks.map(String::as_str));
                     vec![vec![rest]]
                 }
                 Err(e) => return Err(e),
@@ -2102,10 +2130,7 @@ fn without_lines(done: &mut String, text: &mut String, msg: &str) -> Option<&'st
     let (what, marks): (_, &[&str]) = if msg.contains("hairpin") {
         ("its hairpins", &["\\<", "\\>", "\\!"])
     } else if msg.contains("ottava") {
-        (
-            "its ottava lines",
-            &["\\8va", "\\8vb", "\\15ma", "\\15mb", "\\loco"],
-        )
+        ("its ottava lines", &OTTAVA_MARKS)
     } else {
         return None;
     };
@@ -2156,6 +2181,23 @@ fn without_lines(done: &mut String, text: &mut String, msg: &str) -> Option<&'st
     strip(done, Some(&from)).then_some(what)
 }
 
+const OTTAVA_MARKS: [&str; 5] = ["\\8va", "\\8vb", "\\15ma", "\\15mb", "\\loco"];
+
+/// The ottava marks among a bar's marks that a bar left as a rest keeps, so that a line over
+/// the bars before it still ends in it and one over the bars after it still starts: all of them
+/// in order, but for a line that both starts and ends in the bar.
+fn ottava_marks_kept<'a>(marks: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for m in marks.filter(|m| OTTAVA_MARKS.contains(m)) {
+        if m == "\\loco" && kept.last().is_some_and(|l| l != "\\loco") {
+            kept.pop();
+        } else {
+            kept.push(m.to_string());
+        }
+    }
+    kept
+}
+
 /// The staff's bar the compiler will not have (a voice of it longer or shorter than the bar),
 /// left as a bar's rest: its first voice's line rests, its other voices' and its words' lines go.
 fn blank_bar(text: &mut String, msg: &str) -> Option<Unread> {
@@ -2171,39 +2213,142 @@ fn blank_bar(text: &mut String, msg: &str) -> Option<Unread> {
         .take_while(|c| c.is_ascii_digit() || *c == '-')
         .collect();
     let number: i64 = bar.parse().ok()?;
+    let staff = rest_staff_bar(text, &bar, |base| {
+        base == part_staff || (staff == "1" && base == part)
+    })?;
+    Some(Unread {
+        bar: number,
+        staff,
+        why: format!("bar {number}, {}: {}", part_staff, &msg[at + 1..]),
+    })
+}
+
+/// Bar `bar`'s lines of the staff `mine` knows (by the name before the voice's number) left as a
+/// bar's rest: its first voice's line rests, its other voices' and its words' lines go. The
+/// staff's name as written, or None if the bar has none of it.
+fn rest_staff_bar(text: &mut String, bar: &str, mine: impl Fn(&str) -> bool) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut in_bar = false;
     let mut rested = false;
     let mut name = None;
+    // (its first voice's ottava marks stay: a line that starts or ends in the bar still does)
+    let mut kept_at: Option<(usize, Vec<String>)> = None;
     for line in text.split_inclusive('\n') {
         if let Some(n) = line.strip_prefix("bar ") {
-            in_bar = n.split_whitespace().next() == Some(bar.as_str());
+            in_bar = n.split_whitespace().next() == Some(bar);
             out.push_str(line);
             continue;
         }
-        let Some((label, _)) = line.split_once(':').filter(|_| in_bar) else {
+        let Some((label, body)) = line.split_once(':').filter(|_| in_bar) else {
             out.push_str(line);
             continue;
         };
         // "P.1", "P.1/2", "P.1 lyrics", "V/2 lyrics[2]"
         let voice_label = label.split_whitespace().next().unwrap_or("");
         let base = voice_label.split('/').next().unwrap_or("");
-        let mine = base == part_staff || (staff == "1" && base == part);
-        if !mine {
+        if !mine(base) {
             out.push_str(line);
         } else if !rested && !label.contains("lyrics") {
             rested = true;
             name = Some(base.to_string());
-            out.push_str(&format!("{base}: R\n"));
+            out.push_str(&format!("{base}: "));
+            kept_at = Some((out.len(), ottava_marks_kept(body.split_whitespace())));
+            out.push_str("R\n");
         }
     }
     let staff = name?;
+    if let Some((at, kept)) = kept_at.filter(|k| !k.1.is_empty()) {
+        out.insert_str(at, &format!("{} ", kept.join(" ")));
+    }
     *text = out;
-    Some(Unread {
-        bar: number,
-        staff,
-        why: format!("bar {number}, {}: {}", part_staff, &msg[at + 1..]),
-    })
+    Some(staff)
+}
+
+/// The staves' bars that stand under an ottava line in `text` (from bar `from` on, if given), as
+/// (bar, staff): from each line's start to its end, a line that only ends there from the text's
+/// start, one that does not end there to the text's end.
+fn bars_under_ottavas(text: &str, from: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut bars: Vec<&str> = Vec::new();
+    let mut open: BTreeSet<&str> = BTreeSet::new();
+    let mut on = from.is_none();
+    for line in text.lines() {
+        if let Some(n) = line.strip_prefix("bar ") {
+            let n = n.split_whitespace().next().unwrap_or("");
+            on |= Some(n) == from;
+            if on {
+                bars.push(n);
+            }
+            continue;
+        }
+        let Some((label, body)) = line.split_once(':').filter(|_| on && !bars.is_empty()) else {
+            continue;
+        };
+        if label.contains(' ') {
+            continue; // (a line of words)
+        }
+        let base = label.split('/').next().unwrap_or("");
+        let bar = bars[bars.len() - 1];
+        let mut under = open.contains(base);
+        for t in body.split(' ').filter(|t| OTTAVA_MARKS.contains(t)) {
+            if t == "\\loco" {
+                if !open.remove(base) && !under {
+                    // (it began in the text before)
+                    out.extend(bars.iter().map(|b| (b.to_string(), base.to_string())));
+                }
+            } else {
+                open.insert(base);
+            }
+            under = true;
+        }
+        if under {
+            out.push((bar.to_string(), base.to_string()));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// [`without_lines`], and where what goes are ottava lines, the staves' bars under them left as
+/// rests and listed in `lost`: their notes are printed an octave or two from where they sound,
+/// and without the line they would be written at the wrong pitch.
+fn without_lines_or_bars(
+    done: &mut String,
+    text: &mut String,
+    msg: &str,
+    lost: &mut Vec<Unread>,
+) -> Option<&'static str> {
+    let ottava = msg.contains("ottava") && !msg.contains("hairpin");
+    let before = text.clone();
+    let from: String = msg
+        .split("from bar ")
+        .nth(1)
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    let under = |t: &str, from: Option<&str>| match ottava {
+        true => bars_under_ottavas(t, from),
+        false => Vec::new(),
+    };
+    let (in_text, in_done) = (under(text, None), under(done, Some(&from)));
+    let what = without_lines(done, text, msg)?;
+    let (target, bars) = if *text != before {
+        (text, in_text)
+    } else {
+        (done, in_done)
+    };
+    for (bar, staff) in bars {
+        if let Some(name) = rest_staff_bar(target, &bar, |base| base == staff) {
+            lost.push(Unread {
+                bar: bar.parse().unwrap_or(0),
+                why: format!("bar {bar}, {name}: under an ottava line that pairs with no other"),
+                staff: name,
+            });
+        }
+    }
+    Some(what)
 }
 
 /// The span of the line of voice `voice` (as the compiler names it: `P.1/2`) in bar `bar`.
@@ -2786,6 +2931,86 @@ mod tests {
         assert_eq!((u.bar, u.staff.as_str()), (4, "V"));
         assert!(text.starts_with("bar 4\nV: R\nP.1: R\n"));
         assert!(blank_bar(&mut text, "bar 9: a slur ends that never began").is_none());
+    }
+
+    #[test]
+    fn a_staff_opens_in_the_last_clef_before_its_first_note() {
+        let g = |code: u32, x0: f64, y: f64| Glyph {
+            code,
+            x0,
+            x1: x0 + 2.0,
+            y,
+            size: 4.0,
+        };
+        // the staff's lines at 20 to 24: a bass clef on its fourth line, then a treble clef on
+        // its second, both before the first note at 12; a clef after it is a change inside
+        let st = staff(20.0);
+        let gs = [
+            g(0xE062, 1.0, 21.0),
+            g(0xE050, 6.0, 23.0),
+            g(0xE0A4, 12.0, 22.0),
+            g(0xE062, 30.0, 21.0),
+        ];
+        assert_eq!(opening_clef(&gs, &st, 12.0), Some("treble"));
+        assert_eq!(opening_clef(&gs[..1], &st, 12.0), Some("bass"));
+        assert_eq!(opening_clef(&gs[2..], &st, 12.0), None);
+        // a C clef is the clef of the line it is set on
+        assert_eq!(clef_of(&g(0xE05C, 1.0, 22.0), &st), Some("alto"));
+        assert_eq!(clef_of(&g(0xE05C, 1.0, 21.0), &st), Some("tenor"));
+        assert_eq!(clef_of(&g(0xE05C, 1.0, 24.0), &st), Some("soprano"));
+    }
+
+    #[test]
+    fn a_bar_left_as_a_rest_keeps_the_ottava_lines_that_start_or_end_in_it() {
+        let kept = |t: &str| ottava_marks_kept(t.split(' ')).join(" ");
+        assert_eq!(kept("c4/4 \\loco d4/2."), "\\loco");
+        assert_eq!(kept("\\loco c4/2 \\8va d4/2"), "\\loco \\8va");
+        // one that starts and ends in the bar is over nothing now
+        assert_eq!(kept("c4/4 \\8va d4/4 \\loco e4/2"), "");
+        assert_eq!(kept("\\p c4/1 ^\"a\""), "");
+        let mut text = "bar 4\nP.1: c4/2 \\loco d4/4\nP.1/2: e3/2 g3\nP.2: c3/1\n".to_string();
+        let msg = "bar 4 (line 9): P.1/1 lasts 3 quarter(s), the bar 4 quarter(s) (4/4)";
+        assert!(blank_bar(&mut text, msg).is_some());
+        assert_eq!(text, "bar 4\nP.1: \\loco R\nP.2: c3/1\n");
+    }
+
+    #[test]
+    fn the_bars_under_ottava_lines_left_out_are_left_as_rests() {
+        // the line from bar 1 never ends: its mark goes, and the bars it was over are not read
+        let mut done =
+            "bar 1\nV: c5/1\nP.1: c5/2 \\8va d5/2\nP.2: c3/1\nbar 2\nV: c5/1\nP.1: e5/1\nP.2: c3/1\n"
+                .to_string();
+        let mut text = "bar 3\nV: c5/1\nP.1: \\8va c5/1\nP.2: c3/1\n".to_string();
+        let msg =
+            "bar 3: an ottava opens on P.1 while the one from bar 1 is open (close it with \\loco)";
+        let mut lost = Vec::new();
+        assert!(without_lines_or_bars(&mut done, &mut text, msg, &mut lost).is_some());
+        assert_eq!(text, "bar 3\nV: c5/1\nP.1: R\nP.2: c3/1\n");
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].bar, lost[0].staff.as_str()), (3, "P.1"));
+        let msg = "an ottava on P.1 from bar 1 is never closed (\\loco)";
+        assert!(without_lines_or_bars(&mut done, &mut text, msg, &mut lost).is_some());
+        assert_eq!(
+            done,
+            "bar 1\nV: c5/1\nP.1: R\nP.2: c3/1\nbar 2\nV: c5/1\nP.1: R\nP.2: c3/1\n"
+        );
+        assert_eq!(lost.len(), 3);
+        // a line that only ends here began in the text before: every bar up to its end
+        let text = "bar 7\nP.1: c5/1\nP.2: c3/1\nbar 8\nP.1: c5/2 \\loco d5/2\nP.2: \\8vb c3/2 \\loco d3\nbar 9\nP.1: c5/1\n";
+        let under = bars_under_ottavas(text, None);
+        let pairs: Vec<(&str, &str)> = under
+            .iter()
+            .map(|(b, s)| (b.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(pairs, [("7", "P.1"), ("8", "P.1"), ("8", "P.2")]);
+        // hairpins left out take no bars with them
+        let mut done = "bar 1\nP.1: \\< c4/1\n".to_string();
+        let mut text = "bar 2\nP.1: c4/2 \\> d4/2 \\!\n".to_string();
+        let msg = "bar 2: a hairpin opens on P.1 while one from bar 1 is open (close it with \\!)";
+        let mut lost = Vec::new();
+        assert!(without_lines_or_bars(&mut done, &mut text, msg, &mut lost).is_some());
+        assert!(lost.is_empty());
+        assert_eq!(text, "bar 2\nP.1: c4/2 d4/2\n");
     }
 
     #[test]
