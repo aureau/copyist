@@ -2551,6 +2551,15 @@ fn read_system(
         };
         crate::tuplets::unnumbered_in_bar(&mut per_bar[b], &mut all_voices[b], &bar);
     }
+    // (the blank time a note beamed with the part's other staff left on its own, as long as
+    // the note is in the tuplet since found for it)
+    for b in 0..groups.len() {
+        let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
+        let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
+        let (bar, read) = (&mut per_bar[b], &mut all_voices[b]);
+        let right = Some(edges[b + 1]);
+        crate::between::blanks_as_their_notes(bar, read, names, sp, &lens, right, may_be_short);
+    }
     // a 2 over notes in simple time, after triplets, that says they are plain again
     for b in 0..groups.len() {
         let may_be_short = (first_piece && b == 0) || (last_piece && b == groups.len() - 1);
@@ -2617,6 +2626,15 @@ fn read_system(
             let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
             let (len, right) = (&lens, Some(edges[b + 1]));
             crate::passing::between_staves(&per_bar[b], &mut all_voices[b], names, sp, len, right);
+            // (and one in tuplets shared between the two staves)
+            crate::between::tuplets_between(
+                &mut per_bar[b],
+                &mut all_voices[b],
+                names,
+                sp,
+                len,
+                right,
+            );
         }
     }
     // a staff's one voice whose rests the program hid, timed by the other staves' columns,
@@ -2773,6 +2791,8 @@ fn read_system(
             let lens: Vec<Q> = (0..mine.len()).map(|i| len_of(i, b)).collect();
             let (len, right) = (&lens, Some(edges[b + 1]));
             crate::passing::between_staves(&per_bar[b], &mut all_voices[b], names, sp, len, right);
+            let (bar, read) = (&mut per_bar[b], &mut all_voices[b]);
+            crate::between::tuplets_between(bar, read, names, sp, len, right);
         }
     }
     crate::ties::settle(&mut all_voices, names);

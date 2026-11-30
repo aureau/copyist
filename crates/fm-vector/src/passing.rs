@@ -122,24 +122,82 @@ impl Search<'_> {
     }
 }
 
+/// The blank time of a staff from `from` to `to`, at `x`: one blank; or, where the line's notes
+/// on the other staff then (`whole`: the line, each event with its start) are in a tuplet that
+/// has notes on this staff too (`here`: those tuplets), the tuplet's time blank note for note,
+/// so that what this staff has of the tuplet is written in it (`3:2{ s/8 g8 a8 }`).
+fn blank(from: Q, to: Q, x: f64, whole: &[(&Ev, Q)], here: &[usize]) -> Option<Vec<Ev>> {
+    let mut out: Vec<Ev> = Vec::new();
+    let mut plain = Q::ZERO;
+    let mut t = from;
+    let flush = |plain: &mut Q, out: &mut Vec<Ev>| {
+        if !plain.is_zero() {
+            crate::write::plain_lengths(*plain).ok()?;
+            out.push(Ev::spacer(*plain, x));
+            *plain = Q::ZERO;
+        }
+        Some(())
+    };
+    for &(e, at) in whole {
+        let shared = e.tuplets.iter().any(|t| here.contains(&t.2));
+        if at < t || at >= to || e.grace.is_some() || !shared {
+            continue;
+        }
+        plain += at - t;
+        flush(&mut plain, &mut out)?;
+        let mut b = Ev::spacer(e.dur, x);
+        b.tuplets = e.tuplets.clone();
+        // (two of a triplet's eighths blank: a quarter's blank in it)
+        match out.last_mut() {
+            Some(l)
+                if l.tuplets == b.tuplets
+                    && l.dur == b.dur
+                    && crate::write::plain_lengths(l.written() + b.written())
+                        .is_ok_and(|p| p.len() == 1) =>
+            {
+                l.dur += b.dur
+            }
+            _ => out.push(b),
+        }
+        t = at + e.dur;
+    }
+    if t > to {
+        return None;
+    }
+    plain += to - t;
+    flush(&mut plain, &mut out)?;
+    Some(out)
+}
+
 /// The line's part on one staff as a voice: its notes and rests at their starts, blank time
-/// between them. `None` where a blank is of a length no rest could be written in.
-fn line_voice(part: &[(&Ev, Q)], len: Q) -> Option<Vec<Ev>> {
+/// between them (of a tuplet shared between the staves, in the tuplet: `whole` is the line on
+/// both staves). `None` where a blank is of a length no rest could be written in.
+fn line_voice(part: &[(&Ev, Q)], whole: &[(&Ev, Q)], len: Q) -> Option<Vec<Ev>> {
+    let here: Vec<usize> = part
+        .iter()
+        .flat_map(|(e, _)| e.tuplets.iter().map(|t| t.2))
+        .collect();
     let mut v: Vec<Ev> = Vec::new();
     let mut t = Q::ZERO;
     for &(e, at) in part {
         if at > t {
-            crate::write::plain_lengths(at - t).ok()?;
-            v.push(Ev::spacer(at - t, e.x - 0.01));
+            v.extend(blank(t, at, e.x - 0.01, whole, &here)?);
         }
         v.push(e.clone());
         t = at + e.takes();
     }
     if t < len {
-        crate::write::plain_lengths(len - t).ok()?;
-        v.push(Ev::spacer(len - t, v.last().map_or(0.0, |e| e.x + 0.01)));
+        let x = v.last().map_or(0.0, |e| e.x + 0.01);
+        v.extend(blank(t, len, x, whole, &here)?);
     }
     Some(v)
+}
+
+/// The line on both staves, in time.
+fn both<'a>(parts: &[Vec<(&'a Ev, Q)>; 2]) -> Vec<(&'a Ev, Q)> {
+    let mut all: Vec<(&Ev, Q)> = parts.iter().flatten().copied().collect();
+    all.sort_by_key(|a| a.1);
+    all
 }
 
 /// What a staff has besides the line where that does not fill the bar: one voice whose rests
@@ -163,7 +221,9 @@ fn beside_the_line(
     }
     let mut fixed: Vec<Mark> = p.others.to_vec();
     for (s, part) in parts.iter().enumerate() {
-        fixed.extend(columns::marks(&[line_voice(part, p.len)?]));
+        fixed.extend(columns::marks(&[
+            line_voice(part, &[], p.len).or_else(|| line_voice(part, &both(parts), p.len))?
+        ]));
         if let Some(vs) = p.read[s] {
             fixed.extend(columns::marks(vs));
         }
@@ -236,7 +296,13 @@ pub fn line_between(p: &Pair) -> Option<[Option<Vec<Vec<Ev>>>; 2]> {
         }
     }
     items.sort_by(|a, b| a.x.total_cmp(&b.x));
-    if items.len() > 48 || !(0..2).all(|s| items.iter().any(|i| i.staff == s && i.e.is_note())) {
+    // (a rest in a tuplet may be all a staff has of the line: `shared` says whose)
+    let has = |s: usize| {
+        items
+            .iter()
+            .any(|i| i.staff == s && (i.e.is_note() || !i.e.tuplets.is_empty()))
+    };
+    if items.len() > 48 || !(has(0) && has(1)) {
         return None;
     }
     for k in 0..items.len() {
@@ -280,15 +346,41 @@ pub fn line_between(p: &Pair) -> Option<[Option<Vec<Vec<Ev>>>; 2]> {
         .events
         .iter()
         .any(|evs| evs.iter().any(|e| e.on_staff.is_some()));
-    type Reading = (Vec<(usize, Q, Q, i32)>, [Option<Vec<Vec<Ev>>>; 2]);
+    type Reading = (Vec<(usize, Q, Q, i32)>, [Option<Vec<Vec<Ev>>>; 2], usize);
     let mut readings: Vec<Reading> = Vec::new();
     'chains: for chain in &search.found {
+        // (the line is on a staff with a note, or with a rest of a tuplet whose other notes
+        // are on the other staff)
+        let shared = |k: usize| {
+            chain.iter().any(|&o| {
+                items[o].staff != items[k].staff
+                    && items[o]
+                        .e
+                        .tuplets
+                        .iter()
+                        .any(|t| items[k].e.tuplets.iter().any(|u| u.2 == t.2))
+            })
+        };
         let on = |s: usize| {
             chain
                 .iter()
-                .any(|&k| items[k].staff == s && items[k].e.is_note())
+                .any(|&k| items[k].staff == s && (items[k].e.is_note() || shared(k)))
         };
         if !(on(0) && on(1)) {
+            continue;
+        }
+        // a tuplet's notes are one voice's: all in the line or none
+        let split = chain.iter().any(|&k| {
+            (0..items.len()).any(|o| {
+                !chain.contains(&o)
+                    && items[o]
+                        .e
+                        .tuplets
+                        .iter()
+                        .any(|t| items[k].e.tuplets.iter().any(|u| u.2 == t.2))
+            })
+        });
+        if split {
             continue;
         }
         let mut t = Q::ZERO;
@@ -365,7 +457,7 @@ pub fn line_between(p: &Pair) -> Option<[Option<Vec<Vec<Ev>>>; 2]> {
                 },
             };
             line.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.x.total_cmp(&b.0.x)));
-            let Some(v) = line_voice(&line, p.len) else {
+            let Some(v) = line_voice(&line, &both(&parts), p.len) else {
                 continue 'chains;
             };
             vs.push(v);
@@ -398,8 +490,22 @@ pub fn line_between(p: &Pair) -> Option<[Option<Vec<Vec<Ev>>>; 2]> {
             }
         }
         sig.sort();
-        if !readings.iter().any(|r| r.0 == sig) {
-            readings.push((sig, out));
+        // (of chains that give the notes the same starts, the one whose voices are each in
+        // tuplets or plain throughout: a tuplet's rest is not the plain voice's)
+        let mixed = all
+            .iter()
+            .flatten()
+            .filter(|v| {
+                v.iter().any(|e| timed(e) && e.tuplets.is_empty())
+                    && v.iter().any(|e| timed(e) && !e.tuplets.is_empty())
+            })
+            .count();
+        if let Some(r) = readings.iter_mut().find(|r| r.0 == sig) {
+            if mixed < r.2 {
+                *r = (sig, out, mixed);
+            }
+        } else {
+            readings.push((sig, out, mixed));
         }
     }
     match readings.len() {
@@ -516,7 +622,7 @@ fn rests_alone(run: &[Ev], others: &[Mark], sp: f64, len: Q) -> Option<Vec<Vec<E
         part.push((e, at));
         t = at + e.takes();
     }
-    let v = line_voice(&part, len)?;
+    let v = line_voice(&part, &[], len)?;
     v.iter().any(|e| e.rest == Rest::Blank).then(|| vec![v])
 }
 
@@ -607,6 +713,38 @@ mod tests {
         assert_eq!(shape(&b[0]).last(), Some(&(q, true)));
         // a bar the line does not fill: notes are missing, and nothing is read
         assert!(line_between(&pair(&upper, &lower, &[], 3)).is_none());
+    }
+
+    #[test]
+    fn a_tuplet_shared_between_the_staves_is_written_on_both() {
+        let (h, third) = (Q::int(2), Q::new(1, 3));
+        // 2/4: an eighth rest on the upper staff and two eighths on the lower are one triplet,
+        // three more on the lower another; under them the lower staff's half note
+        let mut r = rest(0.0, 10.0, third);
+        r.tuplets = vec![(3, 2, 7)];
+        let upper = vec![r];
+        let mut lower = vec![note(0.0, 46.0, h, false)];
+        for (k, x) in [3.0, 6.0, 9.0, 12.0, 15.0].into_iter().enumerate() {
+            let mut e = note(x, 40.0, third, true);
+            e.tuplets = vec![(3, 2, if k < 2 { 7 } else { 8 })];
+            lower.push(e);
+        }
+        let [a, b] = line_between(&pair(&upper, &lower, &[], 2)).unwrap();
+        let (a, b) = (a.unwrap(), b.unwrap());
+        // the upper staff: the rest, the triplet's other two thirds blank in it, a quarter blank
+        assert_eq!(a.len(), 1);
+        assert_eq!(
+            shape(&a[0]),
+            vec![(third, false), (third * Q::int(2), true), (Q::ONE, true)]
+        );
+        assert_eq!(a[0][1].tuplets, vec![(3, 2, 7)]);
+        assert!(a[0][2].tuplets.is_empty());
+        // the lower: its half note, and the line after a third's blank in the triplet
+        assert_eq!(b.len(), 2);
+        let line = b.iter().find(|v| v.len() > 1).unwrap();
+        assert_eq!(shape(line)[0], (third, true));
+        assert_eq!(line[0].tuplets, vec![(3, 2, 7)]);
+        assert_eq!(line.len(), 6);
     }
 
     #[test]

@@ -258,6 +258,11 @@ fn shapes(seen: &[Ev]) -> Vec<Shape> {
             continue;
         }
         let (a, n, _) = members[0].tuplets[0];
+        // (one shared with the part's other staff has only some of its notes here: no shape)
+        let shown: Q = members.iter().map(|e| e.written()).sum();
+        if !(shown / Q::int(a as i64)).is_power_of_two() {
+            continue;
+        }
         let shape = (
             a,
             n,
@@ -894,6 +899,24 @@ mod tests {
                 e
             })
             .collect()
+    }
+
+    #[test]
+    fn some_of_a_tuplet_shared_with_the_other_staff_is_no_shape() {
+        let (e, third) = (Q::new(1, 2), Q::new(1, 3));
+        // two beamed eighths of a triplet whose third note is on the part's other staff
+        let mut two = beamed_at(&[0.0, 3.0], third, 1);
+        for n in two.iter_mut() {
+            n.tuplets = vec![(3, 2, 5)];
+        }
+        assert!(shapes(&two).is_empty());
+        // all three here: a shape
+        let mut three = beamed_at(&[0.0, 3.0, 6.0], third, 1);
+        for n in three.iter_mut() {
+            n.tuplets = vec![(3, 2, 5)];
+        }
+        assert_eq!(shapes(&three).len(), 1);
+        assert_eq!(shapes(&three)[0].2[0], (e, true));
     }
 
     fn names() -> Vec<String> {

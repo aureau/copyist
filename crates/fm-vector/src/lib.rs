@@ -24,6 +24,7 @@
 //! a bar's rest and listed, saying where and why; a scan, or a PDF in a music font it does not
 //! know, is refused.
 
+mod between;
 mod columns;
 mod doubt;
 mod frac;

@@ -318,7 +318,8 @@ pub fn write_voice_held(
         match &e.rest {
             Rest::Bar => t.push('R'),
             Rest::Blank => {
-                let parts: Res<Vec<String>> = plain_lengths(e.dur)?
+                // (blank time in a tuplet is written as the tuplet's notes are: `3:2{ s/8 g8 a8 }`)
+                let parts: Res<Vec<String>> = plain_lengths(e.written())?
                     .into_iter()
                     .map(|d| dur_token(d).map(|s| format!("s/{s}")))
                     .collect();
@@ -610,6 +611,28 @@ mod tests {
         let late = vec![rest, ev(c5, Q::ONE)];
         let (line, _) = write_voice(&late, 0, &[], &ties_in, Q::ONE).unwrap();
         assert_eq!(line, "s/4 c5/4", "{line}");
+    }
+
+    #[test]
+    fn blank_time_in_a_tuplet_is_written_in_it() {
+        // a triplet whose first eighth is on the part's other staff: blank here, then two notes
+        let c5 = 5 * 7;
+        let third = Q::new(1, 3);
+        let mut v = vec![Ev::spacer(third, 0.0), ev(c5, third), ev(c5, third)];
+        for e in v.iter_mut() {
+            e.tuplets = vec![(3, 2, 7)];
+        }
+        v.push(ev(c5, Q::ONE));
+        let (line, _) = write_voice(&v, 0, &[], &BTreeMap::new(), Q::ONE).unwrap();
+        assert_eq!(line, "3:2{ s/8 c5/8 c5/8 } c5/4", "{line}");
+        // two thirds of it blank: a quarter's blank in the tuplet
+        v[1] = Ev::spacer(third * Q::int(2), 0.0);
+        v[1].tuplets = vec![(3, 2, 7)];
+        v[0] = ev(c5, third);
+        v[0].tuplets = vec![(3, 2, 7)];
+        v.remove(2);
+        let (line, _) = write_voice(&v, 0, &[], &BTreeMap::new(), Q::ONE).unwrap();
+        assert_eq!(line, "3:2{ c5/8 s/4 } c5/4", "{line}");
     }
 
     #[test]
