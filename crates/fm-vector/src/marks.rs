@@ -14,8 +14,8 @@ use crate::words::{words_of, Word};
 /// What runs on over a system's end.
 #[derive(Clone, Debug, Default)]
 pub struct Open {
-    /// Staves with a hairpin open.
-    pub hairpins: BTreeSet<String>,
+    /// Staves with a hairpin open, each with its number (1; 2 for a second at once on its staff).
+    pub hairpins: BTreeSet<(String, u8)>,
     /// Staves whose pedal is down.
     pub pedal: BTreeSet<String>,
     /// Staves under an ottava line.
@@ -218,39 +218,171 @@ fn hairpins(s: &Sys, bars: &mut Bars, open: &mut Open, used: &mut Vec<usize>) {
         }
     }
     pins.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let pins: Vec<Pin> = pins
+        .into_iter()
+        .map(|(cresc, staff, x0, x1)| Pin {
+            cresc,
+            staff,
+            x0,
+            x1,
+        })
+        .collect();
     // a hairpin from the system before runs on in one at this one's start, or ended there
-    let before = open.hairpins.clone();
-    let mut continued: BTreeSet<usize> = BTreeSet::new();
+    let mut number: Vec<u8> = vec![0; pins.len()];
+    for (name, n) in open.hairpins.clone() {
+        let Some(i) = s.names.iter().position(|m| *m == name) else {
+            continue;
+        };
+        let runs_on = (0..pins.len())
+            .find(|&k| pins[k].staff == i && pins[k].x0 < s.first_event && number[k] == 0);
+        match runs_on {
+            Some(k) => number[k] = n,
+            None => {
+                put_first(bars, i, hairpin_token("\\!", n));
+                open.hairpins.remove(&(name, n));
+            }
+        }
+    }
+    let continued: BTreeSet<usize> = (0..pins.len()).filter(|&k| number[k] != 0).collect();
+    number_hairpins(&pins, &mut number, 0.8 * sp);
     for (k, p) in pins.iter().enumerate() {
-        if p.2 < s.first_event
-            && before.contains(&s.names[p.1])
-            && !continued.iter().any(|&c| pins[c].1 == p.1)
-        {
-            continued.insert(k);
-        }
-    }
-    for (i, name) in s.names.iter().enumerate() {
-        if before.contains(name) && !continued.iter().any(|&c| pins[c].1 == i) {
-            put_first(bars, i, "\\!".into());
-            open.hairpins.remove(name);
-        }
-    }
-    for (k, &(cresc, i, x0, x1)) in pins.iter().enumerate() {
+        let (i, n) = (p.staff, number[k]);
         let name = &s.names[i];
         if !continued.contains(&k) {
-            put(
-                bars,
-                s,
-                i,
-                x0,
-                if cresc { "\\<" } else { "\\>" }.to_string(),
-            );
+            let tok = if p.cresc { "\\<" } else { "\\>" };
+            put(bars, s, i, p.x0, hairpin_token(tok, n));
         }
-        if x1 > s.right - 0.8 * sp {
-            open.hairpins.insert(name.clone());
+        if p.x1 > s.right - 0.8 * sp {
+            open.hairpins.insert((name.clone(), n));
         } else {
-            put(bars, s, i, x1, "\\!".into());
-            open.hairpins.remove(name);
+            put(bars, s, i, p.x1, hairpin_token("\\!", n));
+            open.hairpins.remove(&(name.clone(), n));
+        }
+    }
+}
+
+/// A hairpin: whether it opens to the right (a crescendo), its staff, its left and right ends.
+#[derive(Clone, Copy, Debug)]
+struct Pin {
+    cresc: bool,
+    staff: usize,
+    x0: f64,
+    x1: f64,
+}
+
+/// A hairpin's token with its number: the first on a staff plain (`\<`), a second open at once
+/// on the staff `\<2` (closed by `\!2`), and so on.
+fn hairpin_token(tok: &str, n: u8) -> String {
+    match n {
+        0 | 1 => tok.to_string(),
+        n => format!("{tok}{n}"),
+    }
+}
+
+/// Each hairpin's number (those 0 in `number` are given one): the lowest that no hairpin on its
+/// staff has that is open while it is. Two that only meet (one ends where the next begins,
+/// within `near`) are not open at once.
+fn number_hairpins(pins: &[Pin], number: &mut [u8], near: f64) {
+    let at_once = |a: &Pin, b: &Pin| a.staff == b.staff && a.x0 < b.x1 - near && b.x0 < a.x1 - near;
+    for k in 0..pins.len() {
+        if number[k] != 0 {
+            continue;
+        }
+        let busy: Vec<u8> = (0..pins.len())
+            .filter(|&j| j != k && number[j] != 0 && at_once(&pins[j], &pins[k]))
+            .map(|j| number[j])
+            .collect();
+        number[k] = (1..=9).find(|n| !busy.contains(n)).unwrap_or(1);
+    }
+}
+
+/// A hairpin's mark as a token: its number (1 where plain) and whether it is its end.
+fn hairpin_mark(tok: &str) -> Option<(u8, bool)> {
+    let rest = ["\\<", "\\>", "\\!"]
+        .iter()
+        .find_map(|m| tok.strip_prefix(m))?;
+    let n = match rest {
+        "" => 1,
+        d => d.parse().ok()?,
+    };
+    Some((n, tok.starts_with("\\!")))
+}
+
+/// A staff's hairpin marks in a bar, all on one voice's line. The marks were put on the notes
+/// they stand at before the staff's voices were told apart, so a hairpin may open at one
+/// voice's note and close at another's; the compiler takes a bar's marks a voice's line at a
+/// time, and a hairpin must open and close in the order written. In each bar the marks of one
+/// number go to the voice that has most of them (the first's, if none has more), each before
+/// that voice's first note or rest from where it stood on, or after its last.
+pub fn hairpins_in_one_voice(voices: &mut [Vec<Ev>]) {
+    // each mark: (its number, its end, when, voice, note, in `after`, its index there)
+    type Mark = (u8, bool, crate::frac::Q, usize, usize, bool, usize);
+    let onsets = |v: &[Ev]| -> Vec<crate::frac::Q> {
+        let mut t = crate::frac::Q::ZERO;
+        v.iter()
+            .map(|e| {
+                let at = t;
+                t += e.takes();
+                at
+            })
+            .collect()
+    };
+    let mut marks: Vec<Mark> = Vec::new();
+    for (vi, v) in voices.iter().enumerate() {
+        let on = onsets(v);
+        for (k, e) in v.iter().enumerate() {
+            for (after, toks) in [(false, &e.before), (true, &e.after)] {
+                let at = if after { on[k] + e.takes() } else { on[k] };
+                for (j, t) in toks.iter().enumerate() {
+                    if let Some((n, end)) = hairpin_mark(t) {
+                        marks.push((n, end, at, vi, k, after, j));
+                    }
+                }
+            }
+        }
+    }
+    let numbers: BTreeSet<u8> = marks.iter().map(|m| m.0).collect();
+    let mut moves: Vec<(Mark, usize)> = Vec::new();
+    for n in numbers {
+        let mut mine: Vec<&Mark> = marks.iter().filter(|m| m.0 == n).collect();
+        mine.sort_by_key(|m| (m.2, m.3));
+        let count = |vi: usize| mine.iter().filter(|m| m.3 == vi).count();
+        // (the voice with most; of those with as many, the first mark's)
+        let home = (mine.iter().map(|m| m.3))
+            .max_by_key(|&vi| (count(vi), vi == mine[0].3))
+            .unwrap_or(0);
+        moves.extend(mine.iter().filter(|m| m.3 != home).map(|m| (**m, home)));
+    }
+    // taken out from the back of each list, so the indices before them hold
+    moves.sort_by_key(|(m, _)| std::cmp::Reverse((m.3, m.4, m.5, m.6)));
+    let mut put: Vec<(crate::frac::Q, bool, usize, String)> = Vec::new();
+    for ((_, end, at, vi, k, after, j), home) in moves {
+        let e = &mut voices[vi][k];
+        let tok = if after {
+            e.after.remove(j)
+        } else {
+            e.before.remove(j)
+        };
+        put.push((at, end, home, tok));
+    }
+    put.sort_by_key(|p| p.0);
+    for (at, end, home, tok) in put {
+        let on = onsets(&voices[home]);
+        let v = &mut voices[home];
+        let k = (0..v.len()).find(|&k| v[k].grace.is_none() && on[k] >= at);
+        let (list, first) = match k {
+            Some(k) => (&mut v[k].before, true),
+            None => match v.iter_mut().rev().find(|e| e.grace.is_none()) {
+                Some(e) => (&mut e.after, false),
+                None => continue,
+            },
+        };
+        // (an end before the marks already there, a start after them: one hairpin ends where
+        // the next begins)
+        if end && first {
+            list.insert(0, tok);
+        } else {
+            list.push(tok);
         }
     }
 }
@@ -906,6 +1038,74 @@ fn texts(s: &Sys, bars: &mut Bars, words: &[Word], taken: &mut [bool]) -> Placed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hairpin_opened_at_one_voices_note_and_closed_at_anothers_is_one_voices() {
+        use crate::frac::Q;
+        let note = |x: f64, dur: Q| {
+            let g = Glyph {
+                code: 0xE0A4,
+                x0: x,
+                x1: x + 1.2,
+                y: 0.0,
+                size: 4.0,
+            };
+            let mut e = Ev::new(vec![g], None, Some(true));
+            e.dur = dur;
+            e
+        };
+        // the upper voice: two halves, the hairpin's end put before its second; the lower: four
+        // quarters, the hairpin's start before its first and another's start before its last
+        let mut upper = vec![note(0.0, Q::int(2)), note(20.0, Q::int(2))];
+        upper[1].before.push("\\!".into());
+        let mut lower: Vec<Ev> = (0..4).map(|k| note(10.0 * k as f64, Q::ONE)).collect();
+        lower[0].before.push("\\<".into());
+        lower[3].before.push("\\>".into());
+        let mut voices = vec![upper, lower];
+        hairpins_in_one_voice(&mut voices);
+        assert!(voices[0].iter().all(|e| e.before.is_empty()));
+        assert_eq!(voices[1][0].before, vec!["\\<"]);
+        assert_eq!(voices[1][2].before, vec!["\\!"]);
+        assert_eq!(voices[1][3].before, vec!["\\>"]);
+        // a second hairpin at once keeps to its own voice
+        voices[0][0].before.push("\\<2".into());
+        voices[0][1].before.push("\\!2".into());
+        hairpins_in_one_voice(&mut voices);
+        assert_eq!(voices[0][0].before, vec!["\\<2"]);
+        assert_eq!(voices[0][1].before, vec!["\\!2"]);
+    }
+
+    #[test]
+    fn a_hairpin_open_while_another_is_on_its_staff_is_numbered() {
+        let pin = |staff: usize, x0: f64, x1: f64| Pin {
+            cresc: true,
+            staff,
+            x0,
+            x1,
+        };
+        // on one staff: one over the bar, a second inside it, a third that begins where the
+        // first ends; and one on another staff at the same place
+        let pins = [
+            pin(0, 0.0, 50.0),
+            pin(0, 20.0, 40.0),
+            pin(0, 50.0, 80.0),
+            pin(1, 0.0, 50.0),
+        ];
+        let mut number = vec![0; 4];
+        number_hairpins(&pins, &mut number, 1.0);
+        assert_eq!(number, vec![1, 2, 1, 1]);
+        assert_eq!(hairpin_token("\\<", 1), "\\<");
+        assert_eq!(hairpin_token("\\!", 2), "\\!2");
+        // one that runs on from the system before as the second keeps its number, and a new
+        // one beside it is the first
+        let mut number = vec![2, 0, 0, 0];
+        number_hairpins(&pins, &mut number, 1.0);
+        assert_eq!(number, vec![2, 1, 1, 1]);
+        // and the compiler takes them
+        let text = "part P \"Piano\" piano\n\nkey 0 major\ntime 4/4\n\nbar 1\n\
+                    P.1: \\< c5/4 \\<2 d5 \\!2 e5 \\! f5\nP.2: R\n";
+        fm_transcribe::compile(text).unwrap();
+    }
 
     #[test]
     fn an_ottava_far_over_the_system_is_the_system_above_s() {

@@ -55,9 +55,9 @@ pub struct Ev {
     pub beam_polys: BTreeSet<usize>,
     /// Staff places tied on to the next note.
     pub tied: BTreeSet<i32>,
-    /// Staff places tied over the barline to a note of another voice: no tie the format can
-    /// write, but the note it lands on has this one's pitch.
-    pub tied_across: BTreeSet<i32>,
+    /// Staff places a tie lands on, from a note before it in whichever voice (`ties::settle`):
+    /// a note reached by ties alone takes no syllable.
+    pub landed: BTreeSet<i32>,
     pub marks: Vec<&'static str>,
     pub dynamic: Option<String>,
     pub slur_open: u32,
@@ -98,7 +98,7 @@ impl Ev {
             dur: Q::ZERO,
             beam_polys: BTreeSet::new(),
             tied: BTreeSet::new(),
-            tied_across: BTreeSet::new(),
+            landed: BTreeSet::new(),
             marks: Vec::new(),
             dynamic: None,
             slur_open: 0,

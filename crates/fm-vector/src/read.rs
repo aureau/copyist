@@ -513,8 +513,14 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
             let mut tries = 0;
             while let Err(e) = check(&done, &with) {
                 tries += 1;
+                // (as the notes were: lines the mender does not settle in a few tries go out)
+                let stuck =
+                    carry.partial && tries > 6 && (e.contains("hairpin") || e.contains("ottava"));
                 let mended = tries <= 48
-                    && (unpair(&mut done, &mut with, &e).is_some()
+                    && ((stuck
+                        && without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
+                            .is_some())
+                        || unpair(&mut done, &mut with, &e).is_some()
                         || (carry.partial
                             && without_lines_or_bars(&mut done, &mut with, &e, &mut blanked)
                                 .is_some()));
@@ -664,25 +670,6 @@ fn ends_by_a_head(x1: f64, cy: f64, heads: &[Glyph], sp: f64) -> bool {
     })
 }
 
-/// The places a tie over the barline may land on in a staff's bar: those of the note each of its
-/// voices starts with (the voices are numbered bar by bar, so the tie may land in another), but
-/// for a note with an accidental of its own there.
-fn first_places(voices: &[Vec<Ev>]) -> BTreeSet<i32> {
-    let mut to = BTreeSet::new();
-    for v in voices {
-        let first = v.iter().find(|e| e.grace.is_none());
-        if let Some(n) = first.filter(|e| e.is_note()) {
-            to.extend(
-                n.places
-                    .iter()
-                    .copied()
-                    .filter(|p| n.accs.get(p).is_none_or(|a| a.1)),
-            );
-        }
-    }
-    to
-}
-
 /// The score's key at each bar of a system: the one most of its staves are in, the key before
 /// where none is known.
 fn common_keys(keys: &crate::key::Keys, before: i32) -> Vec<i32> {
@@ -719,6 +706,8 @@ struct SystemRead {
     slur_stems: BTreeMap<String, Option<bool>>,
     slurs_in_left: BTreeMap<String, u32>,
     ties_out: BTreeMap<(String, usize), BTreeMap<i32, i32>>,
+    /// staff -> the places tied over the system's end, from whichever of its voices.
+    tied_over: BTreeMap<String, BTreeSet<i32>>,
     opens_with: Option<&'static str>,
     prev_time: (i64, i64),
     /// Each staff's clef at the system's end (a clef changed inside it).
@@ -2073,8 +2062,12 @@ fn read_system(
         let now: Vec<crate::times::Time> = times.at.iter().map(|t| t[b]).collect();
         crate::columns::unread_misread_in(voices, sp, &crate::times::scales(&now));
     }
-    untie_strays(&mut all_voices);
+    crate::ties::settle(&mut all_voices, names);
+    for vs in all_voices.iter_mut().flatten().flatten() {
+        marks::hairpins_in_one_voice(vs);
+    }
     let mut ties = carry.ties.clone();
+    let mut tied_over: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
     let mut number = first_number;
     let nb = groups.len();
     for b in 0..nb {
@@ -2180,6 +2173,9 @@ fn read_system(
                 }
                 _ => vs,
             };
+            if b + 1 == nb {
+                tied_over.insert(name.clone(), crate::ties::over_the_end(&vs));
+            }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());
             for (vi, v) in vs.iter().enumerate() {
@@ -2268,6 +2264,7 @@ fn read_system(
         slur_stems,
         slurs_in_left,
         ties_out: ties,
+        tied_over,
         opens_with: opens_with.or(first_bar_start),
         bars,
     })
@@ -2300,6 +2297,8 @@ fn place_words(
         }
         let mut kinds: Vec<(usize, K)> = Vec::new();
         let mut sung_x = Vec::new();
+        // (a note a tie lands on takes none, whichever voice the tie came from: `ties::settle`
+        // marked them; into the system's first note, the ties the system before left)
         let mut tie_in = carry.lyric_ties.get(name).cloned().unwrap_or_default();
         for (b, bar) in read.bars.iter().enumerate() {
             for e in &bar.staves[i].1 {
@@ -2311,17 +2310,17 @@ fn place_words(
                     tie_in.clear();
                     continue;
                 }
-                let places: BTreeSet<i32> = e.places.iter().copied().collect();
-                if !places.is_empty() && places.is_subset(&tie_in) {
+                if crate::ties::tied_into(e, &tie_in) {
                     kinds.push((b, K::Tied));
                 } else {
                     kinds.push((b, K::Sung));
                     sung_x.push((e.left() + e.right()) / 2.0);
                 }
-                tie_in = e.tied.clone();
+                tie_in.clear();
             }
         }
-        carry.lyric_ties.insert(name.clone(), tie_in);
+        let over = read.tied_over.get(name).cloned().unwrap_or_default();
+        carry.lyric_ties.insert(name.clone(), over);
         // verse lines with words on few notes are stray marks, when there are others
         let syl_lines: Vec<Vec<lyrics::Syl>> = lines
             .iter()
@@ -2534,6 +2533,7 @@ fn without_lines(done: &mut String, text: &mut String, msg: &str) -> Option<&'st
     } else {
         return None;
     };
+    let hairpin = msg.contains("hairpin");
     // (a mark is a token of its own on a voice's line)
     let strip = |s: &mut String, from_bar: Option<&str>| -> bool {
         let mut out = String::with_capacity(s.len());
@@ -2555,7 +2555,9 @@ fn without_lines(done: &mut String, text: &mut String, msg: &str) -> Option<&'st
             let kept: Vec<&str> = body
                 .split(' ')
                 .filter(|t| {
-                    let is = !quoted && marks.contains(t);
+                    // (a hairpin's mark may have its number: `\\<2`, `\\!2`)
+                    let plain = t.trim_end_matches(|c: char| hairpin && c.is_ascii_digit());
+                    let is = !quoted && marks.contains(&plain);
                     if t.matches('"').count() % 2 == 1 {
                         quoted = !quoted;
                     }
@@ -3030,6 +3032,13 @@ fn untie_in(line: &str, pitch: Option<&str>) -> Option<String> {
     best
 }
 
+/// The number written after a hairpin's mark at `k` (`\<2`, `\!2`: "2"; plain: none).
+fn mark_number(s: &str, k: usize) -> String {
+    (s[k + 2..].chars())
+        .take_while(|c| c.is_ascii_digit())
+        .collect()
+}
+
 /// A compile error naming a slur or a tie that does not pair: that mark taken out of the
 /// system's text, or of the text before it. What was taken out, or None.
 fn unpair(done: &mut String, text: &mut String, msg: &str) -> Option<String> {
@@ -3104,7 +3113,15 @@ fn unpair(done: &mut String, text: &mut String, msg: &str) -> Option<String> {
         let rest = &msg[k + ": a hairpin opens on ".len()..];
         let (staff, rest) = rest.split_once(" while one from bar ")?;
         let from: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let pick = |v: Vec<usize>| -> Option<usize> {
+        // (of the hairpins of the number the message names: `close it with \!2`)
+        let nth: String = (msg.split("close it with \\!").nth(1).unwrap_or(""))
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let pick = |s: &str, v: Vec<usize>| -> Option<usize> {
+            let v: Vec<usize> = (v.into_iter())
+                .filter(|&k| mark_number(s, k) == nth)
+                .collect();
             if from == bar {
                 v.get(1).copied()
             } else {
@@ -3112,25 +3129,28 @@ fn unpair(done: &mut String, text: &mut String, msg: &str) -> Option<String> {
             }
         };
         let opens = ["\\<", "\\>"];
-        if let Some(k) = pick(staff_marks(text, &bar, staff, &opens)) {
-            text.insert_str(k, "\\! ");
+        let close = format!("\\!{nth} ");
+        if let Some(k) = pick(text, staff_marks(text, &bar, staff, &opens)) {
+            text.insert_str(k, &close);
         } else {
-            let k = pick(staff_marks(done, &bar, staff, &opens))?;
-            done.insert_str(k, "\\! ");
+            let k = pick(done, staff_marks(done, &bar, staff, &opens))?;
+            done.insert_str(k, &close);
         }
         return Some(format!("a hairpin's end (bar {bar})"));
     }
-    if let Some(k) = msg.find(": \\! closes no hairpin on ") {
+    if let Some(at) = msg.find(" closes no hairpin on ") {
+        // "bar 12: \! closes no hairpin on P.1", or `\!2` for a second hairpin's end
+        let k = msg[..at].rfind(": \\!")?;
+        let nth = &msg[k + 4..at];
         let bar: String = msg[..k].rsplit(' ').next()?.to_string();
-        let staff = msg[k + ": \\! closes no hairpin on ".len()..].trim();
+        let staff = msg[at + " closes no hairpin on ".len()..].trim();
         let cut = |s: &mut String| -> bool {
-            match staff_marks(s, &bar, staff, &["\\!"]).first() {
-                Some(&k) => {
-                    let end = if s[k + 2..].starts_with(' ') {
-                        k + 3
-                    } else {
-                        k + 2
-                    };
+            let ends = staff_marks(s, &bar, staff, &["\\!"]);
+            match ends.into_iter().find(|&k| mark_number(s, k) == nth) {
+                Some(k) => {
+                    // (with its number, and the space after it)
+                    let end = k + 2 + nth.len();
+                    let end = end + usize::from(s[end..].starts_with(' '));
                     s.replace_range(k..end, "");
                     true
                 }
@@ -3216,8 +3236,7 @@ fn lost_with_the_other_staff(
     lost
 }
 
-/// A bar's voices, staff by staff, or why a staff's could not be timed.
-type BarVoices = Vec<Result<Vec<Vec<Ev>>, String>>;
+use crate::ties::BarVoices;
 
 /// Whether ledger lines from a staff's edge at `from`, going `dir` (1 down, -1 up), reach a
 /// head: it is on the last of them or just past it.
@@ -3278,67 +3297,6 @@ fn rests_held(vs: &[Vec<Ev>]) -> Option<Q> {
                 .max()
         })
         .flatten()
-}
-
-/// Ties drawn to a note of another voice (two voices on a staff): a tie whose voice's next note,
-/// in the bar or the next, does not have its place is not this voice's, and is dropped. So is one
-/// to a note with an accidental of its own there: the pitch changes, and the curve is a slur's.
-fn untie_strays(all: &mut [BarVoices]) {
-    let staves = all.first().map_or(0, |b| b.len());
-    for st in 0..staves {
-        for vi in 0..2 {
-            // the voice's notes in order, as (bar, index)
-            let mut seq: Vec<(usize, usize)> = Vec::new();
-            for (b, bar) in all.iter().enumerate() {
-                match bar.get(st) {
-                    Some(Ok(vs)) => match vs.get(vi) {
-                        Some(v) => seq.extend(
-                            (0..v.len())
-                                .filter(|&k| v[k].is_note() && v[k].grace.is_none())
-                                .map(|k| (b, k)),
-                        ),
-                        None => seq.push((b, usize::MAX)), // the voice stops: nothing to check
-                    },
-                    _ => seq.push((b, usize::MAX)),
-                }
-            }
-            for w in seq.windows(2) {
-                let ((ba, ka), (bb, kb)) = (w[0], w[1]);
-                if ka == usize::MAX || kb == usize::MAX {
-                    continue;
-                }
-                let next: BTreeSet<i32> = match &all[bb][st] {
-                    Ok(vs) => {
-                        let n = &vs[vi][kb];
-                        let to: BTreeSet<i32> = n
-                            .places
-                            .iter()
-                            .copied()
-                            .filter(|p| n.accs.get(p).is_none_or(|a| a.1))
-                            .collect();
-                        to
-                    }
-                    Err(_) => continue,
-                };
-                // (one over the barline may land in another voice there, where this voice's next
-                // note is at another place: the pitch goes with it)
-                let across = match &all[bb][st] {
-                    Ok(vs) if bb > ba => {
-                        let mut to = first_places(vs);
-                        to.retain(|p| !vs[vi][kb].places.contains(p));
-                        to
-                    }
-                    _ => BTreeSet::new(),
-                };
-                if let Ok(vs) = &mut all[ba][st] {
-                    let e = &mut vs[vi][ka];
-                    e.tied_across = e.tied.difference(&next).copied().collect();
-                    e.tied_across.retain(|p| across.contains(p));
-                    e.tied.retain(|p| next.contains(p));
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3647,6 +3605,26 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_hairpin_is_mended_whole() {
+        // an end with no start goes with its number
+        let mut done = String::new();
+        let mut text = "bar 3\nP.1: c5/2 \\!2 d5/2\n".to_string();
+        let msg = "bar 3: \\!2 closes no hairpin on P.1";
+        assert!(unpair(&mut done, &mut text, msg).is_some());
+        assert_eq!(text, "bar 3\nP.1: c5/2 d5/2\n");
+        // (the plain one's end is not the numbered one's)
+        let mut text = "bar 3\nP.1: \\< c5/2 \\! \\!2 d5/2\n".to_string();
+        let msg = "bar 3: \\!2 closes no hairpin on P.1";
+        assert!(unpair(&mut done, &mut text, msg).is_some());
+        assert_eq!(text, "bar 3\nP.1: \\< c5/2 \\! d5/2\n");
+        // and one opened over another of its number is closed by that number first
+        let mut text = "bar 3\nP.1: \\< \\<2 c5/2 \\<2 d5/2 \\!2 \\!\n".to_string();
+        let msg = "bar 3: a hairpin opens on P.1 while one from bar 3 is open (close it with \\!2)";
+        assert!(unpair(&mut done, &mut text, msg).is_some());
+        assert_eq!(text, "bar 3\nP.1: \\< \\<2 c5/2 \\!2 \\<2 d5/2 \\!2 \\!\n");
+    }
+
+    #[test]
     fn hairpins_that_pair_with_nothing_are_left_out_of_their_system() {
         let mut done = "bar 1\nP.1: \\< c4/1\n".to_string();
         let mut text = "bar 2\nP.1: c4/2 \\> d4/2 \\!\nP.2: ^\"a \\< b\" c3/1\n".to_string();
@@ -3729,6 +3707,7 @@ mod tests {
             slur_stems: BTreeMap::new(),
             slurs_in_left: BTreeMap::new(),
             ties_out: BTreeMap::new(),
+            tied_over: BTreeMap::new(),
             opens_with: None,
             bars: vec![bar],
         };
@@ -3781,6 +3760,7 @@ mod tests {
             slur_stems: BTreeMap::new(),
             slurs_in_left: BTreeMap::new(),
             ties_out: BTreeMap::new(),
+            tied_over: BTreeMap::new(),
             opens_with: None,
             bars: vec![bar(1, (6, 8)), bar(2, (2, 4)), bar(3, (2, 4))],
         };
@@ -4106,40 +4086,6 @@ mod tests {
         assert_eq!(into, [(28, -1), (30, 0)].into_iter().collect());
         assert!(!ties.contains_key(&("P.1".to_string(), 2)));
         assert!(ties.contains_key(&("P.2".to_string(), 1)));
-    }
-
-    #[test]
-    fn a_tie_over_the_barline_into_another_voice_carries_its_pitch() {
-        let at = |x: f64, place: i32| {
-            let mut e = ev(x, Q::ONE, false);
-            e.places = vec![place];
-            e.place_of = vec![place];
-            e
-        };
-        // one voice, its last note (d5) tied; the next bar's upper voice starts on a4 and its
-        // lower on d5: no tie the upper voice can have, but the lower's d5 is the tied one
-        let mut last = at(10.0, 36);
-        last.tied.insert(36);
-        let mut all: Vec<BarVoices> = vec![
-            vec![Ok(vec![vec![at(0.0, 30), last]])],
-            vec![Ok(vec![vec![at(20.0, 33)], vec![at(20.0, 36)]])],
-        ];
-        untie_strays(&mut all);
-        let e = &all[0][0].as_ref().unwrap()[0][1];
-        assert!(e.tied.is_empty());
-        assert_eq!(e.tied_across.iter().copied().collect::<Vec<_>>(), vec![36]);
-        // where the lower voice's d5 has an accidental of its own, nothing is carried
-        let mut last = at(10.0, 36);
-        last.tied.insert(36);
-        let mut own = at(20.0, 36);
-        own.accs.insert(36, (1, false));
-        let mut all: Vec<BarVoices> = vec![
-            vec![Ok(vec![vec![last]])],
-            vec![Ok(vec![vec![at(20.0, 33)], vec![own]])],
-        ];
-        untie_strays(&mut all);
-        let e = &all[0][0].as_ref().unwrap()[0][0];
-        assert!(e.tied.is_empty() && e.tied_across.is_empty());
     }
 
     #[test]
