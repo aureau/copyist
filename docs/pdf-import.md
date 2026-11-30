@@ -246,6 +246,57 @@ inside the bar). Known and not mended: a bar so long that it runs on over a
 system's end is read as a bar to each system (one kept-back score, 72
 staves' bars made of 26 bars' worth).
 
+**A fresh set** (round 6, reader f1e415a). Both sets above have been scored many
+times, so a third was picked from songs neither had (`measure.py pick` with
+`EXCLUDE` naming both and `FMV_NAMES`), engraved the same way and scored once:
+
+| | fresh (296 scores, 57,677 staves' bars) | without the 6 scores that hide staves (290, 54,002) |
+| --- | --- | --- |
+| right | 96.3% | 98.1% |
+| unread, and said so | 1.4% | 1.5% |
+| wrong | 1.4% (829 bars) | 0.4% (201 bars) |
+| staves counted otherwise, or a bar with none in the reading | 0.8% | 0.1% |
+| of the bars given as read, right | 98.53% | 99.62% |
+| scores whole and right | 105 | 105 |
+
+Three scores hold 628 of the 829 wrong bars, and a fourth is read with a staff too
+few: all four leave empty staves out of some systems (2 to 6 staves a system), and
+the staves a short system shows are given to the wrong parts, so a staff's notes
+stand on its neighbour (`wrongs.py --counts`: as many bars read empty as bars with
+notes the key has none for). Only 2 of the worked-on set's 298 scores hide staves,
+and both read; a voice left out over a piano is told rightly, one of two voices or
+of two pianos is not. The working set's 34 scores of four staves or more, engraved
+with `styles/hidden.mss`, go from 24 wrong bars to 332 the same way. `unreads.py`
+counts why bars were left unread; neither it nor `wrongs.py --counts` shows a bar,
+so both are safe on a set kept back.
+
+**Other engravings** (`measure.py engrave STYLE`, `styles.py`). The fresh set's
+first 100 scores (17,899 staves' bars), engraved by MuseScore with a style file
+each, against the same scores as first engraved (Leland, 1.75 mm
+staff space):
+
+| style | right | wrong | unread | of read, right | right to wrong | right to unread |
+| --- | --- | --- | --- | --- | --- | --- |
+| as first engraved | 98.0% | 39 | 312 | 99.78% | | |
+| `bravura` (font) | 97.9% | 40 | 330 | 99.77% | 3 | 29 |
+| `emmentaler` (font) | 97.9% | 36 | 335 | 99.80% | 4 | 33 |
+| `petaluma` (handwritten font) | 97.8% | 73 | 322 | 99.58% | 39 | 28 |
+| `tight` (notes 0.05 space apart, 7 pt words) | 97.2% | 82 | 417 | 99.53% | 39 | 132 |
+| `small` (A5, 1.3 mm) | 98.0% | 45 | 310 | 99.74% | 4 | 19 |
+| `large` (9 by 12 in, 2.2 mm) | 97.8% | 42 | 354 | 99.76% | 5 | 67 |
+| `hidden` (empty staves left out) | 98.0% | 39 | 312 | 99.78% | 0 | 0 |
+
+Font, page and staff size do not matter: some thirty bars go unread and a dozen
+come back with any new line breaking. Three faults showed. In Petaluma the
+accidental of a system's first note, set close after the clef, is lost (30 of its
+39 new wrong bars). Set tight, a head that touches the stem of the note before it
+is read on that stem too, as a chord, and again as itself (27 of 39, and
+most of the bars given up). The three sharps of a chord that opens a system,
+stacked after the clef, are taken for a key signature that cannot be made out; the
+score has no signature, so nothing after it makes the key known again and the
+staff stays unread to the score's end (48 bars of one score, in `tight` and
+`large`, where the line breaks put that chord first).
+
 **The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
 ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most
 printed through Windows' PDF printer; 64 Doremi; about 50 capella's; 30
@@ -254,7 +305,22 @@ others. Of the 181 older-font PDFs refused, 111 are in a font the reader
 has no table for (about 50 of them draw their music as pictures or
 outlines). The older fonts have no answer keys; the
 same song printed in two keys (73 pairs, 7,643 staves' bars) is compared
-instead, rhythm to rhythm and pitches a constant interval apart.
+instead, rhythm to rhythm and pitches a constant interval apart
+(`tools/measure/pairs.py`). With the reader of round 6 (405 of the 545 older-font
+PDFs read in part, 85 pairs):
+
+| music font | pairs | staves' bars | rhythm | octave | step | accidental | agree |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Sibelius's through Windows' printer (names taken away) | 55 | 6,056 | 11 | 81 | 63 | 18 | 97.1% |
+| Opus (Sibelius) | 21 | 3,010 | 36 | 0 | 14 | 6 | 98.1% |
+| unnamed TrueType (one song in three keys) | 9 | 1,418 | 48 | 218 | 147 | 71 | 65.9% |
+| SMuFL (the 102) | 7 | 801 | 13 | 1 | 0 | 3 | 97.9% |
+
+On the 73 pairs first compared, 628 staves' bars differed then and 395 now (rhythm
+134 to 35, accidentals 150 to 45, pitch 344 to 315). What differs sits in a few
+songs: one whose printings do not have the same clef changes (all 81 octaves),
+one whose C minor printing differs from its other two throughout. A difference
+is one reading's fault or the two printings'; agreement is no proof.
 
 **Measured against answers.** Six of the PDFs have the MusicXML their
 program exported beside them (four songs, two in two keys). Compared bar

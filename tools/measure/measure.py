@@ -2,10 +2,16 @@
 and compared with what MuseScore engraved, one staff's bar at a time (docs/pdf-import.md, "Measured").
 
   measure.py pick N SEED     choose N scores from FMV_SOURCES into the set's src/, write its set.tsv
-  measure.py engrave         MuseScore: src/* -> pdf/*.pdf, and back/*.musicxml (the key: the score
+  measure.py engrave [STYLE] MuseScore: src/* -> pdf/*.pdf, and back/*.musicxml (the key: the score
                              as MuseScore took it in and engraved it)
-  measure.py read            the reader on every PDF -> out/ID.fmn, ID.musicxml and ID.log
-  measure.py score           compare, print the measure, write score.tsv and wrong.tsv
+  measure.py read [STYLE]    the reader on every PDF -> out/ID.fmn, ID.musicxml and ID.log
+  measure.py score [STYLE]   compare, print the measure, write score.tsv and wrong.tsv
+
+With STYLE the set is engraved with the MuseScore style file STYLE.mss (looked for in the set's
+folder, then in tools/measure/styles: another music font, spacing, page and staff size), into
+pdf-STYLE/ and back-STYLE/, read into out-STYLE/ and scored into score-STYLE.tsv and
+wrong-STYLE.tsv: the same scores as another engraver's hand would set them. styles.py puts the
+styles' scores side by side.
 
 From the environment:
   MUSESCORE     MuseScore 4's executable (to engrave)
@@ -15,7 +21,11 @@ From the environment:
   GENDIR        the set's folder (default: target/measure/set)
   GENOUT        where this run's readings and scores go (default: GENDIR), so several readers can be
                 measured on one set
-  EXCLUDE       with pick: another set's set.tsv, whose scores are left out (a set kept back)
+  EXCLUDE       with pick: other sets' set.tsv (or plain lists of file names, one a line),
+                separated by the path separator, whose scores are left out (a set kept back)
+  FMV_NAMES     with pick: a regular expression a score's file name must start with
+  FMV_FIRST     with engrave, read and score: only the set's first N scores (a style is tried on
+                a part of a set; pick's order is random, so the first N are a sample)
 
 A staff's bar is right when its notes (each one's start, pitch as spelled and length; grace notes
 and rests apart) are the key's; unread when the reader left it as a rest and said so; wrong
@@ -25,7 +35,8 @@ bars are paired by what they hold, and a bar of the key with no partner is misco
 (miscounted.tsv says which).
 
 Keep two sets: one to work on and one kept back (EXCLUDE), read only to score a finished change.
-A fix made by looking at a set's wrong bars says little about that set."""
+A fix made by looking at a set's wrong bars says little about that set. A kept-back set that has
+been scored many times is itself worn: pick a fresh one (EXCLUDE both) now and then."""
 import collections, json, os, random, re, shutil, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -57,12 +68,17 @@ def pick(n, seed):
     os.makedirs(os.path.join(G, "src"), exist_ok=True)
     rnd = random.Random(seed)
     taken = set()
-    if os.environ.get("EXCLUDE"):
-        taken = {os.path.basename(l.split(chr(9))[2].strip()) for l in open(os.environ["EXCLUDE"], encoding="utf-8")}
+    for listed in os.environ.get("EXCLUDE", "").split(os.pathsep):
+        if listed:
+            for l in open(listed, encoding="utf-8"):
+                c = l.rstrip("\r\n").split("\t")
+                # a set.tsv's third column is the path; a plain list has the name alone
+                taken.add(re.split(r"[\\/]", c[2] if len(c) > 2 else c[0])[-1].strip())
+    names = re.compile(os.environ.get("FMV_NAMES", ""))
     found = []
     for d in SOURCES:
         for f in sorted(os.listdir(d)):
-            if f.endswith((".mxl", ".musicxml")) and f not in taken:
+            if f.endswith((".mxl", ".musicxml")) and f not in taken and names.match(f):
                 found.append((os.path.join(d, f), os.path.basename(d)))
     chosen = rnd.sample(found, min(n, len(found)))
     with open(os.path.join(G, "set.tsv"), "w", encoding="utf-8") as o:
@@ -74,7 +90,16 @@ def pick(n, seed):
 
 
 def ids():
-    return [l.split("\t")[0] for l in open(os.path.join(G, "set.tsv"), encoding="utf-8")]
+    all_ids = [l.split("\t")[0] for l in open(os.path.join(G, "set.tsv"), encoding="utf-8")]
+    first = os.environ.get("FMV_FIRST")
+    return all_ids[:int(first)] if first else all_ids
+
+
+def style_file(style):
+    for d in (G, os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles")):
+        if os.path.exists(os.path.join(d, style + ".mss")):
+            return os.path.join(d, style + ".mss")
+    sys.exit(f"no style file {style}.mss in the set's folder or tools/measure/styles")
 
 
 def src_of(i):
@@ -98,11 +123,11 @@ def engrave(style):
             # the PDF, and the score as MuseScore took it in, written out again
             jobs.append({"in": src_of(i), "out": [pdf, os.path.join(back, i + ".musicxml")]})
     for k in range(0, len(jobs), 40):
-        job = os.path.join(G, "job.json")
+        job = os.path.join(G, "job" + ("-" + style if style else "") + ".json")
         json.dump(jobs[k:k + 40], open(job, "w"))
         cmd = [MSCORE, "-j", job]
         if style:
-            cmd += ["-S", os.path.join(G, style + ".mss")]
+            cmd += ["-S", style_file(style)]
         try:
             subprocess.run(cmd, capture_output=True, timeout=1800)
         except subprocess.TimeoutExpired:
@@ -140,7 +165,11 @@ def read(style):
         os.remove(os.path.join(out, f))
     with ThreadPoolExecutor(8) as ex:
         list(ex.map(one, ids()))
-    print("read", len([f for f in os.listdir(out) if f.endswith(".log")]))
+    logs = [f for f in os.listdir(out) if f.endswith(".log")]
+    print("read", len(logs))
+    unrun = [f for f in logs if "the reader could not be run" in open(os.path.join(out, f), encoding="utf-8").read()]
+    if unrun:
+        print(f"WARNING: the reader could not be run on {len(unrun)} ({' '.join(sorted(unrun)[:8])}): read again")
 
 
 def load_xml(path):
