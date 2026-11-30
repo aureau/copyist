@@ -440,8 +440,7 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         };
         // a curve run off the system before that its next system does not take up as a tie (no
         // note there at its place) was a slur's or a mark's: the tie goes
-        // and a slur or tie that pairs with nothing (a curve misread, or one the format cannot
-        // carry from voice to voice) is taken out, and said
+        // and a slur or tie that pairs with nothing (a curve misread) is taken out, and said
         let mut tries = 0;
         let first = read.last_bar - read.bars.len() as i64 + 1;
         let mut notes_text = notes_text;
@@ -663,6 +662,36 @@ fn curve_ends_by((x0, y0, y1): (f64, f64, f64), from: &Glyph, sp: f64) -> bool {
     let off = (y0 - from.y).abs().min((y1 - from.y).abs());
     let after = x0 - from.x1;
     off < 0.8 * sp && after < 0.5 * sp && (after > -0.1 * sp || off > 0.5 * sp)
+}
+
+/// Whether a curve's right end is at a head: just before it, or over its left part.
+fn ends_at(x1: f64, h: &Glyph, sp: f64) -> bool {
+    let d = h.x0 - x1;
+    -1.5 * sp < d && d < 0.8 * sp
+}
+
+/// Whether a curve (its left and right edges, its top and bottom) is a tie that leaves a note
+/// and lands on none, the note left to ring: it starts as a tie does by one of the note's heads
+/// ([`curve_ends_by`]), is flat and of the two staff spaces such a tie is drawn at (a tie to a
+/// note is as long as the way there, a slur rises or falls with its notes), and no head stands
+/// at its height where it ends (`lands`). Not a small note's: its slur to the note it leads to
+/// is as short.
+fn rings_on(
+    (x0, x1, y0, y1): (f64, f64, f64, f64),
+    e: &Ev,
+    lands: &dyn Fn(&Glyph) -> bool,
+    sp: f64,
+) -> bool {
+    let cy = (y0 + y1) / 2.0;
+    let head = (e.heads.iter()).min_by(|p, q| (p.y - cy).abs().total_cmp(&(q.y - cy).abs()));
+    let Some(head) = head.filter(|_| e.grace.is_none()) else {
+        return false;
+    };
+    let (wide, high) = ((x1 - x0) / sp, (y1 - y0) / sp);
+    curve_ends_by((x0, y0, y1), head, sp)
+        && (1.95..2.05).contains(&wide)
+        && high < 0.65
+        && !lands(head)
 }
 
 /// A curve starts by a head of a chord whose heads stand on both sides of the stem (a second in
@@ -2048,6 +2077,23 @@ fn read_system(
             .copied()
             .filter(|&t| ev(t).x < b_x + 1.0 * sp)
             .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+        // a tie that lands on no note (laissez vibrer): the note is left to ring (`-lv`)
+        if let Some(a) = a {
+            let later = notes.iter().any(|&u| ev(u).x > ev(a).x + 0.5 * sp);
+            let lands = |h: &Glyph| {
+                (notes.iter().filter(|&&u| u != a))
+                    .flat_map(|&u| ev(u).heads.iter())
+                    .any(|o| (o.y - h.y).abs() < 0.2 * sp && ends_at(c.x1, o, sp))
+            };
+            let within = c.x1 < right - 2.0 * sp && later;
+            if within && rings_on((c.x0, c.x1, c.y0, c.y1), ev(a), &lands, sp) {
+                let marks = &mut per_bar[a.0][si][a.1].marks;
+                if !marks.contains(&"-lv") {
+                    marks.push("-lv");
+                }
+                continue;
+            }
+        }
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
             // one running off the system's end is a tie only if it is flat and passes over no
@@ -3954,6 +4000,32 @@ mod tests {
             right: 100.0,
             breaks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_short_flat_tie_that_reaches_no_head_leaves_its_note_to_ring() {
+        let head = |x: f64, y: f64| Glyph {
+            code: 0xE0A4,
+            x0: x,
+            x1: x + 1.2,
+            y,
+            size: 4.0,
+        };
+        let note = Ev::new(vec![head(10.0, 20.0)], None, Some(true));
+        let nothing = |_: &Glyph| false;
+        // two spaces long from the head's middle, 0.73 under it and 0.54 deep
+        let curve = (10.6, 12.6, 20.73, 21.27);
+        assert!(rings_on(curve, &note, &nothing, 1.0));
+        // one that reaches a head at its height is a tie to it; a longer one, or one that
+        // rises, is a slur; a small note's is its slur to its note
+        assert!(!rings_on(curve, &note, &|_| true, 1.0));
+        assert!(!rings_on((10.6, 14.0, 20.73, 21.27), &note, &nothing, 1.0));
+        assert!(!rings_on((10.6, 12.6, 19.9, 21.27), &note, &nothing, 1.0));
+        let mut small = note.clone();
+        small.grace = Some(false);
+        assert!(!rings_on(curve, &small, &nothing, 1.0));
+        // where the curve ends: just before a head, or over its left part
+        assert!(ends_at(12.6, &head(12.9, 20.0), 1.0) && !ends_at(12.6, &head(14.5, 20.0), 1.0));
     }
 
     #[test]

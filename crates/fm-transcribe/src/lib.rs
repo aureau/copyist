@@ -1319,6 +1319,8 @@ const MARKS: &[(&str, &str)] = &[
     ("plop", "plop"),
     ("doit", "doit"),
     ("falloff", "falloff"),
+    // a tie that lands on no note (laissez vibrer)
+    ("lv", "let-ring"),
     // ornaments
     ("invturn", "inverted-turn"),
     ("delayedturn", "delayed-turn"),
@@ -1786,6 +1788,9 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                         };
                         if w == "harm" && pitches == 0 {
                             bail!("{t}: a rest has no harmonic");
+                        }
+                        if w == "lv" && pitches == 0 {
+                            bail!("{t}: a rest does not ring on");
                         }
                         if w == "aharm" && !(2..=3).contains(&pitches) {
                             bail!(
@@ -4335,6 +4340,10 @@ fn write_note(
         if tie_start {
             no.push_str("<tied type=\"start\"/>");
         }
+        // (left to ring: a tie's curve from each of its notes, landing on none)
+        if p.is_some() && ev.articulations.iter().any(|a| a == "let-ring") {
+            no.push_str("<tied type=\"let-ring\"/>");
+        }
         if k == 0 {
             let nested = ev.tuplets.len() > 1;
             // inner tuplets close first, outer ones open first
@@ -4806,6 +4815,22 @@ mod tests {
         let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: co- sa_è * mor\n");
         assert!(x.contains("<text>sa</text><elision>\u{203F}</elision><text>è</text>"));
         assert_eq!(x.matches("<lyric ").count(), 3);
+    }
+
+    #[test]
+    fn a_note_left_to_ring() {
+        // a tie's curve after a note that lands on no other (laissez vibrer): as MuseScore
+        // writes it, `<tied type="let-ring"/>` with no `<tie>`, on each note of a chord
+        let x = ok("bar 1\nP.1: c5/4-lv <d4 f4>/4-lv\nP.2: R\n");
+        assert_eq!(
+            x.matches("<notations><tied type=\"let-ring\"/></notations>")
+                .count(),
+            3
+        );
+        assert!(!x.contains("<tie "));
+        // the bar after is free of it: nothing is tied over, and the note after rings anew
+        ok("bar 1\nP.1: c5/2-lv\nP.2: R\nbar 2\nP.1: d5/2\nP.2: R\n");
+        assert!(err("bar 1\nP.1: r/2-lv\n").contains("a rest does not ring on"));
     }
 
     #[test]
@@ -5483,6 +5508,12 @@ mod tests {
         assert!(!p.contains("<stem>"));
         // it fills the bar like any voice
         assert!(err("bar 1\nP.1: c5/2\nP.1/2: s/4 r/8\n").contains("P.1/2 lasts"));
+        // blank time may be a tuplet's: a voice that enters on a triplet's second eighth
+        let x = ok("bar 1\nP.1: c5/2\nP.1/2: 3:2{ s/8 g4/4 } f4/4\n");
+        assert!(
+            x.contains("<forward><duration>1</duration><voice>2</voice><staff>1</staff></forward>"),
+            "{x}"
+        );
     }
 
     #[test]

@@ -2083,7 +2083,8 @@ fn voices_by_a_full_one(events: &[Ev], sp: f64, bar_len: Q, short: bool) -> Opti
                     v.0.push(Ev::spacer(bar_len - v.1, x));
                 }
             }
-            // (a voice of rests alone is no voice; the format has four)
+            // (a voice of rests alone is not looked for here, where the rests are given out to
+            // fill the voices: `rests_apart` reads a printed one; a staff has four voices)
             let noted = voices.iter().all(|v| v.0.iter().any(|e| e.is_note()));
             if !fits || !noted || voices.len() > 3 {
                 continue;
@@ -2492,7 +2493,7 @@ fn voices_untimed(
             }
         }
         if v1.iter().all(|e| !e.is_note()) || v2.iter().all(|e| !e.is_note()) {
-            continue; // a voice of rests alone is no voice
+            continue; // a voice of rests alone is not this search's (`rests_apart`)
         }
         match fill_two(v1, v2, sp, bar_len, right, short) {
             Ok(v) => {
