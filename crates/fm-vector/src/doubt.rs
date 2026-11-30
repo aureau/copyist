@@ -25,6 +25,9 @@ pub const KEPT: &[&str] = &[
     PAD_NUMBER,
     PAD_SMALL,
     TIE_FROM_UNREAD_SIGNED,
+    SMALL_BY_REST,
+    SMALL_PADDED,
+    TREMOLO_UNLIKE,
 ];
 
 /// The first doubt of a staff's bar that the reader acts on.
@@ -44,11 +47,37 @@ pub fn sure(
     let Ok(vs) = voices else {
         return voices;
     };
+    if !tremolos_paired(&vs) {
+        return Err(TREMOLO_APART.to_string());
+    }
     let all: Vec<Ev> = evs.iter().chain(vs.iter().flatten()).cloned().collect();
     match kept(&all, of_bar) {
         Some(d) if vs.iter().flatten().any(|e| e.is_note()) => Err(d.to_string()),
         _ => Ok(vs),
     }
+}
+
+/// Two or more strokes like a tremolo's between two notes not written alike.
+pub const TREMOLO_UNLIKE: &str = "a tremolo's strokes between two notes of different lengths";
+/// A tremolo between two notes that the voices as read set apart.
+pub const TREMOLO_APART: &str =
+    "a tremolo between two notes that are not one voice's, one after the other";
+
+/// Whether every tremolo between two notes has both in one voice, the second right after the
+/// first (small notes apart): the format writes it on the first and takes the voice's next note
+/// for its second, so one whose notes the voices set apart cannot be written.
+pub fn tremolos_paired(voices: &[Vec<Ev>]) -> bool {
+    use crate::staff::Trem;
+    voices.iter().all(|v| {
+        let main: Vec<&Ev> = v.iter().filter(|e| e.grace.is_none()).collect();
+        (0..main.len()).all(|k| match main[k].tremolo {
+            Some(Trem::Start(_)) => main
+                .get(k + 1)
+                .is_some_and(|n| n.is_note() && n.tremolo == Some(Trem::Stop)),
+            Some(Trem::Stop) => k > 0 && matches!(main[k - 1].tremolo, Some(Trem::Start(_))),
+            _ => true,
+        })
+    })
 }
 
 /// What the dots beside notes set side by side say of one of those notes.
@@ -274,6 +303,11 @@ pub const PAD_TWICE: &str = "a voice the reader filled in time for in two places
 /// A small note read as a grace note, far from the note after it.
 pub const SMALL_APART: &str =
     "a small note read as a grace note that stands clear of the next note";
+/// A small note read as a grace note at the place of a rest of its staff.
+pub const SMALL_BY_REST: &str = "a small note read as a grace note, at a rest's place";
+/// A voice of small notes alone after the bar's last full-size note, with blank time.
+pub const SMALL_PADDED: &str =
+    "small notes after the bar's last note, read as taking time the reader filled in before them";
 /// Blank time in a bar with a tuplet's number that no notes were given to.
 pub const PAD_NUMBER: &str =
     "time the reader filled in, by a tuplet's number no notes were given to";
@@ -431,6 +465,37 @@ pub fn of_bar(
         });
         if apart {
             ds.push(SMALL_APART);
+        }
+        // a small note read as a grace note at the place of a full-size rest of its staff: a
+        // note of another verse's rhythm, which sounds where the rest stands
+        let lone = |e: &&Ev| small(e) && e.grace == Some(false) && e.stem.is_some();
+        let by_rest = |e: &Ev| {
+            evs[i].iter().any(|o| match &o.rest {
+                Rest::Printed(g) => (g.x0 - e.left()).abs() < 0.7 * sp && g.size > 0.8 * 4.0 * sp,
+                _ => false,
+            })
+        };
+        if vs.iter().flatten().filter(lone).any(by_rest) {
+            ds.push(SMALL_BY_REST);
+        }
+        // a voice of small notes alone, read as taking time after the bar's last full-size
+        // note, with blank time before them: when they sound is a guess (they may be the note's
+        // closing notes, or grace notes leading over the barline)
+        let last_full = (evs[i].iter())
+            .filter(|e| e.is_note() && !small(e))
+            .map(|e| e.left())
+            .fold(f64::MIN, f64::max);
+        let small_padded = last_full > f64::MIN
+            && vs.iter().any(|v| {
+                // (with a rest printed for them they are a voice in its own time)
+                let mut notes = v.iter().filter(|e| e.is_note() && e.grace.is_none());
+                v.iter().any(|e| e.rest == Rest::Blank)
+                    && !v.iter().any(|e| matches!(e.rest, Rest::Printed(_)))
+                    && v.iter().any(|e| e.is_note())
+                    && notes.all(|e| small(e) && e.left() > last_full + 0.6 * sp)
+            });
+        if small_padded {
+            ds.push(SMALL_PADDED);
         }
         if ds.contains(&PAD_ANY) && ds.contains(&NUMBER_LOOSE) {
             ds.push(PAD_NUMBER);
@@ -666,8 +731,45 @@ mod tests {
             blank(),
         ]])];
         assert!(of_bar(&evs, &read, SP)[0].contains(&PAD_SMALL));
-        let once = vec![Ok(vec![vec![a, small, b, blank()]])];
+        let once = vec![Ok(vec![vec![a.clone(), small.clone(), b.clone(), blank()]])];
         assert!(!of_bar(&evs, &once, SP)[0].contains(&PAD_SMALL));
+        // a small note read as a grace note under a full-size rest: it sounds where the rest is
+        let mut rest = Ev::new(Vec::new(), None, None);
+        rest.rest = Rest::Printed(glyph(0xE4E6, 122.0, 10.0));
+        let evs = vec![vec![a.clone(), rest.clone(), small.clone(), b.clone()]];
+        let read = vec![Ok(vec![vec![a.clone(), rest, small.clone(), b.clone()]])];
+        assert!(of_bar(&evs, &read, SP)[0].contains(&SMALL_BY_REST));
+        assert!(KEPT.contains(&SMALL_BY_REST));
+        // (not one read as taking time, nor with no rest there)
+        let mut timed = small.clone();
+        timed.grace = None;
+        let read = vec![Ok(vec![vec![a.clone(), timed, b.clone()]])];
+        assert!(!of_bar(&evs, &read, SP)[0].contains(&SMALL_BY_REST));
+        let evs = vec![vec![a.clone(), small.clone(), b.clone()]];
+        let read = vec![Ok(vec![vec![a.clone(), small.clone(), b.clone()]])];
+        assert!(!of_bar(&evs, &read, SP)[0].contains(&SMALL_BY_REST));
+        // a small note after the bar's last full-size note, read as a voice of its own that
+        // takes time after blank time: a guess (it may lead over the barline)
+        let mut last = small.clone();
+        last.grace = None;
+        last.heads[0].x0 += 80.0;
+        last.heads[0].x1 += 80.0;
+        let evs = vec![vec![a.clone(), b.clone(), last.clone()]];
+        let read = vec![Ok(vec![
+            vec![a.clone(), b.clone()],
+            vec![blank(), last.clone()],
+        ])];
+        assert!(of_bar(&evs, &read, SP)[0].contains(&SMALL_PADDED));
+        assert!(KEPT.contains(&SMALL_PADDED));
+        // (not one in a full-size note's column, nor a voice with nothing filled in)
+        let mut under = last.clone();
+        under.heads[0].x0 = b.heads[0].x0;
+        under.heads[0].x1 = b.heads[0].x1;
+        let evs_under = vec![vec![a.clone(), b.clone(), under.clone()]];
+        let read = vec![Ok(vec![vec![a.clone(), b.clone()], vec![blank(), under]])];
+        assert!(!of_bar(&evs_under, &read, SP)[0].contains(&SMALL_PADDED));
+        let read = vec![Ok(vec![vec![a, b], vec![last]])];
+        assert!(!of_bar(&evs, &read, SP)[0].contains(&SMALL_PADDED));
         assert_eq!(Ev::spacer(Q::ONE, 0.0).rest, Rest::Blank);
     }
 
@@ -698,5 +800,25 @@ mod tests {
         let mut bar = Ok(vec![vec![e]]);
         tie_dropped(&mut bar);
         assert_eq!(bar.unwrap()[0][0].doubts, vec![TIE_DROPPED]);
+    }
+
+    #[test]
+    fn a_tremolo_between_notes_the_voices_set_apart_leaves_the_bar_unread() {
+        use crate::staff::Trem;
+        let mut a = chord(100.0, &[20.0], true);
+        a.tremolo = Some(Trem::Start(3));
+        let mut b = chord(160.0, &[30.0], true);
+        b.tremolo = Some(Trem::Stop);
+        let mut rest = chord(160.0, &[30.0], true);
+        rest.rest = Rest::Blank;
+        assert!(tremolos_paired(&[vec![a.clone(), b.clone()]]));
+        assert!(!tremolos_paired(&[vec![a.clone()], vec![b.clone()]]));
+        assert!(!tremolos_paired(&[vec![
+            a.clone(),
+            rest.clone(),
+            b.clone()
+        ]]));
+        let said = sure(&[], &[], Ok(vec![vec![a, rest]]));
+        assert_eq!(said.err(), Some(TREMOLO_APART.to_string()));
     }
 }

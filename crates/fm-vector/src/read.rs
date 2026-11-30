@@ -461,8 +461,11 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
         // (and, reading in part, lines that pair with nothing are left out a system at a time,
         // and a staff's bar the compiler will not have is left as a rest)
         let mut blanked: Vec<Unread> = Vec::new();
+        // (as many as the system has staves' bars: a bar as written compiles or goes unread,
+        // and how much of a PDF may go unread is said for the whole of it)
+        let most = (read.bars.len() * names.len()).max(8);
         while let Err(e) = check(&done, &notes_text) {
-            if tries >= 48 {
+            if tries >= 48 + most {
                 break;
             }
             tries += 1;
@@ -486,12 +489,17 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
                 without_lines_or_bars(&mut done, &mut notes_text, &e, &mut blanked)
             {
                 notices.push(format!("left out: {what} (system {})", si + 1));
-            } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < 8) {
+            } else if let Some(u) = blank_bar(&mut notes_text, &e).filter(|_| blanked.len() < most)
+            {
                 blanked.push(u);
             } else if let Some(mut us) =
-                blank_named(&mut done, &mut notes_text, &e).filter(|_| blanked.len() < 8)
+                blank_named(&mut done, &mut notes_text, &e).filter(|_| blanked.len() < most)
             {
                 blanked.append(&mut us);
+            } else if let Some(u) =
+                blank_line(&done, &mut notes_text, &e).filter(|_| blanked.len() < most)
+            {
+                blanked.push(u);
             } else {
                 break;
             }
@@ -2054,6 +2062,10 @@ fn read_system(
     let mut ties_found: Vec<(String, i32, i32)> = Vec::new();
     #[allow(clippy::type_complexity)]
     let mut ties_failed: Vec<((usize, usize), (usize, usize), usize)> = Vec::new();
+    // the flat curves from the system before that end at a note: (staff, note, right end, top
+    // and bottom)
+    #[allow(clippy::type_complexity)]
+    let mut ties_in: Vec<(usize, (usize, usize), (f64, f64, f64))> = Vec::new();
     for c in &pg.curves {
         if !(left - sp < c.x0
             && c.x0 < right + sp
@@ -2119,12 +2131,19 @@ fn read_system(
             .collect();
         let a_x = a_all.iter().map(|&t| ev(t).x).fold(f64::MIN, f64::max);
         // (of two at one height, two voices' unison set side by side: the one it starts by)
+        // (and of those, one with a head by the curve that no tie has left yet: the ties of
+        // two voices' notes a third apart stand over their heads, the lower by the upper head)
+        let free = |t: (usize, usize)| {
+            let e = ev(t);
+            (e.heads.iter().zip(&e.place_of))
+                .any(|(h, p)| !e.tied.contains(p) && (h.y - cy).abs() < 1.6 * sp)
+        };
         let a = a_all
             .iter()
             .copied()
             .filter(|&t| ev(t).x > a_x - 1.0 * sp)
             .min_by(|&p, &q| {
-                dy(p).total_cmp(&dy(q)).then(
+                free(q).cmp(&free(p)).then(dy(p).total_cmp(&dy(q))).then(
                     (c.x0 - ev(p).right())
                         .abs()
                         .total_cmp(&(c.x0 - ev(q).right()).abs()),
@@ -2179,6 +2198,16 @@ fn read_system(
                 // running on into the next system takes the nearest (the voices there unknown)
                 let tied_already =
                     |k: usize| bnext.is_some() && ev(a).tied.contains(&ev(a).place_of[k]);
+                // (a flat curve to a chord that has not the nearest head's note, but has the
+                // note of a head little further from it: that head's tie, drawn past its
+                // neighbour's)
+                let flat = c.y1 - c.y0 < 1.5 * sp;
+                let goes_on = |h: &Glyph| {
+                    flat && (h.y - cy).abs() < 1.4 * sp
+                        && bnext.is_some_and(|bn| {
+                            bn != a && ev(bn).heads.iter().any(|o| (o.y - h.y).abs() < 0.2 * sp)
+                        })
+                };
                 let (hk, ha) = ev(a)
                     .heads
                     .iter()
@@ -2186,6 +2215,7 @@ fn read_system(
                     .min_by(|p, q| {
                         tied_already(p.0)
                             .cmp(&tied_already(q.0))
+                            .then(goes_on(q.1).cmp(&goes_on(p.1)))
                             .then((p.1.y - cy).abs().total_cmp(&(q.1.y - cy).abs()))
                     })
                     .unwrap();
@@ -2228,7 +2258,6 @@ fn read_system(
         }
         // (a flat curve that ends at a head and is no tie as read: was it one?)
         if let Some(bn) = bnext.filter(|_| c.y1 - c.y0 < 1.5 * sp) {
-            let before = carry.altered.get(&(first_number, names[si].clone()));
             let carried = |p: i32| {
                 (carry.ties.iter()).any(|((n, _), t)| *n == names[si] && t.contains_key(&p))
             };
@@ -2239,14 +2268,10 @@ fn read_system(
                 let h = &ev(bn).heads[*k];
                 (h.y - cy).abs() < 1.3 * sp && (c.x1 < h.x0 + 0.3 * sp || c.y1 - c.y0 < 0.8 * sp)
             };
-            if c.x0 < first_event - sp {
-                let k = crate::doubt::ends_by(ev(bn), cy, sp).filter(by_head);
-                let p = k.map(|k| ev(bn).place_of[k]);
-                if let Some((p, a)) = p.and_then(|p| Some((p, *before?.get(&p)?))) {
-                    if !carried(p) {
-                        ties_found.push((names[si].clone(), p, a));
-                    }
-                }
+            // (the curves into one chord are held against its heads together, after the loop;
+            // before a system's first chord a tie's stub may be short)
+            if c.x0 < first_event - sp || (a.is_none() && c.x0 < first_event - 0.5 * sp) {
+                ties_in.push((si, bn, (c.x1, c.y0, c.y1)));
             }
             let why = crate::doubt::of_curve(
                 (c.x0 < first_event - sp).then_some(&carried),
@@ -2328,6 +2353,43 @@ fn read_system(
         }
         per_bar[lefts.0][si][lefts.1].slur_open += 1;
         per_bar[rights.0][si][rights.1].slur_close += 1;
+    }
+    // a tie into the system whose note the system before did not leave tied: its place as the
+    // bar before left it. The curves into one chord take its heads in order of height (the
+    // ties of a close chord stand off their heads, each nearer its neighbour's than its own)
+    for (n, &(si, bn, _)) in ties_in.iter().enumerate() {
+        if ties_in[..n].iter().any(|t| (t.0, t.1) == (si, bn)) {
+            continue;
+        }
+        let into: Vec<(f64, f64, f64)> = (ties_in.iter())
+            .filter(|t| (t.0, t.1) == (si, bn))
+            .map(|t| t.2)
+            .collect();
+        let e = &per_bar[bn.0][si][bn.1];
+        let cys: Vec<f64> = into.iter().map(|c| (c.1 + c.2) / 2.0).collect();
+        let ys: Vec<f64> = e.heads.iter().map(|h| h.y).collect();
+        let before = carry.altered.get(&(first_number, names[si].clone()));
+        for (c, k) in into
+            .iter()
+            .zip(crate::ties::heads_in_order(&cys, &ys, 1.5 * sp))
+        {
+            let Some(k) = k.filter(|k| !e.accs.contains_key(&e.place_of[*k])) else {
+                continue;
+            };
+            // (a tie's end lies by its head, at its height and before it: a slur's over it)
+            let (h, cy) = (&e.heads[k], (c.1 + c.2) / 2.0);
+            let by_head =
+                (h.y - cy).abs() < 1.3 * sp && (c.0 < h.x0 + 0.3 * sp || c.2 - c.1 < 0.8 * sp);
+            let p = e.place_of[k];
+            let carried =
+                (carry.ties.iter()).any(|((n, _), t)| *n == names[si] && t.contains_key(&p));
+            if let Some(a) = before
+                .and_then(|b| b.get(&p))
+                .filter(|_| by_head && !carried)
+            {
+                ties_found.push((names[si].clone(), p, *a));
+            }
+        }
     }
     for (b, i, k, why) in curve_doubts {
         per_bar[b][i][k].doubts.push(why);
@@ -2671,7 +2733,9 @@ fn read_system(
     // a voice of rests alone, as printed, beside one that fills the bar
     for (b, voices) in all_voices.iter_mut().enumerate() {
         for (i, v) in voices.iter_mut().enumerate().filter(|(_, v)| v.is_err()) {
-            if let Some(read) = crate::staff::rests_apart(&per_bar[b][i], sp, len_of(i, b), false) {
+            // (a pickup or a last bar may be short: its first voice then says how long)
+            let short = (first_piece && b == 0) || (last_piece && b + 1 == groups.len());
+            if let Some(read) = crate::staff::rests_apart(&per_bar[b][i], sp, len_of(i, b), short) {
                 *v = Ok(read);
             }
         }
@@ -2839,6 +2903,7 @@ fn read_system(
             let len = len_of(i, b);
             let v = crate::key::known(keys.at[i][b], v);
             let v = crate::doubt::sure(&per_bar[b][i], &bar_doubts[i], v);
+            let v = rests_only(&per_bar[b][i], v, len, edges[b]);
             let v = v.map_err(|e| Untaken(format!("bar {number}, {}: {}", names[i], e)));
             let v = match lost_with.contains(&i) {
                 true => v.and(Err(Untaken(format!(
@@ -3595,6 +3660,62 @@ fn blank_named(done: &mut String, text: &mut String, msg: &str) -> Option<Vec<Un
         }
     }
     None
+}
+
+/// The staff's bar on the line the compiler names where it names no bar ("line 144: P.2: ...:
+/// a tremolo's second note is a note, not a rest"), left as a bar's rest: whatever the compiler
+/// will not have of a bar as written, the bar goes unread rather than the score. Only a line of
+/// this system's text (`done` is the text before it, a line break between them).
+fn blank_line(done: &str, text: &mut String, msg: &str) -> Option<Unread> {
+    let last = msg.lines().last().unwrap_or(msg);
+    let at = last.find("line ")? + 5;
+    let n: usize = (last[at..].chars())
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let k = n.checked_sub(done.split('\n').count() + 1)?;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (label, _) = lines.get(k)?.split_once(':')?;
+    let base = label
+        .split_whitespace()
+        .next()?
+        .split('/')
+        .next()?
+        .to_string();
+    let bar = (lines[..k].iter().rev())
+        .find_map(|l| l.strip_prefix("bar "))?
+        .split_whitespace()
+        .next()?
+        .to_string();
+    let staff = rest_staff_bar(text, &bar, |b| b == base)?;
+    Some(Unread {
+        bar: bar.parse().ok()?,
+        why: format!("bar {bar}, {staff}: {last}"),
+        staff,
+        place: None,
+        beside: Vec::new(),
+    })
+}
+
+/// A staff's bar that holds printed rests alone and could not be timed (rests that do not add
+/// up to the bar: the others are hidden, or the bar is short) is read as what it is, a bar with
+/// no note: a bar's rest. Where its rests stand in the bar is not said; nothing sounds in it.
+fn rests_only(
+    events: &[Ev],
+    read: Result<Vec<Vec<Ev>>, String>,
+    len: Q,
+    x: f64,
+) -> Result<Vec<Vec<Ev>>, String> {
+    let printed = |e: &Ev| matches!(e.rest, crate::staff::Rest::Printed(_)) && e.heads.is_empty();
+    if read.is_ok() || events.is_empty() || !events.iter().all(printed) {
+        return read;
+    }
+    let mut rest = Ev::spacer(len, x);
+    rest.rest = crate::staff::Rest::Bar;
+    let marks = events.iter().flat_map(|e| e.before.iter().chain(&e.after));
+    rest.before = ottava_marks_kept(marks.map(String::as_str));
+    Ok(vec![vec![rest]])
 }
 
 /// The staves that have a line in bar `bar` of `text`, by their names, in order.
@@ -4413,6 +4534,52 @@ mod tests {
         assert_eq!((u.bar, u.staff.as_str()), (4, "V"));
         assert!(text.starts_with("bar 4\nV: R\nP.1: R\n"));
         assert!(blank_bar(&mut text, "bar 9: a slur ends that never began").is_none());
+    }
+
+    #[test]
+    fn a_line_the_compiler_will_not_have_and_names_no_bar_for_is_left_as_a_rest() {
+        let done = "title x\nbar 3\nP.1: c4/1";
+        let mut text = "bar 4\nP.1: c4/1\nP.2: c3/2-trem1= s/2\nbar 5\nP.1: d4/1\n".to_string();
+        let msg = "line 6: P.2: c3/2-trem1= s/2: a tremolo's second note is a note, not a rest";
+        let u = blank_line(done, &mut text, msg).unwrap();
+        assert_eq!((u.bar, u.staff.as_str()), (4, "P.2"));
+        assert_eq!(text, "bar 4\nP.1: c4/1\nP.2: R\nbar 5\nP.1: d4/1\n");
+        // (a line of the text before is not this system's to rest)
+        assert!(blank_line(done, &mut text, "line 3: P.1: c4/1: no").is_none());
+    }
+
+    #[test]
+    fn a_bar_of_rests_alone_that_do_not_add_up_is_a_bar_s_rest() {
+        let rest = |x: f64| {
+            let mut e = Ev::spacer(Q::new(1, 2), x);
+            e.rest = crate::staff::Rest::Printed(Glyph {
+                code: 0xE4E6,
+                x0: x,
+                x1: x + 1.0,
+                y: 0.0,
+                size: 4.0,
+            });
+            e
+        };
+        let evs = vec![rest(0.0), rest(12.0)];
+        let read = rests_only(&evs, Err("no".to_string()), Q::int(3), 0.0).unwrap();
+        assert_eq!((read.len(), read[0].len()), (1, 1));
+        assert_eq!(read[0][0].rest, crate::staff::Rest::Bar);
+        // (not a bar with a note in it, nor one with nothing at all)
+        let mut with = evs.clone();
+        with.push(Ev::new(
+            vec![Glyph {
+                code: 0xE0A4,
+                x0: 6.0,
+                x1: 7.2,
+                y: 0.0,
+                size: 4.0,
+            }],
+            None,
+            Some(true),
+        ));
+        assert!(rests_only(&with, Err("no".to_string()), Q::int(3), 0.0).is_err());
+        assert!(rests_only(&[], Err("no".to_string()), Q::int(3), 0.0).is_err());
     }
 
     #[test]
