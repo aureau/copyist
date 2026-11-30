@@ -57,6 +57,12 @@ pub fn flag(c: u32) -> Option<u32> {
     }
 }
 
+/// A further flag set on a stem beside its flag (SMuFL's internal flags): the older fonts draw a
+/// 32nd note's flag as a 16th's and one of these, a 64th's with two.
+pub fn is_added_flag(c: u32) -> bool {
+    c == 0xE250 || c == 0xE251
+}
+
 /// An accidental's alteration in semitones.
 pub fn accidental(c: u32) -> Option<i32> {
     match c {

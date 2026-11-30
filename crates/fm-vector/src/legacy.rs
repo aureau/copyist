@@ -24,6 +24,9 @@ pub enum Role {
     Special,
     /// A companion of dynamics and tuplet numbers (Opus Text).
     Marks,
+    /// A companion with no name, taken for Opus Text by what it sets: Opus Special's dots and
+    /// small noteheads are read in it too (told by their size), for where the guess is wrong.
+    Companion,
     /// A companion whose glyphs the reader has no use for (figured bass, metronome marks).
     Unread,
 }
@@ -35,6 +38,9 @@ pub enum Family {
     /// Finale: Maestro, Petrucci, Engraver, Jazz, and Sonata itself.
     Maestro,
     Doremi,
+    /// The font of the Schubert and Wolf songs engraved for WIMA (capella's, by its layout): a
+    /// black notehead at 0xE5, `A` and `E` the clefs, `Q` `R` `S` the accidentals.
+    Capella,
     /// A font with no name: what Opus and Maestro agree on, and each one's own where the other
     /// has nothing.
     Either,
@@ -51,6 +57,8 @@ pub enum Decoding {
     Windows,
     /// The Unicode of the byte in the Mac's encoding.
     Mac,
+    /// Neither code nor Unicode says: each glyph is known by its outline (`shapes.rs`).
+    Shape,
 }
 
 pub const DECODINGS: [Decoding; 4] = [
@@ -71,6 +79,9 @@ pub struct Sym {
     pub code: u32,
     pub scale: f64,
     pub rise: f64,
+    /// How far right of the font's origin the glyph is drawn, in ems (a dot set at its note's
+    /// origin).
+    pub shift: f64,
 }
 
 fn sym(code: u32) -> Option<Sym> {
@@ -78,6 +89,7 @@ fn sym(code: u32) -> Option<Sym> {
         code,
         scale: 1.0,
         rise: 0.0,
+        shift: 0.0,
     })
 }
 
@@ -86,6 +98,7 @@ fn risen(code: u32, rise: f64) -> Option<Sym> {
         code,
         scale: 1.0,
         rise,
+        shift: 0.0,
     })
 }
 
@@ -94,6 +107,7 @@ fn small(code: u32) -> Option<Sym> {
         code,
         scale: 0.6,
         rise: 0.0,
+        shift: 0.0,
     })
 }
 
@@ -107,6 +121,7 @@ impl Decoding {
                 .then(|| (uni - 0xF000) as u8),
             Decoding::Windows => windows_byte(uni),
             Decoding::Mac => mac_byte(uni),
+            Decoding::Shape => None,
         }
     }
 }
@@ -202,6 +217,9 @@ pub fn role_by_name(name: &str) -> Option<Role> {
 /// (told apart where one family has a letter and another a notehead at a byte).
 pub fn main_glyph(family: Family, byte: u8, tall: bool) -> Option<Sym> {
     use Family::*;
+    if family == Capella {
+        return capella_glyph(byte);
+    }
     // what the family has of its own comes first
     let own = match (family, byte) {
         (Doremi, 0x47) => sym(0xE050),
@@ -229,6 +247,19 @@ pub fn main_glyph(family: Family, byte: u8, tall: bool) -> Option<Sym> {
         (Maestro | Either, 0x5A) => sym(0xE535),
         (Maestro | Either, 0xD9) => sym(0xE566),
         (Maestro | Either, 0x2C) => sym(0xE4CE),
+        // Finale's accidentals in parentheses (a reminder): the accidental
+        (Maestro | Either, 0x41) if tall => sym(0xE260),
+        (Maestro | Either, 0x4E) if tall => sym(0xE261),
+        (Maestro, 0x61) if tall => sym(0xE262),
+        (Maestro | Either, 0x8D) => sym(0xE53B),
+        (Maestro | Either, 0xAF) => sym(0xE529),
+        // Finale's treble clef for a tenor, an 8 under it
+        (Maestro | Either, 0x56) if tall => sym(0xE052),
+        // a 32nd's second flag: Finale's, then Sibelius's (set a little off the stem's end)
+        (Maestro | Either, 0xFB) => risen(0xE250, 0.25),
+        (Maestro | Either, 0xF0) => risen(0xE251, -0.25),
+        (Opus | Either, 0x4B) if tall => sym(0xE250),
+        (Opus | Either, 0xEF) if tall => sym(0xE251),
         _ => None,
     };
     if own.is_some() {
@@ -285,6 +316,86 @@ pub fn main_glyph(family: Family, byte: u8, tall: bool) -> Option<Sym> {
     }
 }
 
+/// The noteheads of the capella layout: whole, half, black.
+pub fn is_capella_head(byte: u8) -> bool {
+    matches!(byte, 0xE3..=0xE5)
+}
+
+/// The SMuFL glyph of a byte of the capella layout. Every entry was seen in the 50 WIMA PDFs'
+/// glyph chart; a byte not seen there is not guessed.
+fn capella_glyph(byte: u8) -> Option<Sym> {
+    match byte {
+        0xE3 => sym(0xE0A2),
+        0xE4 => sym(0xE0A3),
+        0xE5 => sym(0xE0A4),
+        // clefs, and the small ones of a change
+        0x41 => sym(0xE050),
+        0x42 => sym(0xE07A),
+        0x45 => sym(0xE062),
+        0x46 => sym(0xE07C),
+        0x51 => sym(0xE260),
+        0x52 => sym(0xE261),
+        0x53 => sym(0xE262),
+        0x54 => sym(0xE263),
+        // flags, their origin at the stem's end as SMuFL's: up and down, to the 32nd
+        0xE6 => sym(0xE240),
+        0xE7 => sym(0xE242),
+        0xE8 => sym(0xE244),
+        0xEA => sym(0xE241),
+        0xEB => sym(0xE243),
+        0xEC => sym(0xE245),
+        // rests. The whole rest hangs from the line a space over its origin
+        0x49 => risen(0xE4E3, 0.25),
+        0x4A => sym(0xE4E4),
+        0x4B => sym(0xE4E5),
+        0x4C => sym(0xE4E6),
+        0x4D => sym(0xE4E7),
+        // the dot is set at its note's origin and drawn right of the head
+        0x2E => Some(Sym {
+            code: DOT_BY_PLACE,
+            scale: 1.0,
+            rise: 0.0,
+            shift: 0.354,
+        }),
+        0xCA => sym(0xE4A0),
+        0x75 => sym(0xE4C0),
+        0x6B => sym(0xE4C1),
+        0x77 => sym(0xE567),
+        0x6C => sym(0xE56C),
+        0xAD => sym(0xE63C),
+        0x79 => sym(0xE047),
+        0x30..=0x39 => sym(0xE080 + (byte - 0x30) as u32),
+        0x3A => sym(0xE08A),
+        0x3B => sym(0xE08B),
+        // dynamics, each a glyph
+        0x66 => sym(0xE522),
+        0x67 => sym(0xE52F),
+        0x6A => sym(0xE52D),
+        0x70 => sym(0xE520),
+        0x71 => sym(0xE52B),
+        0x73 => sym(0xE536),
+        0x7C => sym(0xE534),
+        // the numbers over tuplets: 3 and 6 seen, the digits in a row
+        0xF7..=0xFF => sym(0xE880 + (byte - 0xF6) as u32),
+        _ => None,
+    }
+}
+
+/// The SMuFL glyph of a byte of a Type 1 music font's glyphs, which are grouped by their size
+/// for want of the font's name: Sibelius's music font and Opus Special beside it at one size are
+/// one group. What the music font has not, Opus Special's dots (told from Finale's glyphs at
+/// those bytes by their height, `high` ems) and small noteheads are.
+pub fn merged_glyph(family: Family, byte: u8, high: f64) -> Option<Sym> {
+    let tall = high > 0.4;
+    let opus = matches!(family, Family::Opus | Family::Either);
+    let dot = matches!(byte, 0xAA | 0x99 | 0x00 | 0x24) && high < 0.15;
+    let small_head = matches!(byte, 0x65 | 0x66 | 0x45 | 0x46) && high < 0.3;
+    if opus && (dot || small_head) {
+        return special_glyph(byte, tall);
+    }
+    main_glyph(family, byte, tall)
+}
+
 /// The SMuFL glyph of a byte of Opus Special: grace noteheads and flags, dots, the brace.
 pub fn special_glyph(byte: u8, tall: bool) -> Option<Sym> {
     match byte {
@@ -295,6 +406,18 @@ pub fn special_glyph(byte: u8, tall: bool) -> Option<Sym> {
         0x22 | 0xA2 => small(0xE241),
         _ => None,
     }
+}
+
+/// The SMuFL glyph of a byte of a companion with no name, `high` ems high: Opus Text's, or a dot
+/// (a tenth of an em high) or small notehead of Opus Special.
+pub fn companion_glyph(byte: u8, high: f64) -> Option<Sym> {
+    let tall = high > 0.4;
+    let dot = matches!(byte, 0xAA | 0x99 | 0x00 | 0x24) && high < 0.15;
+    let small_head = matches!(byte, 0x65 | 0x66 | 0x45 | 0x46) && high < 0.3;
+    if dot || small_head {
+        return special_glyph(byte, tall);
+    }
+    marks_glyph(byte, tall)
 }
 
 /// The SMuFL glyph of a byte of Opus Text: dynamics, and the numbers over tuplets.
@@ -328,6 +451,77 @@ mod tests {
         assert_eq!(role_by_name("Doremi"), Some(Role::Main(Family::Doremi)));
         assert_eq!(role_by_name("TimesNewRomanPSMT"), None);
         assert_eq!(role_by_name("CIDFont+F1"), None);
+    }
+
+    #[test]
+    fn a_32nd_s_second_flag_is_a_glyph_of_its_own() {
+        let g = |f: Family, b: u8| main_glyph(f, b, true).map(|s| s.code);
+        // Sibelius: K over the 16th's flag, 0xEF under it
+        assert_eq!(g(Family::Opus, 0x4B), Some(0xE250));
+        assert_eq!(g(Family::Opus, 0xEF), Some(0xE251));
+        // Finale: 0xFB and 0xF0
+        assert_eq!(g(Family::Maestro, 0xFB), Some(0xE250));
+        assert_eq!(g(Family::Maestro, 0xF0), Some(0xE251));
+        assert_eq!(g(Family::Maestro, 0x4B), None);
+        // Finale's tenor clef
+        assert_eq!(g(Family::Maestro, 0x56), Some(0xE052));
+        // and its flat in parentheses
+        assert_eq!(g(Family::Maestro, 0x41), Some(0xE260));
+    }
+
+    #[test]
+    fn a_type_1_group_holds_the_music_font_and_its_companion() {
+        // Opus Special's dot (a tenth of an em high) among the music font's glyphs
+        let dot = merged_glyph(Family::Either, 0xAA, 0.09).unwrap();
+        assert_eq!(dot.code, DOT_BY_PLACE);
+        // Finale's italic 2 at that byte is no dot
+        assert!(merged_glyph(Family::Either, 0xAA, 0.3).is_none());
+        // a small notehead at F, where Finale has its mezzo forte
+        assert_eq!(merged_glyph(Family::Either, 0x46, 0.2).unwrap().scale, 0.6);
+        assert_eq!(
+            merged_glyph(Family::Either, 0x46, 0.6).unwrap().code,
+            0xE52D
+        );
+        // the music font's own glyphs as ever
+        assert_eq!(
+            merged_glyph(Family::Either, 0xCF, 0.26).unwrap().code,
+            0xE0A4
+        );
+        assert!(merged_glyph(Family::Doremi, 0xAA, 0.09).is_none());
+    }
+
+    #[test]
+    fn a_companion_with_no_name_is_read_as_either() {
+        // Opus Special's dot and small notehead, Opus Text's forte and tuplet 3
+        assert_eq!(companion_glyph(0xAA, 0.09).unwrap().code, DOT_BY_PLACE);
+        assert_eq!(companion_glyph(0x66, 0.26).unwrap().scale, 0.6);
+        assert_eq!(companion_glyph(0x66, 1.1).unwrap().code, 0xE522);
+        assert_eq!(companion_glyph(0x33, 0.68).unwrap().code, 0xE883);
+        // nothing as large as a letter is a dot, and Opus Special's small flags are not read
+        assert!(companion_glyph(0xAA, 0.5).is_none());
+        assert!(companion_glyph(0x21, 0.42).is_none());
+    }
+
+    #[test]
+    fn capella_s_layout_is_its_own() {
+        let g = |b: u8| main_glyph(Family::Capella, b, false).map(|s| s.code);
+        assert_eq!(g(0xE5), Some(0xE0A4));
+        assert_eq!(g(0x41), Some(0xE050));
+        // the smaller clef of a change
+        assert_eq!(g(0x46), Some(0xE07C));
+        assert_eq!(g(0x53), Some(0xE262));
+        // flags to the 32nd, up and down
+        assert_eq!(g(0xE8), Some(0xE244));
+        assert_eq!(g(0xEC), Some(0xE245));
+        // a dynamic is one glyph, a tuplet's 3 its own digit
+        assert_eq!(g(0x6A), Some(0xE52D));
+        assert_eq!(g(0xF9), Some(0xE883));
+        // Sonata's notehead is nothing here, and a byte never seen is not guessed
+        assert_eq!(g(0xCF), None);
+        assert_eq!(g(0x4E), None);
+        // the dot is drawn right of the origin it is set at
+        let dot = main_glyph(Family::Capella, 0x2E, false).unwrap();
+        assert_eq!((dot.code, dot.shift), (DOT_BY_PLACE, 0.354));
     }
 
     #[test]

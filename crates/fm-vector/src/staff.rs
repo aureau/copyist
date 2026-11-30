@@ -576,13 +576,23 @@ pub fn read_staff_bar(
             let tip = if c.up == Some(true) { stem.y0 } else { stem.y1 };
             // the page's, not the staff's band: a flag hangs at the stem's tip, which may reach
             // past the band's edge halfway to the next staff
+            // (flags added to the flag stand at the tip, the flag itself a space in for each)
+            let added = added_flags(pg, &stem, c.up == Some(true), sp);
+            let reach = 0.6 * sp + 1.1 * sp * added as f64;
             let mut n = pg
                 .glyphs
                 .iter()
-                .filter(|g| (g.x0 - stem.x).abs() < 0.4 * sp && (g.y - tip).abs() < 0.6 * sp)
+                .filter(|g| {
+                    (g.x0 - stem.x).abs() < 0.4 * sp
+                        && ((g.y - tip).abs() < 0.6 * sp
+                            || (added > 0 && inward(&stem, c.up == Some(true), g.y).abs() < reach))
+                })
                 .filter_map(|g| smufl::flag(g.code))
                 .max()
                 .unwrap_or(0);
+            if n > 0 {
+                n += added;
+            }
             let mut crossing = BTreeSet::new();
             for (i, p) in beams.iter().filter(|(i, _)| !slashes.contains(i)) {
                 if let Some(y) = poly_y_at(p, stem.x) {
@@ -2471,6 +2481,31 @@ fn by_columns(v1: &[Ev], v2: &[Ev], sp: f64, bar_len: Q) -> Res<Vec<Vec<Ev>>> {
     Ok(voices)
 }
 
+/// How far into a stem from its tip (the end away from its notes) a height is; negative past it.
+fn inward(stem: &VLine, up: bool, y: f64) -> f64 {
+    if up {
+        y - stem.y0
+    } else {
+        stem.y1 - y
+    }
+}
+
+/// The flags added to a stem's flag (`smufl::is_added_flag`): those set on the stem from its tip
+/// inwards, a space apart. Sibelius sets one just past the tip, over a 16th's flag; Finale sets
+/// them at the tip and its eighth's flag inside them.
+fn added_flags(pg: &Page, stem: &VLine, up: bool, sp: f64) -> u32 {
+    pg.glyphs
+        .iter()
+        .filter(|g| {
+            let at = inward(stem, up, g.y);
+            smufl::is_added_flag(g.code)
+                && (g.x0 - stem.x).abs() < 0.4 * sp
+                && -0.6 * sp < at
+                && at < 3.6 * sp
+        })
+        .count() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3041,6 +3076,30 @@ mod tests {
             &inside,
             1.0
         ));
+    }
+
+    #[test]
+    fn flags_added_to_a_flag_are_counted_along_the_stem() {
+        // a stem down from 10 to 15 (its tip at 15). Finale's 32nd: the eighth's flag two
+        // spaces in, two added flags at the tip and a space in
+        let st = stem(6.0, 10.0, 15.0);
+        let mut pg = Page {
+            glyphs: vec![
+                head(0xE241, 6.0, 13.0),
+                head(0xE251, 6.0, 14.0),
+                head(0xE251, 6.0, 15.0),
+                // another stem's, and one by this stem's notes
+                head(0xE251, 9.0, 15.0),
+                head(0xE251, 6.0, 10.2),
+            ],
+            ..Page::default()
+        };
+        assert_eq!(added_flags(&pg, &st, false, 1.0), 2);
+        assert_eq!(inward(&st, false, 13.0), 2.0);
+        // Sibelius's: one just past the tip of a stem up
+        pg.glyphs = vec![head(0xE242, 6.0, 10.0), head(0xE250, 6.0, 9.75)];
+        assert_eq!(added_flags(&pg, &st, true, 1.0), 1);
+        assert_eq!(added_flags(&pg, &st, false, 1.0), 0);
     }
 
     #[test]

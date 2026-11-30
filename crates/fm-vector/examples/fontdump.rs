@@ -27,8 +27,9 @@ impl<'a> Device<'a> for Fonts {
     fn draw_rect(&mut self, _: &Rect, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         for g in run.glyphs() {
+            let size = (props.transform * g.transform()).determinant().abs().sqrt() * 1000.0;
             let uni = match g.as_unicode() {
                 Some(BfString::Char(c)) => c as u32,
                 Some(BfString::String(s)) => s.chars().next().map_or(0, |c| c as u32),
@@ -38,7 +39,11 @@ impl<'a> Device<'a> for Fonts {
                 PdfGlyph::Outline(og) => {
                     let (name, key) = match og.font_data() {
                         Some(d) => (d.postscript_name.unwrap_or_default(), d.cache_key),
-                        None => ("(type 1)".to_string(), 0),
+                        // (no key to be had: by size, as the reader groups them)
+                        None => (
+                            format!("(type 1 at {:.2})", (size * 4.0).round() / 4.0),
+                            (size * 4.0).round() as u128,
+                        ),
                     };
                     (
                         name,

@@ -31,6 +31,7 @@ mod lyrics;
 mod marks;
 mod page;
 mod read;
+mod shapes;
 mod smufl;
 mod staff;
 mod words;

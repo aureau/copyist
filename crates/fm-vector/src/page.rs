@@ -12,6 +12,7 @@ use hayro_interpret::{
 };
 
 use crate::legacy::{self, Decoding, Family, Role};
+use crate::shapes;
 use crate::smufl;
 
 /// A music font's glyph: its code point, left edge, right edge, origin height (a notehead's
@@ -145,12 +146,95 @@ struct Drawn {
     run: usize,
     /// Its outline's height, in ems.
     high: f64,
+    /// Its outline's signature (`signature`); 0 for a glyph with no outline to be had.
+    sig: u64,
 }
+
+/// An outline's signature: its on-curve points (each segment's end) to an eighth of a thousandth
+/// of the em, sorted, hashed (FNV-1a). The same whichever way round and from whichever point a
+/// contour is drawn, and whether its curves are quadratic or cubic.
+fn signature(path: &BezPath) -> u64 {
+    let mut pts: Vec<(i32, i32)> = path
+        .elements()
+        .iter()
+        .filter_map(|e| match *e {
+            PathEl::MoveTo(p)
+            | PathEl::LineTo(p)
+            | PathEl::QuadTo(_, p)
+            | PathEl::CurveTo(_, _, p) => Some(p),
+            PathEl::ClosePath => None,
+        })
+        .map(|p| ((p.x / 8.0).round() as i32, (p.y / 8.0).round() as i32))
+        .collect();
+    pts.sort();
+    pts.dedup();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (x, y) in pts {
+        for v in [x as u16, y as u16] {
+            for b in v.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+/// The fonts whose glyphs are to be known by their outlines: a font of no part yet that sets
+/// noteheads of a known shape (its codes renumbered, with no Unicode), a font whose codes name
+/// other bytes than its outlines are (the Unicode of another font's encoding), and, beside such
+/// a font, a companion most of whose glyphs are known.
+fn shape_roles(by_font: &HashMap<u128, Vec<&Drawn>>, out: &mut Fonts) {
+    let mut companions = Vec::new();
+    for (&key, gs) in by_font {
+        if key == TYPE3 {
+            continue;
+        }
+        let coded = out.get(&key).copied();
+        let (mut heads, mut known, mut differ) = (0, 0, 0);
+        for g in gs {
+            let Some((role, byte)) = shapes::by_shape(g.sig) else {
+                continue;
+            };
+            known += 1;
+            if matches!(role, Role::Main(_)) && legacy::is_head(byte) {
+                heads += 1;
+            }
+            if let Some((_, d)) = coded {
+                let uni = g.chars.first().map_or(0, |&c| c as u32);
+                if d.byte(g.code, uni) != Some(byte) {
+                    differ += 1;
+                }
+            }
+        }
+        let by_shape = match coded {
+            None => heads >= 8 && known * 2 > gs.len(),
+            Some(_) => known >= 8 && differ * 10 > known,
+        };
+        if by_shape {
+            out.insert(key, (Role::Main(Family::Either), Decoding::Shape));
+        } else if coded.is_none() && known >= 3 && known * 2 > gs.len() {
+            companions.push(key);
+        }
+    }
+    if out.values().any(|v| v.1 == Decoding::Shape) {
+        for key in companions {
+            out.insert(key, (Role::Special, Decoding::Shape));
+        }
+    }
+}
+
+/// What stands for the Unicode of a glyph that has none.
+const NO_UNICODE: char = '\0';
 
 /// The fonts with no key of their own: a Type 3 font's glyphs, and (plus four times the size) a
 /// Type 1 font's.
 const TYPE3: u128 = 1;
 const TYPE1: u128 = 1 << 16;
+
+/// Whether a font's key is a Type 1 font's size, not a font's own key.
+fn is_type1(key: u128) -> bool {
+    (TYPE1..2 * TYPE1).contains(&key)
+}
 
 /// A font's part and how its glyphs name their bytes.
 type Fonts = HashMap<u128, (Role, Decoding)>;
@@ -178,26 +262,37 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
     if smufl {
         return out;
     }
-    let heads = |gs: &[&Drawn], d: Decoding| {
+    let heads_of = |gs: &[&Drawn], d: Decoding, is_head: fn(u8) -> bool| {
         gs.iter()
             .filter(|g| {
                 let uni = g.chars.first().map_or(0, |&c| c as u32);
-                d.byte(g.code, uni).is_some_and(legacy::is_head) && g.high < 0.5
+                d.byte(g.code, uni).is_some_and(is_head) && g.high < 0.5
             })
             .count()
     };
+    let heads = |gs: &[&Drawn], d: Decoding| heads_of(gs, d, legacy::is_head);
     // the music fonts first: their decoding is the companions' too
     let mut doc_decoding = None;
+    let mut doc_capella = false;
     for (&key, gs) in &by_font {
         if key == TYPE3 {
             continue;
         }
         let named = names.get(&key).and_then(|n| legacy::role_by_name(n));
-        let (best, n) = legacy::DECODINGS
+        let (mut best, mut n) = legacy::DECODINGS
             .iter()
             .map(|&d| (d, heads(gs, d)))
             .max_by_key(|&(_, n)| n)
             .unwrap();
+        // a font with no name that sets more of the capella layout's noteheads than of Sonata's
+        let capella = legacy::DECODINGS
+            .iter()
+            .map(|&d| (d, heads_of(gs, d, legacy::is_capella_head)))
+            .max_by_key(|&(_, n)| n)
+            .filter(|&(_, c)| named.is_none() && c > 2 * n);
+        if let Some((d, c)) = capella {
+            (best, n) = (d, c);
+        }
         let family = match named {
             Some(Role::Main(f)) => Some(f),
             Some(_) => None,
@@ -208,7 +303,9 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
                     let uni = g.chars.first().map_or(0, |&c| c as u32);
                     best.byte(g.code, uni) == Some(0x47) && g.high > 1.0
                 });
-                if doremi {
+                if capella.is_some() {
+                    Family::Capella
+                } else if doremi {
                     Family::Doremi
                 } else {
                     Family::Either
@@ -219,10 +316,12 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
             if n > 0 {
                 out.insert(key, (Role::Main(f), best));
                 doc_decoding = Some(best);
+                doc_capella |= f == Family::Capella;
             }
         }
     }
     let Some(decoding) = doc_decoding else {
+        shape_roles(&by_font, &mut out);
         return out;
     };
     for (&key, gs) in &by_font {
@@ -245,8 +344,11 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
         let role = match names.get(&key).and_then(|n| legacy::role_by_name(n)) {
             // (a second copy of the music font, with a few glyphs and no noteheads)
             Some(r) => Some(r),
+            // no name, beside capella's font, which has no companions: that font at another
+            // size (its small notes and clefs)
+            None if private * 2 > gs.len() && doc_capella => Some(Role::Main(Family::Capella)),
             // no name: a symbol font beside the music font. Opus Special where it sets the dots
-            // and small heads, else Opus Text
+            // and small heads, else Opus Text (with Opus Special's dots, should it be that)
             None if private * 2 > gs.len() => {
                 let byte = |g: &&Drawn| d.byte(g.code, g.chars.first().map_or(0, |&c| c as u32));
                 let special = gs
@@ -259,7 +361,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
                 Some(if special * 2 > gs.len() {
                     Role::Special
                 } else {
-                    Role::Marks
+                    Role::Companion
                 })
             }
             None => None,
@@ -268,6 +370,7 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
             out.insert(key, (r, d));
         }
     }
+    shape_roles(&by_font, &mut out);
     out
 }
 
@@ -279,10 +382,90 @@ struct Collect {
     letters: Vec<Letter>,
     hlines: Vec<HLine>,
     vlines: Vec<VLine>,
+    /// Upright lines drawn as thin filled rectangles (`upright_fill`).
+    vfills: Vec<VLine>,
+    /// The clip paths in force, innermost last, each as the box it and those outside it leave.
+    clips: Vec<Rect>,
     polys: Vec<Vec<(f64, f64)>>,
     curves: Vec<Rect>,
     diagonals: Vec<(f64, f64, f64, f64, f64)>,
     runs: usize,
+}
+
+/// A straight-edged shape cut to a box (a clip path's): what of it is drawn. Some programs draw
+/// the short beam of a dotted pair as a whole beam, clipped to its end.
+fn clipped(pts: Vec<(f64, f64)>, clip: &Rect) -> Vec<(f64, f64)> {
+    let inside = pts
+        .iter()
+        .all(|&(x, y)| clip.x0 <= x && x <= clip.x1 && clip.y0 <= y && y <= clip.y1);
+    if inside {
+        return pts;
+    }
+    // one side of the box at a time: keep what lies within, cut the edges that cross
+    let cut = |pts: Vec<(f64, f64)>, within: &dyn Fn((f64, f64)) -> f64| {
+        let mut out = Vec::new();
+        for (k, &a) in pts.iter().enumerate() {
+            let b = pts[(k + 1) % pts.len()];
+            let (da, db) = (within(a), within(b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                out.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+            }
+        }
+        out
+    };
+    let pts = cut(pts, &|q| q.0 - clip.x0);
+    let pts = cut(pts, &|q| clip.x1 - q.0);
+    let pts = cut(pts, &|q| q.1 - clip.y0);
+    cut(pts, &|q| clip.y1 - q.1)
+}
+
+/// A filled shape that is an upright line: a rectangle with level and upright sides, at least
+/// four times as tall as wide. Some programs fill their stems and barlines so, where most stroke
+/// them; a beam is never upright.
+fn upright_fill(pts: &[(f64, f64)]) -> Option<VLine> {
+    if !(4..=5).contains(&pts.len()) {
+        return None;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for &(x, y) in pts {
+        (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let e = 0.02 * w.max(0.5);
+    let cornered = pts.iter().all(|&(x, y)| {
+        ((x - x0).abs() < e || (x - x1).abs() < e) && ((y - y0).abs() < e || (y - y1).abs() < e)
+    });
+    (cornered && w > 0.0 && h >= 4.0 * w).then_some(VLine {
+        x: (x0 + x1) / 2.0,
+        y0,
+        y1,
+        w,
+    })
+}
+
+/// The stroked lines without those that only outline a filled upright line (a stem filled and
+/// then stroked with a hairline is one stem, as wide as its fill), and the filled ones.
+fn with_upright_fills(stroked: Vec<VLine>, fills: Vec<VLine>) -> Vec<VLine> {
+    if fills.is_empty() {
+        return stroked;
+    }
+    let mut out: Vec<VLine> = stroked
+        .into_iter()
+        .filter(|v| {
+            !fills.iter().any(|f| {
+                v.w < f.w
+                    && (v.x - f.x).abs() < f.w / 2.0 + 0.1
+                    && v.y0 > f.y0 - 0.5
+                    && v.y1 < f.y1 + 0.5
+            })
+        })
+        .collect();
+    out.extend(fills);
+    out
 }
 
 /// How much a transform scales lengths (its area scale's square root).
@@ -297,6 +480,9 @@ impl Collect {
         for g in std::mem::take(&mut self.drawn) {
             let Some(&c) = g.chars.first() else { continue };
             let Some(&(role, decoding)) = fonts.get(&g.font) else {
+                if c == NO_UNICODE {
+                    continue;
+                }
                 if smufl::is_music(c as u32) {
                     self.glyphs.push(Glyph {
                         code: c as u32,
@@ -321,20 +507,26 @@ impl Collect {
                 continue;
             };
             // a legacy music font's glyph, as SMuFL's; what the reader has no use for is dropped
-            let Some(byte) = decoding.byte(g.code, c as u32) else {
+            let named = match decoding {
+                Decoding::Shape => shapes::by_shape(g.sig),
+                _ => decoding.byte(g.code, c as u32).map(|b| (role, b)),
+            };
+            let Some((role, byte)) = named else {
                 continue;
             };
             let tall = g.high > 0.4;
             let sym = match role {
+                Role::Main(f) if is_type1(g.font) => legacy::merged_glyph(f, byte, g.high),
                 Role::Main(f) => legacy::main_glyph(f, byte, tall),
                 Role::Special => legacy::special_glyph(byte, tall),
                 Role::Marks => legacy::marks_glyph(byte, tall),
+                Role::Companion => legacy::companion_glyph(byte, g.high),
                 Role::Unread => None,
             };
             let Some(sym) = sym else { continue };
             let glyph = Glyph {
                 code: sym.code,
-                x0: g.x0,
+                x0: g.x0 + sym.shift * g.size,
                 x1: g.x1_ink,
                 y: g.y - sym.rise * g.size,
                 size: g.size * sym.scale,
@@ -375,8 +567,8 @@ impl Collect {
             .unwrap_or(0.0);
         // some programs draw a line twice (stroke and outline): once is enough
         let r = |v: f64| (v * 10.0).round() as i64;
-        let vset: BTreeSet<(i64, i64, i64, i64)> = self
-            .vlines
+        let all_vlines = with_upright_fills(self.vlines, self.vfills);
+        let vset: BTreeSet<(i64, i64, i64, i64)> = all_vlines
             .iter()
             .map(|v| (r(v.x), r(v.y0), r(v.y1), r(v.w)))
             .collect();
@@ -471,6 +663,11 @@ impl Page {
     /// thinner. A thirteenth of a staff space, or more where the page's stems (its commonest
     /// upright lines of a stem's length) are drawn that wide or wider.
     pub fn barline_width(&self, sp: f64) -> f64 {
+        (0.13 * sp).max(self.stem_width(sp) + 0.05)
+    }
+
+    /// The width of the page's commonest upright line of a stem's length; 0 with none.
+    pub fn stem_width(&self, sp: f64) -> f64 {
         let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
         // (as long as a stem: a barline drawn staff by staff is as tall as the staff)
         for v in self
@@ -480,11 +677,10 @@ impl Page {
         {
             *counts.entry((v.w * 100.0).round() as i64).or_default() += 1;
         }
-        let stem = counts
+        counts
             .iter()
             .max_by_key(|(w, n)| (**n, -**w))
-            .map_or(0.0, |(w, _)| *w as f64 / 100.0);
-        (0.13 * sp).max(stem + 0.05)
+            .map_or(0.0, |(w, _)| *w as f64 / 100.0)
     }
 
     /// Whether a point stands in a guitar chord frame.
@@ -554,7 +750,16 @@ impl<'a> Device<'a> for Collect {
                             _ => {}
                         }
                     }
-                    self.polys.push(pts);
+                    if let Some(clip) = self.clips.last() {
+                        pts = clipped(pts, clip);
+                        if pts.len() < 3 {
+                            return;
+                        }
+                    }
+                    match upright_fill(&pts) {
+                        Some(v) => self.vfills.push(v),
+                        None => self.polys.push(pts),
+                    }
                 }
             }
             DrawMode::Invisible => {}
@@ -567,7 +772,11 @@ impl<'a> Device<'a> for Collect {
         self.draw_path(&r.to_path(0.1), props, mode);
     }
 
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        let b = clip.path.bounding_box();
+        let b = self.clips.last().map_or(b, |outer| outer.intersect(b));
+        self.clips.push(b);
+    }
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
@@ -577,7 +786,8 @@ impl<'a> Device<'a> for Collect {
             let chars: Vec<char> = match g.as_unicode() {
                 Some(BfString::Char(c)) => vec![c],
                 Some(BfString::String(s)) => s.chars().collect(),
-                None => continue,
+                // (no Unicode to be had: a music font's glyph may yet be known by its outline)
+                None => vec![NO_UNICODE],
             };
             if chars.is_empty() {
                 continue;
@@ -585,6 +795,7 @@ impl<'a> Device<'a> for Collect {
             let o = t * Point::ZERO;
             // the glyph space is a thousandth of the font size
             let size = scale_of(&t) * 1000.0;
+            let mut sig = 0;
             let (font, advance, ink) = match &**g {
                 PdfGlyph::Outline(og) => {
                     // (a Type 1 font has no key to be had: its glyphs of one size stand for one
@@ -597,10 +808,12 @@ impl<'a> Device<'a> for Collect {
                                 .or_insert_with(|| d.postscript_name.unwrap_or_default());
                             d.cache_key
                         });
+                    let outline = og.outline();
+                    sig = signature(&outline);
                     (
                         font,
                         og.advance_width().map(f64::from),
-                        Some(og.outline().bounding_box()),
+                        Some(outline.bounding_box()),
                     )
                 }
                 PdfGlyph::Type3(t3) => (TYPE3, t3.advance_width().map(f64::from), None),
@@ -621,12 +834,15 @@ impl<'a> Device<'a> for Collect {
                 size,
                 run: self.runs,
                 high: ink.map_or(0.0, |b| b.height() / 1000.0),
+                sig,
             });
         }
     }
 
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
-    fn pop_clip(&mut self) {}
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
     fn pop_transparency_group(&mut self) {}
 }
 
@@ -851,6 +1067,132 @@ mod tests {
         assert_eq!(st.len(), 1);
         assert_eq!((st[0].left, st[0].right), (70.0, 570.0));
         assert_eq!(st[0].breaks, vec![(150.0, 170.0)]);
+    }
+
+    #[test]
+    fn a_thin_upright_filled_rectangle_is_a_line() {
+        // a stem 0.24 wide and 15 tall, filled
+        let stem = [(10.0, 30.0), (10.24, 30.0), (10.24, 15.0), (10.0, 15.0)];
+        let v = upright_fill(&stem).unwrap();
+        assert!((v.x - 10.12).abs() < 1e-9 && (v.w - 0.24).abs() < 1e-9);
+        assert_eq!((v.y0, v.y1), (15.0, 30.0));
+        // a level beam, a sloped one and a square are shapes
+        assert!(upright_fill(&[(0.0, 0.0), (20.0, 0.0), (20.0, 2.0), (0.0, 2.0)]).is_none());
+        assert!(upright_fill(&[(0.0, 0.0), (1.0, 3.0), (1.0, 13.0), (0.0, 10.0)]).is_none());
+        assert!(upright_fill(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]).is_none());
+        // the hairline stroked round a filled stem is that stem; a stem elsewhere is kept
+        let line = |x: f64, y0: f64, y1: f64, w: f64| VLine { x, y0, y1, w };
+        let all = with_upright_fills(
+            vec![line(10.24, 15.0, 30.0, 0.12), line(40.0, 15.0, 30.0, 0.12)],
+            vec![v],
+        );
+        assert_eq!(all, vec![line(40.0, 15.0, 30.0, 0.12), v]);
+    }
+
+    #[test]
+    fn a_shape_is_cut_to_its_clip() {
+        // a beam from 0 to 30, sloping from 10 to 13, clipped to its last 6: the short beam of
+        // a dotted pair
+        let beam = vec![(0.0, 10.0), (30.0, 13.0), (30.0, 15.0), (0.0, 12.0)];
+        let cut = clipped(beam.clone(), &Rect::new(24.0, 0.0, 31.0, 100.0));
+        let xs: Vec<f64> = cut.iter().map(|q| q.0).collect();
+        assert_eq!(xs.iter().cloned().fold(f64::MAX, f64::min), 24.0);
+        assert_eq!(xs.iter().cloned().fold(f64::MIN, f64::max), 30.0);
+        assert!(cut
+            .iter()
+            .any(|q| (q.0 - 24.0).abs() < 1e-9 && (q.1 - 12.4).abs() < 1e-9));
+        assert!(cut
+            .iter()
+            .any(|q| (q.0 - 24.0).abs() < 1e-9 && (q.1 - 14.4).abs() < 1e-9));
+        // within its clip a shape is itself; outside it nothing is drawn
+        assert_eq!(
+            clipped(beam.clone(), &Rect::new(-1.0, 0.0, 31.0, 100.0)),
+            beam
+        );
+        assert!(clipped(beam, &Rect::new(40.0, 0.0, 50.0, 100.0)).is_empty());
+    }
+
+    fn drawn(font: u128, byte: u8, high: f64) -> Drawn {
+        Drawn {
+            font,
+            code: 5,
+            chars: vec![char::from_u32(0xF000 + byte as u32).unwrap()],
+            x0: 0.0,
+            x1_ink: 1.0,
+            x1_adv: Some(1.0),
+            y: 0.0,
+            size: 20.0,
+            run: 0,
+            high,
+            sig: 0,
+        }
+    }
+
+    #[test]
+    fn a_font_whose_codes_say_nothing_is_known_by_its_outlines() {
+        // a notehead's outline, one way round in quadratic curves and the other in cubic
+        let mut a = BezPath::new();
+        a.move_to((112.0, -130.0));
+        a.quad_to((64.0, -130.0), (32.0, -107.5));
+        a.quad_to((0.0, -85.0), (0.0, -43.0));
+        a.line_to((342.0, 44.0));
+        a.close_path();
+        let mut b = BezPath::new();
+        b.move_to((342.0, 44.0));
+        b.line_to((0.0, -43.0));
+        b.curve_to((0.0, -70.0), (10.0, -90.0), (32.0, -107.5));
+        b.curve_to((50.0, -120.0), (80.0, -130.0), (112.0, -130.0));
+        b.close_path();
+        assert_eq!(signature(&a), signature(&b));
+        b.line_to((500.0, 0.0));
+        assert_ne!(signature(&a), signature(&b));
+        // a font renumbered from 33 up, no Unicode: its noteheads' outlines are Sibelius's
+        let (head, clef) = (0xCB90_0F35_019C_D6D1, 0x19DF_1AD5_F989_C437);
+        assert_eq!(
+            shapes::by_shape(head),
+            Some((Role::Main(Family::Opus), 0xCF))
+        );
+        let mut dev = Collect::default();
+        for _ in 0..12 {
+            let mut g = drawn(77, 0, 0.26);
+            (g.code, g.chars, g.sig) = (40, vec!['('], head);
+            dev.drawn.push(g);
+        }
+        let mut g = drawn(77, 0, 1.7);
+        (g.code, g.chars, g.sig) = (35, vec!['#'], clef);
+        dev.drawn.push(g);
+        let fonts = font_roles([&dev].into_iter());
+        assert_eq!(fonts.get(&77).map(|f| f.1), Some(Decoding::Shape));
+        dev.sort_glyphs(&fonts);
+        let codes: Vec<u32> = dev.glyphs.iter().map(|g| g.code).collect();
+        assert_eq!(codes.iter().filter(|&&c| c == 0xE0A4).count(), 12);
+        assert!(codes.contains(&0xE050));
+    }
+
+    #[test]
+    fn a_font_with_no_name_is_known_by_its_noteheads() {
+        // capella's: black noteheads at 0xE5, a clef at `A`; beside it the same font smaller
+        let mut dev = Collect::default();
+        dev.drawn
+            .extend((0..20).map(|_| drawn(TYPE1 + 80, 0xE5, 0.26)));
+        dev.drawn.push(drawn(TYPE1 + 80, 0x41, 1.7));
+        dev.drawn.push(drawn(TYPE1 + 52, 0x70, 0.44));
+        let fonts = font_roles([&dev].into_iter());
+        let main = (Role::Main(Family::Capella), Decoding::Private);
+        assert_eq!(fonts.get(&(TYPE1 + 80)), Some(&main));
+        assert_eq!(fonts.get(&(TYPE1 + 52)), Some(&main));
+        dev.sort_glyphs(&fonts);
+        let codes: BTreeSet<u32> = dev.glyphs.iter().map(|g| g.code).collect();
+        assert_eq!(codes, BTreeSet::from([0xE0A4, 0xE050, 0xE520]));
+        // Sonata's layout: noteheads at 0xCF, where 0xE4 is an eighth rest
+        let mut dev = Collect::default();
+        dev.drawn
+            .extend((0..20).map(|_| drawn(TYPE1 + 80, 0xCF, 0.26)));
+        dev.drawn
+            .extend((0..9).map(|_| drawn(TYPE1 + 80, 0xE4, 0.45)));
+        let fonts = font_roles([&dev].into_iter());
+        let either = (Role::Main(Family::Either), Decoding::Private);
+        assert_eq!(fonts.get(&(TYPE1 + 80)), Some(&either));
     }
 
     #[test]
