@@ -81,6 +81,52 @@ impl Staff {
     }
 }
 
+/// A filled shape with curved edges (a tie, a slur): its bounding box, and how high its two
+/// ends stand (`ya` its left end's, `yb` its right end's: the leftmost and the rightmost of the
+/// points its outline is drawn through).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Curve {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub ya: f64,
+    pub yb: f64,
+}
+
+impl Curve {
+    fn of(p: &BezPath) -> Curve {
+        let b = p.bounding_box();
+        let (mut a, mut z) = (Point::new(f64::MAX, 0.0), Point::new(f64::MIN, 0.0));
+        for el in p.elements() {
+            let q = match *el {
+                PathEl::MoveTo(q) | PathEl::LineTo(q) => q,
+                PathEl::QuadTo(_, q) | PathEl::CurveTo(_, _, q) => q,
+                PathEl::ClosePath => continue,
+            };
+            if q.x < a.x {
+                a = q;
+            }
+            if q.x > z.x {
+                z = q;
+            }
+        }
+        Curve {
+            x0: b.x0,
+            y0: b.y0,
+            x1: b.x1,
+            y1: b.y1,
+            ya: a.y,
+            yb: z.y,
+        }
+    }
+
+    /// Whether it arches upwards (a slur over its notes): its ends stand lower than its middle.
+    pub fn over(&self) -> bool {
+        (self.ya + self.yb) / 2.0 > (self.y0 + self.y1) / 2.0
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Page {
     pub width: f64,
@@ -90,8 +136,8 @@ pub struct Page {
     pub vlines: Vec<VLine>,
     /// Filled shapes of straight edges only (beams), as their outline's points.
     pub polys: Vec<Vec<(f64, f64)>>,
-    /// Filled shapes with curved edges (ties and slurs), as their bounding boxes.
-    pub curves: Vec<Rect>,
+    /// Filled shapes with curved edges (ties and slurs).
+    pub curves: Vec<Curve>,
     /// Stroked lines neither level nor upright (hairpins, glissandos, a pedal's change), as
     /// (x0, y0, x1, y1, width) with x0 <= x1.
     pub diagonals: Vec<(f64, f64, f64, f64, f64)>,
@@ -425,7 +471,7 @@ struct Collect {
     /// The clip paths in force, innermost last, each as the box it and those outside it leave.
     clips: Vec<Rect>,
     polys: Vec<Vec<(f64, f64)>>,
-    curves: Vec<Rect>,
+    curves: Vec<Curve>,
     diagonals: Vec<(f64, f64, f64, f64, f64)>,
     dashed: Vec<HLine>,
     runs: usize,
@@ -1006,7 +1052,7 @@ impl<'a> Device<'a> for Collect {
                     .iter()
                     .any(|e| matches!(e, PathEl::CurveTo(..) | PathEl::QuadTo(..)))
                 {
-                    self.curves.push(p.bounding_box());
+                    self.curves.push(Curve::of(&p));
                     return;
                 }
                 let lines = els

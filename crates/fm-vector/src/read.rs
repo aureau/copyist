@@ -2609,16 +2609,27 @@ fn read_system(
         if c.x1 - c.x0 < 1.2 * sp {
             continue; // a mark too small to be a slur
         }
-        // a slur: from the note at its left end to the note at its right
-        // of two voices' notes at its right end, the one whose head is nearer its height
-        let off_r = |p: (usize, usize)| (ev(p).right() - c.x1).abs();
-        let best_r = notes.iter().map(|&p| off_r(p)).fold(f64::MAX, f64::min);
-        let height = |p: (usize, usize)| {
-            ev(p)
-                .heads
-                .iter()
-                .map(|h| (h.y - h.y.clamp(c.y0, c.y1)).abs())
-                .fold(f64::MAX, f64::min)
+        // a slur: from the note at its left end to the note at its right. Its end stands over
+        // (or under) its note's heads, at the stem's side or the heads' middle: the note is the
+        // one whose heads the end is by across the staff
+        let beside = |p: (usize, usize), x: f64| {
+            let e = ev(p);
+            (e.left() - 0.3 * sp - x)
+                .max(x - e.right() - 0.3 * sp)
+                .max(0.0)
+        };
+        // of two voices' notes at one end, the one the end is nearer in height: a slur over its
+        // notes meets a note at its top (its highest head, or its stem's end), one under them at
+        // its foot
+        let over = c.over();
+        let outside = |p: (usize, usize), y: f64| {
+            let e = ev(p);
+            let ys = (e.heads.iter().map(|h| h.y)).chain(e.stem.iter().flat_map(|s| [s.y0, s.y1]));
+            let at = match over {
+                true => ys.fold(f64::MAX, f64::min),
+                false => ys.fold(f64::MIN, f64::max),
+            };
+            (y - at).abs()
         };
         // (one from the system before: the voice it left, by its note's stem, where that is known)
         let name = names[si].clone();
@@ -2626,27 +2637,27 @@ fn read_system(
         let from_stem = carry.slur_stems.get(&name).copied().flatten();
         let unlike_from =
             |p: (usize, usize)| incoming && from_stem.is_some() && ev(p).up != from_stem;
+        let best_r = (notes.iter().map(|&p| beside(p, c.x1))).fold(f64::MAX, f64::min);
         let rights = notes
             .iter()
             .copied()
-            .filter(|&p| off_r(p) < best_r + 0.5 * sp)
+            .filter(|&p| beside(p, c.x1) < best_r + 0.5 * sp)
             .min_by(|&p, &q| {
                 unlike_from(p)
                     .cmp(&unlike_from(q))
-                    .then(height(p).total_cmp(&height(q)))
-                    .then(off_r(p).total_cmp(&off_r(q)))
+                    .then(outside(p, c.yb).total_cmp(&outside(q, c.yb)))
+                    .then(beside(p, c.x1).total_cmp(&beside(q, c.x1)))
             })
             .unwrap();
-        // of two voices' notes at its left end, the one stemmed as the note at its right
-        let off = |p: (usize, usize)| (ev(p).x - c.x0).abs();
-        let best = notes.iter().map(|&p| off(p)).fold(f64::MAX, f64::min);
+        let best = (notes.iter().map(|&p| beside(p, c.x0))).fold(f64::MAX, f64::min);
         let lefts = notes
             .iter()
             .copied()
-            .filter(|&p| off(p) < best + 0.5 * sp)
+            .filter(|&p| beside(p, c.x0) < best + 0.5 * sp)
             .min_by(|&p, &q| {
-                let unlike = |t: (usize, usize)| ev(t).up != ev(rights).up;
-                unlike(p).cmp(&unlike(q)).then(off(p).total_cmp(&off(q)))
+                outside(p, c.ya)
+                    .total_cmp(&outside(q, c.ya))
+                    .then(beside(p, c.x0).total_cmp(&beside(q, c.x0)))
             })
             .unwrap();
         if incoming {
