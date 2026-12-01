@@ -1,5 +1,11 @@
-//! What a score says, as the `.fmn` compiler parses it, and ([`Derived`]) what placing its bars
-//! works out for each note.
+//! What a score says, as the `.fmn` compiler parses it, and what placing its bars works out:
+//! for each note ([`Derived`]), for each mark ([`DerivedMark`]), and the line a staff the text
+//! left empty in a bar rests in ([`Measure::implied`]).
+//!
+//! Placing changes nothing the text said: a note keeps its pitches as written, a mark its kind
+//! as written, a measure its said lines. What it adds to the said layer is what pairing finds
+//! (the [`Spans`]) and the syllables it hands from a bar's lines of words to their notes
+//! ([`NoteEv::lyrics`]); `crate::said::dump` is the said layer as text.
 //!
 //! A bar is a [`BarFrame`] (what it is for every part) and each part's [`Measure`] of it (its
 //! voices' lines). A note is named by its [`EventId`], a mark by its [`MarkId`]; both survive
@@ -130,7 +136,11 @@ pub struct NoteEv {
     /// The syllables it sings, by verse: given to it from its bar's lines of words as the bar
     /// is placed (which notes are sung is known only once the ties are).
     pub lyrics: BTreeMap<u32, Syllable>,
+    /// What it lasts: a cache of the said layer (its value, dots, tuplets and share; a whole
+    /// bar's rest, the bar's time), worked out as its bar is placed.
     pub dur: Q,
+    /// Where it starts in its bar: a cache of the said layer (the sum of the lengths before it in
+    /// its voice's line), worked out as its bar is placed.
     pub onset: Q,
     pub manual_beam: Option<u32>,
 }
@@ -216,6 +226,8 @@ pub struct DerivedMark {
 #[derive(Debug, Clone)]
 pub struct DirEv {
     pub kind: DirKind,
+    /// Where it stands in its bar: a cache of the said layer (the sum of the lengths of the
+    /// notes before it in its voice's line), worked out as its bar is placed.
     pub at: Q,
     /// Its name, given as it is parsed: a span that starts or ends on it holds this.
     pub id: MarkId,
@@ -259,7 +271,7 @@ pub struct Part {
 }
 
 impl Part {
-    /// Its voices' lines in bar `bi`, by (staff, voice), each named by its [`VoiceKey`].
+    /// Its voices' lines in bar `bi` as said, by (staff, voice), each named by its [`VoiceKey`].
     pub fn voices(&self, bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
         let id = &self.id;
         self.measures.get(bi).into_iter().flat_map(move |m| {
@@ -268,12 +280,40 @@ impl Part {
                 .map(move |(&(s, v), items)| ((id.clone(), s, v), items))
         })
     }
+    /// Its voices' lines in bar `bi` as placed: the said ones and the [`Measure::implied`]
+    /// together, by (staff, voice). What is worked out and written takes these.
+    pub fn voices_placed(&self, bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
+        let id = &self.id;
+        self.measures.get(bi).into_iter().flat_map(move |m| {
+            m.placed()
+                .into_iter()
+                .map(move |(&(s, v), items)| ((id.clone(), s, v), items))
+        })
+    }
 }
 
 /// One part's share of a bar: its voices' lines, by (staff, voice).
 #[derive(Debug, Clone, Default)]
 pub struct Measure {
+    /// The lines the text said.
     pub voices: BTreeMap<(u8, u8), Vec<Item>>,
+    /// Derived, never said: the line placing gives a staff the text gave none in the bar (its
+    /// first voice, resting the bar). Made as the bar is placed; its rest is in
+    /// [`Score::notes`] as any note.
+    pub implied: BTreeMap<(u8, u8), Vec<Item>>,
+}
+
+impl Measure {
+    /// The said lines and the implied together, by (staff, voice).
+    fn placed(&self) -> Vec<(&(u8, u8), &Vec<Item>)> {
+        let mut all: Vec<_> = self.voices.iter().chain(&self.implied).collect();
+        all.sort_by_key(|(k, _)| **k);
+        all
+    }
+    /// A line as placed: said or implied.
+    fn placed_voice(&self, k: &(u8, u8)) -> Option<&Vec<Item>> {
+        self.voices.get(k).or_else(|| self.implied.get(k))
+    }
 }
 
 /// The parts in the order their voices are taken across a bar: by id, not as declared (the
@@ -284,8 +324,8 @@ fn by_id(parts: &[Part]) -> Vec<&Part> {
     sorted
 }
 
-/// Every voice's line in bar `bi`, across the parts: the parts by id, then each measure's by
-/// (staff, voice).
+/// Every voice's line in bar `bi` as said, across the parts: the parts by id, then each
+/// measure's by (staff, voice). (What is worked out and written takes [`voices_placed`].)
 pub fn voices(parts: &[Part], bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
     by_id(parts).into_iter().flat_map(move |p| p.voices(bi))
 }
@@ -311,6 +351,25 @@ pub fn voices_mut(
 /// The voices that have a line in bar `bi`, in the order of [`voices`].
 pub fn voice_keys(parts: &[Part], bi: usize) -> Vec<VoiceKey> {
     voices(parts, bi).map(|(vk, _)| vk).collect()
+}
+
+/// Every voice's line in bar `bi` as placed, said and [`Measure::implied`], in the order of
+/// [`voices`]: the parts by id, then each measure's by (staff, voice).
+pub fn voices_placed(parts: &[Part], bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
+    by_id(parts)
+        .into_iter()
+        .flat_map(move |p| p.voices_placed(bi))
+}
+
+/// The voices that have a line in bar `bi` as placed, in the order of [`voices_placed`].
+pub fn voice_keys_placed(parts: &[Part], bi: usize) -> Vec<VoiceKey> {
+    voices_placed(parts, bi).map(|(vk, _)| vk).collect()
+}
+
+/// A voice's line in bar `bi` as placed (said or implied), if it has one.
+pub fn voice_placed<'a>(parts: &'a [Part], bi: usize, vk: &VoiceKey) -> Option<&'a Vec<Item>> {
+    let p = parts.iter().find(|p| p.id == vk.0)?;
+    p.measures.get(bi)?.placed_voice(&(vk.1, vk.2))
 }
 
 /// A voice's line in bar `bi`, if it has one.
@@ -701,7 +760,8 @@ pub struct Score {
     /// One per bar, across the parts.
     pub bars: Vec<BarFrame>,
     /// Every note of every part, by [`EventId`]: an arena, in the order the notes were made
-    /// (as their lines were parsed, and the rests placing gives a staff with no line).
+    /// (as their lines were parsed, and the rests placing gives a staff with no line: those
+    /// are derived, in a [`Measure::implied`] line).
     pub notes: Vec<NoteEv>,
     /// What placing worked out for each of `notes` ([`Derived`]), as far as they are placed.
     pub derived: Vec<Derived>,
@@ -743,6 +803,14 @@ impl Score {
     /// A voice's line in bar `bi` ([`voice`]).
     pub fn voice(&self, bi: usize, vk: &VoiceKey) -> Option<&Vec<Item>> {
         voice(&self.parts, bi, vk)
+    }
+    /// Every voice's line in bar `bi` as placed ([`voices_placed`]).
+    pub fn voices_placed(&self, bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
+        voices_placed(&self.parts, bi)
+    }
+    /// A voice's line in bar `bi` as placed ([`voice_placed`]).
+    pub fn voice_placed(&self, bi: usize, vk: &VoiceKey) -> Option<&Vec<Item>> {
+        voice_placed(&self.parts, bi, vk)
     }
     /// A pitch of note `n` as it sounds: under an ottava line its octaves away from where it is
     /// written ([`Derived::ottava`]), else as written. MusicXML's `<pitch>` is this one, and so

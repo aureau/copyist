@@ -422,7 +422,7 @@ pub fn write_measure(
             x.push_str(&tempo_xml(&words, bpm, staff));
         }
     }
-    let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices(bi).collect();
+    let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
     let mut first = true;
     let mut prev_total = Q::ZERO;
     for (vk, items) in voices {

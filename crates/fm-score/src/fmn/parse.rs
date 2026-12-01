@@ -132,7 +132,10 @@ impl OpenBar {
         }
         for p in doc.parts.iter_mut() {
             let voices = by_part.remove(&p.id).unwrap_or_default();
-            p.measures.push(Measure { voices });
+            p.measures.push(Measure {
+                voices,
+                implied: BTreeMap::new(),
+            });
         }
         doc.bars.push(frame);
         doc.text.bars.push(line);
