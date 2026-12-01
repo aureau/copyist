@@ -383,24 +383,45 @@ fn lengths(events: &[Ev]) -> Vec<(Vec<Ev>, u8, &'static str)> {
             }
         }
     }
-    // a beam's notes of one length, as many as a tuplet has (3, 5, 6, 7, 9, 12): that tuplet
+    // a beam's notes of one length, as many as a tuplet has (3, 5, 6, 7, 9, 12; and in a
+    // compound time 2, 4 and 8 in the time of 3, 3 and 6): that tuplet
+    let mut tuplets: Vec<(&Vec<usize>, i64, i64)> = Vec::new();
     for ks in beams.values() {
-        let n = ks.len() as i64;
-        let normal = match n {
-            3 => 2,
-            5..=7 => 4,
-            9 | 12 => 8,
-            _ => continue,
-        };
-        if ks.iter().all(|&k| events[k].dur == events[ks[0]].dur) {
-            let mut evs = events.to_vec();
-            let group = group();
-            for &k in ks {
-                evs[k].dur = evs[k].dur * Q::new(normal, n);
-                evs[k].tuplets.push((n as u32, normal as u32, group));
-            }
-            out.push((evs, 1, "a tuplet not marked"));
+        if !ks.iter().all(|&k| events[k].dur == events[ks[0]].dur) {
+            continue;
         }
+        let n = ks.len() as i64;
+        let normals: &[i64] = match n {
+            2 => &[3],
+            3 => &[2],
+            4 => &[3],
+            5..=7 => &[4],
+            8 => &[6],
+            9 | 12 => &[8],
+            _ => &[],
+        };
+        tuplets.extend(normals.iter().map(|&m| (ks, n, m)));
+    }
+    let tupleted = |which: &[&(&Vec<usize>, i64, i64)]| {
+        let mut evs = events.to_vec();
+        for (ks, n, normal) in which {
+            let group = group();
+            for &k in ks.iter() {
+                evs[k].dur = evs[k].dur * Q::new(*normal, *n);
+                evs[k].tuplets.push((*n as u32, *normal as u32, group));
+            }
+        }
+        evs
+    };
+    // (every such beam at once, where a bar has several: a run of triplets, unmarked)
+    let like: Vec<&(&Vec<usize>, i64, i64)> = (tuplets.iter())
+        .filter(|t| t.1 > t.2 && (t.1, t.2) == (tuplets[0].1, tuplets[0].2))
+        .collect();
+    if like.len() > 1 {
+        out.insert(0, (tupleted(&like), 1, "tuplets not marked"));
+    }
+    for t in &tuplets {
+        out.push((tupleted(&[t]), 1, "a tuplet not marked"));
     }
     // notes in a tuplet inside another: in one of them only
     let nested: Vec<usize> = (0..events.len())
@@ -418,6 +439,18 @@ fn lengths(events: &[Ev]) -> Vec<(Vec<Ev>, u8, &'static str)> {
                 evs[k].tuplets = vec![t];
             }
             out.push((evs, 1, "one tuplet, not two"));
+        }
+    }
+    // a note's length misread by a flag or a beam: half or twice it (after the rest: the
+    // likeliest come first)
+    for (k, e) in events.iter().enumerate() {
+        if !e.is_note() || e.grace.is_some() || e.dur.is_zero() {
+            continue;
+        }
+        for by in [Q::new(1, 2), Q::int(2)] {
+            let mut evs = events.to_vec();
+            evs[k].dur = e.dur * by;
+            out.push((evs, 1, "a length misread"));
         }
     }
     out
@@ -616,6 +649,8 @@ pub fn of(seen: &Seen, name: &str, not: Option<&[String]>) -> Options {
     // (readings that sound alike engrave alike: one is kept, and none like the reading a
     // person said is wrong)
     let mut sounds: Vec<Vec<Sound>> = Vec::new();
+    let fills =
+        |vs: &Vec<Vec<Ev>>| (vs.iter()).all(|v| v.iter().map(|e| e.takes()).sum::<Q>() == seen.len);
     if let (Some(_), Ok(vs)) = (not, &seen.read) {
         sounds.push(sound(vs, seen.fifths));
     }
@@ -630,7 +665,10 @@ pub fn of(seen: &Seen, name: &str, not: Option<&[String]>) -> Options {
         if sounds.contains(&heard) {
             continue;
         }
-        sounds.push(heard);
+        // (a reading as read that does not fill the bar stands for no other)
+        if fills(&c.voices) {
+            sounds.push(heard);
+        }
         choices.push((ls, c.from));
         kept.push(c);
         if choices.len() == MOST {
@@ -915,5 +953,30 @@ mod tests {
         // the same notes later are not alike
         let late = vec![vec![blank(0.0), b]];
         assert_ne!(sound(&one, 0), sound(&late, 0));
+    }
+    #[test]
+    fn unmarked_triplets_on_two_beams_are_tried_together_and_a_length_halved() {
+        let mut evs = Vec::new();
+        for (beam, x0) in [(1, 0.0), (2, 8.0)] {
+            for k in 0..3 {
+                let mut e = note(x0 + 2.0 * k as f64, Q::new(1, 2));
+                e.beam_polys.insert(beam);
+                evs.push(e);
+            }
+        }
+        let ways = lengths(&evs);
+        let both = (ways.iter())
+            .find(|w| w.2 == "tuplets not marked")
+            .expect("both beams at once");
+        assert!(both
+            .0
+            .iter()
+            .all(|e| e.dur == Q::new(1, 3) && e.tuplets.len() == 1));
+        assert_eq!(
+            ways.iter().filter(|w| w.2 == "a tuplet not marked").count(),
+            2
+        );
+        let halved = ways.iter().filter(|w| w.2 == "a length misread").count();
+        assert_eq!(halved, 12);
     }
 }
