@@ -20,6 +20,8 @@ use std::fmt::Write as _;
 use anyhow::{anyhow, bail, Context, Result};
 
 mod checker;
+#[cfg(feature = "keep")]
+pub mod keep;
 #[cfg(test)]
 mod gap_tests;
 mod rewrite;
@@ -684,6 +686,13 @@ const META_KEYS: &[&str] = &[
 
 /// Compile `.fmn` text to MusicXML.
 pub fn compile(text: &str) -> Result<Compiled> {
+    let made = compile_text(text);
+    #[cfg(feature = "keep")]
+    keep::compiled(text, &made);
+    made
+}
+
+fn compile_text(text: &str) -> Result<Compiled> {
     let mut doc = Doc {
         key: (0, "major".into()),
         ..Doc::default()

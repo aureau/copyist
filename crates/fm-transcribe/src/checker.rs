@@ -89,6 +89,8 @@ impl Checker {
                 panic!("checker: {answer:?} where compile says {whole:?}");
             }
         }
+        #[cfg(feature = "keep")]
+        crate::keep::checked(done, text, &answer);
         answer
     }
 

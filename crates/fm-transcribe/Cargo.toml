@@ -14,6 +14,9 @@ serde = { workspace = true, optional = true }
 [features]
 # Serialize and Deserialize for `BarText`, for an app that passes rewrites as data
 serde = ["dep:serde"]
+# With FMN_SAME naming a folder, every text compiled or checked is recorded there with what
+# came of it (tools/same): the proof that a change to the compiler changed nothing.
+keep = []
 
 [lints]
 workspace = true
@@ -21,3 +24,7 @@ workspace = true
 [dev-dependencies]
 # The tests read the compiled MusicXML back.
 readback.workspace = true
+
+[[example]]
+name = "same"
+required-features = ["keep"]
