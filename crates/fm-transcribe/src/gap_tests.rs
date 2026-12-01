@@ -283,3 +283,43 @@ fn a_slur_with_a_name_ends_where_it_says() {
     assert!(err("bar 1\nV: c5/2(2 d5/2(2\n").contains("is open"));
     assert!(err("bar 1\nV: c5/2(0 d5/2)0\n").contains("1 to 9"));
 }
+
+#[test]
+fn a_note_lasts_a_share_of_its_written_value() {
+    // an exporter's triplet without its ratio (Dorico; MuseScore's hidden tuplets):
+    //   <duration>2</duration><voice>1</voice><type>eighth</type>  with <divisions>6</divisions>
+    // three eighths in a quarter, and no <time-modification>, no <tuplet>
+    let x = ok("bar 1\nV: c5/8*2/3 d5 e5 f5/4 g5/2\n");
+    assert!(x.contains("<divisions>3</divisions>"));
+    let n = notes(&x);
+    for l in &n[..3] {
+        assert!(
+            l.contains("<duration>1</duration><voice>1</voice><type>eighth</type>"),
+            "{l}"
+        );
+        assert!(!l.contains("time-modification") && !l.contains("<tuplet"));
+    }
+    // a written duration ends the share
+    assert!(n[3].contains("<duration>3</duration><voice>1</voice><type>quarter</type>"));
+    // the bar is checked by the lengths, not the values: three scaled eighths are a quarter
+    assert!(err("bar 1\nV: c5/8*2/3 d5 e5 f5/8 g5/2\n").contains("lasts"));
+    // longer than written too (capella's quarter of three eighths, a part scaled to another's
+    // bar), a rest and blank time, and a whole number
+    let x = ok("bar 1\nV: c5/4*3/2 r/4*3/2 s/16*2 c5/2*1/4\n");
+    let n = notes(&x);
+    assert!(n[0].contains("<duration>3</duration><voice>1</voice><type>quarter</type>"));
+    assert!(n[1].contains("<rest/><duration>3</duration><voice>1</voice><type>quarter</type>"));
+    assert!(x.contains("<forward><duration>1</duration>"));
+    assert!(n[2].contains("<duration>1</duration><voice>1</voice><type>half</type>"));
+    // what sounds is the length
+    let ev = readback::parse_events(&x).unwrap();
+    let voice: Vec<(i64, i64)> = ev.notes.iter().map(|n| (n.onset, n.duration)).collect();
+    let q = ev.notes[0].duration / 3 * 2;
+    assert_eq!(voice, [(0, q * 3 / 2), (q * 7 / 2, q / 2)]);
+    // inside a tuplet the two multiply
+    let x = ok("bar 1\nV: 3:2{ c5/4*1/2 d5 e5 f5 g5 a5 } c5/2\n");
+    assert!(notes(&x)[0].contains("<duration>1</duration><voice>1</voice><type>quarter</type><time-modification><actual-notes>3</actual-notes>"));
+    assert!(err("bar 1\nV: c5/1*\n").contains("the share of its value"));
+    assert!(err("bar 1\nV: c5/1*2/2\n").contains("the share of its value"));
+    assert!(err("bar 1\nV: g:d5/8*2/3 c5/1\n").contains("written time"));
+}

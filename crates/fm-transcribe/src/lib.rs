@@ -180,6 +180,9 @@ struct NoteEv {
     head_fill: Option<bool>,
     /// Printed small (a cue note: `<type size="cue">`), the time it takes still its own.
     cue: bool,
+    /// The share of its written value it lasts where that is not the whole of it (`/8*2/3`:
+    /// an eighth that lasts two thirds of one, with no tuplet said).
+    scale: Option<(u32, u32)>,
     /// A trill's wavy line: one starts here (after the trill sign), one that started on an
     /// earlier note ends here, or one is this note's own, from it to its end (`-trline`).
     wavy_start: bool,
@@ -1433,6 +1436,8 @@ fn has_trill(ev: &NoteEv) -> bool {
 fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut base: Option<(u32, u32)> = None;
+    // the share of that value the notes last, where one was written with it (`/8*2/3`)
+    let mut base_scale: Option<(u32, u32)> = None;
     // the tuplets open, outermost first: (actual, normal, the next note is
     // its first, its last note so far, whether it holds anything yet)
     let mut tuplets: Vec<(u32, u32, bool, Option<usize>, bool)> = Vec::new();
@@ -1630,6 +1635,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
         // duration
         let mut rest = tail;
         let mut own: Option<(u32, u32)> = None;
+        let mut own_scale: Option<(u32, u32)> = None;
         if let Some(r) = rest.strip_prefix('/') {
             let digits: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
             let after = &r[digits.len()..];
@@ -1648,6 +1654,27 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             }
             own = Some((b, dots));
             rest = &after[dots as usize..];
+            // `*2/3`, `*2`: the note lasts that share of the value written
+            if let Some(r) = rest.strip_prefix('*') {
+                let n: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let mut r = &r[n.len()..];
+                let mut d = String::from("1");
+                if let Some(q) = r.strip_prefix('/') {
+                    d = q.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    r = &q[d.len()..];
+                }
+                let share = n.parse::<u32>().ok().zip(d.parse::<u32>().ok());
+                let Some((n, d)) = share.filter(|&(n, d)| n > 0 && d > 0 && n != d) else {
+                    bail!(
+                        "{t}: after `*` comes the share of its value the note lasts, like /8*2/3 or /4*3/2"
+                    );
+                };
+                if grace.is_some() || kind == Kind::BarRest {
+                    bail!("{t}: only what takes its written time can last a share of it");
+                }
+                own_scale = Some((n, d));
+                rest = r;
+            }
         } else if grace.is_some() {
             bail!("{t}: a grace note gives its own duration (like g:d5/16)");
         } else if kind == Kind::BarRest {
@@ -1658,7 +1685,14 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
         // a grace note's value is its own and leaves the line's running one
         if grace.is_none() && own.is_some() {
             base = own;
+            base_scale = own_scale;
         }
+        // (the share goes with the value: it carries on with it, and a new value ends it)
+        let scale = match (own, grace) {
+            (Some(_), _) => own_scale,
+            (None, None) if kind != Kind::BarRest => base_scale,
+            _ => None,
+        };
         let (b, dots) = own.or(base).unwrap_or((1, 0));
         let mut ev = NoteEv {
             kind,
@@ -1678,6 +1712,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             notehead: None,
             head_fill: None,
             cue: false,
+            scale,
             wavy_start: false,
             wavy_stop: false,
             wavy_whole: false,
@@ -2330,6 +2365,10 @@ fn place_bars(
                         for &(a, nn, _, _) in &ev.tuplets {
                             d = d.mul(Q::new(nn as i64, a as i64));
                         }
+                        // (a length that is not its value's: the share written with it)
+                        if let Some((n, of)) = ev.scale {
+                            d = d.mul(Q::new(n as i64, of as i64));
+                        }
                         // an alternating tremolo's two notes share the time of one
                         if matches!(ev.tremolo, Some((_, "start" | "stop"))) {
                             d = d.mul(Q::new(1, 2));
@@ -2433,6 +2472,7 @@ fn place_bars(
                         notehead: None,
                         head_fill: None,
                         cue: false,
+                        scale: None,
                         wavy_start: false,
                         wavy_stop: false,
                         wavy_whole: false,
