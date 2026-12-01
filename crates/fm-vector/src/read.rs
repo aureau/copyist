@@ -2605,10 +2605,12 @@ fn read_system(
                     });
                 let is_tie = match bnext {
                     None => true,
+                    // (a tie's two ends stand at one height: a curve that slants is a slur's)
                     Some(bn) => {
                         bn != a
                             && ev(bn).heads.iter().any(|h| (h.y - hy).abs() < 0.2 * sp)
                             && next == Some(bn)
+                            && (c.ya - c.yb).abs() < 0.1 * sp
                     }
                 };
                 if is_tie {
