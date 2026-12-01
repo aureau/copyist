@@ -87,17 +87,37 @@ Nobody looks into the kept-back, fresh, fresh2 or real sets' bars: only their co
 A fault found there is described, not fixed against them. The catalogue has no unused songs left,
 so a further honest test needs songs from elsewhere.
 
-## Where it stands (copyist main `df0523e`)
+## Where it stands (round 9: pedals, slurs and ties; 1 Dec)
 
 | | working | kept back | fresh | fresh2 | real |
 | --- | --- | --- | --- | --- | --- |
-| right | 98.8% | 98.2% | 96.7% | 97.9% | 73.0% |
+| right | 98.8% | 98.2% | 96.8% | 97.9% | 73.0% |
 | unread, and said so | 1.0% | 1.3% | 2.0% | 1.4% | 1.1% |
-| wrong | 0.2% (106) | 0.5% (168) | 0.5% (268) | 0.4% (215) | 6.4% (162) |
+| wrong | 0.2% (103) | 0.5% (164) | 0.5% (260) | 0.4% (211) | 6.4% (162) |
 | in a score refused whole | 0% | 0% | 0% | 0.2% (1 score) | 19.5% (2 scores) |
 | staves or bars counted otherwise | 0 | 9 bars | 0.8% (1 score) | 24 bars | 0 |
-| of the bars given as read, right | **99.79%** | **99.47%** | **99.52%** | **99.56%** | 91.96% |
-| scores whole and right | 153 | 94 | 121 | 110 | 7 |
+| of the bars given as read, right | **99.80%** | **99.49%** | **99.54%** | **99.57%** | 91.96% |
+| scores whole and right | 153 | 94 | 121 | 112 | 7 |
+
+The marks that are not notes, in the same bars (of the key's marks, the share the reading has
+right, on the right staff; the fresh sets' counts read, never their bars):
+
+| | working | kept back | fresh | fresh2 |
+| --- | --- | --- | --- | --- |
+| pedal | 97.6% of 2,719 | 98.9% of 1,858 | 98.9% of 2,060 | 97.9% of 3,545 |
+| slurs | 97.4% of 37,292 | 96.3% of 24,660 | 97.4% of 37,996 | 97.9% of 36,388 |
+| ties | 96.6% of 9,225 | 95.5% of 6,022 | 95.7% of 9,890 | 95.3% of 8,578 |
+| grace notes | 97.4% | 98.7% | 97.3% | 97.9% |
+| articulations | 95.1% | 95.8% | 92.8% | 91.2% |
+| lyrics (syllables) | 94.4% | 94.1% | 96.1% | 96.6% |
+| tuplets | 91.2% | 94.0% | 91.8% | 95.2% |
+| dynamics | 87.7% | 87.4% | 89.6% | 93.9% |
+| hairpins | 84.9% | 87.1% | 86.2% | 86.2% |
+| fermatas | 69.1% | 65.2% | 66.3% | 60.6% |
+| words (directions) | 55.8% | 56.2% | 58.2% | 59.9% |
+
+Fermatas and words are now the weakest marks: a fermata over a rest is often lost, and directions
+are split, merged or put on the other staff.
 
 On the MuseScore sets, about one staff's bar in 200 to 250 that the reader gives as read is wrong.
 The fresh set's extra unread bars are in scores that leave empty staves out of some systems: where
@@ -132,6 +152,7 @@ only.
 | round 6 | bars running on over a system's end; LilyPond's and MuseScore 1's fonts; systems that leave staves out; repeats read from the bars that print them again; a spacing solver for bars the rules leave; lines of dashes, arpeggios, cue-size notes | 98.8 / 1.0 / 0.2, **99.77%** | 98.1 / 1.3 / 0.5, **99.47%** |
 | round 7 | a choir's joined staves are voices, not a piano; dots two voices' notes share; a split unison's accidentals; ties past another voice's note | 98.8 / 1.0 / 0.2, **99.79%** | 98.2 / 1.3 / 0.5, **99.47%** |
 | round 8 | the review (below); no reading changed | same | same |
+| round 9 | pedals under the system they belong to; slurs and ties by the height of their ends (below); marks measured | 98.8 / 1.0 / 0.2, **99.80%** | 98.2 / 1.3 / 0.5, **99.49%** |
 
 The fresh set, scored before and after the rounds that followed its making:
 
@@ -141,6 +162,7 @@ The fresh set, scored before and after the rounds that followed its making:
 | after round 6 | 96.9 / 1.3 / 0.9, **99.04%** (544) | |
 | before round 7 | | 97.9 / 1.5 / 0.4, **99.55%** (219) |
 | after round 7 | 96.7 / 2.0 / 0.5, **99.52%** (268) | 97.9 / 1.4 / 0.4, **99.56%** (215) |
+| after round 9 | 96.8 / 2.0 / 0.5, **99.54%** (260) | 97.9 / 1.4 / 0.4, **99.57%** (211) |
 
 Over rounds 6 and 7 the fresh set's wrong bars fell from 834 to 268, nearly all in the six scores
 that leave empty staves out of some systems; the other scores' wrong bars, about 210, hardly
@@ -160,7 +182,9 @@ system's parts cannot be told apart, the reader now says so instead of guessing.
   repeats, the spacing solver's verdict) did not catch wrong bars: the reader is wrong
   consistently where it is wrong.
 
-**The pedal** (branch `pedal-one-staff`, by the marks' measure; the notes' figures did not move).
+## The pedal (round 9)
+
+By the marks' measure; the notes' figures did not move.
 
 | | working | kept back |
 | --- | --- | --- |
@@ -183,7 +207,7 @@ print as one), a star that MuseScore moves right of the next `Ped.` and so into 
 and a pedal the key ends on the other staff. With every bar of a system read, the audit finds
 no system of the working set whose printed pedal signs are not all written.
 
-## Slurs and ties
+## Slurs and ties (round 9)
 
 The marks measure put slurs first among its faults: one slur's end in seven was missing and as
 many again were written where none is printed. A curve had been kept as its bounding box alone;
