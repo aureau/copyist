@@ -1087,7 +1087,8 @@ pub(crate) fn hairpins_in(
 }
 
 /// A bar's lines of dashes, in time order: each opens in its voice (one at a time there) and
-/// is numbered apart from the others open in the part at that time; `\--` closes its own
+/// is numbered apart from the others open in the part at that time (the number, and a `\--`'s
+/// side of the staff, are its marks' [`DerivedMark`]s); `\--` closes its own
 /// voice's line, or where that has none open, one another voice of its staff opened. (Every bar
 /// whose lines pair a voice's line at a time, as they were taken before, pairs so too.)
 pub(crate) fn pair_dashes(
@@ -1100,10 +1101,8 @@ pub(crate) fn pair_dashes(
     let mut state = (std::mem::take(dashes), std::mem::take(dash_nums));
     let number = doc.bars[bi].number;
     let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
-        DirKind::Words {
-            dashes: Some(_), ..
-        } => Some((vk.clone(), ii, false)),
-        DirKind::DashesStop(..) => Some((vk.clone(), ii, true)),
+        DirKind::Words { dashes: true, .. } => Some((vk.clone(), ii, false)),
+        DirKind::DashesStop => Some((vk.clone(), ii, true)),
         _ => None,
     });
     // the voice whose line a `\--` in `vk` closes
@@ -1120,34 +1119,35 @@ pub(crate) fn pair_dashes(
         |(vk, ii, _), (dashes, dash_nums)| {
             let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
             let used = dash_nums.entry(vk.0.clone()).or_default();
-            let Some(Item::Dir(d)) = voice_mut(&mut doc.parts, bi, &vk).and_then(|v| v.get_mut(ii))
-            else {
+            let Some(Item::Dir(d)) = voice(&doc.parts, bi, &vk).and_then(|v| v.get(ii)) else {
                 return Ok(());
             };
             let id = d.id;
-            match &mut d.kind {
+            match &d.kind {
                 DirKind::Words {
-                    dashes: Some(n),
+                    dashes: true,
                     above,
                     ..
                 } => {
                     if let Some((_, _, from, _)) = dashes.get(&vk) {
                         bail!("bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
                     }
-                    *n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
+                    let n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
                         anyhow!("bar {number}: more than 16 lines of dashes open at once")
                     })?;
-                    used.push(*n);
-                    dashes.insert(vk.clone(), (*n, *above, number, id));
+                    used.push(n);
+                    dashes.insert(vk.clone(), (n, *above, number, id));
+                    doc.derived_marks.entry(id).or_default().dashes = Some(n);
                 }
-                DirKind::DashesStop(n, above) => {
+                DirKind::DashesStop => {
                     let Some((k, up, _, from)) =
                         closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
                     else {
                         bail!("bar {number}: \\-- ends no line of dashes in {who}");
                     };
                     pairs.push((from, id));
-                    (*n, *above) = (k, up);
+                    let derived = doc.derived_marks.entry(id).or_default();
+                    (derived.dashes, derived.above) = (Some(k), up);
                     used.retain(|u| *u != k);
                 }
                 _ => {}

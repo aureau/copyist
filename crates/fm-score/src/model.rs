@@ -165,11 +165,13 @@ pub enum DirKind {
     Words {
         text: String,
         above: bool,
-        /// A dashed line runs on from the words (`cresc. - - -`), with its number once given.
-        dashes: Option<u8>,
+        /// A dashed line runs on from the words (`cresc. - - -`), to a `\--` (its number is
+        /// [`DerivedMark::dashes`]).
+        dashes: bool,
     },
-    /// The end of a line of dashes: its number, and whether it is above the staff.
-    DashesStop(u8, bool),
+    /// The end of a line of dashes (`\--`): its number and its side of the staff are
+    /// [`DerivedMark::dashes`] and [`DerivedMark::above`].
+    DashesStop,
     Clef(Clef),
     /// A key change inside the bar, on the staff it is written on: fifths and the mode ("" when
     /// not said).
@@ -201,6 +203,11 @@ pub enum DirKind {
 pub struct DerivedMark {
     /// `\loco`: the size (8 or 15) of the ottava line it ends.
     pub ends_ottava: Option<u8>,
+    /// A line of dashes' start (words with `--`) or end (`\--`): its number apart from the
+    /// lines open in its part at once.
+    pub dashes: Option<u8>,
+    /// A line of dashes' end: whether the line is above the staff (its start's side).
+    pub above: bool,
 }
 
 #[derive(Debug, Clone)]

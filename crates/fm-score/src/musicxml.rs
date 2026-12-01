@@ -588,23 +588,21 @@ pub(crate) fn write_dir(
             dashes,
         } => {
             let pl = if *above { "above" } else { "below" };
-            let line = dashes
-                .map(|n| {
-                    let n = number.unwrap_or(n);
-                    format!(
-                        "<direction-type><dashes type=\"start\" number=\"{n}\"/></direction-type>"
-                    )
-                })
-                .unwrap_or_default();
+            let line = if *dashes {
+                let n = number.unwrap_or(derived.dashes.unwrap_or(0));
+                format!("<direction-type><dashes type=\"start\" number=\"{n}\"/></direction-type>")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><words font-style=\"italic\">{}</words></direction-type>{line}{vo}{st}</direction>",
                 esc(text)
             );
         }
-        DirKind::DashesStop(n, above) => {
-            let n = number.unwrap_or(*n);
-            let pl = if *above { "above" } else { "below" };
+        DirKind::DashesStop => {
+            let n = number.unwrap_or(derived.dashes.unwrap_or(0));
+            let pl = if derived.above { "above" } else { "below" };
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><dashes type=\"stop\" number=\"{n}\"/></direction-type>{vo}{st}</direction>"
