@@ -87,8 +87,60 @@ fn words_under(pg: &Page, st: &Staff, below: Option<&Staff>) -> usize {
                 && st.left < w.x0
                 && w.x1 < st.right
                 && w.text.chars().any(char::is_alphabetic)
+                && !playing_term(&w.text)
         })
         .count()
+}
+
+/// Whether a word is one of the terms printed for how to play ("dol.", "cresc.", "pizz."): an
+/// instrument's staff has them under it too, so they do not make it a voice's.
+fn playing_term(word: &str) -> bool {
+    const TERMS: [&str; 40] = [
+        "dol",
+        "dolce",
+        "cresc",
+        "crescendo",
+        "dim",
+        "diminuendo",
+        "decresc",
+        "rit",
+        "ritard",
+        "ritardando",
+        "rall",
+        "rallentando",
+        "accel",
+        "accelerando",
+        "espr",
+        "espress",
+        "espressivo",
+        "legato",
+        "leg",
+        "stacc",
+        "staccato",
+        "pizz",
+        "arco",
+        "ten",
+        "tenuto",
+        "marc",
+        "marcato",
+        "sost",
+        "sostenuto",
+        "sfz",
+        "sim",
+        "simile",
+        "smorz",
+        "morendo",
+        "string",
+        "cantabile",
+        "leggiero",
+        "rubato",
+        "loco",
+        "gliss",
+    ];
+    let w: String = word
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase();
+    TERMS.contains(&w.as_str())
 }
 
 /// The parts, from the fullest system: staves joined by their bars' barlines are a piano's (two at
@@ -100,13 +152,11 @@ pub fn parts(pages: &[Page], systems: &[System]) -> Vec<Part> {
     let n = full.staves.len();
     let pg = &pages[full.page];
     let shapes = shapes_of(pg, &full.staves);
-    // words under a staff in some system make it a voice (a line of them, not the odd "dol."
-    // an instrument's staff has here and there)
+    // words under a staff anywhere in the score make it a voice
     let mut sung = vec![0usize; n];
     for s in systems.iter().filter(|s| s.staves.len() == n) {
         for i in 0..n {
-            let here = words_under(&pages[s.page], &s.staves[i], s.staves.get(i + 1));
-            sung[i] = sung[i].max(here);
+            sung[i] += words_under(&pages[s.page], &s.staves[i], s.staves.get(i + 1));
         }
     }
     let names = printed_names(pg, &full.staves, &shapes);
@@ -428,14 +478,18 @@ mod tests {
     }
 
     #[test]
-    fn a_staff_is_a_voice_by_a_line_of_words_not_by_words_here_and_there() {
-        // two staves, not joined; under the top one `words` words of four letters
-        let page = |words: usize| {
+    fn a_staff_is_a_voice_by_its_words_not_by_how_to_play_it() {
+        // two staves, not joined; under the top one `words` words: "aaaa", or "dim."
+        let page = |words: usize, kind: char| {
             let mut letters = Vec::new();
+            let text: Vec<char> = match kind {
+                'd' => "dim.".chars().collect(),
+                _ => "aaaa".chars().collect(),
+            };
             for w in 0..words {
-                for k in 0..4 {
+                for (k, &ch) in text.iter().enumerate() {
                     letters.push(Letter {
-                        ch: 'a',
+                        ch,
                         x0: 30.0 + 12.0 * w as f64 + k as f64,
                         x1: 31.0 + 12.0 * w as f64 + k as f64,
                         base: 17.0,
@@ -454,13 +508,14 @@ mod tests {
             page,
             staves: vec![staff(10.0), staff(30.0)],
         };
-        // two words in each of two systems (an instrument's "dol.", "cresc."): no voice
-        let parts2 = parts(&[page(2), page(2)], &[sys(0), sys(1)]);
-        assert_eq!(parts2[0].kind, Kind::Other);
-        // four in one system: a voice
-        let parts4 = parts(&[page(4), page(0)], &[sys(0), sys(1)]);
-        assert_eq!(parts4[0].kind, Kind::Voice);
-        assert_eq!(parts4[1].kind, Kind::Other);
+        // two words in each of two systems: a voice
+        let parts2 = parts(&[page(2, 'a'), page(2, 'a')], &[sys(0), sys(1)]);
+        assert_eq!(parts2[0].kind, Kind::Voice);
+        assert_eq!(parts2[1].kind, Kind::Other);
+        // "dim." twice in each (how to play, under an instrument's staff): no voice
+        let terms = parts(&[page(2, 'd'), page(2, 'd')], &[sys(0), sys(1)]);
+        assert_eq!(terms[0].kind, Kind::Other);
+        assert!(playing_term("cresc.") && playing_term("Dol.") && !playing_term("home."));
     }
 
     #[test]
