@@ -1,0 +1,26 @@
+title: Shapes
+part P "Piano" piano
+key 0 major
+time 4/4
+
+bar 1
+P.1: R-fermata
+
+bar 2
+P.1: c5/4-head:none d5/8-head:hollow e5 f5/2-head:filled
+
+bar 3
+P.1: g4/8-cue:silent a4 b4??/4 c5/2
+
+bar 4
+P.1: c5/1-trline
+P.2: \ped c3/2 \ped:discontinue c3/4 \ped:resume c3/4 \ped*
+
+bar 5
+P.1: c5/2-trstart d5/4 e5/4-trstop
+
+bar 6
+P.1: c5/4( d5(2 e5) f5)2
+
+bar 7
+P.1: c5/8*2/3 d5 e5 f5/4 g5/2
