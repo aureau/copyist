@@ -171,8 +171,11 @@ struct NoteEv {
     /// A grace note after its note (a trill's closing notes, a Nachschlag): the share of that
     /// note's time it takes, in percent. 0 for one before its note.
     steal: u32,
-    /// The notehead's shape when not the usual (`x`, `diamond`, ...).
+    /// The notehead's shape when not the usual (`x`, `diamond`, ...), or `none` for a note
+    /// with no head.
     notehead: Option<&'static str>,
+    /// The head filled or hollow against its value (`-head:filled`, `-head:hollow`).
+    head_fill: Option<bool>,
     /// Printed small (a cue note: `<type size="cue">`), the time it takes still its own.
     cue: bool,
     slur_starts: u32,
@@ -1314,6 +1317,8 @@ fn head_named(w: &str) -> Option<&'static str> {
         "square" => "square",
         "cross" => "cross",
         "circlex" => "circle-x",
+        // no head at all (a tie's far end drawn into a second ending, a rhythm's stems alone)
+        "none" => "none",
         _ => return None,
     })
 }
@@ -1641,6 +1646,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             grace,
             steal: 0,
             notehead: None,
+            head_fill: None,
             cue: false,
             slur_starts: 0,
             slur_stops: 0,
@@ -1746,11 +1752,18 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                 }
             } else if let Some(r) = cs.strip_prefix("-head:") {
                 let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-                ev.notehead = Some(head_named(&w).ok_or_else(|| {
-                    anyhow!(
-                        "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex)"
-                    )
-                })?);
+                // filled or hollow against its value, whatever its shape; else the shape
+                match w.as_str() {
+                    "filled" => ev.head_fill = Some(true),
+                    "hollow" => ev.head_fill = Some(false),
+                    _ => {
+                        ev.notehead = Some(head_named(&w).ok_or_else(|| {
+                            anyhow!(
+                                "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none, filled hollow)"
+                            )
+                        })?)
+                    }
+                }
                 if !matches!(ev.kind, Kind::Pitches(_)) {
                     bail!("{t}: a rest has no notehead");
                 }
@@ -1880,9 +1893,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                     || ev.slur_starts + ev.slur_stops > 0
                     || ev.gliss_start =>
             {
-                bail!(
-                    "{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can"
-                );
+                bail!("{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can");
             }
             Kind::Rest | Kind::BarRest => {
                 let of_notes = |a: &&String| TECHNICAL.contains(&a.as_str()) || *a == "arpeggiate";
@@ -2321,6 +2332,7 @@ fn place_bars(
                         grace: None,
                         steal: 0,
                         notehead: None,
+                        head_fill: None,
                         cue: false,
                         slur_starts: 0,
                         slur_stops: 0,
@@ -4873,8 +4885,15 @@ fn write_note(
             }
         }
         let artificial = ev.articulations.iter().any(|a| a == "harmonic:artificial");
+        let filled = match ev.head_fill {
+            Some(true) => " filled=\"yes\"",
+            Some(false) => " filled=\"no\"",
+            None => "",
+        };
         if let (Some(h), Some(_)) = (ev.notehead, p) {
-            let _ = write!(s, "<notehead>{h}</notehead>");
+            let _ = write!(s, "<notehead{filled}>{h}</notehead>");
+        } else if ev.head_fill.is_some() && p.is_some() {
+            let _ = write!(s, "<notehead{filled}>normal</notehead>");
         } else if artificial && k == 1 {
             // the note touched is printed as a diamond
             s.push_str("<notehead>diamond</notehead>");

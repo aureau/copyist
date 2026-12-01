@@ -778,6 +778,8 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-gliss` | a glissando to the voice's next note |
 | `-cue` | a note or rest printed small, its time still its own (a second verse's other rhythm, an optional note, an ossia); MusicXML's `<type size="cue">`, as MuseScore writes a small sung note. Per note or chord |
 | `-head:x` | the notehead's shape: `x` `diamond` `triangle` `slash` `square` `cross` `circlex` |
+| `-head:none` | a note with no head (a tie's far end drawn into a second ending, an arpeggio's held notes, a rhythm's stems alone): it keeps its pitch, its time and its ties; MusicXML's `<notehead>none</notehead>`, as MuseScore writes a note whose head is hidden |
+| `-head:hollow` `-head:filled` | the head hollow or filled against its value (a hollow eighth: a note held on inside an arpeggio; a filled half); with a shape, both: `-head:diamond-head:hollow`. MusicXML's `<notehead filled="no">normal</notehead>` |
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
 | `\p` `\sf` `\fp` ... | a dynamic before the next note: any run of the letters `p m f s z r n` as printed (`\pppppp`, `\n`, `\sfzp`, `\sfffz`); one MusicXML has no element for is written as `<other-dynamics>` |
