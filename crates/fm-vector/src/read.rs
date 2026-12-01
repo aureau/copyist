@@ -2424,13 +2424,16 @@ fn read_system(
         let near_y = |e: &Ev| e.heads.iter().any(|h| (h.y - cy).abs() < 2.2 * sp);
         // of two voices' notes at one end (stemmed up and down at one beat), the one with a head
         // nearer the curve's height
-        let dy = |t: (usize, usize)| {
-            ev(t)
-                .heads
-                .iter()
-                .map(|h| (h.y - cy).abs())
-                .fold(f64::MAX, f64::min)
+        // (a tie that arches upwards stands over its head, one that hangs under it: a head on
+        // the curve's other side is not the one it ties)
+        let aside = |h: &Glyph| {
+            let wrong = match c.over() {
+                true => h.y < c.ya - 0.2 * sp,
+                false => h.y > c.ya + 0.2 * sp,
+            };
+            (h.y - cy).abs() + if wrong { 3.0 * sp } else { 0.0 }
         };
+        let dy = |t: (usize, usize)| ev(t).heads.iter().map(aside).fold(f64::MAX, f64::min);
         let a_all: Vec<(usize, usize)> = notes
             .iter()
             .copied()
@@ -2479,7 +2482,8 @@ fn read_system(
         let bnext = b_all
             .iter()
             .copied()
-            .filter(|&t| ev(t).x < b_x + 1.0 * sp)
+            // (within a head's width: the other voice's note of a second is set beside)
+            .filter(|&t| ev(t).x < b_x + 1.3 * sp)
             .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
         // a slur: from the note at its left end to the note at its right. Its end stands over
         // (or under) the middle of its note's heads or, on the side its stem is, between
@@ -2556,9 +2560,12 @@ fn read_system(
             // one running off the system's end is a tie only if its two ends stand at one
             // height (a slur's first half rises or falls to the system's end; a long tie
             // arches as high as a slur) and it passes over no other note of its voice (one
-            // stemmed the other way is the other voice's)
-            let other_voice =
-                |u: (usize, usize)| matches!((ev(a).up, ev(u).up), (Some(p), Some(q)) if p != q);
+            // stemmed the other way is the other voice's, and so is any with a stem where
+            // the tied note has none: a whole note's voice has no other note in its bar)
+            let other_voice = |u: (usize, usize)| {
+                matches!((ev(a).up, ev(u).up), (Some(p), Some(q)) if p != q)
+                    || (ev(a).up.is_none() && ev(u).up.is_some())
+            };
             let runs_off = c.x1 > right - 2.0 * sp
                 && (c.ya - c.yb).abs() < 0.1 * sp
                 && !notes.iter().any(|&u| {
@@ -2588,7 +2595,7 @@ fn read_system(
                         tied_already(p.0)
                             .cmp(&tied_already(q.0))
                             .then(goes_on(q.1).cmp(&goes_on(p.1)))
-                            .then((p.1.y - cy).abs().total_cmp(&(q.1.y - cy).abs()))
+                            .then(aside(p.1).total_cmp(&aside(q.1)))
                     })
                     .unwrap();
                 let hy = ha.y;
