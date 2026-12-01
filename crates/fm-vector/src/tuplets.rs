@@ -604,73 +604,105 @@ fn one_reading(
         c.by == By::Before && !(c.members.windows(2)).any(|w| beamed(&events[w[0]], &events[w[1]]))
     };
     let levels = [(false, false), (false, true), (true, false), (true, true)];
-    // (at each step, first without the groups set as an unbeamed tuplet was)
-    for ((with_runs, split), sure) in levels.into_iter().flat_map(|l| [(l, true), (l, false)]) {
-        let mut found: Vec<(Vec<Ev>, Vec<Vec<Ev>>)> = Vec::new();
-        let mut seen: Vec<Vec<(Q, Q)>> = Vec::new();
-        for set in sets.clone() {
-            let pick: Vec<&Cand> = (0..cands.len())
-                .filter(|&k| set & (1 << k) != 0)
-                .map(|k| &cands[k])
-                .collect();
-            if sure && pick.iter().any(|c| unbeamed(c)) {
-                continue;
-            }
-            let runs = pick.iter().filter(|c| c.by == By::Columns).count();
-            let used = pick.iter().filter(|c| c.number.is_some()).count();
+    // (what does not change from level to level is worked out once: which groups each set
+    // takes, and whether it passes the tests a level does not bear on)
+    let cand_splits: Vec<bool> = cands.iter().map(splits).collect();
+    let cand_unbeamed: Vec<bool> = cands.iter().map(unbeamed).collect();
+    struct Set {
+        runs: usize,
+        splits: bool,
+        unbeamed: bool,
+        pick: Vec<usize>,
+    }
+    let all_sets: Vec<Set> = sets
+        .clone()
+        .filter_map(|set| {
+            let pick: Vec<usize> = (0..cands.len()).filter(|&k| set & (1 << k) != 0).collect();
+            let runs = pick.iter().filter(|&&k| cands[k].by == By::Columns).count();
+            let used = pick.iter().filter(|&&k| cands[k].number.is_some()).count();
             // (more than two runs only where the bar is nothing but tuplets: twelve eighths in
             // 4/4)
-            let covered = |i: usize| pick.iter().any(|c| c.members.contains(&i));
+            let covered = |i: usize| pick.iter().any(|&k| cands[k].members.contains(&i));
             let all = (0..events.len())
                 .all(|i| !timed(&events[i]) || !events[i].tuplets.is_empty() || covered(i));
             if (pick.len() > 8 && sets.len() > 1)
-                || pick.iter().any(|c| splits(c)) != split
-                || (runs > 0) != with_runs
                 || (runs > if some_runs { 2 } else { 0 } && !all)
                 || (!all && !some_tuplets)
                 || used != numbers
             {
-                continue;
+                return None;
             }
-            let overlap = pick.iter().enumerate().any(|(a, c)| {
-                pick[..a].iter().any(|d| {
-                    c.members.iter().any(|i| d.members.contains(i))
-                        || (c.number.is_some() && c.number == d.number)
+            let overlap = pick.iter().enumerate().any(|(a, &c)| {
+                pick[..a].iter().any(|&d| {
+                    cands[c]
+                        .members
+                        .iter()
+                        .any(|i| cands[d].members.contains(i))
+                        || (cands[c].number.is_some() && cands[c].number == cands[d].number)
                 })
             });
             if overlap {
+                return None;
+            }
+            Some(Set {
+                runs,
+                splits: pick.iter().any(|&k| cand_splits[k]),
+                unbeamed: pick.iter().any(|&k| cand_unbeamed[k]),
+                pick,
+            })
+        })
+        .collect();
+    // what a set reads as, if it reads: the same at every level it comes up in
+    type Reading = Option<(Vec<Ev>, Vec<Vec<Ev>>, Vec<(Q, Q)>)>;
+    let mut read_as: Vec<Option<Reading>> = vec![None; all_sets.len()];
+    // (at each step, first without the groups set as an unbeamed tuplet was)
+    for ((with_runs, split), sure) in levels.into_iter().flat_map(|l| [(l, true), (l, false)]) {
+        let mut found: Vec<(Vec<Ev>, Vec<Vec<Ev>>)> = Vec::new();
+        let mut seen: Vec<Vec<(Q, Q)>> = Vec::new();
+        for (n, set) in all_sets.iter().enumerate() {
+            if (sure && set.unbeamed) || set.splits != split || (set.runs > 0) != with_runs {
                 continue;
             }
-            let (evs, made) = taken(events, &pick);
-            let Some(voices) = voiced(evs.clone(), runs == 0) else {
+            let reading = read_as[n].get_or_insert_with(|| {
+                let pick: Vec<&Cand> = set.pick.iter().map(|&k| &cands[k]).collect();
+                let runs = set.runs;
+                let (evs, made) = taken(events, &pick);
+                let voices = voiced(evs.clone(), runs == 0)?;
+                // every tuplet whole in one voice, its notes one after another
+                let whole = made.iter().all(|&(id, len, _)| {
+                    voices.iter().any(|v| {
+                        let at: Vec<usize> = (0..v.len())
+                            .filter(|&k| v[k].tuplets.last().map(|t| t.2) == Some(id))
+                            .collect();
+                        at.len() == len && at.windows(2).all(|w| w[1] == w[0] + 1)
+                    })
+                });
+                if !whole || beside.against(&voices, sp) {
+                    return None;
+                }
+                // the columns show every run; or one of them, where the bar is nothing but
+                // tuplets
+                let shown = made
+                    .iter()
+                    .filter(|m| m.2 && shown_by_columns(&voices, m.0, &beside.marks, bar.len, sp))
+                    .count();
+                // (or most of its tuplets are shown by a number, a beam or an earlier tuplet)
+                let most = pick.len() >= 2 * runs;
+                let covered = |i: usize| pick.iter().any(|c| c.members.contains(&i));
+                let all = (0..events.len())
+                    .all(|i| !timed(&events[i]) || !events[i].tuplets.is_empty() || covered(i));
+                if (all && runs > 0 && shown == 0 && !most) || (!all && shown < runs) {
+                    return None;
+                }
+                let s = starts(&voices);
+                Some((evs, voices, s))
+            });
+            let Some((evs, voices, s)) = reading else {
                 continue;
             };
-            // every tuplet whole in one voice, its notes one after another
-            let whole = made.iter().all(|&(id, len, _)| {
-                voices.iter().any(|v| {
-                    let at: Vec<usize> = (0..v.len())
-                        .filter(|&k| v[k].tuplets.last().map(|t| t.2) == Some(id))
-                        .collect();
-                    at.len() == len && at.windows(2).all(|w| w[1] == w[0] + 1)
-                })
-            });
-            if !whole || beside.against(&voices, sp) {
-                continue;
-            }
-            // the columns show every run; or one of them, where the bar is nothing but tuplets
-            let shown = made
-                .iter()
-                .filter(|m| m.2 && shown_by_columns(&voices, m.0, &beside.marks, bar.len, sp))
-                .count();
-            // (or most of its tuplets are shown by a number, a beam or an earlier tuplet)
-            let most = pick.len() >= 2 * runs;
-            if (all && runs > 0 && shown == 0 && !most) || (!all && shown < runs) {
-                continue;
-            }
-            let s = starts(&voices);
-            if !seen.contains(&s) {
-                seen.push(s);
-                found.push((evs, voices));
+            if !seen.contains(s) {
+                seen.push(s.clone());
+                found.push((evs.clone(), voices.clone()));
             }
         }
         match found.len() {
