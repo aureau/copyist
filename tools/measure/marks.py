@@ -112,9 +112,9 @@ def harmony_mark(el):
 def lyric_text(t):
     """A syllable as compared: its letters and marks, a typographic apostrophe a plain one, without
     a verse's number before it (`1. `), dashes, hyphens, underscores and spaces."""
-    t = t.replace("’", "'").replace("‘", "'")
+    t = t.replace("\u2019", "'").replace("\u2018", "'")
     t = re.sub(r"^\d+\.\s*(?=\S)", "", t)
-    return re.sub("[\s\-_–—­]", "", t)
+    return re.sub(r"[\s\-_\u2013\u2014\u00ad]", "", t)
 
 
 def note_marks(n):
