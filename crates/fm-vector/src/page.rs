@@ -1305,6 +1305,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_curve_keeps_the_heights_of_its_two_ends() {
+        // a crescent that arches upwards, its left end at 20 and its right at 18
+        let mut p = BezPath::new();
+        p.move_to((10.0, 20.0));
+        p.curve_to((14.0, 16.0), (26.0, 14.0), (30.0, 18.0));
+        p.curve_to((26.0, 15.0), (14.0, 17.0), (10.0, 20.0));
+        p.close_path();
+        let c = Curve::of(&p);
+        assert!((c.x0 - 10.0).abs() < 1e-9 && (c.x1 - 30.0).abs() < 1e-9);
+        assert_eq!((c.ya, c.yb), (20.0, 18.0));
+        // its ends stand lower than the middle of its box, and 2 apart
+        assert!(c.over());
+        assert!(!c.level(1.0));
+        // one that hangs from level ends
+        let mut p = BezPath::new();
+        p.move_to((10.0, 20.0));
+        p.curve_to((14.0, 24.0), (26.0, 24.0), (30.0, 20.0));
+        p.curve_to((26.0, 25.0), (14.0, 25.0), (10.0, 20.0));
+        let c = Curve::of(&p);
+        assert_eq!((c.ya, c.yb), (20.0, 20.0));
+        assert!(!c.over());
+        assert!(c.level(1.0));
+    }
+
+    #[test]
     fn lines_after_held_syllables_over_a_staff_are_no_staff_with_its_top_line() {
         // four verses' lines after a held syllable, a staff's space apart, end where the
         // syllables do; the piano's staff under them starts a space under the last

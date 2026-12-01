@@ -4995,6 +4995,113 @@ mod tests {
         assert!(!curve_ends_by((10.6, 18.7, 19.98), &head, 1.0));
     }
 
+    #[test]
+    fn a_slurs_end_is_by_the_note_whose_middle_or_stem_it_stands_at() {
+        // two notes set close (sixteenths), both stemmed up, the stem at the head's right edge
+        let note = |x: f64, stem: Option<crate::page::VLine>, up: Option<bool>| {
+            let head = Glyph {
+                code: 0xE0A4,
+                x0: x,
+                x1: x + 1.2,
+                y: 20.0,
+                size: 4.0,
+            };
+            Ev::new(vec![head], stem, up)
+        };
+        let stem = |x: f64| {
+            Some(crate::page::VLine {
+                x,
+                y0: 16.5,
+                y1: 20.0,
+                w: 0.1,
+            })
+        };
+        let first = note(10.0, stem(11.2), Some(true));
+        let second = note(11.8, stem(13.0), Some(true));
+        // a slur over them that starts just past the first's stem is nearer the first
+        let (a, b) = (
+            slur_end_beside(&first, 11.3, true),
+            slur_end_beside(&second, 11.3, true),
+        );
+        assert!((a - 0.1).abs() < 1e-9 && (b - 1.1).abs() < 1e-9 && a < b);
+        // between the middle (10.6) and the stem: right at the note
+        assert_eq!(slur_end_beside(&first, 10.9, true), 0.0);
+        // a slur under an up stem has only the middle to stand at
+        assert!((slur_end_beside(&first, 11.2, false) - 0.6).abs() < 1e-9);
+        // a note with no stem: the middle only
+        let bare = note(10.0, None, None);
+        assert!((slur_end_beside(&bare, 11.2, true) - 0.6).abs() < 1e-9);
+        assert_eq!(slur_end_beside(&bare, 10.6, false), 0.0);
+    }
+
+    #[test]
+    fn of_two_voices_notes_a_slurs_end_takes_the_one_it_is_nearer_in_height() {
+        let head = |y: f64| Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y,
+            size: 4.0,
+        };
+        let stem = |y0: f64, y1: f64| {
+            Some(crate::page::VLine {
+                x: 11.2,
+                y0,
+                y1,
+                w: 0.1,
+            })
+        };
+        let up = Ev::new(vec![head(20.0)], stem(16.5, 20.0), Some(true));
+        let down = Ev::new(vec![head(22.0)], stem(22.0, 25.5), Some(false));
+        // over: the end at 16.0 meets the up-stem note's stem end, 0.5 off, not the other's head
+        let (a, b) = (
+            slur_end_outside(&up, 16.0, true),
+            slur_end_outside(&down, 16.0, true),
+        );
+        assert!((a - 0.5).abs() < 1e-9 && (b - 6.0).abs() < 1e-9);
+        // under: the end at 26.0 meets the down-stem note's stem end
+        let (a, b) = (
+            slur_end_outside(&down, 26.0, false),
+            slur_end_outside(&up, 26.0, false),
+        );
+        assert!((a - 0.5).abs() < 1e-9 && (b - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_ties_head_is_on_the_curves_own_side() {
+        let head = |y: f64| Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y,
+            size: 4.0,
+        };
+        // a curve that arches up stands over its head: one above its end is across it
+        let over = crate::page::Curve {
+            x0: 10.0,
+            y0: 17.0,
+            x1: 20.0,
+            y1: 18.0,
+            ya: 18.0,
+            yb: 18.0,
+        };
+        assert!(over.over());
+        assert!(!across_the_curve(&over, &head(18.7), 1.0));
+        assert!(across_the_curve(&over, &head(17.0), 1.0));
+        // one that hangs stands under its head
+        let hung = crate::page::Curve {
+            x0: 10.0,
+            y0: 22.0,
+            x1: 20.0,
+            y1: 23.0,
+            ya: 22.0,
+            yb: 22.0,
+        };
+        assert!(!hung.over());
+        assert!(!across_the_curve(&hung, &head(21.3), 1.0));
+        assert!(across_the_curve(&hung, &head(23.0), 1.0));
+    }
+
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
         vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
     }
