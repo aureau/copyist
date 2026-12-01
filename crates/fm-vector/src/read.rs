@@ -2367,7 +2367,6 @@ fn read_system(
 
     cross_staff(&mut per_bar, names);
 
-    trace_notes(&per_bar, names, first_number);
     // ties and slurs: the filled curves
     let mut slurs_in = BTreeMap::new();
     for n in names {
