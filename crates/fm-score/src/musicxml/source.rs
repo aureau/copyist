@@ -1,2 +1,316 @@
 //! Where each measure of a MusicXML file is in its text (the source layer of
 //! `docs/design/score-model.md`).
+//!
+//! The text is cut into pieces that follow one another with no gap and no overlap: the header,
+//! then for each `<part>` its opening, each of its measures (with whatever stands before it
+//! since the piece before: a comment, a blank line), and its closing, then the tail. Pieces
+//! are whole lines where the elements stand on lines of their own: a measure's piece runs
+//! from the start of the line `<measure` is on (when only blanks precede it there) to the end
+//! of the line `</measure>` ends (when only blanks follow it), so that one measure's piece is
+//! exactly what `write_measure` writes for it, and putting a measure written anew in its place
+//! is a plain splice.
+
+use std::ops::Range;
+
+/// A part's pieces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartSource {
+    /// The part's `id`.
+    pub id: String,
+    /// From the end of the piece before (the header, or the part before) to the start of its
+    /// first measure's piece: the `<part ...>` tag on its line, and what follows it there.
+    pub open: Range<u32>,
+    /// The measures in file order.
+    pub measures: Vec<MeasureSource>,
+    /// From the end of the last measure to the end of the line `</part>` ends.
+    pub close: Range<u32>,
+}
+
+/// A measure's pieces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasureSource {
+    /// What stands between the piece before and the measure: empty in the compiler's files;
+    /// a comment or blank lines in others. (The first measure's is always empty: what stands
+    /// before it is the part's opening.)
+    pub lead: Range<u32>,
+    /// The measure itself, with the blanks before it on its line and the line's end after it.
+    pub body: Range<u32>,
+}
+
+/// A MusicXML text cut into the byte ranges of its header, parts and measures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    text: String,
+    header: Range<u32>,
+    parts: Vec<PartSource>,
+    tail: Range<u32>,
+}
+
+fn r32(r: Range<usize>) -> Range<u32> {
+    r.start as u32..r.end as u32
+}
+
+fn us(r: &Range<u32>) -> Range<usize> {
+    r.start as usize..r.end as usize
+}
+
+impl Source {
+    /// Cut a partwise MusicXML text into its pieces. It must be well-formed XML whose root is
+    /// `<score-partwise>`, with only `<measure>` elements in its parts.
+    pub fn scan(text: &str) -> Result<Source, String> {
+        if text.len() > u32::MAX as usize {
+            return Err("the text is longer than 4 GB".into());
+        }
+        let opt = roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = roxmltree::Document::parse_with_options(text, opt).map_err(|e| e.to_string())?;
+        let root = doc.root_element();
+        if root.tag_name().name() != "score-partwise" {
+            return Err(format!(
+                "the root is <{}>, not <score-partwise>",
+                root.tag_name().name()
+            ));
+        }
+        let b = text.as_bytes();
+        // the start of an element's line where only blanks precede it there, else the element's
+        let line_start = |at: usize| {
+            let mut s = at;
+            while s > 0 && matches!(b[s - 1], b' ' | b'\t') {
+                s -= 1;
+            }
+            if s == 0 || b[s - 1] == b'\n' {
+                s
+            } else {
+                at
+            }
+        };
+        // the end of an element's line (after its newline) where only blanks follow it there
+        let line_end = |at: usize| {
+            let mut e = at;
+            while e < b.len() && matches!(b[e], b' ' | b'\t') {
+                e += 1;
+            }
+            if e == b.len() {
+                e
+            } else if b[e] == b'\n' {
+                e + 1
+            } else if b[e] == b'\r' && b.get(e + 1) == Some(&b'\n') {
+                e + 2
+            } else {
+                at
+            }
+        };
+        let mut parts: Vec<PartSource> = Vec::new();
+        let mut header_end = None;
+        for part in root.children().filter(|n| n.is_element()) {
+            if part.tag_name().name() != "part" {
+                if parts.is_empty() {
+                    continue;
+                }
+                return Err(format!("<{}> after the parts", part.tag_name().name()));
+            }
+            let r = part.range();
+            let part_start = match parts.last() {
+                Some(p) => p.close.end as usize,
+                None => *header_end.insert(line_start(r.start)),
+            };
+            let id = part.attribute("id").unwrap_or_default().to_owned();
+            let mut measures = Vec::new();
+            let mut open_end = None;
+            let mut at = part_start;
+            for m in part.children().filter(|n| n.is_element()) {
+                if m.tag_name().name() != "measure" {
+                    return Err(format!(
+                        "<{}> in part {id}, where only measures go",
+                        m.tag_name().name()
+                    ));
+                }
+                let mr = m.range();
+                let (s, e) = (line_start(mr.start), line_end(mr.end));
+                // (the part's opening runs to the first measure)
+                let lead = if open_end.is_none() {
+                    open_end = Some(s);
+                    s..s
+                } else {
+                    at..s
+                };
+                measures.push(MeasureSource {
+                    lead: r32(lead),
+                    body: r32(s..e),
+                });
+                at = e;
+            }
+            // with no measure, the opening is the whole part but its closing tag
+            let open_end = open_end.unwrap_or_else(|| {
+                let close_tag = text[r.clone()].rfind("</").map(|i| r.start + i);
+                close_tag.map_or(r.end, line_start)
+            });
+            if measures.is_empty() {
+                at = open_end;
+            }
+            parts.push(PartSource {
+                id,
+                open: r32(part_start..open_end),
+                measures,
+                close: r32(at..line_end(r.end)),
+            });
+        }
+        let Some(header_end) = header_end else {
+            return Err("no <part>".into());
+        };
+        let tail_start = parts.last().map_or(header_end, |p| p.close.end as usize);
+        Ok(Source {
+            text: text.to_owned(),
+            header: r32(0..header_end),
+            parts,
+            tail: r32(tail_start..text.len()),
+        })
+    }
+
+    /// The whole text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Everything before the first part's piece.
+    pub fn header(&self) -> &str {
+        &self.text[us(&self.header)]
+    }
+
+    /// The header's range.
+    pub fn header_range(&self) -> Range<u32> {
+        self.header.clone()
+    }
+
+    /// The parts' pieces, in file order.
+    pub fn parts(&self) -> &[PartSource] {
+        &self.parts
+    }
+
+    /// What follows the last part's piece: `</score-partwise>` and its line's end.
+    pub fn tail(&self) -> &str {
+        &self.text[us(&self.tail)]
+    }
+
+    /// The range of a part's measure (both counted from 0, by position in the file: a bar's
+    /// number may repeat).
+    pub fn measure_range(&self, part: usize, bar: usize) -> Option<Range<u32>> {
+        Some(self.parts.get(part)?.measures.get(bar)?.body.clone())
+    }
+
+    /// A part's measure as it is in the text.
+    pub fn measure(&self, part: usize, bar: usize) -> Option<&str> {
+        self.measure_range(part, bar).map(|r| &self.text[us(&r)])
+    }
+
+    /// The text of a range.
+    pub fn slice(&self, r: &Range<u32>) -> &str {
+        &self.text[us(r)]
+    }
+
+    /// Every piece's range, in order: they tile the text.
+    pub fn pieces(&self) -> Vec<Range<u32>> {
+        let mut out = vec![self.header.clone()];
+        for p in &self.parts {
+            out.push(p.open.clone());
+            for m in &p.measures {
+                out.push(m.lead.clone());
+                out.push(m.body.clone());
+            }
+            out.push(p.close.clone());
+        }
+        out.push(self.tail.clone());
+        out
+    }
+
+    /// Every piece put back together: the text, when the pieces tile it.
+    pub fn whole(&self) -> String {
+        self.pieces().iter().map(|r| self.slice(r)).collect()
+    }
+
+    /// The text with one measure's piece replaced by `new` (a measure as `write_measure`
+    /// writes it).
+    pub fn with_measure(&self, part: usize, bar: usize, new: &str) -> Option<String> {
+        let r = us(&self.measure_range(part, bar)?);
+        let mut out = String::with_capacity(self.text.len() + new.len());
+        out.push_str(&self.text[..r.start]);
+        out.push_str(new);
+        out.push_str(&self.text[r.end..]);
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ODD: &str = "<?xml version=\"1.0\"?>\n<!-- a file -->\n<score-partwise version=\"4.0\">\n<part-list><score-part id=\"P1\"><part-name>A</part-name></score-part>\n<score-part id=\"P2\"><part-name>B</part-name></score-part></part-list>\n  <part id=\"P1\">  <!-- first -->\n\t<measure number=\"1\"><note/></measure>  \n\n  <!-- between -->\n    <measure number=\"2\"\n     width=\"3\">\n      <attributes/>\n    </measure><measure number=\"3\"/>\n  </part><part id=\"P2\"><measure number=\"1\"/></part>\r\n</score-partwise>";
+
+    #[test]
+    fn the_pieces_tile_the_text() {
+        let s = Source::scan(ODD).unwrap();
+        assert_eq!(s.whole(), ODD);
+        let mut at = 0;
+        for r in s.pieces() {
+            assert_eq!(r.start, at);
+            at = r.end;
+        }
+        assert_eq!(at as usize, ODD.len());
+        assert_eq!(s.parts().len(), 2);
+        assert_eq!(s.parts()[0].measures.len(), 3);
+        assert_eq!(s.parts()[1].measures.len(), 1);
+        assert!(s.header().ends_with("</part-list>\n"));
+        assert_eq!(s.parts()[0].id, "P1");
+        assert_eq!(
+            s.slice(&s.parts()[0].open),
+            "  <part id=\"P1\">  <!-- first -->\n"
+        );
+        assert_eq!(
+            s.measure(0, 0),
+            Some("\t<measure number=\"1\"><note/></measure>  \n")
+        );
+        assert_eq!(
+            s.slice(&s.parts()[0].measures[1].lead),
+            "\n  <!-- between -->\n"
+        );
+        assert!(s.measure(0, 1).unwrap().ends_with("</measure>"));
+        assert_eq!(s.measure(0, 2), Some("<measure number=\"3\"/>\n"));
+        assert_eq!(s.slice(&s.parts()[0].close), "  </part>");
+        assert_eq!(s.slice(&s.parts()[1].open), "<part id=\"P2\">");
+        assert_eq!(s.measure(1, 0), Some("<measure number=\"1\"/>"));
+        assert_eq!(s.slice(&s.parts()[1].close), "</part>\r\n");
+        assert_eq!(s.tail(), "</score-partwise>");
+        assert_eq!(s.measure(2, 0), None);
+    }
+
+    #[test]
+    fn a_measure_is_spliced() {
+        let s = Source::scan(ODD).unwrap();
+        let t = s
+            .with_measure(0, 0, "    <measure number=\"9\"/>\n")
+            .unwrap();
+        let s2 = Source::scan(&t).unwrap();
+        assert_eq!(s2.whole(), t);
+        assert_eq!(s2.measure(0, 0), Some("    <measure number=\"9\"/>\n"));
+        assert_eq!(s2.measure(0, 2), s.measure(0, 2));
+        assert_eq!(s2.header(), s.header());
+    }
+
+    #[test]
+    fn a_part_without_measures_and_what_is_refused() {
+        let t = "<score-partwise><part-list/>\n  <part id=\"P1\">\n  </part>\n</score-partwise>\n";
+        let s = Source::scan(t).unwrap();
+        assert_eq!(s.whole(), t);
+        assert!(s.parts()[0].measures.is_empty());
+        assert_eq!(s.slice(&s.parts()[0].close), "  </part>\n");
+        let empty = "<score-partwise><part id=\"P1\"/></score-partwise>";
+        assert_eq!(Source::scan(empty).unwrap().whole(), empty);
+        assert!(Source::scan("<score-partwise><part-list/></score-partwise>").is_err());
+        assert!(Source::scan("<score-timewise/>").is_err());
+        let note = "<score-partwise><part id=\"P1\"><note/></part></score-partwise>";
+        assert!(Source::scan(note).is_err());
+        assert!(Source::scan("<score-partwise><part>").is_err());
+    }
+}
