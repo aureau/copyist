@@ -1529,7 +1529,9 @@ fn rest_on(out: &[Ev], members: &[usize], i: usize, sp: f64) -> bool {
 
 /// Under a tuplet's number at the ends of its notes' stems, a note with no stem (a whole note)
 /// struck with one of them is another voice's, held through the tuplet: not one of its notes;
-/// and so is a rest standing a space or more past their heads, away from the number.
+/// and so is a rest standing a space or more past their heads, away from the number. A note with
+/// no stem struck with a rest left among its notes is the other voice's too: the tuplet starts
+/// (or ends) with that rest.
 fn drop_held_beside(out: &[Ev], members: &mut Vec<usize>, num_y: f64, sp: f64) {
     let stemmed: Vec<usize> = members
         .iter()
@@ -1544,13 +1546,6 @@ fn drop_held_beside(out: &[Ev], members: &mut Vec<usize>, num_y: f64, sp: f64) {
     if stemmed.is_empty() || !stemmed.iter().all(|&i| toward(&out[i])) {
         return;
     }
-    members.retain(|&i| {
-        !(out[i].is_note()
-            && out[i].stem.is_none()
-            && stemmed
-                .iter()
-                .any(|&j| (out[j].x - out[i].x).abs() < 1.0 * sp))
-    });
     let ys = stemmed
         .iter()
         .flat_map(|&i| out[i].heads.iter().map(|h| h.y).chain([out[i].y()]));
@@ -1565,6 +1560,19 @@ fn drop_held_beside(out: &[Ev], members: &mut Vec<usize>, num_y: f64, sp: f64) {
             } else {
                 e.y() > top - 1.0 * sp
             }
+    });
+    let rests: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|&i| matches!(out[i].rest, Rest::Printed(_)))
+        .collect();
+    members.retain(|&i| {
+        !(out[i].is_note()
+            && out[i].stem.is_none()
+            && stemmed
+                .iter()
+                .chain(&rests)
+                .any(|&j| (out[j].x - out[i].x).abs() < 1.0 * sp))
     });
 }
 
@@ -5060,6 +5068,36 @@ mod tests {
         assert_eq!(out[1].dur, Q::int(2));
         for i in [0, 2, 3] {
             assert_eq!(out[i].dur, Q::new(1, 3));
+        }
+    }
+
+    #[test]
+    fn a_tuplet_starting_with_a_rest_under_a_whole_note_is_the_rest_and_its_notes() {
+        // a bracketed 3 under a quarter rest and two quarters stemmed down to it; struck with the
+        // rest, the upper voice's whole note: the rest and the quarters are the tuplet, the whole
+        // note is held through it
+        let (three, pg) = bracketed_three(28.0, true);
+        let down = |x: f64| {
+            let mut e = note(x, 23.0, Q::ONE, false);
+            e.stem = Some(VLine {
+                x,
+                y0: 23.0,
+                y1: 26.5,
+                w: 0.1,
+            });
+            e
+        };
+        let mut out = vec![
+            whole(9.6, 20.0),
+            rest(10.0, 23.0, Q::ONE),
+            down(14.0),
+            down(18.0),
+        ];
+        place_tuplets(&pg, &[three], &staff_at_20(), 0.0, 30.0, 1.0, &mut out);
+        assert_eq!(out[0].dur, Q::int(4));
+        assert!(out[0].tuplets.is_empty());
+        for i in [1, 2, 3] {
+            assert_eq!(out[i].dur, Q::new(2, 3));
         }
     }
 
