@@ -538,7 +538,10 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
     let mut lined: BTreeSet<usize> = BTreeSet::new();
     let mut runs_off: BTreeSet<usize> = BTreeSet::new();
     let mut starts: Vec<(f64, f64, usize)> = Vec::new(); // where a line may start: x, y, staff
-    for g in glyphs_of(s, &[0xE650, 0xE651, 0xE655, 0xE656]) {
+
+    // a pedal is printed under its staff, so one over the system's top staff is the system
+    // above's (drawn under its bottom staff), not a second mark here
+    for g in glyphs_of(s, &[0xE650, 0xE651, 0xE655, 0xE656]).filter(|g| g.y > s.top()) {
         let i = s.staff_over(g.y);
         match g.code {
             0xE650 | 0xE651 => {
@@ -559,6 +562,7 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
                     && h.y > st.bottom() + sp
                     && h.y < st.bottom() + 8.0 * sp
                     && h.x1 - h.x0 > 2.0 * sp
+                    && s.staff_over(h.y) == i
             }) {
                 starts.push((h.x0, h.y, i));
             }
@@ -1172,6 +1176,57 @@ mod tests {
         evs.iter()
             .map(|e| format!("{}|{}", e.before.join(" "), e.after.join(" ")))
             .collect()
+    }
+
+    #[test]
+    fn a_pedal_is_one_mark_under_its_staff_not_the_system_above_s_too() {
+        // the system above's pedal is drawn under its bottom staff, which is over this
+        // system's top staff; this system's own is under its bottom staff
+        let h = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.1 };
+        let ped = |x0: f64, y: f64| Glyph {
+            code: 0xE650,
+            x0,
+            x1: x0 + 2.0,
+            y,
+            size: 4.0,
+        };
+        let staves = piano_staves();
+        let pg = Page {
+            glyphs: vec![ped(30.0, 95.0), ped(10.0, 122.0)],
+            hlines: vec![h(32.5, 45.0, 95.0), h(12.5, 25.0, 122.0)],
+            ..Page::default()
+        };
+        let names = ["P.1".to_string(), "P.2".to_string()];
+        let sung = BTreeSet::new();
+        let s = Sys {
+            pg: &pg,
+            staves: &staves,
+            names: &names,
+            bars: &[(0.0, 30.0), (30.0, 60.0)],
+            sp: 1.0,
+            right: 60.0,
+            first_event: 5.0,
+            ceiling: 90.0,
+            sung: &sung,
+        };
+        let mut bars: Bars = vec![
+            vec![
+                notes_at(&[10.0, 20.0], 101.0),
+                notes_at(&[10.0, 20.0], 114.0),
+            ],
+            vec![
+                notes_at(&[35.0, 45.0], 101.0),
+                notes_at(&[35.0, 45.0], 114.0),
+            ],
+        ];
+        let mut open = Open::default();
+        pedals(&s, &mut bars, &mut open);
+        assert_eq!(marks_of(&bars[0][1]), ["\\ped|", "|\\ped*"]);
+        for bar in &bars {
+            assert_eq!(marks_of(&bar[0]), ["|", "|"]);
+        }
+        assert_eq!(marks_of(&bars[1][1]), ["|", "|"]);
+        assert!(open.pedal.is_empty());
     }
 
     #[test]
