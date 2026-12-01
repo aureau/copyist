@@ -1,6 +1,5 @@
 use super::*;
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::BTreeMap;
 
 /// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
 pub(crate) fn parse_scope(s: &str, doc: &Doc) -> Result<Scope> {
@@ -860,11 +859,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
             fingers: Vec::new(),
             tremolo: None,
             gliss_start: false,
-            gliss_stop: false,
-            gliss_nums: (1, 1),
             on_staff: None,
-            ottava: 0,
-            unpitched: false,
             grace,
             steal: 0,
             notehead: None,
@@ -874,25 +869,15 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
             wavy_start: false,
             wavy_stop: false,
             wavy_whole: false,
-            wavy_nums: (1, 1),
             silent: false,
             slur_starts: 0,
             slur_stops: 0,
             named_slur_starts: Vec::new(),
             named_slur_stops: Vec::new(),
-            slur_start_nums: Vec::new(),
-            slur_stop_nums: Vec::new(),
             articulations: Vec::new(),
             dur: Q::ZERO,
             onset: Q::ZERO,
-            tie_stop: Vec::new(),
-            grace_tie_stop: Vec::new(),
-            held_stop: Vec::new(),
-            lyrics: BTreeMap::new(),
-            beams: Vec::new(),
             manual_beam: in_manual,
-            stem: None,
-            accidentals: Vec::new(),
             line: ln,
         };
         // suffixes

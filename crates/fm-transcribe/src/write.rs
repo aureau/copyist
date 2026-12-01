@@ -425,7 +425,7 @@ pub(crate) fn write(doc: &Doc) -> Result<String> {
                         }
                         Item::Note(n) => {
                             let ev = &doc.notes[*n];
-                            write_note(&mut x, ev, mv, staff, &dur, p, &drums)?;
+                            write_note(&mut x, (ev, &doc.derived[*n]), mv, staff, &dur, p, &drums)?;
                             pos = pos.add(ev.dur);
                         }
                     }
@@ -921,7 +921,7 @@ pub(crate) fn tuplet_marks(ev: &NoteEv) -> String {
 
 pub(crate) fn write_note(
     x: &mut String,
-    ev: &NoteEv,
+    (ev, der): (&NoteEv, &Derived),
     mv: u32,
     staff: Option<u8>,
     dur: &dyn Fn(Q) -> i64,
@@ -999,7 +999,7 @@ pub(crate) fn write_note(
             s.push_str("<chord/>");
         }
         match p {
-            Some(p) if ev.unpitched => {
+            Some(p) if der.unpitched => {
                 let _ = write!(
                     s,
                     "<unpitched><display-step>{}</display-step><display-octave>{}</display-octave></unpitched>",
@@ -1027,7 +1027,7 @@ pub(crate) fn write_note(
         let (tie_start, tie_stop) = match p {
             Some(p) => (
                 p.tie,
-                ev.tie_stop.contains(&p.key()) || ev.grace_tie_stop.contains(&p.key()),
+                der.tie_stop.contains(&p.key()) || der.grace_tie_stop.contains(&p.key()),
             ),
             None => (false, false),
         };
@@ -1043,7 +1043,7 @@ pub(crate) fn write_note(
             // (the drum of its head there first, then the place's whatever the head)
             let at = |head| {
                 let place = (p.step, p.octave, head);
-                drums.iter().find(|d| ev.unpitched && d.0 == place)
+                drums.iter().find(|d| der.unpitched && d.0 == place)
             };
             let drum = ev
                 .notehead
@@ -1060,7 +1060,7 @@ pub(crate) fn write_note(
                 s.push_str("<dot/>");
             }
         }
-        if let Some(Some((alter, paren))) = ev.accidentals.get(k) {
+        if let Some(Some((alter, paren))) = der.accidentals.get(k) {
             let name = match alter {
                 -2 => "flat-flat",
                 -1 => "flat",
@@ -1076,7 +1076,7 @@ pub(crate) fn write_note(
             let _ = write!(s, "<accidental{par}>{name}</accidental>");
         }
         s.push_str(&time_modification(ev));
-        if let Some(stem) = ev.stem {
+        if let Some(stem) = der.stem {
             if p.is_some() {
                 let _ = write!(s, "<stem>{stem}</stem>");
             }
@@ -1097,7 +1097,7 @@ pub(crate) fn write_note(
         }
         s.push_str(&st);
         if k == 0 {
-            for (lvl, b) in ev.beams.iter().enumerate() {
+            for (lvl, b) in der.beams.iter().enumerate() {
                 let t = match b {
                     BeamMark::Begin => "begin",
                     BeamMark::Continue => "continue",
@@ -1122,24 +1122,24 @@ pub(crate) fn write_note(
         }
         if k == 0 {
             no.push_str(&tuplet_marks(ev));
-            if ev.gliss_stop {
+            if der.gliss_stop {
                 let _ = write!(
                     no,
                     "<glissando type=\"stop\" number=\"{}\"/>",
-                    ev.gliss_nums.0
+                    der.gliss_nums.0
                 );
             }
             if ev.gliss_start {
                 let _ = write!(
                     no,
                     "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
-                    ev.gliss_nums.1
+                    der.gliss_nums.1
                 );
             }
-            for n in &ev.slur_stop_nums {
+            for n in &der.slur_stop_nums {
                 let _ = write!(no, "<slur type=\"stop\" number=\"{n}\"/>");
             }
-            for n in &ev.slur_start_nums {
+            for n in &der.slur_start_nums {
                 let _ = write!(no, "<slur type=\"start\" number=\"{n}\"/>");
             }
             let arts: Vec<&str> = ev
@@ -1169,7 +1169,7 @@ pub(crate) fn write_note(
             // trill sign the start of this note's, and its end where it is this note's alone
             let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
             let wavy_end = if ev.wavy_stop {
-                wavy("stop", ev.wavy_nums.1)
+                wavy("stop", der.wavy_nums.1)
             } else {
                 String::new()
             };
@@ -1184,10 +1184,10 @@ pub(crate) fn write_note(
                 for a in orns {
                     let _ = write!(no, "<{a}/>");
                     if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
-                        no.push_str(&wavy("start", ev.wavy_nums.0));
+                        no.push_str(&wavy("start", der.wavy_nums.0));
                     }
                     if a == "trill-mark" && ev.wavy_whole {
-                        no.push_str(&wavy("stop", ev.wavy_nums.1));
+                        no.push_str(&wavy("stop", der.wavy_nums.1));
                     }
                     if a != "turn" {
                         continue;
@@ -1272,7 +1272,7 @@ pub(crate) fn write_note(
             let _ = write!(s, "<notations>{no}</notations>");
         }
         if k == 0 {
-            for (verse, l) in &ev.lyrics {
+            for (verse, l) in &der.lyrics {
                 // the verse's own language, else its part's: said on each <text> (the schema has
                 // no language on <lyric>)
                 let lang = l

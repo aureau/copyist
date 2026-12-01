@@ -163,6 +163,7 @@ pub(crate) fn place_bars(
         voice_octaves,
         percussion,
     } = st;
+    doc.derived.resize_with(doc.notes.len(), Derived::default);
     for bi in range {
         time.take(doc.bars[bi].time.as_ref(), &doc.bars[bi].own_times);
         key.take(
@@ -312,11 +313,7 @@ pub(crate) fn place_bars(
                         fingers: Vec::new(),
                         tremolo: None,
                         gliss_start: false,
-                        gliss_stop: false,
-                        gliss_nums: (1, 1),
                         on_staff: None,
-                        ottava: 0,
-                        unpitched: false,
                         grace: None,
                         steal: 0,
                         notehead: None,
@@ -326,27 +323,18 @@ pub(crate) fn place_bars(
                         wavy_start: false,
                         wavy_stop: false,
                         wavy_whole: false,
-                        wavy_nums: (1, 1),
                         silent: false,
                         slur_starts: 0,
                         slur_stops: 0,
                         named_slur_starts: Vec::new(),
                         named_slur_stops: Vec::new(),
-                        slur_start_nums: Vec::new(),
-                        slur_stop_nums: Vec::new(),
                         articulations: Vec::new(),
                         dur: want,
                         onset: Q::ZERO,
-                        tie_stop: Vec::new(),
-                        grace_tie_stop: Vec::new(),
-                        held_stop: Vec::new(),
-                        lyrics: BTreeMap::new(),
-                        beams: Vec::new(),
                         manual_beam: None,
-                        stem: None,
-                        accidentals: Vec::new(),
                         line: doc.bars[bi].line,
                     });
+                    doc.derived.push(Derived::default());
                     if odd {
                         // a short bar's rest is a note value when one fits
                         // its length, else the time passes unwritten
@@ -413,7 +401,7 @@ pub(crate) fn place_bars(
                                 ev.line
                             );
                         }
-                        ev.gliss_stop = true;
+                        doc.derived[*n].gliss_stop = true;
                     }
                     if ev.gliss_start {
                         glisses.insert(vk.clone(), number);
@@ -428,7 +416,9 @@ pub(crate) fn place_bars(
                         .unwrap_or_default()
                         .into_iter()
                         .partition(|(_, w)| has(w));
-                    ev.grace_tie_stop.extend(landed.iter().map(|(_, w)| *w));
+                    doc.derived[*n]
+                        .grace_tie_stop
+                        .extend(landed.iter().map(|(_, w)| *w));
                     let grace = ev.grace.is_some();
                     let own: Vec<(usize, PitchKey)> = ps
                         .iter()
@@ -468,7 +458,7 @@ pub(crate) fn place_bars(
                         // with it, on the note of another voice that starts where the tie ends
                         for w in &tied.pitches {
                             if own.as_ref().is_some_and(|ps| ps.contains(w)) {
-                                doc.notes[*n].tie_stop.push(*w);
+                                doc.derived[*n].tie_stop.push(*w);
                             } else if !tie_into_another_voice(doc, vk, tied.ends, *w) {
                                 let from_bar = tied.from_bar;
                                 match &own {
@@ -676,7 +666,7 @@ pub(crate) fn number_spans(
             for (ii, item) in items.iter().enumerate() {
                 let Item::Note(n) = item else { continue };
                 let id = (bi, vk.clone(), ii);
-                if doc.notes[*n].gliss_stop {
+                if doc.derived[*n].gliss_stop {
                     gliss.extend(gliss_from.remove(vk).map(|from| (from, id.clone())));
                 }
                 if doc.notes[*n].gliss_start {
@@ -696,29 +686,29 @@ pub(crate) fn number_spans(
     };
     // slurs: each note's numbers anew
     let numbers = numbers_for(doc, &slur_spans, "slurs")?;
-    for ev in doc.notes.iter_mut() {
+    for ev in doc.derived.iter_mut() {
         ev.slur_start_nums.clear();
         ev.slur_stop_nums.clear();
     }
     for ((from, to), k) in slur_spans.iter().zip(&numbers) {
         if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
-            doc.notes[a].slur_start_nums.push(*k);
-            doc.notes[z].slur_stop_nums.push(*k);
+            doc.derived[a].slur_start_nums.push(*k);
+            doc.derived[z].slur_stop_nums.push(*k);
         }
     }
     // trills' wavy lines: the number on the note each starts on and on the one it ends on
     let numbers = numbers_for(doc, trills, "trill lines")?;
     for ((from, to), k) in trills.iter().zip(&numbers) {
         if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
-            doc.notes[a].wavy_nums.0 = *k;
-            doc.notes[z].wavy_nums.1 = *k;
+            doc.derived[a].wavy_nums.0 = *k;
+            doc.derived[z].wavy_nums.1 = *k;
         }
     }
     let numbers = numbers_for(doc, &gliss, "glissandos")?;
     for ((from, to), k) in gliss.iter().zip(&numbers) {
         if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
-            doc.notes[a].gliss_nums.1 = *k;
-            doc.notes[z].gliss_nums.0 = *k;
+            doc.derived[a].gliss_nums.1 = *k;
+            doc.derived[z].gliss_nums.0 = *k;
         }
     }
     // hairpins and lines of dashes: the number on each mark
@@ -898,7 +888,7 @@ pub(crate) fn place_unpitched(
         for it in items {
             if let Item::Note(n) = it {
                 let onset = doc.notes[*n].onset;
-                doc.notes[*n].unpitched = mine
+                doc.derived[*n].unpitched = mine
                     .and_then(|cs| cs.iter().rev().find(|c| c.0.le(onset)))
                     .map_or(before, |c| c.1);
             }
@@ -1010,7 +1000,7 @@ pub(crate) fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<
                     .entry(vk.0.clone())
                     .or_default()
                     .retain(|&u| u != k);
-                doc.notes[n].slur_stop_nums.push(k);
+                doc.derived[n].slur_stop_nums.push(k);
             }
             let s = slurs.open.entry(vk.clone()).or_insert((0, number));
             if starts > 0 && s.0 == 0 {
@@ -1030,7 +1020,7 @@ pub(crate) fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<
                     .entry(vk.clone())
                     .or_default()
                     .push((k, slurs.opened));
-                doc.notes[n].slur_start_nums.push(k);
+                doc.derived[n].slur_start_nums.push(k);
             }
             for k in doc.notes[n].named_slur_starts.clone() {
                 if let Some((_, b)) = slurs.named.insert((vk.0.clone(), k), (n, number)) {
@@ -1324,9 +1314,9 @@ pub(crate) fn land_held_ties(doc: &mut Doc, bi: usize, held: &mut Vec<HeldTie>) 
         }
         match found {
             Some((_, _, n)) => {
-                if !doc.notes[n].tie_stop.contains(&h.pitch) {
-                    doc.notes[n].tie_stop.push(h.pitch);
-                    doc.notes[n].held_stop.push(h.pitch);
+                if !doc.derived[n].tie_stop.contains(&h.pitch) {
+                    doc.derived[n].tie_stop.push(h.pitch);
+                    doc.derived[n].held_stop.push(h.pitch);
                 }
             }
             None if h.from_bi < bi => bail!("{}", h.never_lands()),
@@ -1364,8 +1354,8 @@ pub(crate) fn tie_into_another_voice(
         });
     match found {
         Some(n) => {
-            if !doc.notes[n].tie_stop.contains(&w) {
-                doc.notes[n].tie_stop.push(w);
+            if !doc.derived[n].tie_stop.contains(&w) {
+                doc.derived[n].tie_stop.push(w);
             }
             true
         }
@@ -1526,7 +1516,7 @@ pub(crate) fn place_octaves(
                             s = own;
                         }
                         if s != 0 {
-                            ev.ottava = s;
+                            doc.derived[*n].ottava = s;
                             if let Kind::Pitches(ps) = &mut ev.kind {
                                 for p in ps {
                                     p.octave += s;
@@ -1634,19 +1624,20 @@ pub(crate) fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -
             let Kind::Pitches(ps) = &ev.kind else {
                 continue;
             };
-            if ev.unpitched {
+            let der = &mut doc.derived[n];
+            if der.unpitched {
                 continue;
             }
             let mut accs = Vec::new();
             let mut sets = Vec::new();
             for p in ps {
                 // the line or space it is printed on: under an ottava line, not where it sounds
-                let line = (p.step, p.octave - ev.ottava);
+                let line = (p.step, p.octave - der.ottava);
                 let now = state
                     .get(&line)
                     .copied()
                     .unwrap_or_else(|| key_alter(fifths, p.step));
-                let tied_over = ev.tie_stop.contains(&p.key());
+                let tied_over = der.tie_stop.contains(&p.key());
                 let show = if tied_over {
                     p.force.is_some()
                 } else {
@@ -1660,7 +1651,7 @@ pub(crate) fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -
             for (l, a) in sets {
                 state.insert(l, a);
             }
-            ev.accidentals = accs;
+            der.accidentals = accs;
         }
     }
     Ok(())
@@ -1795,7 +1786,7 @@ pub(crate) fn place_beams(doc: &mut Doc, bi: usize, time: &Held<Time>) {
                 // a note with fewer beams leaves a gap at this level: fine
             }
             for (k, &n) in g.iter().enumerate() {
-                doc.notes[n].beams = std::mem::take(&mut marks[k]);
+                doc.derived[n].beams = std::mem::take(&mut marks[k]);
             }
         }
     }
@@ -1823,7 +1814,7 @@ pub(crate) fn place_stems(doc: &mut Doc, bi: usize) {
         let up = vk.2 % 2 == 1;
         for it in items {
             if let Item::Note(n) = it {
-                doc.notes[*n].stem = Some(if up { "up" } else { "down" });
+                doc.derived[*n].stem = Some(if up { "up" } else { "down" });
             }
         }
     }
@@ -1853,14 +1844,14 @@ pub(crate) fn place_lyrics(
                 }
             })
             .filter(|&n| {
-                let ev = &doc.notes[n];
+                let (ev, der) = (&doc.notes[n], &doc.derived[n]);
                 ev.grace.is_none()
                     && match &ev.kind {
                         // sung unless every pitch only continues a tie
                         // (a note reached by ties alone takes none; one a held tie lands on
                         // does)
                         Kind::Pitches(ps) => ps.iter().any(|p| {
-                            !ev.tie_stop.contains(&p.key()) || ev.held_stop.contains(&p.key())
+                            !der.tie_stop.contains(&p.key()) || der.held_stop.contains(&p.key())
                         }),
                         _ => false,
                     }
@@ -1889,7 +1880,7 @@ pub(crate) fn place_lyrics(
                 "_" => {
                     // the syllable before is held over this note
                     if let Some(prev) = st.0 {
-                        let l = doc.notes[prev].lyrics.get_mut(&verse).unwrap();
+                        let l = doc.derived[prev].lyrics.get_mut(&verse).unwrap();
                         if !st.1 {
                             l.extend = true;
                         }
@@ -1909,7 +1900,7 @@ pub(crate) fn place_lyrics(
                         (true, true) => "middle",
                         (true, false) => "end",
                     };
-                    doc.notes[n].lyrics.insert(
+                    doc.derived[n].lyrics.insert(
                         verse,
                         Lyric {
                             text: straight_apostrophes(&text),

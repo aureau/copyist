@@ -73,7 +73,7 @@ fn compile_text(text: &str) -> Result<Compiled> {
     #[cfg(test)]
     tests::keep(text, &musicxml);
     let syllables = doc
-        .notes
+        .derived
         .iter()
         .map(|n| n.lyrics.values().filter(|l| !l.text.is_empty()).count())
         .sum();

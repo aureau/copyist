@@ -75,19 +75,10 @@ pub(crate) struct NoteEv {
     /// `stop` for the two notes of an alternating tremolo (each sounding
     /// half its printed value).
     pub(crate) tremolo: Option<(u8, &'static str)>,
-    /// A glissando starts here, and one ends here.
+    /// A glissando starts here.
     pub(crate) gliss_start: bool,
-    pub(crate) gliss_stop: bool,
-    /// The numbers of the glissando that ends here and of the one that starts here.
-    pub(crate) gliss_nums: (u8, u8),
     /// Drawn on another staff of the part than its voice's (cross-staff).
     pub(crate) on_staff: Option<u8>,
-    /// The octaves an ottava line over it moved its pitches by: it is printed that much lower
-    /// (or higher) than it sounds.
-    pub(crate) ottava: i8,
-    /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
-    /// the pitch written).
-    pub(crate) unpitched: bool,
     /// `Some(slashed)` for a grace note.
     pub(crate) grace: Option<bool>,
     /// A grace note after its note (a trill's closing notes, a Nachschlag): the share of that
@@ -108,8 +99,6 @@ pub(crate) struct NoteEv {
     pub(crate) wavy_start: bool,
     pub(crate) wavy_stop: bool,
     pub(crate) wavy_whole: bool,
-    /// The numbers of the wavy line that starts here and of the one that ends here.
-    pub(crate) wavy_nums: (u8, u8),
     /// A cue note: small and not played (`-cue:silent`, MusicXML's `<cue/>`).
     pub(crate) silent: bool,
     pub(crate) slur_starts: u32,
@@ -118,13 +107,34 @@ pub(crate) struct NoteEv {
     /// whichever voice of the part that started in and whatever others are open.
     pub(crate) named_slur_starts: Vec<u8>,
     pub(crate) named_slur_stops: Vec<u8>,
+    pub(crate) articulations: Vec<String>,
+    pub(crate) dur: Q,
+    pub(crate) onset: Q,
+    pub(crate) manual_beam: Option<u32>,
+    pub(crate) line: usize,
+}
+
+/// What is worked out for a note from what the text says of it and of the notes around it
+/// (`place`): never said, and made anew whenever the notes are placed. `Doc::derived[n]` is
+/// `Doc::notes[n]`'s.
+#[derive(Debug, Clone)]
+pub(crate) struct Derived {
+    /// A glissando ends here.
+    pub(crate) gliss_stop: bool,
+    /// The numbers of the glissando that ends here and of the one that starts here.
+    pub(crate) gliss_nums: (u8, u8),
+    /// The octaves an ottava line over it moved its pitches by: it is printed that much lower
+    /// (or higher) than it sounds.
+    pub(crate) ottava: i8,
+    /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
+    /// the pitch written).
+    pub(crate) unpitched: bool,
+    /// The numbers of the wavy line that starts here and of the one that ends here.
+    pub(crate) wavy_nums: (u8, u8),
     /// The numbers its slurs take, unique among the slurs open at once in
     /// the part (the reader pairs a part's slurs by number).
     pub(crate) slur_start_nums: Vec<u8>,
     pub(crate) slur_stop_nums: Vec<u8>,
-    pub(crate) articulations: Vec<String>,
-    pub(crate) dur: Q,
-    pub(crate) onset: Q,
     /// The note continues a tie from the note before.
     pub(crate) tie_stop: Vec<(char, i8, i8)>,
     /// Those of `tie_stop` a tie held over other notes (`~~`) lands on: the note is a new one
@@ -133,12 +143,32 @@ pub(crate) struct NoteEv {
     /// The pitches a grace note's tie lands on here. The note is still a new one (it takes its
     /// syllable and its accidental as any other): only the tie's end is written on it.
     pub(crate) grace_tie_stop: Vec<(char, i8, i8)>,
+    /// The syllables it sings, by verse, each with its place in its word.
     pub(crate) lyrics: BTreeMap<u32, Lyric>,
     pub(crate) beams: Vec<BeamMark>,
-    pub(crate) manual_beam: Option<u32>,
     pub(crate) stem: Option<&'static str>,
     pub(crate) accidentals: Vec<Option<(i8, bool)>>,
-    pub(crate) line: usize,
+}
+
+impl Default for Derived {
+    fn default() -> Derived {
+        Derived {
+            gliss_stop: false,
+            gliss_nums: (1, 1),
+            ottava: 0,
+            unpitched: false,
+            wavy_nums: (1, 1),
+            slur_start_nums: Vec::new(),
+            slur_stop_nums: Vec::new(),
+            tie_stop: Vec::new(),
+            held_stop: Vec::new(),
+            grace_tie_stop: Vec::new(),
+            lyrics: BTreeMap::new(),
+            beams: Vec::new(),
+            stem: None,
+            accidentals: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +485,8 @@ pub(crate) struct Doc {
     pub(crate) tempo: Option<Tempo>,
     pub(crate) bars: Vec<Bar>,
     pub(crate) notes: Vec<NoteEv>,
+    /// What placing worked out for each of `notes` ([`Derived`]), as far as they are placed.
+    pub(crate) derived: Vec<Derived>,
     /// The numbers of the ottava lines' marks where not 1 ([`number_spans`]).
     pub(crate) octave_numbers: BTreeMap<MarkId, u8>,
 }
