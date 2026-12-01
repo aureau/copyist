@@ -25,6 +25,7 @@
 //! a bar's rest and listed, saying where and why; a scan, or a PDF in a music font it does not
 //! know, is refused.
 
+mod audit;
 mod between;
 mod choir;
 mod columns;
@@ -65,6 +66,7 @@ mod unison;
 mod words;
 mod write;
 
+pub use audit::{audit_pdf, Audit, BarAudit, SystemAudit};
 pub use read::{Place, Reading, Refusal, Unread};
 pub use review::{
     bar_text_json, read_pdf_review, reading_json, BarPlace, BarText, Choice, NoteMark, Question,
