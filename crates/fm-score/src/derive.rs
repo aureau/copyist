@@ -11,20 +11,22 @@ use std::collections::BTreeMap;
 /// than one voice: a voice's whole bar is written before the next voice's. So two of a kind
 /// take the same number only where both orders agree that one is over before the other starts.
 pub(crate) fn number_spans(doc: &mut Score) -> Result<()> {
-    // where each note is written
-    let mut note_at: BTreeMap<usize, MarkId> = BTreeMap::new();
-    for (bi, bar) in doc.bars.iter().enumerate() {
-        for (vk, items) in &bar.voices {
+    // where each note and each mark is written
+    let mut note_at: BTreeMap<usize, Written> = BTreeMap::new();
+    let mut mark_at: BTreeMap<MarkId, Written> = BTreeMap::new();
+    for bi in 0..doc.bars.len() {
+        for (vk, items) in voices(&doc.parts, bi) {
             for (ii, item) in items.iter().enumerate() {
-                if let Item::Note(n) = item {
-                    note_at.insert(*n, (bi, vk.clone(), ii));
-                }
+                match item {
+                    Item::Note(n) => note_at.insert(*n, (bi, vk.clone(), ii)),
+                    Item::Dir(d) => mark_at.insert(d.id, (bi, vk.clone(), ii)),
+                };
             }
         }
     }
-    let place = |a: &Anchor| -> Option<MarkId> {
+    let place = |a: &Anchor| -> Option<Written> {
         match a {
-            Anchor::Mark(id) => Some(id.clone()),
+            Anchor::Mark(id) => mark_at.get(id).cloned(),
             a => note_at.get(&a.note()?).cloned(),
         }
     };
@@ -37,7 +39,7 @@ pub(crate) fn number_spans(doc: &mut Score) -> Result<()> {
         (SpanKind::Dashes, "lines of dashes"),
         (SpanKind::Ottava, "ottava lines"),
     ] {
-        let (which, pairs): (Vec<usize>, Vec<MarkPair>) = doc
+        let (which, pairs): (Vec<usize>, Vec<(Written, Written)>) = doc
             .spans
             .iter()
             .enumerate()
@@ -52,16 +54,25 @@ pub(crate) fn number_spans(doc: &mut Score) -> Result<()> {
     Ok(())
 }
 
-/// A number for each of `spans`, all of one kind: the lowest (1 to 16) that no span of its
-/// part has which is not over, both in time and as written, before this one starts or the
-/// other way round.
-pub(crate) fn numbers_for(doc: &Score, spans: &[MarkPair], what: &str) -> Result<Vec<u8>> {
+/// Where a note or a mark is written: the bar (its place among the bars), the voice, and its
+/// place in the voice's line.
+pub(crate) type Written = (usize, VoiceKey, usize);
+
+/// A number for each of `spans` (where each starts and ends), all of one kind: the lowest (1 to
+/// 16) that no span of its part has which is not over, both in time and as written, before this
+/// one starts or the other way round.
+pub(crate) fn numbers_for(
+    doc: &Score,
+    spans: &[(Written, Written)],
+    what: &str,
+) -> Result<Vec<u8>> {
     // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
     type Place = ((usize, Q), (usize, usize, usize));
-    let place = |id: &MarkId| -> Place {
-        let bar = &doc.bars[id.0];
-        let vi = bar.voices.keys().position(|k| *k == id.1).unwrap_or(0);
-        let at = match bar.voices.get(&id.1).and_then(|v| v.get(id.2)) {
+    let place = |id: &Written| -> Place {
+        let vi = voices(&doc.parts, id.0)
+            .position(|(k, _)| k == id.1)
+            .unwrap_or(0);
+        let at = match voice(&doc.parts, id.0, &id.1).and_then(|v| v.get(id.2)) {
             Some(Item::Dir(d)) => d.at,
             Some(Item::Note(n)) => doc.notes[*n].onset,
             None => Q::ZERO,
@@ -137,7 +148,7 @@ pub(crate) fn key_alter(fifths: i8, step: char) -> i8 {
 pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>) -> Result<()> {
     let mut by_staff: BTreeMap<(String, u8), Vec<usize>> = BTreeMap::new();
     let mut changes: BTreeMap<(String, u8), Vec<(Q, i8)>> = BTreeMap::new();
-    for (vk, items) in &doc.bars[bi].voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         for it in items {
             match it {
                 // (a note drawn on the part's other staff shows its accidental by that staff's
@@ -152,6 +163,7 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
                 Item::Dir(DirEv {
                     kind: DirKind::Key(f, _),
                     at,
+                    ..
                 }) => changes
                     .entry((vk.0.clone(), vk.1))
                     .or_default()
@@ -234,7 +246,7 @@ pub(crate) fn beams_of(base: u32) -> usize {
 /// signature, broken by rests, a group given by `[` `]` kept as written;
 /// grace notes beam among themselves.
 pub(crate) fn place_beams(doc: &mut Score, bi: usize, time: &Held<Time>) {
-    for (vk, items) in &doc.bars[bi].voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         let group = time.of(&vk.0, vk.1).beam_group();
         let ns: Vec<usize> = items
             .iter()
@@ -356,7 +368,7 @@ pub(crate) fn place_beams(doc: &mut Score, bi: usize, time: &Held<Time>) {
 /// Two voices on a staff: the first's stems up, the second's down.
 pub(crate) fn place_stems(doc: &mut Score, bi: usize) {
     let mut count: BTreeMap<(String, u8), Vec<u8>> = BTreeMap::new();
-    for (vk, items) in &doc.bars[bi].voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         let written = items
             .iter()
             .any(|i| matches!(i, Item::Note(n) if matches!(doc.notes[*n].kind, Kind::Pitches(_))));
@@ -364,7 +376,7 @@ pub(crate) fn place_stems(doc: &mut Score, bi: usize) {
             count.entry((vk.0.clone(), vk.1)).or_default().push(vk.2);
         }
     }
-    for (vk, items) in &doc.bars[bi].voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         let vs = &count
             .get(&(vk.0.clone(), vk.1))
             .cloned()

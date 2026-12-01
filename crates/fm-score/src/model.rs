@@ -1,5 +1,9 @@
 //! What a score says, as the `.fmn` compiler parses it, and ([`Derived`]) what placing its bars
 //! works out for each note.
+//!
+//! A bar is a [`BarFrame`] (what it is for every part) and each part's [`Measure`] of it (its
+//! voices' lines). A note is named by its [`EventId`], a mark by its [`MarkId`]; both survive
+//! an insert. The `.fmn` text's line numbers are beside the score ([`TextMap`]).
 
 use crate::Q;
 use std::collections::BTreeMap;
@@ -121,7 +125,6 @@ pub struct NoteEv {
     pub dur: Q,
     pub onset: Q,
     pub manual_beam: Option<u32>,
-    pub line: usize,
 }
 
 /// What is worked out for a note from what the text says of it and of the notes around it
@@ -187,11 +190,18 @@ pub enum DirKind {
 pub struct DirEv {
     pub kind: DirKind,
     pub at: Q,
+    /// Its name, given as it is parsed: a span that starts or ends on it holds this.
+    pub id: MarkId,
 }
 
+/// A note's name: its slot in [`Score::notes`]. The notes are an arena: a slot is never reused
+/// and the notes are never reordered, so the id names its note whatever is inserted.
+pub type EventId = usize;
+
+/// What a voice's line holds, in the order written: a note (by its id) or a mark.
 #[derive(Debug, Clone)]
 pub enum Item {
-    Note(usize),
+    Note(EventId),
     Dir(DirEv),
 }
 
@@ -216,6 +226,86 @@ pub struct Part {
     /// A transposing part (`in=bf3`: the note that sounds where c4 is written), as MusicXML's
     /// (diatonic, chromatic) steps from written to sounding.
     pub transpose: Option<(i32, i32)>,
+    /// Its share of each bar: `measures[i]` is its share of `Score::bars[i]`. Once a bar is
+    /// taken in every part has one for it, empty where the part writes nothing.
+    pub measures: Vec<Measure>,
+}
+
+impl Part {
+    /// Its voices' lines in bar `bi`, by (staff, voice), each named by its [`VoiceKey`].
+    pub fn voices(&self, bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
+        let id = &self.id;
+        self.measures.get(bi).into_iter().flat_map(move |m| {
+            m.voices
+                .iter()
+                .map(move |(&(s, v), items)| ((id.clone(), s, v), items))
+        })
+    }
+}
+
+/// One part's share of a bar: its voices' lines, by (staff, voice).
+#[derive(Debug, Clone, Default)]
+pub struct Measure {
+    pub voices: BTreeMap<(u8, u8), Vec<Item>>,
+}
+
+/// The parts in the order their voices are taken across a bar: by id, not as declared (the
+/// order the voices had when a bar held them all by (part, staff, voice)).
+fn by_id(parts: &[Part]) -> Vec<&Part> {
+    let mut sorted: Vec<&Part> = parts.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    sorted
+}
+
+/// Every voice's line in bar `bi`, across the parts: the parts by id, then each measure's by
+/// (staff, voice).
+pub fn voices(parts: &[Part], bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
+    by_id(parts).into_iter().flat_map(move |p| p.voices(bi))
+}
+
+/// [`voices`], to change the lines.
+pub fn voices_mut(
+    parts: &mut [Part],
+    bi: usize,
+) -> impl Iterator<Item = (VoiceKey, &mut Vec<Item>)> {
+    let mut sorted: Vec<&mut Part> = parts.iter_mut().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    sorted.into_iter().flat_map(move |p| {
+        let Part { id, measures, .. } = p;
+        let id = &*id;
+        measures.get_mut(bi).into_iter().flat_map(move |m| {
+            m.voices
+                .iter_mut()
+                .map(move |(&(s, v), items)| ((id.clone(), s, v), items))
+        })
+    })
+}
+
+/// The voices that have a line in bar `bi`, in the order of [`voices`].
+pub fn voice_keys(parts: &[Part], bi: usize) -> Vec<VoiceKey> {
+    voices(parts, bi).map(|(vk, _)| vk).collect()
+}
+
+/// A voice's line in bar `bi`, if it has one.
+pub fn voice<'a>(parts: &'a [Part], bi: usize, vk: &VoiceKey) -> Option<&'a Vec<Item>> {
+    let p = parts.iter().find(|p| p.id == vk.0)?;
+    p.measures.get(bi)?.voices.get(&(vk.1, vk.2))
+}
+
+/// [`voice`], to change the line.
+pub fn voice_mut<'a>(parts: &'a mut [Part], bi: usize, vk: &VoiceKey) -> Option<&'a mut Vec<Item>> {
+    let p = parts.iter_mut().find(|p| p.id == vk.0)?;
+    p.measures.get_mut(bi)?.voices.get_mut(&(vk.1, vk.2))
+}
+
+/// A voice's line in bar `bi` set (made where it had none). The part must have a measure for
+/// the bar.
+pub fn set_voice(parts: &mut [Part], bi: usize, vk: &VoiceKey, items: Vec<Item>) {
+    let p = parts
+        .iter_mut()
+        .find(|p| p.id == vk.0)
+        .expect("a voice of a part of the score");
+    p.measures[bi].voices.insert((vk.1, vk.2), items);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,10 +448,12 @@ pub type DrumPlace = (char, i8, Option<&'static str>);
 pub type VerseKey = (String, u8, u8, u32);
 /// A pitch as a tie matches it: (step, alter, octave).
 pub type PitchKey = (char, i8, i8);
-/// A mark or a note where it is written: the bar (its place among the bars), the voice, and
-/// its place in the voice's line.
-pub type MarkId = (usize, VoiceKey, usize);
-/// Two places as written: where something starts and where it ends.
+/// A mark's name (a [`DirEv`] in a voice's line): given by [`Score::new_mark_id`] as the mark
+/// is made, never given again, so it names the mark wherever bars, voices or marks are inserted
+/// around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MarkId(pub u32);
+/// Two marks: where something starts and where it ends.
 pub type MarkPair = (MarkId, MarkId);
 
 /// What a span is.
@@ -393,17 +485,17 @@ pub enum TieWay {
 /// One end of a span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Anchor {
-    /// A note or chord: its place in [`Score::notes`].
-    Note(usize),
+    /// A note or chord.
+    Note(EventId),
     /// One pitch of a note (a tie's end).
-    Pitch(usize, PitchKey),
-    /// A mark in a voice's line (a hairpin's, a line of dashes', an ottava's).
+    Pitch(EventId, PitchKey),
+    /// A mark in a voice's line (a hairpin's, a line of dashes', an ottava's), by its id.
     Mark(MarkId),
 }
 
 impl Anchor {
     /// The note it is on, if it is on one.
-    pub fn note(&self) -> Option<usize> {
+    pub fn note(&self) -> Option<EventId> {
         match self {
             Anchor::Note(n) | Anchor::Pitch(n, _) => Some(*n),
             Anchor::Mark(_) => None,
@@ -442,7 +534,7 @@ impl Spans {
             match a {
                 Anchor::Note(n) | Anchor::Pitch(n, _) => by_note.entry(*n).or_default().push(i),
                 Anchor::Mark(id) => {
-                    self.marks.insert(id.clone(), i);
+                    self.marks.insert(*id, i);
                 }
             }
         }
@@ -483,19 +575,19 @@ impl Spans {
         })
     }
     /// The span a mark starts or ends.
-    pub fn of_mark(&self, id: &MarkId) -> Option<&Span> {
-        self.marks.get(id).map(|&i| &self.list[i])
+    pub fn of_mark(&self, id: MarkId) -> Option<&Span> {
+        self.marks.get(&id).map(|&i| &self.list[i])
     }
 }
-/// A bar's line of words: its tokens and its line in the text.
-pub type LyricLine = (Vec<String>, usize);
 /// Per verse: the note with the last syllable, and whether it goes on.
 pub type LyricState = BTreeMap<VerseKey, (Option<usize>, bool)>;
 
+/// What a bar is for every part: its number, its length's kind, where the page breaks, the
+/// keys, times, clefs and tempo it says, its barlines, jumps and ending. Its notes are the
+/// parts' ([`Part::measures`]).
 #[derive(Debug, Clone, Default)]
-pub struct Bar {
+pub struct BarFrame {
     pub number: i64,
-    pub line: usize,
     pub pickup: bool,
     pub short: bool,
     /// A bar of no fixed length (a cadenza): its voices need not fill the time.
@@ -515,11 +607,6 @@ pub struct Bar {
     pub jumps: Vec<Jump>,
     /// The ending (volta) the bar is in, as its numbers (`ending 1`, `ending 1,2`).
     pub ending: Option<String>,
-    pub voices: BTreeMap<VoiceKey, Vec<Item>>,
-    /// (part, staff, voice, verse) -> (tokens, line)
-    pub lyrics: BTreeMap<VerseKey, LyricLine>,
-    /// The languages lyrics lines name here: (part, verse, language).
-    pub lyric_langs: Vec<(String, u32, String)>,
 }
 
 /// A jump mark (`jump NAME` in a bar): where the music goes on a later pass.
@@ -581,12 +668,19 @@ pub struct Score {
     /// drum is that head's alone, the MIDI note, the name).
     pub drums: Vec<(String, DrumPlace, u8, String)>,
     pub tempo: Option<Tempo>,
-    pub bars: Vec<Bar>,
+    /// One per bar, across the parts.
+    pub bars: Vec<BarFrame>,
+    /// Every note of every part, by [`EventId`]: an arena, in the order the notes were made
+    /// (as their lines were parsed, and the rests placing gives a staff with no line).
     pub notes: Vec<NoteEv>,
     /// What placing worked out for each of `notes` ([`Derived`]), as far as they are placed.
     pub derived: Vec<Derived>,
     /// What starts in one place and ends in another, as far as the bars are placed.
     pub spans: Spans,
+    /// Where in the `.fmn` text each bar and each note was said, for what is said of them.
+    pub text: TextMap,
+    /// How many mark ids are given: the next is this one.
+    next_mark: u32,
 }
 
 impl Score {
@@ -605,6 +699,44 @@ impl Score {
     }
     pub fn part(&self, id: &str) -> Option<&Part> {
         self.parts.iter().find(|p| p.id == id)
+    }
+    /// Every voice's line in bar `bi` ([`voices`]).
+    pub fn voices(&self, bi: usize) -> impl Iterator<Item = (VoiceKey, &Vec<Item>)> {
+        voices(&self.parts, bi)
+    }
+    /// The voices with a line in bar `bi` ([`voice_keys`]).
+    pub fn voice_keys(&self, bi: usize) -> Vec<VoiceKey> {
+        voice_keys(&self.parts, bi)
+    }
+    /// A voice's line in bar `bi` ([`voice`]).
+    pub fn voice(&self, bi: usize, vk: &VoiceKey) -> Option<&Vec<Item>> {
+        voice(&self.parts, bi, vk)
+    }
+    /// A name for a new mark, one no mark of the score has had.
+    pub fn new_mark_id(&mut self) -> MarkId {
+        self.next_mark += 1;
+        MarkId(self.next_mark - 1)
+    }
+}
+
+/// The line of the `.fmn` text each bar and each note of a score was parsed from (lines count
+/// from 1): `bars[i]` is `Score::bars[i]`'s, `notes[n]` is `Score::notes[n]`'s. A rest placing
+/// gives a staff with no line in a bar takes its bar's. Empty for a score that did not come
+/// from text.
+#[derive(Debug, Clone, Default)]
+pub struct TextMap {
+    pub bars: Vec<usize>,
+    pub notes: Vec<usize>,
+}
+
+impl TextMap {
+    /// The line bar `bi` was said on (0 where it was not said in text).
+    pub fn bar(&self, bi: usize) -> usize {
+        self.bars.get(bi).copied().unwrap_or(0)
+    }
+    /// The line note `n` was said on (0 where it was not said in text).
+    pub fn note(&self, n: usize) -> usize {
+        self.notes.get(n).copied().unwrap_or(0)
     }
 }
 

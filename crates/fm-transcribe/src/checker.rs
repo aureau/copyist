@@ -13,17 +13,38 @@
 
 use crate::compile;
 use anyhow::{Context, Result};
-use fm_score::fmn::{finish_place, parse_line, place_bars, strip_comment, PlaceState};
-use fm_score::model::{Bar, Score};
+use fm_score::fmn::{
+    finish_place, parse_line, place_bars, strip_comment, OpenBar, PlaceState, Words,
+};
+use fm_score::model::{Part, Score};
 
 /// What the document says outside its bars, as text: if it is the same after more lines, the
-/// bars placed under it were placed as the whole text would have placed them.
+/// bars placed under it were placed as the whole text would have placed them. (A part's
+/// measures are its share of the bars: not outside them.)
 fn outside_bars(doc: &Score) -> String {
+    let parts: Vec<_> = doc
+        .parts
+        .iter()
+        .map(|p| {
+            let Part {
+                id,
+                name,
+                staves,
+                program,
+                sound,
+                lang,
+                drums,
+                transpose,
+                measures: _,
+            } = p;
+            (id, name, staves, program, sound, lang, drums, transpose)
+        })
+        .collect();
     format!(
         "{:?}",
         (
             &doc.meta,
-            &doc.parts,
+            &parts,
             &doc.key,
             &doc.time,
             &doc.own_keys,
@@ -37,7 +58,13 @@ fn outside_bars(doc: &Score) -> String {
 }
 
 /// `parse`'s lines, from line `base` + 1, into a document whose last bar is not yet taken in.
-fn parse_lines(text: &str, base: usize, doc: &mut Score, bar: &mut Option<Bar>) -> Result<()> {
+fn parse_lines(
+    text: &str,
+    base: usize,
+    doc: &mut Score,
+    words: &mut Words,
+    bar: &mut Option<OpenBar>,
+) -> Result<()> {
     for (i, raw) in text.lines().enumerate() {
         let ln = base + i + 1;
         let line = strip_comment(raw);
@@ -45,7 +72,7 @@ fn parse_lines(text: &str, base: usize, doc: &mut Score, bar: &mut Option<Bar>) 
         if line.is_empty() {
             continue;
         }
-        let r = parse_line(line, ln, doc, bar);
+        let r = parse_line(line, ln, doc, words, bar);
         r.with_context(|| format!("line {ln}: {}", raw.trim()))?;
     }
     Ok(())
@@ -53,8 +80,10 @@ fn parse_lines(text: &str, base: usize, doc: &mut Score, bar: &mut Option<Bar>) 
 
 struct Checkpoint {
     doc: Score,
+    /// What the document's lines of words say, bar by bar.
+    words: Words,
     /// The last bar, still open to the lines that follow.
-    pending: Option<Bar>,
+    pending: Option<OpenBar>,
     /// How many of the document's bars are placed (all but the pending one).
     placed: usize,
     state: Option<PlaceState>,
@@ -112,12 +141,13 @@ impl Checker {
         if !new.is_empty() || self.at.is_none() {
             let mut at = self.at.take().unwrap_or_else(|| Checkpoint {
                 doc: Score::new(),
+                words: Words::default(),
                 pending: None,
                 placed: 0,
                 state: None,
                 outside: String::new(),
             });
-            parse_lines(new, self.lines, &mut at.doc, &mut at.pending).ok()?;
+            parse_lines(new, self.lines, &mut at.doc, &mut at.words, &mut at.pending).ok()?;
             let outside = outside_bars(&at.doc);
             match &at.state {
                 Some(_) if outside != at.outside => return None,
@@ -137,7 +167,7 @@ impl Checker {
             }
             let n = at.doc.bars.len();
             let state = at.state.as_mut()?;
-            place_bars(&mut at.doc, state, at.placed..n, usize::MAX).ok()?;
+            place_bars(&mut at.doc, &at.words, state, at.placed..n, usize::MAX).ok()?;
             at.placed = n;
             self.text.push_str(new);
             self.lines += new.lines().count();
@@ -151,14 +181,15 @@ impl Checker {
         let at = self.at.as_ref()?;
         let state = at.state.as_ref()?;
         let mut doc = at.doc.clone();
+        let mut words = at.words.clone();
         let mut pending = at.pending.clone();
         let mut state = state.clone();
         let chunk = format!("{rest}\n{text}");
-        if let Err(e) = parse_lines(&chunk, self.lines, &mut doc, &mut pending) {
+        if let Err(e) = parse_lines(&chunk, self.lines, &mut doc, &mut words, &mut pending) {
             return Some(Err(format!("{e:#}")));
         }
         if let Some(b) = pending.take() {
-            doc.bars.push(b);
+            b.close(&mut doc, &mut words);
         }
         if doc.bars.is_empty() {
             return Some(Err("no bars".to_string()));
@@ -169,7 +200,7 @@ impl Checker {
         let last = doc.bars.len() - 1;
         let n = doc.bars.len();
         let mut warnings = Vec::new();
-        let placed = place_bars(&mut doc, &mut state, at.placed..n, last)
+        let placed = place_bars(&mut doc, &words, &mut state, at.placed..n, last)
             .and_then(|()| finish_place(&mut doc, state, &mut warnings));
         Some(placed.map_err(|e| format!("{e:#}")))
     }

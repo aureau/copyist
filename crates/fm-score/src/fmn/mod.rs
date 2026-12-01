@@ -4,7 +4,7 @@
 pub(crate) mod parse;
 pub(crate) mod place;
 
-pub use parse::{parse_line, parse_lines, strip_comment};
+pub use parse::{parse_line, parse_lines, strip_comment, BarWords, LyricLine, OpenBar, Words};
 pub use place::{check_and_place, finish_place, place_bars, PlaceState};
 
 use crate::model::Score;
@@ -17,8 +17,9 @@ use crate::model::Score;
 /// words given to their notes), so the first refusal is the first bar's.
 pub fn parse(text: &str) -> anyhow::Result<(Score, Vec<String>)> {
     let mut score = Score::new();
-    parse_lines(text, &mut score)?;
+    let mut words = Words::default();
+    parse_lines(text, &mut score, &mut words)?;
     let mut warnings = Vec::new();
-    check_and_place(&mut score, &mut warnings)?;
+    check_and_place(&mut score, &words, &mut warnings)?;
     Ok((score, warnings))
 }
