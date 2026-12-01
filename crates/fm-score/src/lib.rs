@@ -3,7 +3,8 @@
 //!
 //! It holds the types of [`model`], and now also the `.fmn` parser and the placing of each
 //! bar ([`fmn`]), what is worked out from a score ([`derive`]) and the MusicXML writer
-//! ([`musicxml`]). `fm-transcribe` is a face over them.
+//! ([`musicxml`]). `fm-transcribe` is a face over them. [`said::dump`] is a score's said layer
+//! as text, to compare two scores by.
 
 pub mod derive;
 pub mod fill;
@@ -11,6 +12,7 @@ pub mod fmn;
 pub mod model;
 pub mod musicxml;
 mod q;
+pub mod said;
 mod tables;
 
 pub use q::{gcd, lcm, Q};

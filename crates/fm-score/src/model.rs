@@ -5,7 +5,7 @@
 //! Placing changes nothing the text said: a note keeps its pitches as written, a mark its kind
 //! as written, a measure its said lines. What it adds to the said layer is what pairing finds
 //! (the [`Spans`]) and the syllables it hands from a bar's lines of words to their notes
-//! ([`NoteEv::lyrics`]); `crate::said::dump` is the said layer as text.
+//! ([`NoteEv::lyrics`]); [`crate::said::dump`] is the said layer as text.
 //!
 //! A bar is a [`BarFrame`] (what it is for every part) and each part's [`Measure`] of it (its
 //! voices' lines). A note is named by its [`EventId`], a mark by its [`MarkId`]; both survive
