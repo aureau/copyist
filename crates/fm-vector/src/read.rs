@@ -372,6 +372,8 @@ fn read_pass(
         }
     }
 
+    // (asks whether the text so far compiles, from where it last stood: `fm_transcribe::Checker`)
+    let mut checker = fm_transcribe::Checker::new();
     let mut carry = Carry {
         time: (4, 4),
         next_bar: 1,
@@ -505,11 +507,10 @@ fn read_pass(
         }
         // the notes first: a system whose notes compile is kept
         let notes_text = read.text(&BTreeMap::new());
-        let check = |done: &str, text: &str| -> Result<(), String> {
-            match fm_transcribe::compile(&format!("{done}\n{text}")) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    let msg = format!("{e:#}");
+        let mut check = |done: &str, text: &str| -> Result<(), String> {
+            match checker.check(done, text) {
+                Ok(()) => Ok(()),
+                Err(msg) => {
                     // a tie or slur into the next system lands when that system is there
                     let open = ["never lands", "never ends", "is never closed"]
                         .iter()

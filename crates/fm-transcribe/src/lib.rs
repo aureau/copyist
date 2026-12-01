@@ -19,6 +19,9 @@ use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+mod checker;
+pub use checker::Checker;
+
 /// A duration or a position in quarter notes, exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Q {
@@ -603,7 +606,7 @@ pub struct Compiled {
     pub warnings: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Doc {
     meta: Vec<(String, String)>,
     parts: Vec<Part>,
@@ -2010,55 +2013,138 @@ fn written(base: u32, dots: u32) -> Q {
     d
 }
 
+fn fifths_of(own: &[(Scope, (i8, String))]) -> Vec<(Scope, i8)> {
+    own.iter().map(|(s, k)| (s.clone(), k.0)).collect()
+}
+
+/// What `check_and_place` carries from bar to bar, so that it can stop after a bar and go on
+/// (`Checker`) from a copy of where it stopped.
+#[derive(Clone)]
+struct PlaceState {
+    time: Held<Time>,
+    key: Held<i8>,
+    ties: BTreeMap<VoiceKey, Tied>,
+    held_ties: Vec<HeldTie>,
+    grace_ties: BTreeMap<VoiceKey, Vec<(usize, PitchKey)>>,
+    loose_grace_ties: Vec<(usize, PitchKey)>,
+    slurs: Slurs,
+    wedges: Hairpins,
+    wedge_pairs: Vec<Span>,
+    dash_pairs: Vec<Span>,
+    dashes: Dashes,
+    dash_nums: BTreeMap<String, Vec<u8>>,
+    verse_langs: BTreeMap<(String, u32), String>,
+    lyric_state: LyricState,
+    glisses: BTreeMap<VoiceKey, i64>,
+    octaves: BTreeMap<(String, u8), (i8, i64)>,
+    voice_octaves: BTreeMap<VoiceKey, (i8, i64)>,
+    percussion: BTreeMap<(String, u8), bool>,
+}
+
+impl PlaceState {
+    fn new(doc: &Doc) -> Result<PlaceState> {
+        let time = Held::new(
+            doc.time
+                .ok_or_else(|| anyhow!("no time signature (`time 2/4` before the first bar)"))?,
+            &doc.own_times,
+        );
+        let key = Held::new(doc.key.0, &fifths_of(&doc.own_keys));
+        // pending ties per voice: pitches tied out of the last note
+        let ties: BTreeMap<VoiceKey, Tied> = BTreeMap::new();
+        // the ties held over the notes that follow (`~~`), each waiting for its pitch
+        let held_ties: Vec<HeldTie> = Vec::new();
+        // the ties out of grace notes waiting for their note, per voice: (the grace note, its
+        // pitch); and those that found none
+        let grace_ties: BTreeMap<VoiceKey, Vec<(usize, PitchKey)>> = BTreeMap::new();
+        let loose_grace_ties: Vec<(usize, PitchKey)> = Vec::new();
+        // the slurs open: per voice how many and its numbers (innermost last), per part the
+        // numbers in use
+        let slurs = Slurs::default();
+        let wedges: Hairpins = BTreeMap::new();
+        // what starts at one mark and ends at another, to be numbered once all is paired
+        let wedge_pairs: Vec<Span> = Vec::new();
+        let dash_pairs: Vec<Span> = Vec::new();
+        // the lines of dashes open, per voice: (number, above, from the bar numbered); and per
+        // part the numbers in use
+        let dashes: Dashes = BTreeMap::new();
+        let dash_nums: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        // the language each verse of a part is in, once a lyrics line has said one
+        let verse_langs: BTreeMap<(String, u32), String> = BTreeMap::new();
+        // lyrics: per (part, staff, voice, verse): the note carrying the last
+        // syllable, and whether that syllable continues
+        let lyric_state: LyricState = BTreeMap::new();
+        // glissandos waiting for their note, per voice (from the bar numbered)
+        let glisses: BTreeMap<VoiceKey, i64> = BTreeMap::new();
+        // the ottava over each staff: (octaves, from the bar numbered); and over one voice alone
+        let octaves: BTreeMap<(String, u8), (i8, i64)> = BTreeMap::new();
+        let voice_octaves: BTreeMap<VoiceKey, (i8, i64)> = BTreeMap::new();
+        // the staves under a percussion clef
+        let mut percussion: BTreeMap<(String, u8), bool> = BTreeMap::new();
+        for p in doc.parts.iter().filter(|p| p.drums) {
+            percussion.insert((p.id.clone(), 1), true);
+        }
+        for (p, st, clef) in &doc.clefs {
+            percussion.insert((p.clone(), *st), clef.sign == "percussion");
+        }
+        Ok(PlaceState {
+            time,
+            key,
+            ties,
+            held_ties,
+            grace_ties,
+            loose_grace_ties,
+            slurs,
+            wedges,
+            wedge_pairs,
+            dash_pairs,
+            dashes,
+            dash_nums,
+            verse_langs,
+            lyric_state,
+            glisses,
+            octaves,
+            voice_octaves,
+            percussion,
+        })
+    }
+}
+
 fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
-    let mut time = Held::new(
-        doc.time
-            .ok_or_else(|| anyhow!("no time signature (`time 2/4` before the first bar)"))?,
-        &doc.own_times,
-    );
-    let fifths_of = |own: &[(Scope, (i8, String))]| -> Vec<(Scope, i8)> {
-        own.iter().map(|(s, k)| (s.clone(), k.0)).collect()
-    };
-    let mut key = Held::new(doc.key.0, &fifths_of(&doc.own_keys));
-    // pending ties per voice: pitches tied out of the last note
-    let mut ties: BTreeMap<VoiceKey, Tied> = BTreeMap::new();
-    // the ties held over the notes that follow (`~~`), each waiting for its pitch
-    let mut held_ties: Vec<HeldTie> = Vec::new();
-    // the ties out of grace notes waiting for their note, per voice: (the grace note, its
-    // pitch); and those that found none
-    let mut grace_ties: BTreeMap<VoiceKey, Vec<(usize, PitchKey)>> = BTreeMap::new();
-    let mut loose_grace_ties: Vec<(usize, PitchKey)> = Vec::new();
-    // the slurs open: per voice how many and its numbers (innermost last), per part the
-    // numbers in use
-    let mut slurs = Slurs::default();
-    let mut wedges: Hairpins = BTreeMap::new();
-    // what starts at one mark and ends at another, to be numbered once all is paired
-    let mut wedge_pairs: Vec<Span> = Vec::new();
-    let mut dash_pairs: Vec<Span> = Vec::new();
-    // the lines of dashes open, per voice: (number, above, from the bar numbered); and per
-    // part the numbers in use
-    let mut dashes: Dashes = BTreeMap::new();
-    let mut dash_nums: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    // the language each verse of a part is in, once a lyrics line has said one
-    let mut verse_langs: BTreeMap<(String, u32), String> = BTreeMap::new();
-    // lyrics: per (part, staff, voice, verse): the note carrying the last
-    // syllable, and whether that syllable continues
-    let mut lyric_state: LyricState = BTreeMap::new();
-    // glissandos waiting for their note, per voice (from the bar numbered)
-    let mut glisses: BTreeMap<VoiceKey, i64> = BTreeMap::new();
-    // the ottava over each staff: (octaves, from the bar numbered); and over one voice alone
-    let mut octaves: BTreeMap<(String, u8), (i8, i64)> = BTreeMap::new();
-    let mut voice_octaves: BTreeMap<VoiceKey, (i8, i64)> = BTreeMap::new();
-    // the staves under a percussion clef
-    let mut percussion: BTreeMap<(String, u8), bool> = BTreeMap::new();
-    for p in doc.parts.iter().filter(|p| p.drums) {
-        percussion.insert((p.id.clone(), 1), true);
-    }
-    for (p, st, clef) in &doc.clefs {
-        percussion.insert((p.clone(), *st), clef.sign == "percussion");
-    }
+    let mut st = PlaceState::new(doc)?;
     let last = doc.bars.len() - 1;
-    for bi in 0..doc.bars.len() {
+    place_bars(doc, &mut st, 0..doc.bars.len(), last)?;
+    finish_place(doc, st, warnings)
+}
+
+/// The bars `range` of the document checked and placed, in order, given the state before them.
+/// `last`: the number of the document's last bar (for what is said of a short one).
+fn place_bars(
+    doc: &mut Doc,
+    st: &mut PlaceState,
+    range: std::ops::Range<usize>,
+    last: usize,
+) -> Result<()> {
+    let PlaceState {
+        time,
+        key,
+        ties,
+        held_ties,
+        grace_ties,
+        loose_grace_ties,
+        slurs,
+        wedges,
+        wedge_pairs,
+        dash_pairs,
+        dashes,
+        dash_nums,
+        verse_langs,
+        lyric_state,
+        glisses,
+        octaves,
+        voice_octaves,
+        percussion,
+    } = st;
+    for bi in range {
         time.take(doc.bars[bi].time.as_ref(), &doc.bars[bi].own_times);
         key.take(
             doc.bars[bi].key.as_ref().map(|k| &k.0),
@@ -2246,8 +2332,8 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 }
             }
         }
-        place_octaves(doc, bi, &mut octaves, &mut voice_octaves)?;
-        place_unpitched(doc, bi, &mut percussion);
+        place_octaves(doc, bi, octaves, voice_octaves)?;
+        place_unpitched(doc, bi, percussion);
         // ties and slurs, per voice in order
         let keys: Vec<VoiceKey> = doc.bars[bi].voices.keys().cloned().collect();
         for vk in &keys {
@@ -2375,9 +2461,9 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 }
             }
         }
-        pair_slurs(doc, bi, &mut slurs)?;
-        pair_hairpins(doc, bi, &mut wedges, &mut wedge_pairs)?;
-        pair_dashes(doc, bi, &mut dashes, &mut dash_nums, &mut dash_pairs)?;
+        pair_slurs(doc, bi, slurs)?;
+        pair_hairpins(doc, bi, wedges, wedge_pairs)?;
+        pair_dashes(doc, bi, dashes, dash_nums, dash_pairs)?;
         // a tie whose own voice has no note where it ends (the voice stops, or goes blank)
         // lands in another voice of its part
         let waiting: Vec<VoiceKey> = ties
@@ -2394,12 +2480,33 @@ fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
                 ties.insert(vk, tied);
             }
         }
-        land_held_ties(doc, bi, &mut held_ties)?;
-        place_accidentals(doc, bi, &mut key)?;
-        place_beams(doc, bi, &time);
+        land_held_ties(doc, bi, held_ties)?;
+        place_accidentals(doc, bi, key)?;
+        place_beams(doc, bi, time);
         place_stems(doc, bi);
-        place_lyrics(doc, bi, &mut lyric_state, &mut verse_langs)?;
+        place_lyrics(doc, bi, lyric_state, verse_langs)?;
     }
+    Ok(())
+}
+
+/// What is left to say once every bar is placed: what never landed, never ended or never
+/// closed, and the spans numbered.
+fn finish_place(doc: &mut Doc, st: PlaceState, warnings: &mut Vec<String>) -> Result<()> {
+    let PlaceState {
+        ties,
+        held_ties,
+        grace_ties,
+        mut loose_grace_ties,
+        slurs,
+        wedges,
+        wedge_pairs,
+        dash_pairs,
+        dashes,
+        glisses,
+        octaves,
+        voice_octaves,
+        ..
+    } = st;
     // a grace note's tie that lands on no note is left out (and said): a start with no end is
     // not MusicXML
     loose_grace_ties.extend(grace_ties.into_values().flatten());
