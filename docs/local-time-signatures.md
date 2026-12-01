@@ -6,7 +6,8 @@ The first version of this note set out four options and recommended A (`time V 2
 write the part as its own music and stretch every length to the score's bar, "MuseScore's
 shape"). A was chosen and built. Checking it against the catalogue showed that **its premise was
 wrong**, so it is not on this branch. It is kept, with its tests, on the local branch
-`fmn-gaps-scaled` for a decision.
+`fmn-gaps-scaled` for a decision. What the files do hold needs no new syntax; the rule for reading
+them is below ("Decided").
 
 ## What the scores hold
 
@@ -47,19 +48,32 @@ out of the comparison.)
 - What is left is small and of one kind: `R` lasts its own bar, and MuseScore's stretched one
   lasts another's.
 
-## Options now
+## Decided: the rule for reading such a file
 
-1. **Let `R` take a share: `R*3/2`.** The whole bar's rest with the length the file gives it.
-   Closes the last 199 bars literally. Small, but it writes down an exporter's slip, and a
-   `free` bar's rule (a resting voice lasts what the others do) would need an exception for it.
-2. **Leave it, and let the splice normalise.** A compiled `R` is the part's own bar long, which
-   is what the notes around it say; the stretched length in the file is wrong, not a meaning to
-   keep. The 199 bars then count as editable, the rebuilt bar being more right than the
-   original. Needs only an agreement that a whole-bar rest's `<duration>` is not compared.
-3. **`scaled` as well, for scores written that way.** No file here is. Merge `fmn-gaps-scaled`
-   only if some program's export, or the player, turns out to want one bar length for all parts.
+The stretched rests are a slip of the export, not a meaning to keep. A conversion from MusicXML
+to `.fmn` reads a part that has a time of its own so:
 
-Recommended: 2, and leave 3 unmerged until something needs it.
+- **A whole bar's rest is `R` in its part's own time, whatever `<duration>` the file gives it.**
+  A compiled `R` lasts its own bar; the bar counts as editable, and the rebuilt bar is the part's
+  own length, as the notes of the bars around it are. A whole-bar rest's `<duration>` is not
+  compared when a rebuilt bar is checked against its original.
+- **A plain rest is read at its written value** (`<type>` and dots, and its tuplet's ratio), not
+  at its `<duration>`. It is the same slip: the exporter writes a note by its value and a rest
+  by the time it takes in MuseScore's stretched bar. Read at their written values, 143 of the 145
+  simple bars that hold a stretched rest fill their own time exactly (the other two: a pickup,
+  and one bar short for another reason); as the file has them, none does. So the bar needs
+  neither `free` nor a share (`r/4*3/2`): those can say the file's lengths literally, and the
+  conversion does not use them here.
+- **Notes are read as they are**: they are at their written length already.
+- This holds only where parts or staves are in times of different lengths at once. Elsewhere a
+  length that is not its value's is something else (a tuplet exported without its ratio) and is
+  kept, as a share.
+
+With that, no bar is locked by a local time signature (644 bars, 20 scores, were counted so at
+first; 199 after the first correction).
+
+`time V 2/4 scaled` (every part's measure one length) is not this: no file here is written that
+way. It stays on the local branch `fmn-gaps-scaled`, unmerged, until that is decided.
 
 ## Not yet known
 
