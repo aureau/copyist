@@ -29,6 +29,7 @@ pub(crate) fn on() -> bool {
 
 /// A PDF's reading and the questions a person answers to settle what the reader could not.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Review {
     /// As [`crate::read_pdf`]'s.
     pub reading: Reading,
@@ -46,6 +47,7 @@ pub struct Review {
 
 /// A question on one or more bars.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Question {
     /// Stable within this reading.
     pub id: String,
@@ -72,6 +74,7 @@ pub struct Question {
 
 /// One answer: the bars to replace if it is chosen.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Choice {
     /// Short plain words.
     pub label: String,
@@ -80,6 +83,7 @@ pub struct Choice {
 
 /// Where a bar is on its page.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BarPlace {
     pub bar: String,
     /// From 0, as the systems.
@@ -94,6 +98,7 @@ pub struct BarPlace {
 
 /// A note read, where its head stands.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NoteMark {
     pub bar: String,
     pub staff: String,
@@ -950,5 +955,18 @@ P.2/2: c3/1 c3/1
         }
         // none compiles: the bar has no choice to offer, and is not offered
         assert!(latent_of(true).is_empty());
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn the_reviews_types_go_both_ways_as_data() {
+        fn both<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+        both::<Review>();
+        both::<Question>();
+        both::<Choice>();
+        both::<BarText>();
+        both::<BarPlace>();
+        both::<NoteMark>();
+        both::<Reading>();
+        both::<Refusal>();
     }
 }

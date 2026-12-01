@@ -18,6 +18,8 @@ hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
 # the tests and examples read the compiled MusicXML back with it
 readback = { path = "crates/readback" }
 roxmltree = "0.20"
+# (optional: the review's types for an app that shares them, `--features serde`)
+serde = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

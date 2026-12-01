@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 /// One staff's lines for one bar: `staff` as the `.fmn` names it (`P.2`), `bar` the bar's label
 /// as its `bar` line has it, `fmn` the lines (`P.2: ...`, `P.2/2: ...`), one a voice.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BarText {
     pub staff: String,
     pub bar: String,

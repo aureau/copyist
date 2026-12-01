@@ -9,6 +9,11 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+# Serialize and Deserialize for `BarText`, for an app that passes rewrites as data
+serde = ["dep:serde"]
 
 [lints]
 workspace = true

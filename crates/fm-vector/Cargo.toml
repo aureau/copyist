@@ -14,10 +14,16 @@ fm-transcribe.workspace = true
 hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 # the example says in what order the score it read plays (repeats, endings, jumps)
 readback.workspace = true
+
+[features]
+# Serialize and Deserialize for the review's types (`Review` and all it holds), for an app
+# and its worker that share them
+serde = ["dep:serde", "fm-transcribe/serde"]
 
 [lints]
 workspace = true

@@ -16,6 +16,7 @@ use crate::write::write_voice_across;
 
 /// A PDF read whole.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Reading {
     /// The score as `.fmn` text (docs/transcribing.md).
     pub fmn: String,
@@ -34,16 +35,21 @@ pub struct Reading {
     /// each (`options.rs`); else none.
     pub options: Vec<String>,
     /// (what each staff's bar was seen as, kept for the options)
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) seen: BTreeMap<(i64, String), crate::options::Seen>,
     /// (where each staff's bar is, the system each bar is in, and, for a review, every note's
     /// place: `review.rs`)
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) places: BTreeMap<(i64, String), Place>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) bar_systems: BTreeMap<i64, usize>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) marks: Vec<crate::review::NoteMark>,
 }
 
 /// A staff's bar that could not be read.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Unread {
     /// The bar's number as written in the score read.
     pub bar: i64,
@@ -62,6 +68,7 @@ pub struct Unread {
 /// A staff's bar on its page, and the notes and rests seen in it. Their pitches are sure (a
 /// notehead's place on its staff); what could not be made out is how they share the bar's time.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Place {
     /// The page, from 1.
     pub page: usize,
@@ -82,6 +89,7 @@ pub struct Place {
 
 /// Why a PDF, or one of its systems, could not be read from its vectors.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Refusal {
     /// The system (1-based) and its page (1-based), when one system is the reason.
     pub system: Option<(usize, usize)>,
