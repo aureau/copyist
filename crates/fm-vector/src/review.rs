@@ -67,9 +67,14 @@ pub struct Question {
     pub page: usize,
     /// What it is about: boxes `[x0, y0, x1, y1]` in page points from the page's top left.
     pub spot: Vec<[f64; 4]>,
-    /// The likeliest first. Two to six, or one ("leave it as a rest") where the reader has no
-    /// reading to offer.
+    /// The likeliest first. Two to six; none where the reader has no reading that fits, and
+    /// then the person writes the bar, starting from [`Question::draft`].
     pub choices: Vec<Choice>,
+    /// The notes the reader saw in the bar as it saw them, its lines a voice split by stem, for
+    /// a person to start writing the bar from. They need not add up, nor compile; empty where
+    /// the reader cannot write them.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub draft: Vec<BarText>,
 }
 
 /// One answer: the bars to replace if it is chosen.
@@ -345,9 +350,16 @@ impl Build<'_> {
         }
         let staves = vec![staff.to_string()];
         let bars = vec![bar.to_string()];
-        if !latent && choices.len() < 2 {
+        // (a rest beside one reading, so that it is a choice; with none, the bar is written)
+        if !latent && choices.len() == 1 {
             choices.push(leave_as_rest(&staves, &bars));
         }
+        let draft = match (latent, s) {
+            (false, Some(s)) => draft_of(s, staff)
+                .map(|ls| vec![bar_text(fmn, bar, staff, &ls)])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let kind = match latent {
             true => s.map_or("other", |s| latent_kind(&s.events)),
             false => kind_of(why),
@@ -368,6 +380,7 @@ impl Build<'_> {
             page,
             spot,
             choices,
+            draft,
         })
     }
 
@@ -399,6 +412,10 @@ impl Build<'_> {
         if choices.len() < 2 {
             choices.push(leave_as_rest(&staves, &bars));
         }
+        let draft = [(mate, theirs), (staff, mine)]
+            .iter()
+            .filter_map(|(st, s)| draft_of(s, st).map(|ls| bar_text(fmn, bar, st, &ls)))
+            .collect();
         let (page, mut spot) = self.page_and_spot(bar, mate, opts.spot);
         spot.extend(self.page_and_spot(bar, staff, my.spot).1);
         Some(Question {
@@ -412,6 +429,7 @@ impl Build<'_> {
             page,
             spot,
             choices,
+            draft,
         })
     }
 
@@ -497,8 +515,49 @@ impl Build<'_> {
             page: page.unwrap_or(0),
             spot,
             choices,
+            draft: Vec::new(),
         }
     }
+}
+
+/// What the reader saw in a staff's bar as `.fmn` lines that need not add up: a voice for the
+/// notes with stems up (or none) and one for those with stems down, a rest to the voice that
+/// has no note where it stands. `None` where nothing was seen or it cannot be written.
+fn draft_of(s: &Seen, staff: &str) -> Option<Vec<String>> {
+    let mut seen: Vec<Ev> = (s.events.iter())
+        .filter(|e| e.rest != Rest::Blank)
+        .cloned()
+        .collect();
+    if seen.is_empty() {
+        return None;
+    }
+    seen.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let near = s.sp * 0.8;
+    let down = |e: &Ev| e.rest == Rest::None && e.up == Some(false);
+    let up = |e: &Ev| e.rest == Rest::None && e.up != Some(false);
+    let two = seen.iter().any(down) && seen.iter().any(up);
+    let mut voices: Vec<Vec<Ev>> = vec![Vec::new(), Vec::new()];
+    for e in &seen {
+        let v = if e.rest == Rest::None {
+            usize::from(two && down(e))
+        } else if two {
+            // (a rest under or over the other voice's note is this one's)
+            let by_up = seen.iter().any(|o| up(o) && (o.x - e.x).abs() < near);
+            let by_down = seen.iter().any(|o| down(o) && (o.x - e.x).abs() < near);
+            usize::from(by_up && !by_down)
+        } else {
+            0
+        };
+        voices[v].push(e.clone());
+    }
+    voices.retain(|v| !v.is_empty());
+    // (a tuplet the split broke is written without its number, else the notes alone)
+    options::lines_of(&voices, staff, s).or_else(|| {
+        for v in voices.iter_mut().flatten() {
+            v.tuplets.clear();
+        }
+        options::lines_of(&voices, staff, s)
+    })
 }
 
 /// What a read bar's other readings are about, from what the reader was unsure of in it.
@@ -745,7 +804,7 @@ impl Choice {
 impl Question {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"id\":{},\"bar\":{},\"bars\":{},\"staves\":{},\"kind\":{},\"ask\":{},\"why\":{},\"page\":{},\"spot\":{},\"choices\":{}}}",
+            "{{\"id\":{},\"bar\":{},\"bars\":{},\"staves\":{},\"kind\":{},\"ask\":{},\"why\":{},\"page\":{},\"spot\":{},\"choices\":{},\"draft\":{}}}",
             js(&self.id),
             js(&self.bar),
             strs(&self.bars),
@@ -755,7 +814,8 @@ impl Question {
             js(&self.why),
             self.page,
             list(&self.spot, |s| nums(s)),
-            list(&self.choices, Choice::to_json)
+            list(&self.choices, Choice::to_json),
+            list(&self.draft, bar_text_json)
         )
     }
 }
@@ -882,6 +942,18 @@ P.1: R
         // the first choice puts the bar back as it was read
         let back = fm_transcribe::replace_bars(&r.reading.fmn, &q.choices[0].rewrite).unwrap();
         assert_eq!(back, given);
+        // what was seen, a voice a stem direction, to write the bar from
+        assert_eq!(q.draft.len(), 1);
+        let draft = &q.draft[0].fmn;
+        let (upper, lower) = draft.split_once('\n').expect(draft);
+        assert!(
+            upper.starts_with("P.1: ") && upper.contains("d5"),
+            "{draft}"
+        );
+        assert!(
+            lower.starts_with("P.1/2: ") && lower.contains("e4"),
+            "{draft}"
+        );
     }
 
     #[test]
