@@ -323,3 +323,15 @@ fn a_note_lasts_a_share_of_its_written_value() {
     assert!(err("bar 1\nV: c5/1*2/2\n").contains("the share of its value"));
     assert!(err("bar 1\nV: g:d5/8*2/3 c5/1\n").contains("written time"));
 }
+
+#[test]
+fn a_cue_note_is_not_played() {
+    let x = ok("bar 1
+V: c5/4 d5/4-cue:silent <e5 g5>/4-cue:silent f5/4-cue
+");
+    let ev = readback::parse_events(&x).unwrap();
+    let q = readback::TICKS_PER_QUARTER;
+    let played: Vec<(u8, i64)> = ev.notes.iter().map(|n| (n.pitch, n.onset)).collect();
+    // the cue notes take their time and do not sound; the small note (`-cue`) is played
+    assert_eq!(played, [(72, 0), (77, 3 * q)]);
+}

@@ -92,7 +92,8 @@ pub struct Pedal {
     pub down: bool,
 }
 
-/// Every part's notes and pedal. Grace notes take no time and are left out.
+/// Every part's notes and pedal. Grace notes take no time and are left out; a cue note
+/// (`<cue/>`: printed small and not played) takes its time and is left out too.
 #[derive(Debug, Clone, Default)]
 pub struct Events {
     /// How many parts the score has.
@@ -450,6 +451,10 @@ pub fn parse_events(xml: &str) -> Result<Events, String> {
                             pos += duration;
                             last
                         };
+                        // a cue note is printed and not played: it takes its time, and no more
+                        if child(node, "cue").is_some() {
+                            continue;
+                        }
                         let Some(pitch) = child(node, "pitch") else {
                             continue;
                         };
