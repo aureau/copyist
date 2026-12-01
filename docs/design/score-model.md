@@ -1015,3 +1015,52 @@ The six questions this design asked, as the user answered them on 2026-12-01.
 6. **The kept-back sets may be compiled and read for the byte check and for measurement.**
    Nothing is tuned on them, and a difference they show is reproduced on the working set before
    anyone looks at it.
+
+## Built so far: M0 to M3
+
+Branch `score-model`, 2026-12-01. Every step ended with `python tools/same/same.py GOLDEN`
+saying `SAME` and the tests green.
+
+| | What is there |
+| --- | --- |
+| M0 | `tools/same/same.py`: the check. The feature `keep` of `fm-transcribe` records every text given to `compile` and every question put to a `Checker`, by the text's hash, with the hash of what came of it (the old `FMN_KEEP` names files by a counter shared between the tests' threads, so its names change from run to run). Frozen at 62756bc, outside the repo: 296 records from the tests (corpus A), 1,362 texts compiled, 1,084 PDFs read in five sets (B, the working set, and K, the four kept-back). The working set's measure: 99.80% of the bars given as read right, 103 wrong of 50,673; 50,570 of 51,160 staves' bars right. The whole check takes under three minutes. |
+| M1 | `lib.rs` split by moving; what is worked out for a note (`Derived`) apart from what is said of it; the crate `fm-score` with the types public. |
+| M2 | `Score::spans`: every slur, tie, hairpin, line of dashes, trill line, glissando and ottava line is one object with two ends, made as each bar is placed; numbers are the spans'. Syllables are on their notes; begin, middle and end are worked out. `PlaceState` is the `Carry` and the placing's own book-keeping. |
+| M3 | The parser and the placing (`fm_score::fmn`), the derivations (`fm_score::derive`) and the writer (`fm_score::musicxml`, with `write_measure`) are in `fm-score`. `fm-transcribe` is `compile` over `fmn::parse` and `musicxml::write`, the `Checker`, `replace_bars` and the `keep` hook. `fm-vector` is not touched. |
+
+### Where the code differs from this design
+
+- **The model's shape is still the compiler's.** One list of notes for the whole score, bars
+  that run across the parts with voices by (part, staff, voice), a note named by its place in
+  the list and a mark by (bar, voice, place in the line). There is no `Part::measures`, no
+  `BarFrame`, no `EventId` yet. None of it was needed to move the compiler without changing a
+  byte; all of it is needed by the reader (M5) and the operations (M6), and it is the larger
+  half of what section 3 called steps 3 and 4.
+- **The writer needs no `Carry`.** `write_measure(score, part, bar, divisions)` reads the score,
+  `Derived` and the spans, and nothing of the measures before. The `Carry` is what *deriving* a
+  measure needs, which is section 5's business. Section 3's `write_measure(part, bar, &Carry)`
+  is one argument too many.
+- **Placing still changes what the text said, in five places** the design did not list. They
+  are the printer's (M4) first work, since `parse(print(m)) == m` cannot hold while they stand:
+  - a note under an ottava has its octave moved to where it sounds (the design keeps written
+    pitches, and derives the sounding one);
+  - `\loco` becomes the stop of a line with that line's size;
+  - a line of dashes' marks are given numbers and the stop its start's side of the staff;
+  - a grace note's tie that lands on no note is taken off the note;
+  - a staff with no line in a bar is given a rest, and every note's place and length in its bar
+    is worked out there (a whole bar's rest lasts what the time in force says).
+- **The parser's own things are still in `Score`**: each bar's lines of words as tokens, and the
+  text's line numbers. They are to move out when the shape changes.
+- **Refusals are still `anyhow`'s sentences.** The crate's own `Refusal` (a kind, a bar, a
+  voice) is not begun: 158 sites, and `fm-vector` reads their words.
+- **Deriving is not a pass of its own.** The driver is one loop, bar by bar, as section 3's
+  caution asks. Of the derivations only the numbering of spans can refuse (more than 16 open
+  at once), and it runs last; accidentals, beams and stems cannot. So a separate `derive` pass
+  would not change which refusal comes first; what holds it back is that the times and keys in
+  force are carried by the same loop.
+- **A glissando out of a grace note** is flagged on the note it lands on by one rule and paired
+  for its number by another. Both are kept as they were; the spans follow the pairing.
+- **The check is a Python tool** over an example of `fm-transcribe`, not `cargo run -p fm-score
+  --example same`. It needs the measure's tools and the sets' folders anyway.
+- **The days.** M0 to M3 as built are the cheap part of the nine days: moving, and the two
+  tables. The shape (above) is what the estimate was mostly for, and it is still owed.
