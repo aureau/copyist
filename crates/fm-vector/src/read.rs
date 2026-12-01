@@ -2484,19 +2484,18 @@ fn read_system(
         // (or under) the middle of its note's heads or, on the side its stem is, between
         // that and the stem: the note is the one the end is by across the staff
         let over = c.over();
-        let beside = |p: (usize, usize), x: f64| {
-            let e = ev(p);
+        let beside_it = |e: &Ev, x: f64| {
             let mid = (e.left() + e.right()) / 2.0;
             let stem = (e.stem.as_ref())
                 .filter(|_| e.up == Some(over))
                 .map_or(mid, |s| s.x);
             (mid.min(stem) - x).max(x - mid.max(stem)).max(0.0)
         };
+        let beside = |p: (usize, usize), x: f64| beside_it(ev(p), x);
         // of two voices' notes at one end, the one the end is nearer in height: a slur over its
         // notes meets a note at its top (its highest head, or its stem's end), one under them at
         // its foot
-        let outside = |p: (usize, usize), y: f64| {
-            let e = ev(p);
+        let outside_it = |e: &Ev, y: f64| {
             let ys = (e.heads.iter().map(|h| h.y)).chain(e.stem.iter().flat_map(|s| [s.y0, s.y1]));
             let at = match over {
                 true => ys.fold(f64::MAX, f64::min),
@@ -2504,6 +2503,7 @@ fn read_system(
             };
             (y - at).abs()
         };
+        let outside = |p: (usize, usize), y: f64| outside_it(ev(p), y);
         // (one from the system before: the voice it left, by its note's stem, where that is known)
         let name = names[si].clone();
         let incoming = c.x0 < first_event - sp;
@@ -2700,11 +2700,37 @@ fn read_system(
             *slurs_out.entry(name).or_default() += 1; // it goes on into the next system
             continue;
         }
-        if rights == lefts {
+        // an end that stands by no note of its staff, and by a note of the part's other staff,
+        // is that note's: a slur from one staff of a piano to the other
+        let part_of = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+        let all = &per_bar;
+        let across = |(x, y): (f64, f64), own: (usize, usize)| -> (usize, (usize, usize)) {
+            if beside(own, x) < 0.75 * sp {
+                return (si, own);
+            }
+            let by = |&(j, (b, k)): &(usize, (usize, usize))| {
+                let e = &all[b][j][k];
+                (beside_it(e, x), outside_it(e, y))
+            };
+            (0..mine.len())
+                .filter(|&j| j != si && part_of(&names[j]) == part_of(&names[si]))
+                .flat_map(|j| {
+                    (0..groups.len())
+                        .flat_map(move |b| (0..all[b][j].len()).map(move |k| (j, (b, k))))
+                })
+                .filter(|&(j, (b, k))| all[b][j][k].is_note())
+                .filter(|t| by(t).0 < 0.25 * sp && by(t).1 < 2.5 * sp)
+                .min_by(|p, q| by(p).1.total_cmp(&by(q).1))
+                .unwrap_or((si, own))
+        };
+        let (sl, lefts) = across((c.x0, c.ya), lefts);
+        let (sr, rights) = across((c.x1, c.yb), rights);
+        if sl != si || sr != si {}
+        if (sl, lefts) == (sr, rights) {
             continue;
         }
-        per_bar[lefts.0][si][lefts.1].slur_open += 1;
-        per_bar[rights.0][si][rights.1].slur_close += 1;
+        per_bar[lefts.0][sl][lefts.1].slur_open += 1;
+        per_bar[rights.0][sr][rights.1].slur_close += 1;
     }
     // a tie into the system whose note the system before did not leave tied: its place as the
     // bar before left it. The curves into one chord take its heads in order of height (the
