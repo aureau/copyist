@@ -183,5 +183,5 @@ fn an_accidental_in_square_brackets() {
     let x = ok("bar 1\nV: c5/2 c5??\n");
     let bracketed = x.matches("<accidental bracket=\"yes\">natural</accidental>");
     assert_eq!(bracketed.count(), 1);
-    assert!(err("bar 1\nV: c5/1???\n").contains("square brackets"));
+    assert!(err("bar 1\nV: c5???/1\n").contains("square brackets"));
 }
