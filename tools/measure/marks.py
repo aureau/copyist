@@ -15,7 +15,8 @@ A mark on a note is the same mark when its kind, its value and its note's start 
 same; a direction, a chord symbol or a clef when its kind and value are (a direction the key has at
 another time in the same staff's bar is right, and counted as moved). A breath is compared as a
 direction is (MuseScore hangs it on a hidden rest), and a clef set after a bar's last note is the
-next bar's first (the same clef change, written either way). Per kind:
+next bar's first (the same clef change, written either way), and so is a pedal stop (release) after a
+bar's last note. Per kind:
 
   right        in the key and in the reading, on the same staff's bar
   missing      in the key only
@@ -211,6 +212,7 @@ def xml_marks(root, spans, nbars):
     for pi, part in enumerate(root.findall("part")):
         div = 1
         carried = []  # clefs set after a bar's last note: the next bar's first
+        carried_stops = []  # pedal stops after a bar's last note: likewise
         for mi, m in enumerate(part.findall("measure")):
             if mi >= len(spans):
                 break
@@ -219,6 +221,9 @@ def xml_marks(root, spans, nbars):
             for st, v in carried:
                 bar[(pi, st)]["clef"].append((at, v))
             carried = []
+            for st in carried_stops:
+                bar[(pi, st)]["pedal"].append((at, "stop"))
+            carried_stops = []
             length = measure_length(m, div)
             t = last = F(0)
             seen = set()  # the chord's marks had once
@@ -248,7 +253,10 @@ def xml_marks(root, spans, nbars):
                     off = el.find("offset")
                     when = at + t + (F(int(float(off.text)), div) if off is not None and off.text else 0)
                     for kind, v in direction_marks(el):
-                        bar[(pi, st)][kind].append((when, v))
+                        if kind == "pedal" and v == "stop" and t >= length > 0 and mi + 1 < len(spans):
+                            carried_stops.append(st)
+                        else:
+                            bar[(pi, st)][kind].append((when, v))
                 elif el.tag == "harmony":
                     st = int(el.findtext("staff") or 1)
                     bar[(pi, st)]["chord symbol"].append((at + t, harmony_mark(el)))
