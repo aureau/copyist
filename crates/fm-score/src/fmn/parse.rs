@@ -1,5 +1,6 @@
 use crate::all::*;
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 
 /// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
 pub(crate) fn parse_scope(s: &str, doc: &Score) -> Result<Scope> {
@@ -80,10 +81,69 @@ pub(crate) fn parse_target(s: &str, doc: &Score) -> Result<VoiceKey> {
     Ok((id.to_owned(), staff, voice))
 }
 
+/// A bar's line of words: its tokens and its line in the text.
+pub type LyricLine = (Vec<String>, usize);
+
+/// What a bar's lines of words say, until placing gives each syllable to its note.
+#[derive(Debug, Clone, Default)]
+pub struct BarWords {
+    /// (part, staff, voice, verse) -> (tokens, line)
+    pub lines: BTreeMap<VerseKey, LyricLine>,
+    /// The languages its lines of words name: (part, verse, language).
+    pub langs: Vec<(String, u32, String)>,
+}
+
+/// The words of a `.fmn` text as the parser reads them, bar by bar (`bars[i]` is
+/// `Score::bars[i]`'s): the parser's own, read by `place_bars`, which gives each syllable to its
+/// note. The score holds no tokens.
+#[derive(Debug, Clone, Default)]
+pub struct Words {
+    pub bars: Vec<BarWords>,
+}
+
+/// A bar while its lines are being read: everything they say of it (what it is for every part,
+/// its voices' lines, its words, and the line it was begun on) until the next `bar` line or the
+/// text's end closes it.
+#[derive(Debug, Clone, Default)]
+pub struct OpenBar {
+    pub frame: BarFrame,
+    pub voices: BTreeMap<VoiceKey, Vec<Item>>,
+    pub words: BarWords,
+    /// The line of its `bar` line.
+    pub line: usize,
+}
+
+impl OpenBar {
+    /// The bar taken into the score as its last: its frame, each part's measure of it (empty
+    /// where the part has no line), its line in [`Score::text`], and its words in `words`.
+    pub fn close(self, doc: &mut Score, words: &mut Words) {
+        let OpenBar {
+            frame,
+            voices,
+            words: said,
+            line,
+        } = self;
+        let mut by_part: BTreeMap<String, BTreeMap<(u8, u8), Vec<Item>>> = BTreeMap::new();
+        for ((part, staff, voice), items) in voices {
+            by_part
+                .entry(part)
+                .or_default()
+                .insert((staff, voice), items);
+        }
+        for p in doc.parts.iter_mut() {
+            let voices = by_part.remove(&p.id).unwrap_or_default();
+            p.measures.push(Measure { voices });
+        }
+        doc.bars.push(frame);
+        doc.text.bars.push(line);
+        words.bars.push(said);
+    }
+}
+
 /// The lines of a `.fmn` text taken into a score, one after another: what the text says, with
 /// nothing yet checked between the lines (a bar's fill, a tie's landing: `place_bars`).
-pub fn parse_lines(text: &str, doc: &mut Score) -> Result<()> {
-    let mut bar: Option<Bar> = None;
+pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()> {
+    let mut bar: Option<OpenBar> = None;
     for (i, raw) in text.lines().enumerate() {
         let ln = i + 1;
         let line = strip_comment(raw);
@@ -91,11 +151,11 @@ pub fn parse_lines(text: &str, doc: &mut Score) -> Result<()> {
         if line.is_empty() {
             continue;
         }
-        let r = parse_line(line, ln, doc, &mut bar);
+        let r = parse_line(line, ln, doc, words, &mut bar);
         r.with_context(|| format!("line {ln}: {}", raw.trim()))?;
     }
     if let Some(b) = bar.take() {
-        doc.bars.push(b);
+        b.close(doc, words);
     }
     if doc.bars.is_empty() {
         bail!("no bars");
@@ -119,7 +179,16 @@ pub fn strip_comment(s: &str) -> &str {
     s
 }
 
-pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>) -> Result<()> {
+/// One line of a `.fmn` text (`ln`: its number) taken into the score: what is said before the
+/// bars into `doc`, a bar's lines into `bar`, the bar under way. A `bar` line closes the one
+/// before ([`OpenBar::close`]), filing its words in `words`.
+pub fn parse_line(
+    line: &str,
+    ln: usize,
+    doc: &mut Score,
+    words: &mut Words,
+    bar: &mut Option<OpenBar>,
+) -> Result<()> {
     let (word, rest) = match line.find(char::is_whitespace) {
         Some(i) => (&line[..i], line[i..].trim()),
         None => (line, ""),
@@ -154,6 +223,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 lang: None,
                 drums: false,
                 transpose: None,
+                measures: Vec::new(),
             };
             for opt in after.split_whitespace() {
                 match opt.split_once('=') {
@@ -197,7 +267,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 bail!("declare the parts before the first bar");
             }
             if let Some(b) = bar.take() {
-                doc.bars.push(b);
+                b.close(doc, words);
             }
             let mut words = rest.split_whitespace();
             let number: i64 = words
@@ -205,18 +275,21 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 .ok_or_else(|| anyhow!("bar needs its number"))?
                 .parse()
                 .context("bar number")?;
-            let mut b = Bar {
-                number,
+            let mut b = OpenBar {
+                frame: BarFrame {
+                    number,
+                    ..BarFrame::default()
+                },
                 line: ln,
-                ..Bar::default()
+                ..OpenBar::default()
             };
             for w in words {
                 match w {
-                    "pickup" => b.pickup = true,
-                    "short" => b.short = true,
-                    "free" => b.free = true,
-                    "system" => b.new_system = true,
-                    "page" => b.new_page = true,
+                    "pickup" => b.frame.pickup = true,
+                    "short" => b.frame.short = true,
+                    "free" => b.frame.free = true,
+                    "system" => b.frame.new_system = true,
+                    "page" => b.frame.new_page = true,
                     _ => bail!("unknown bar option {w:?} (pickup, short, free, system, page)"),
                 }
             }
@@ -247,9 +320,9 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 bail!("mode is major or minor");
             }
             match (scope, bar) {
-                (None, Some(b)) => b.key = Some((fifths, mode)),
+                (None, Some(b)) => b.frame.key = Some((fifths, mode)),
                 (None, None) => doc.key = (fifths, mode),
-                (Some(s), Some(b)) => b.own_keys.push((s, (fifths, mode))),
+                (Some(s), Some(b)) => b.frame.own_keys.push((s, (fifths, mode))),
                 (Some(s), None) => doc.own_keys.push((s, (fifths, mode))),
             }
         }
@@ -290,9 +363,9 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 }
             };
             match (scope, bar) {
-                (None, Some(b)) => b.time = Some(t),
+                (None, Some(b)) => b.frame.time = Some(t),
                 (None, None) => doc.time = Some(t),
-                (Some(s), Some(b)) => b.own_times.push((s, t)),
+                (Some(s), Some(b)) => b.frame.own_times.push((s, t)),
                 (Some(s), None) => doc.own_times.push((s, t)),
             }
         }
@@ -304,7 +377,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
             let (part, staff, _) = parse_target(target, doc)?;
             let clef = clef_named(w.next().ok_or_else(|| anyhow!("clef needs its name"))?)?;
             match bar {
-                Some(b) => b.clefs.push((part, staff, clef)),
+                Some(b) => b.frame.clefs.push((part, staff, clef)),
                 None => doc.clefs.push((part, staff, clef)),
             }
         }
@@ -375,7 +448,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
         "tempo" => {
             let t = parse_tempo(rest)?;
             match bar {
-                Some(b) => b.tempo = Some(t),
+                Some(b) => b.frame.tempo = Some(t),
                 None => doc.tempo = Some(t),
             }
         }
@@ -390,7 +463,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                          ds-al-fine, dc, dc-al-coda, dc-al-fine)"
                     )
                 })?;
-                b.jumps.push(j);
+                b.frame.jumps.push(j);
             }
         }
         "ending" => {
@@ -405,7 +478,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
             if nums.contains(&0) {
                 bail!("ending numbers start at 1");
             }
-            b.ending = Some(
+            b.frame.ending = Some(
                 nums.iter()
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
@@ -418,10 +491,10 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 .ok_or_else(|| anyhow!("barline goes inside a bar"))?;
             for w in rest.split_whitespace() {
                 match w {
-                    "final" => b.right = Some("final"),
-                    "double" => b.right = Some("double"),
-                    "repeat-end" => b.right = Some("repeat-end"),
-                    "repeat-start" => b.left = Some("repeat-start"),
+                    "final" => b.frame.right = Some("final"),
+                    "double" => b.frame.right = Some("double"),
+                    "repeat-end" => b.frame.right = Some("repeat-end"),
+                    "repeat-start" => b.frame.left = Some("repeat-start"),
                     _ => bail!("unknown barline {w:?} (final, double, repeat-start, repeat-end)"),
                 }
             }
@@ -449,13 +522,14 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 for w in words {
                     match w.split_once('=') {
                         Some(("lang", l)) if !l.is_empty() => {
-                            b.lyric_langs.push((part.clone(), n, l.to_owned()));
+                            b.words.langs.push((part.clone(), n, l.to_owned()));
                         }
                         _ => bail!("unknown lyrics option {w:?} (lang=en)"),
                     }
                 }
                 let tokens = lyric_tokens(body);
-                if b.lyrics
+                if b.words
+                    .lines
                     .insert((part, staff, voice, n), (tokens, ln))
                     .is_some()
                 {
@@ -466,7 +540,7 @@ pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>)
                 if b.voices.contains_key(&key) {
                     bail!("two lines for {head} in one bar");
                 }
-                let items = parse_music(body, ln, &mut doc.notes)?;
+                let items = parse_music(body, ln, doc)?;
                 b.voices.insert(key, items);
             }
         }
@@ -587,7 +661,7 @@ pub(crate) fn has_trill(ev: &NoteEv) -> bool {
     ev.articulations.iter().any(|a| a == "trill-mark")
 }
 
-pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Item>> {
+pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut base: Option<(u32, u32)> = None;
     // the share of that value the notes last, where one was written with it (`/8*2/3`)
@@ -625,7 +699,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
             // (one of grace notes alone has no bracket to end)
             if let Some(last) = last {
                 let level = tuplets.len();
-                notes[last].tuplets[level].3 = true;
+                doc.notes[last].tuplets[level].3 = true;
             }
             continue;
         }
@@ -717,7 +791,11 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
                     }
                 }
             };
-            items.push(Item::Dir(DirEv { kind, at: Q::ZERO }));
+            items.push(Item::Dir(DirEv {
+                kind,
+                at: Q::ZERO,
+                id: doc.new_mark_id(),
+            }));
             continue;
         }
         if let Some(w) = t.strip_prefix('^').or_else(|| t.strip_prefix('_')) {
@@ -734,6 +812,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
                         dashes: (rest == "--").then_some(0),
                     },
                     at: Q::ZERO,
+                    id: doc.new_mark_id(),
                 }));
                 continue;
             }
@@ -876,7 +955,6 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
             dur: Q::ZERO,
             onset: Q::ZERO,
             manual_beam: in_manual,
-            line: ln,
         };
         // suffixes
         let mut cs = rest;
@@ -1171,7 +1249,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
             }
             _ => {}
         }
-        let idx = notes.len();
+        let idx = doc.notes.len();
         if after {
             let Some((main, graces)) = after_of.as_mut() else {
                 bail!("{t}: a grace note after its note (ga:) follows a note in its line");
@@ -1180,16 +1258,16 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
                 bail!("{t}: a grace note is a note, not a rest");
             }
             graces.push(idx);
-            let main_len = written(notes[*main].base, notes[*main].dots);
+            let main_len = written(doc.notes[*main].base, doc.notes[*main].dots);
             let mut taken = written(ev.base, ev.dots);
             for &g in graces.iter().filter(|&&g| g != idx) {
-                taken = taken.add(written(notes[g].base, notes[g].dots));
+                taken = taken.add(written(doc.notes[g].base, doc.notes[g].dots));
             }
             // (a share of the note: at most half of it)
             let pct = (taken.n() * 100 * main_len.d()) / (taken.d() * main_len.n()).max(1);
             ev.steal = pct.clamp(1, 50) as u32;
             for &g in graces.iter().filter(|&&g| g != idx) {
-                notes[g].steal = ev.steal;
+                doc.notes[g].steal = ev.steal;
             }
         } else if ev.grace.is_some() {
             after_of = None;
@@ -1226,7 +1304,8 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
                 tp.3 = Some(idx);
             }
         }
-        notes.push(ev);
+        doc.notes.push(ev);
+        doc.text.notes.push(ln);
         items.push(Item::Note(idx));
         if ends_manual {
             in_manual = None;
@@ -1241,7 +1320,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
     if in_manual.is_some() {
         bail!("a beam group is still open at the end of the line");
     }
-    join_split_tuplets(&items, notes);
+    join_split_tuplets(&items, &mut doc.notes);
     Ok(items)
 }
 

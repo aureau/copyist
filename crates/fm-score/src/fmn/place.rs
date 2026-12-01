@@ -139,17 +139,21 @@ impl PlaceState {
     }
 }
 
-pub fn check_and_place(doc: &mut Score, warnings: &mut Vec<String>) -> Result<()> {
+/// Every bar of the document placed, given what its lines of words say, and what is left to
+/// say then said ([`finish_place`]).
+pub fn check_and_place(doc: &mut Score, words: &Words, warnings: &mut Vec<String>) -> Result<()> {
     let mut st = PlaceState::new(doc)?;
     let last = doc.bars.len() - 1;
-    place_bars(doc, &mut st, 0..doc.bars.len(), last)?;
+    place_bars(doc, words, &mut st, 0..doc.bars.len(), last)?;
     finish_place(doc, st, warnings)
 }
 
-/// The bars `range` of the document checked and placed, in order, given the state before them.
-/// `last`: the number of the document's last bar (for what is said of a short one).
+/// The bars `range` of the document checked and placed, in order, given the state before them
+/// and the words of its text. `last`: the number of the document's last bar (for what is said
+/// of a short one).
 pub fn place_bars(
     doc: &mut Score,
+    words: &Words,
     st: &mut PlaceState,
     range: std::ops::Range<usize>,
     last: usize,
@@ -193,10 +197,10 @@ pub fn place_bars(
         let mut lengths: Vec<(VoiceKey, Q)> = Vec::new();
         // the voices that rest the whole bar (R), by their rest
         let mut resting: Vec<(VoiceKey, usize)> = Vec::new();
-        let keys: Vec<VoiceKey> = doc.bars[bi].voices.keys().cloned().collect();
+        let keys: Vec<VoiceKey> = voice_keys(&doc.parts, bi);
         for vk in &keys {
             let bar_len = time.of(&vk.0, vk.1).length();
-            let items = doc.bars[bi].voices.get_mut(vk).unwrap();
+            let items = voice_mut(&mut doc.parts, bi, vk).unwrap();
             let rests: Vec<usize> = items
                 .iter()
                 .filter_map(|it| match it {
@@ -277,7 +281,7 @@ pub fn place_bars(
                 }
                 // (a mark after the rest stands at the rest's new end)
                 let mut after = false;
-                for item in doc.bars[bi].voices.get_mut(vk).into_iter().flatten() {
+                for item in voice_mut(&mut doc.parts, bi, vk).into_iter().flatten() {
                     match item {
                         Item::Note(m) => after |= m == n,
                         Item::Dir(d) if after => d.at = want,
@@ -296,7 +300,7 @@ pub fn place_bars(
                 }
                 bail!(
                     "bar {number} (line {}): {who} lasts {len}, the bar {bar_len} ({}/{}){}",
-                    doc.bars[bi].line,
+                    doc.text.bar(bi),
                     time.beats,
                     time.beat_type,
                     if bi == 0 {
@@ -313,13 +317,13 @@ pub fn place_bars(
             bail!("bar {number}: only the first bar is a pickup");
         }
         // every staff of every part has something: a missing staff rests
-        let parts: Vec<Part> = doc.parts.clone();
-        for p in &parts {
-            for st in 1..=p.staves {
-                let has = doc.bars[bi].voices.keys().any(|k| k.0 == p.id && k.1 == st);
+        let parts: Vec<(String, u8)> = doc.parts.iter().map(|p| (p.id.clone(), p.staves)).collect();
+        for (pi, (id, staves)) in parts.iter().enumerate() {
+            for st in 1..=*staves {
+                let has = doc.parts[pi].measures[bi].voices.keys().any(|k| k.0 == st);
                 if !has {
-                    let odd = odd(*time.of(&p.id, st));
-                    let want = want_under(*time.of(&p.id, st));
+                    let odd = odd(*time.of(id, st));
+                    let want = want_under(*time.of(id, st));
                     let idx = doc.notes.len();
                     doc.notes.push(NoteEv {
                         kind: if odd { Kind::Rest } else { Kind::BarRest },
@@ -349,8 +353,8 @@ pub fn place_bars(
                         dur: want,
                         onset: Q::ZERO,
                         manual_beam: None,
-                        line: doc.bars[bi].line,
                     });
+                    doc.text.notes.push(doc.text.bar(bi));
                     doc.derived.push(Derived::default());
                     if odd {
                         // a short bar's rest is a note value when one fits
@@ -363,18 +367,18 @@ pub fn place_bars(
                             None => doc.notes[idx].kind = Kind::Space,
                         }
                     }
-                    doc.bars[bi]
+                    doc.parts[pi].measures[bi]
                         .voices
-                        .insert((p.id.clone(), st, 1), vec![Item::Note(idx)]);
+                        .insert((st, 1), vec![Item::Note(idx)]);
                 }
             }
         }
         place_octaves(doc, bi, octaves, voice_octaves)?;
         place_unpitched(doc, bi, percussion);
         // ties and slurs, per voice in order
-        let keys: Vec<VoiceKey> = doc.bars[bi].voices.keys().cloned().collect();
+        let keys: Vec<VoiceKey> = voice_keys(&doc.parts, bi);
         for vk in &keys {
-            let items = doc.bars[bi].voices[vk].clone();
+            let items = voice(&doc.parts, bi, vk).cloned().unwrap_or_default();
             // what the voice lasts in the bar: a tie out of its last note ends in the next bar
             let total = lengths.iter().find(|l| l.0 == *vk).map(|l| l.1);
             for item in items.iter() {
@@ -392,7 +396,7 @@ pub fn place_bars(
                     let Some((from, _)) = from.and_then(|k| trills.remove(&k)) else {
                         bail!(
                             "bar {number}, line {}: a trill's line ends (-trstop) that never began (-trstart)",
-                            ev.line
+                            doc.text.note(*n)
                         );
                     };
                     doc.spans
@@ -406,7 +410,7 @@ pub fn place_bars(
                     if let Some((_, b)) = trills.insert(vk.clone(), (*n, number)) {
                         bail!(
                             "bar {number}, line {}: a trill's line starts (-trstart) while the one from bar {b} is open (-trstop ends it)",
-                            ev.line
+                            doc.text.note(*n)
                         );
                     }
                 }
@@ -416,7 +420,7 @@ pub fn place_bars(
                         if !matches!(ev.kind, Kind::Pitches(_)) {
                             bail!(
                                 "bar {number}, line {}: the glissando from bar {from_bar} ends on a rest",
-                                ev.line
+                                doc.text.note(*n)
                             );
                         }
                         doc.derived[*n].gliss_stop = true;
@@ -461,7 +465,7 @@ pub fn place_bars(
                 } else {
                     ties.remove(vk)
                 };
-                let line = ev.line;
+                let line = doc.text.note(*n);
                 // the note's pitches, if it is one
                 let own: Option<Vec<PitchKey>> = match &ev.kind {
                     Kind::Pitches(ps) => Some(ps.iter().map(|p| p.key()).collect()),
@@ -569,7 +573,7 @@ pub fn place_bars(
         place_accidentals(doc, bi, key)?;
         place_beams(doc, bi, time);
         place_stems(doc, bi);
-        place_lyrics(doc, bi, lyric_state, verse_langs)?;
+        place_lyrics(doc, words, bi, lyric_state, verse_langs)?;
         link_lines(doc, bi, gliss_from, octave_own, octave_staff);
     }
     Ok(())
@@ -607,7 +611,7 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
         }
         warnings.push(format!(
             "line {}: the tie on the grace note {} lands on no note, and is left out",
-            ev.line,
+            doc.text.note(n),
             pitch_name(w)
         ));
     }
@@ -688,12 +692,11 @@ pub(crate) fn link_lines(
 ) {
     let mut gliss: Vec<(usize, usize)> = Vec::new();
     let mut lines: Vec<MarkPair> = Vec::new();
-    let bar = &doc.bars[bi];
-    for (vk, items) in &bar.voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         for item in items {
             let Item::Note(n) = item else { continue };
             if doc.derived[*n].gliss_stop {
-                gliss.extend(gliss_from.remove(vk).map(|from| (from, *n)));
+                gliss.extend(gliss_from.remove(&vk).map(|from| (from, *n)));
             }
             if doc.notes[*n].gliss_start {
                 gliss_from.insert(vk.clone(), *n);
@@ -703,16 +706,16 @@ pub(crate) fn link_lines(
     // per staff: (when, the mark, whether it opens a line)
     type StaffMarks = Vec<(Q, MarkId, bool)>;
     let mut marks: BTreeMap<(String, u8), StaffMarks> = BTreeMap::new();
-    for (vk, items) in &bar.voices {
-        for (ii, item) in items.iter().enumerate() {
+    for (vk, items) in voices(&doc.parts, bi) {
+        for item in items {
             let Item::Dir(d) = item else { continue };
-            let id = (bi, vk.clone(), ii);
+            let id = d.id;
             let of_staff = marks.entry((vk.0.clone(), vk.1)).or_default();
             match d.kind {
                 DirKind::OctaveVoice(_) => {
                     own.insert(vk.clone(), id);
                 }
-                DirKind::OctaveStop(_) => match own.remove(vk) {
+                DirKind::OctaveStop(_) => match own.remove(&vk) {
                     Some(from) => lines.push((from, id)),
                     None => of_staff.push((d.at, id, false)),
                 },
@@ -754,11 +757,12 @@ pub(crate) fn place_unpitched(
     }
     // the clef changes inside the bar, per staff by time
     let mut changes: BTreeMap<(String, u8), Vec<(Q, bool)>> = BTreeMap::new();
-    for (vk, items) in &doc.bars[bi].voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         for it in items {
             if let Item::Dir(DirEv {
                 kind: DirKind::Clef(c),
                 at,
+                ..
             }) = it
             {
                 changes
@@ -771,7 +775,7 @@ pub(crate) fn place_unpitched(
     for v in changes.values_mut() {
         v.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
     }
-    for (vk, items) in &doc.bars[bi].voices {
+    for (vk, items) in voices(&doc.parts, bi) {
         let st = (vk.0.clone(), vk.1);
         let before = percussion.get(&st).copied().unwrap_or(false);
         let mine = changes.get(&st);
@@ -833,7 +837,7 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
     let number = doc.bars[bi].number;
     // each note with a slur's mark: (when, its voice's place, (voice, note, ends, starts))
     let mut marks = Vec::new();
-    for (vi, (vk, items)) in doc.bars[bi].voices.iter().enumerate() {
+    for (vi, (vk, items)) in voices(&doc.parts, bi).enumerate() {
         for item in items {
             let Item::Note(n) = item else { continue };
             let ev = &doc.notes[*n];
@@ -856,7 +860,7 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                 let Some((start, _)) = slurs.named.remove(&(vk.0.clone(), k)) else {
                     bail!(
                         "bar {number}, line {}: the slur `){k}` ends was never begun (`({k}`)",
-                        doc.notes[n].line
+                        doc.text.note(n)
                     );
                 };
                 doc.spans
@@ -879,7 +883,7 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                 let Some(from) = from else {
                     bail!(
                         "bar {number}, line {}: a slur ends that never began",
-                        doc.notes[n].line
+                        doc.text.note(n)
                     );
                 };
                 let (k, turn) = slurs
@@ -921,7 +925,7 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                 if let Some((_, b)) = slurs.named.insert((vk.0.clone(), k), (n, number)) {
                     bail!(
                         "bar {number}, line {}: a slur `({k}` begins while the one of that name from bar {b} is open",
-                        doc.notes[n].line
+                        doc.text.note(n)
                     );
                 }
             }
@@ -1005,10 +1009,10 @@ pub(crate) fn marks_of<T>(
     pick: impl Fn(&VoiceKey, usize, &DirEv) -> Option<T>,
 ) -> Vec<(Q, usize, T)> {
     let mut out = Vec::new();
-    for (vi, (vk, items)) in doc.bars[bi].voices.iter().enumerate() {
+    for (vi, (vk, items)) in voices(&doc.parts, bi).enumerate() {
         for (ii, item) in items.iter().enumerate() {
             if let Item::Dir(d) = item {
-                out.extend(pick(vk, ii, d).map(|t| (d.at, vi, t)));
+                out.extend(pick(&vk, ii, d).map(|t| (d.at, vi, t)));
             }
         }
     }
@@ -1039,8 +1043,8 @@ pub(crate) fn hairpins_in(
     state: &mut (Hairpins, Vec<MarkPair>),
 ) -> Result<()> {
     let number = doc.bars[bi].number;
-    let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
-        DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w, (bi, vk.clone(), ii))),
+    let marks = marks_of(doc, bi, |vk, _, d| match d.kind {
+        DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w, d.id)),
         _ => None,
     });
     let open = |m: &(String, u8, u8, &str, MarkId), state: &(Hairpins, Vec<MarkPair>)| {
@@ -1106,10 +1110,11 @@ pub(crate) fn pair_dashes(
         |(vk, ii, _), (dashes, dash_nums)| {
             let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
             let used = dash_nums.entry(vk.0.clone()).or_default();
-            let Some(Item::Dir(d)) = doc.bars[bi].voices.get_mut(&vk).and_then(|v| v.get_mut(ii))
+            let Some(Item::Dir(d)) = voice_mut(&mut doc.parts, bi, &vk).and_then(|v| v.get_mut(ii))
             else {
                 return Ok(());
             };
+            let id = d.id;
             match &mut d.kind {
                 DirKind::Words {
                     dashes: Some(n),
@@ -1123,7 +1128,7 @@ pub(crate) fn pair_dashes(
                         anyhow!("bar {number}: more than 16 lines of dashes open at once")
                     })?;
                     used.push(*n);
-                    dashes.insert(vk.clone(), (*n, *above, number, (bi, vk.clone(), ii)));
+                    dashes.insert(vk.clone(), (*n, *above, number, id));
                 }
                 DirKind::DashesStop(n, above) => {
                     let Some((k, up, _, from)) =
@@ -1131,7 +1136,7 @@ pub(crate) fn pair_dashes(
                     else {
                         bail!("bar {number}: \\-- ends no line of dashes in {who}");
                     };
-                    pairs.push((from, (bi, vk.clone(), ii)));
+                    pairs.push((from, id));
                     (*n, *above) = (k, up);
                     used.retain(|u| *u != k);
                 }
@@ -1182,11 +1187,7 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
             false => (h.ends.0 < bi || h.from_bi < bi).then_some(Q::ZERO),
         };
         let mut found: Option<(Q, (bool, bool), usize)> = None;
-        for (vk, items) in doc.bars[bi]
-            .voices
-            .iter()
-            .filter(|(vk, _)| vk.0 == h.from.0)
-        {
+        for (vk, items) in voices(&doc.parts, bi).filter(|(vk, _)| vk.0 == h.from.0) {
             for it in items {
                 let Item::Note(n) = it else { continue };
                 let ev = &doc.notes[*n];
@@ -1199,7 +1200,7 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
                 {
                     continue;
                 }
-                let far = (*vk != h.from, vk.1 != h.from.1);
+                let far = (vk != h.from, vk.1 != h.from.1);
                 let nearer = found
                     .is_none_or(|(at, was, _)| ev.onset.lt(at) || (ev.onset == at && far < was));
                 if nearer {
@@ -1235,13 +1236,11 @@ pub(crate) fn tie_into_another_voice(
     ends: (usize, Q),
     w: PitchKey,
 ) -> bool {
-    let Some(bar) = doc.bars.get(ends.0) else {
+    if ends.0 >= doc.bars.len() {
         return false;
-    };
-    let found = bar
-        .voices
-        .iter()
-        .filter(|(vk, _)| vk.0 == from.0 && *vk != from)
+    }
+    let found = voices(&doc.parts, ends.0)
+        .filter(|(vk, _)| vk.0 == from.0 && vk != from)
         .flat_map(|(_, items)| items)
         .find_map(|it| match it {
             Item::Note(n) => {
@@ -1308,8 +1307,8 @@ pub(crate) fn place_octaves(
     // the lines over one voice first: what each of its notes is moved by, and its `\loco`
     // taken from the staff's
     let mut voice_shift: BTreeMap<usize, i8> = BTreeMap::new();
-    for (vk, items) in doc.bars[bi].voices.iter_mut() {
-        let mut state = open_voice.get(vk).copied().unwrap_or((0, number));
+    for (vk, items) in voices_mut(&mut doc.parts, bi) {
+        let mut state = open_voice.get(&vk).copied().unwrap_or((0, number));
         for it in items.iter_mut() {
             match it {
                 Item::Dir(d) => match d.kind {
@@ -1333,20 +1332,19 @@ pub(crate) fn place_octaves(
                 Item::Note(_) => {}
             }
         }
-        if state.0 != 0 || open_voice.contains_key(vk) {
+        if state.0 != 0 || open_voice.contains_key(&vk) {
             open_voice.insert(vk.clone(), state);
         }
     }
-    let mut staves: Vec<(String, u8)> = doc.bars[bi]
-        .voices
-        .keys()
-        .map(|k| (k.0.clone(), k.1))
+    let mut staves: Vec<(String, u8)> = voice_keys(&doc.parts, bi)
+        .into_iter()
+        .map(|k| (k.0, k.1))
         .collect();
     staves.dedup();
     for st in staves {
         // the staff's lines in the bar, by time
         let mut marks: Vec<(Q, i8)> = Vec::new();
-        for (vk, items) in doc.bars[bi].voices.iter() {
+        for (vk, items) in voices(&doc.parts, bi) {
             if (vk.0.clone(), vk.1) != st {
                 continue;
             }
@@ -1354,6 +1352,7 @@ pub(crate) fn place_octaves(
                 if let Item::Dir(DirEv {
                     kind: DirKind::Octave(o),
                     at,
+                    ..
                 }) = it
                 {
                     marks.push((*at, *o));
@@ -1393,14 +1392,12 @@ pub(crate) fn place_octaves(
             }
             cur = o;
         }
-        let keys: Vec<VoiceKey> = doc.bars[bi]
-            .voices
-            .keys()
+        let keys: Vec<VoiceKey> = voice_keys(&doc.parts, bi)
+            .into_iter()
             .filter(|k| (k.0.clone(), k.1) == st)
-            .cloned()
             .collect();
         for vk in keys {
-            let items = doc.bars[bi].voices.get_mut(&vk).expect("listed");
+            let items = voice_mut(&mut doc.parts, bi, &vk).expect("listed");
             for it in items.iter_mut() {
                 match it {
                     Item::Note(n) => {
@@ -1410,7 +1407,7 @@ pub(crate) fn place_octaves(
                             if s != 0 {
                                 bail!(
                                     "bar {number}, line {}: an ottava over {}.{}/{} and one over its staff at once",
-                                    ev.line,
+                                    doc.text.note(*n),
                                     vk.0,
                                     vk.1,
                                     vk.2
@@ -1454,20 +1451,25 @@ pub(crate) fn pitch_name(k: (char, i8, i8)) -> String {
     .name()
 }
 
+/// A bar's lines of words given to its notes, syllable by syllable.
 pub(crate) fn place_lyrics(
     doc: &mut Score,
+    words: &Words,
     bi: usize,
     state: &mut LyricState,
     langs: &mut BTreeMap<(String, u32), String>,
 ) -> Result<()> {
     let number = doc.bars[bi].number;
-    for (part, verse, lang) in doc.bars[bi].lyric_langs.clone() {
-        langs.insert((part, verse), lang);
+    let Some(said) = words.bars.get(bi) else {
+        return Ok(());
+    };
+    for (part, verse, lang) in &said.langs {
+        langs.insert((part.clone(), *verse), lang.clone());
     }
-    let lyrics = doc.bars[bi].lyrics.clone();
-    for ((part, staff, voice, verse), (tokens, ln)) in lyrics {
+    for ((part, staff, voice, verse), (tokens, ln)) in &said.lines {
+        let (staff, voice, verse, ln) = (*staff, *voice, *verse, *ln);
         let vk = (part.clone(), staff, voice);
-        let items = doc.bars[bi].voices.get(&vk).cloned().unwrap_or_default();
+        let items = doc.voice(bi, &vk).cloned().unwrap_or_default();
         let sung: Vec<usize> = items
             .iter()
             .filter_map(|i| {

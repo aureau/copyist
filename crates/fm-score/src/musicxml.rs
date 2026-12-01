@@ -422,8 +422,7 @@ pub fn write_measure(
             x.push_str(&tempo_xml(&words, bpm, staff));
         }
     }
-    let voices: Vec<(&VoiceKey, &Vec<Item>)> =
-        bar.voices.iter().filter(|(k, _)| k.0 == p.id).collect();
+    let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices(bi).collect();
     let mut first = true;
     let mut prev_total = Q::ZERO;
     for (vk, items) in voices {
@@ -445,7 +444,7 @@ pub fn write_measure(
         first = false;
         prev_total = total;
         let mut pos = Q::ZERO;
-        for (ii, it) in items.iter().enumerate() {
+        for it in items {
             match it {
                 Item::Dir(d) => {
                     if d.at != pos {
@@ -453,7 +452,7 @@ pub fn write_measure(
                     }
                     // (the number of the hairpin, the line of dashes or the ottava
                     // line it starts or ends)
-                    let span = doc.spans.of_mark(&(bi, vk.clone(), ii));
+                    let span = doc.spans.of_mark(d.id);
                     write_dir(x, d, mv, staff, span.map(|s| s.number));
                 }
                 Item::Note(n) => {
@@ -974,7 +973,7 @@ pub(crate) fn write_note(
             Some(_) if on <= max_staff => {}
             _ => bail!(
                 "line {}: the note is drawn on staff {on}, and its part has {max_staff}",
-                ev.line
+                doc.text.note(n)
             ),
         }
     }
