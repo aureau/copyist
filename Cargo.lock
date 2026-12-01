@@ -104,6 +104,7 @@ name = "fm-score"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "roxmltree",
 ]
 
 [[package]]

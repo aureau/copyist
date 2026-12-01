@@ -7,8 +7,14 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["read"]
+# the MusicXML reader (`musicxml::read`): the one thing here that needs an XML parser
+read = ["dep:roxmltree"]
+
 [dependencies]
 anyhow.workspace = true
+roxmltree = { workspace = true, optional = true }
 
 [lints]
 workspace = true

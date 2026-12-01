@@ -1,5 +1,10 @@
 //! A `Score` written as MusicXML.
 
+#[cfg(feature = "read")]
+pub mod source;
+#[cfg(feature = "read")]
+pub mod xml;
+
 use crate::all::*;
 use anyhow::{anyhow, bail, Result};
 

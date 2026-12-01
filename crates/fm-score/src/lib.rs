@@ -6,6 +6,7 @@
 //! ([`musicxml`]). `fm-transcribe` is a face over them.
 
 pub mod derive;
+pub mod fill;
 pub mod fmn;
 pub mod model;
 pub mod musicxml;
