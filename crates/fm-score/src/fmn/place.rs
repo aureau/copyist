@@ -65,7 +65,8 @@ pub(crate) struct Carry {
 #[derive(Clone)]
 pub struct PlaceState {
     pub(crate) carry: Carry,
-    /// The ties out of grace notes that found no note to land on: (the grace note, its pitch).
+    /// The ties out of grace notes that found no note to land on: (the grace note, its pitch as
+    /// it sounds).
     pub(crate) loose_grace_ties: Vec<(usize, PitchKey)>,
 }
 
@@ -431,8 +432,14 @@ pub fn place_bars(
                 }
                 // a grace note's own tie lands on its voice's next note of its pitch, up to
                 // the note it leads to; one that finds none there is not written
-                if let Kind::Pitches(ps) = &ev.kind {
-                    let has = |w: &PitchKey| ps.iter().any(|p| p.key() == *w);
+                // (ties are matched by the pitches as they sound)
+                let sounding: Option<Vec<PitchKey>> = match &doc.notes[*n].kind {
+                    Kind::Pitches(ps) => Some(ps.iter().map(|p| doc.sounding_key(*n, p)).collect()),
+                    _ => None,
+                };
+                let ev = &doc.notes[*n];
+                if let (Kind::Pitches(ps), Some(sounds)) = (&ev.kind, &sounding) {
+                    let has = |w: &PitchKey| sounds.contains(w);
                     let (landed, waiting): (Vec<_>, Vec<_>) = grace_ties
                         .remove(vk)
                         .unwrap_or_default()
@@ -440,14 +447,16 @@ pub fn place_bars(
                         .partition(|(_, w)| has(w));
                     for (g, w) in &landed {
                         let way = SpanKind::Tie(TieWay::FromGrace);
+                        let (from, to) = (doc.written_key(*g, *w), doc.written_key(*n, *w));
                         doc.spans
-                            .push(way, Anchor::Pitch(*g, *w), Anchor::Pitch(*n, *w));
+                            .push(way, Anchor::Pitch(*g, from), Anchor::Pitch(*n, to));
                     }
                     let grace = ev.grace.is_some();
                     let own: Vec<(usize, PitchKey)> = ps
                         .iter()
-                        .filter(|p| p.tie && grace)
-                        .map(|p| (*n, p.key()))
+                        .zip(sounds)
+                        .filter(|(p, _)| p.tie && grace)
+                        .map(|(_, w)| (*n, *w))
                         .collect();
                     if grace {
                         grace_ties.insert(vk.clone(), waiting.into_iter().chain(own).collect());
@@ -457,7 +466,7 @@ pub fn place_bars(
                 } else if ev.kind != Kind::Space {
                     loose_grace_ties.extend(grace_ties.remove(vk).unwrap_or_default());
                 }
-                let ev = &mut doc.notes[*n];
+                let ev = &doc.notes[*n];
                 // a grace note takes no part in the ties of the notes around it, but its
                 // slurs count
                 let pend = if ev.grace.is_some() {
@@ -466,11 +475,8 @@ pub fn place_bars(
                     ties.remove(vk)
                 };
                 let line = doc.text.note(*n);
-                // the note's pitches, if it is one
-                let own: Option<Vec<PitchKey>> = match &ev.kind {
-                    Kind::Pitches(ps) => Some(ps.iter().map(|p| p.key()).collect()),
-                    _ => None,
-                };
+                // the note's pitches as they sound, if it is one
+                let own = sounding;
                 match pend {
                     None => {}
                     // time with nothing written: the tie waits
@@ -482,10 +488,12 @@ pub fn place_bars(
                         // with it, on the note of another voice that starts where the tie ends
                         for w in &tied.pitches {
                             if own.as_ref().is_some_and(|ps| ps.contains(w)) {
+                                let (from, to) =
+                                    (doc.written_key(tied.note, *w), doc.written_key(*n, *w));
                                 doc.spans.push(
                                     SpanKind::Tie(TieWay::Next),
-                                    Anchor::Pitch(tied.note, *w),
-                                    Anchor::Pitch(*n, *w),
+                                    Anchor::Pitch(tied.note, from),
+                                    Anchor::Pitch(*n, to),
                                 );
                             } else if !tie_into_another_voice(doc, vk, tied.note, tied.ends, *w) {
                                 let from_bar = tied.from_bar;
@@ -503,11 +511,12 @@ pub fn place_bars(
                         }
                     }
                 }
-                let ev = &mut doc.notes[*n];
-                if let Kind::Pitches(ps) = &ev.kind {
+                let ev = &doc.notes[*n];
+                if let (Kind::Pitches(ps), Some(sounds)) = (&ev.kind, &own) {
                     let tied = |held: bool| -> Vec<PitchKey> {
-                        let ps = ps.iter().filter(|p| p.tie && p.held == held);
-                        ps.map(|p| p.key()).collect()
+                        let ps = ps.iter().zip(sounds);
+                        let ps = ps.filter(|(p, _)| p.tie && p.held == held);
+                        ps.map(|(_, w)| *w).collect()
                     };
                     let out = tied(false);
                     let end = ev.onset.add(ev.dur);
@@ -603,9 +612,9 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
     // not MusicXML
     loose_grace_ties.extend(grace_ties.into_values().flatten());
     for (n, w) in loose_grace_ties {
-        let ev = &mut doc.notes[n];
-        if let Kind::Pitches(ps) = &mut ev.kind {
-            for p in ps.iter_mut().filter(|p| p.key() == w) {
+        let shift = doc.derived.get(n).map_or(0, |d| d.ottava);
+        if let Kind::Pitches(ps) = &mut doc.notes[n].kind {
+            for p in ps.iter_mut().filter(|p| p.shifted(shift).key() == w) {
                 p.tie = false;
             }
         }
@@ -799,8 +808,9 @@ pub(crate) fn place_unpitched(
 /// held, not a grace note's.
 pub(crate) const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
 
-/// A tie out of a voice's note: its pitches, the bar it is from, and where it ends (the bar's
-/// index and the place in it where the tied note stops sounding).
+/// A tie out of a voice's note: its pitches (as they sound: a tie is matched to the note it
+/// lands on by them), the bar it is from, and where it ends (the bar's index and the place in it
+/// where the tied note stops sounding).
 #[derive(Debug, Clone)]
 pub(crate) struct Tied {
     /// The note it is out of.
@@ -1149,8 +1159,8 @@ pub(crate) fn pair_dashes(
     done
 }
 
-/// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch, the
-/// bar it is from, and where its note stops sounding.
+/// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch (as it
+/// sounds), the bar it is from, and where its note stops sounding.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldTie {
     pub(crate) from: VoiceKey,
@@ -1191,8 +1201,8 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
             for it in items {
                 let Item::Note(n) = it else { continue };
                 let ev = &doc.notes[*n];
-                let has =
-                    matches!(&ev.kind, Kind::Pitches(ps) if ps.iter().any(|p| p.key() == h.pitch));
+                let has = matches!(&ev.kind, Kind::Pitches(ps)
+                    if ps.iter().any(|p| doc.sounding_key(*n, p) == h.pitch));
                 if !has
                     || ev.grace.is_some()
                     || *n == h.note
@@ -1210,11 +1220,15 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
         }
         match found {
             Some((_, _, n)) => {
-                if !doc.spans.tied_into(n, h.pitch, TIED) {
+                let (from, to) = (
+                    doc.written_key(h.note, h.pitch),
+                    doc.written_key(n, h.pitch),
+                );
+                if !doc.spans.tied_into(n, to, TIED) {
                     doc.spans.push(
                         SpanKind::Tie(TieWay::Held),
-                        Anchor::Pitch(h.note, h.pitch),
-                        Anchor::Pitch(n, h.pitch),
+                        Anchor::Pitch(h.note, from),
+                        Anchor::Pitch(n, to),
                     );
                 }
             }
@@ -1228,7 +1242,7 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
 
 /// A tie whose own voice does not go on with its pitch: the note of that pitch that starts
 /// where the tied note ends, in another voice of the part (on its staff or another of the
-/// part's), is the one it lands on. Whether there is one.
+/// part's), is the one it lands on. Whether there is one. (`w` is the pitch as it sounds.)
 pub(crate) fn tie_into_another_voice(
     doc: &mut Score,
     from: &VoiceKey,
@@ -1245,18 +1259,20 @@ pub(crate) fn tie_into_another_voice(
         .find_map(|it| match it {
             Item::Note(n) => {
                 let ev = &doc.notes[*n];
-                let has = matches!(&ev.kind, Kind::Pitches(ps) if ps.iter().any(|p| p.key() == w));
+                let has = matches!(&ev.kind, Kind::Pitches(ps)
+                    if ps.iter().any(|p| doc.sounding_key(*n, p) == w));
                 (has && ev.grace.is_none() && ev.onset == ends.1).then_some(*n)
             }
             Item::Dir(_) => None,
         });
     match found {
         Some(n) => {
-            if !doc.spans.tied_into(n, w, TIED) {
+            let (from, to) = (doc.written_key(note, w), doc.written_key(n, w));
+            if !doc.spans.tied_into(n, to, TIED) {
                 doc.spans.push(
                     SpanKind::Tie(TieWay::Next),
-                    Anchor::Pitch(note, w),
-                    Anchor::Pitch(n, w),
+                    Anchor::Pitch(note, from),
+                    Anchor::Pitch(n, to),
                 );
             }
             true
@@ -1291,9 +1307,9 @@ pub(crate) fn odd_length(
         .map_or(t.length(), |(l, _)| l.1)
 }
 
-/// Ottava lines: the notes printed under one sound the line's octaves away,
-/// so each is moved to where it sounds (MusicXML's pitches are the sounding
-/// ones; the `<octave-shift>` says how they are printed). A line belongs to
+/// Ottava lines: the notes printed under one sound the line's octaves away. Each keeps its
+/// pitches as written; the shift is its [`Derived::ottava`] ([`Score::sounding`]: MusicXML's
+/// pitches are the sounding ones, the `<octave-shift>` says how they are printed). A line belongs to
 /// its staff, whichever of the staff's voices marks it, and runs on across
 /// bars until `\loco`. One opened with `:voice` (`\8va:voice`) is over the notes of
 /// its own voice only, and that voice's next `\loco` closes it.
@@ -1401,8 +1417,7 @@ pub(crate) fn place_octaves(
             for it in items.iter_mut() {
                 match it {
                     Item::Note(n) => {
-                        let ev = &mut doc.notes[*n];
-                        let mut s = shift_at(ev.onset);
+                        let mut s = shift_at(doc.notes[*n].onset);
                         if let Some(&own) = voice_shift.get(n) {
                             if s != 0 {
                                 bail!(
@@ -1417,11 +1432,6 @@ pub(crate) fn place_octaves(
                         }
                         if s != 0 {
                             doc.derived[*n].ottava = s;
-                            if let Kind::Pitches(ps) = &mut ev.kind {
-                                for p in ps {
-                                    p.octave += s;
-                                }
-                            }
                         }
                     }
                     Item::Dir(d) => {
@@ -1498,7 +1508,7 @@ pub(crate) fn place_lyrics(
             let notes: Vec<String> = sung
                 .iter()
                 .map(|&n| match &doc.notes[n].kind {
-                    Kind::Pitches(ps) => ps[0].name(),
+                    Kind::Pitches(ps) => doc.sounding(n, &ps[0]).name(),
                     _ => String::new(),
                 })
                 .collect();

@@ -24,8 +24,16 @@ pub struct Pitch {
 }
 
 impl Pitch {
+    /// The pitch as written: what a span's end on it names it by ([`Anchor::Pitch`]).
     pub fn key(&self) -> (char, i8, i8) {
         (self.step, self.alter, self.octave)
+    }
+    /// The same pitch `octaves` higher (lower where negative).
+    pub fn shifted(&self, octaves: i8) -> Pitch {
+        Pitch {
+            octave: self.octave + octaves,
+            ..*self
+        }
     }
     pub fn name(&self) -> String {
         let acc = match self.alter {
@@ -134,8 +142,8 @@ pub struct NoteEv {
 pub struct Derived {
     /// A glissando ends here.
     pub gliss_stop: bool,
-    /// The octaves an ottava line over it moved its pitches by: it is printed that much lower
-    /// (or higher) than it sounds.
+    /// The octaves an ottava line over it shifts its pitches by: it sounds that much higher (or
+    /// lower) than it is written ([`Score::sounding`]). Its pitches stay as written.
     pub ottava: i8,
     /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
     /// the pitch written).
@@ -446,7 +454,8 @@ pub type VoiceKey = (String, u8, u8);
 pub type DrumPlace = (char, i8, Option<&'static str>);
 /// A verse of a voice: (part, staff, voice, verse).
 pub type VerseKey = (String, u8, u8, u32);
-/// A pitch as a tie matches it: (step, alter, octave).
+/// A pitch as (step, alter, octave): as written on its note where a span's end names it
+/// ([`Anchor::Pitch`]), as it sounds where the placing matches a tie to the note it lands on.
 pub type PitchKey = (char, i8, i8);
 /// A mark's name (a [`DirEv`] in a voice's line): given by [`Score::new_mark_id`] as the mark
 /// is made, never given again, so it names the mark wherever bars, voices or marks are inserted
@@ -487,7 +496,8 @@ pub enum TieWay {
 pub enum Anchor {
     /// A note or chord.
     Note(EventId),
-    /// One pitch of a note (a tie's end).
+    /// One pitch of a note (a tie's end), by its key as written on that note: a tie from a
+    /// note under an ottava line to one not under it has a different key at each end.
     Pitch(EventId, PitchKey),
     /// A mark in a voice's line (a hairpin's, a line of dashes', an ottava's), by its id.
     Mark(MarkId),
@@ -566,7 +576,8 @@ impl Spans {
             .map(|&i| &self.list[i])
             .filter(move |s| s.kind == kind)
     }
-    /// Whether a tie that reaches its note one of these `ways` lands on this pitch of the note.
+    /// Whether a tie that reaches its note one of these `ways` lands on this pitch of the note
+    /// (its key as written there).
     pub fn tied_into(&self, note: usize, pitch: PitchKey, ways: &[TieWay]) -> bool {
         let at = self.ends.get(&note).map_or(&[][..], Vec::as_slice);
         at.iter().map(|&i| &self.list[i]).any(|s| {
@@ -711,6 +722,21 @@ impl Score {
     /// A voice's line in bar `bi` ([`voice`]).
     pub fn voice(&self, bi: usize, vk: &VoiceKey) -> Option<&Vec<Item>> {
         voice(&self.parts, bi, vk)
+    }
+    /// A pitch of note `n` as it sounds: under an ottava line its octaves away from where it is
+    /// written ([`Derived::ottava`]), else as written. MusicXML's `<pitch>` is this one, and so
+    /// is the pitch a tie matches and a refusal names. (A note not yet placed sounds as written.)
+    pub fn sounding(&self, n: EventId, p: &Pitch) -> Pitch {
+        p.shifted(self.derived.get(n).map_or(0, |d| d.ottava))
+    }
+    /// [`Score::sounding`]'s key.
+    pub fn sounding_key(&self, n: EventId, p: &Pitch) -> PitchKey {
+        self.sounding(n, p).key()
+    }
+    /// The key, as written on note `n`, of the pitch that sounds as `sounding` there.
+    pub fn written_key(&self, n: EventId, sounding: PitchKey) -> PitchKey {
+        let o = self.derived.get(n).map_or(0, |d| d.ottava);
+        (sounding.0, sounding.1, sounding.2 - o)
     }
     /// A name for a new mark, one no mark of the score has had.
     pub fn new_mark_id(&mut self) -> MarkId {

@@ -1019,7 +1019,10 @@ pub(crate) fn write_note(
         Kind::Pitches(ps) => ps.iter().map(Some).collect(),
         _ => vec![None],
     };
-    for (k, p) in pitches.iter().enumerate() {
+    for (k, written) in pitches.iter().enumerate() {
+        // (MusicXML's pitch is the sounding one: under an ottava line, where it sounds)
+        let sounding = written.map(|p| doc.sounding(n, p));
+        let p = sounding.as_ref();
         let mut s = String::from("      <note>");
         if let Some(sl) = ev.grace {
             let slash = if sl { " slash=\"yes\"" } else { "" };
@@ -1062,7 +1065,7 @@ pub(crate) fn write_note(
         if ev.grace.is_none() {
             let _ = write!(s, "<duration>{}</duration>", dur(ev.dur));
         }
-        let (tie_start, tie_stop) = match p {
+        let (tie_start, tie_stop) = match written {
             Some(p) => (
                 p.tie,
                 spans.tied_into(n, p.key(), &[TieWay::Next, TieWay::Held, TieWay::FromGrace]),

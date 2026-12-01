@@ -204,8 +204,9 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
             let mut accs = Vec::new();
             let mut sets = Vec::new();
             for p in ps {
-                // the line or space it is printed on: under an ottava line, not where it sounds
-                let line = (p.step, p.octave - der.ottava);
+                // the line or space it is printed on: as written (under an ottava line, not
+                // where it sounds)
+                let line = (p.step, p.octave);
                 let now = state
                     .get(&line)
                     .copied()
