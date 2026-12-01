@@ -323,6 +323,73 @@ pub fn last_places(voices: &[Vec<Ev>]) -> Option<BTreeSet<i32>> {
     )
 }
 
+/// Of the notes a flat curve may start by (`starts`, the rightmost first in the reader's
+/// choice), one further left whose head stands at the curve's height and whose pitch the note
+/// the curve ends by has at that height, where none of the rightmost has: a tie from a chord
+/// that reaches past another voice's notes set just after it (two voices' notes beside the
+/// chord's tie are not where it starts). Its place across the staff, to choose by.
+/// `curve`: its left and right ends, its height and how high it rises.
+pub fn start_of_a_tie<'a>(
+    starts: &[(usize, usize)],
+    notes: &[(usize, usize)],
+    ev: impl Fn((usize, usize)) -> &'a Ev,
+    curve: (f64, f64, f64, f64),
+    sp: f64,
+) -> Option<f64> {
+    let (x0, x1, cy, rise) = curve;
+    if rise >= 1.5 * sp {
+        return None;
+    }
+    // the heads of the notes it ends by (one with a head at its end, at its height)
+    let ends: Vec<f64> = (notes.iter())
+        .filter(|&&t| {
+            (ev(t).heads.iter())
+                .any(|h| (h.x0 - x1).abs() < 1.5 * sp && (h.y - cy).abs() < 1.0 * sp)
+        })
+        .flat_map(|&t| ev(t).heads.iter().map(|h| h.y))
+        .collect();
+    let ties = |t: (usize, usize)| {
+        (ev(t).heads.iter()).any(|h| {
+            (h.y - cy).abs() < 1.0 * sp
+                && h.x1 < x1 - sp
+                && ends.iter().any(|y| (y - h.y).abs() < 0.2 * sp)
+        })
+    };
+    // (none of the rightmost has the pitch the curve lands on at all)
+    let lands = |t: (usize, usize)| {
+        (ev(t).heads.iter()).any(|h| ends.iter().any(|y| (y - h.y).abs() < 0.2 * sp))
+    };
+    let right = starts.iter().map(|&t| ev(t).x).fold(f64::MIN, f64::max);
+    if starts.iter().any(|&t| ev(t).x > right - sp && lands(t)) {
+        return None;
+    }
+    // (a tie starts just past its own note's heads)
+    let past = |t: (usize, usize)| (x0 - ev(t).right()).abs() < 0.6 * sp;
+    let tied: Vec<(usize, usize)> = (starts.iter().copied())
+        .filter(|&t| ties(t) && past(t))
+        .collect();
+    let [t] = tied.as_slice() else {
+        return None;
+    };
+    // (the notes it passes are another voice's, stemmed the other way: not grace notes a slur
+    // goes to, nor the tied note's own voice going on)
+    let other = |u: (usize, usize)| {
+        let (a, b) = (ev(*t), ev(u));
+        b.grace.is_none() && matches!((a.up, b.up), (Some(p), Some(q)) if p != q)
+    };
+    // (and stand further from the curve's height than the tied note's head: a head as near
+    // it may be where the curve starts)
+    let dy = |u: (usize, usize)| {
+        (ev(u).heads.iter())
+            .map(|h| (h.y - cy).abs())
+            .fold(f64::MAX, f64::min)
+    };
+    (starts.iter().copied())
+        .filter(|&u| ev(u).x > right - sp)
+        .all(|u| other(u) && dy(u) > dy(*t) + 0.4 * sp)
+        .then(|| ev(*t).x)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +410,41 @@ mod tests {
         assert_eq!(last_places(&v), Some(BTreeSet::new()));
         // a bar of rests (or one left unread, written as a rest) says nothing
         assert_eq!(last_places(&[vec![Ev::spacer(Q::int(4), 0.0)]]), None);
+    }
+
+    #[test]
+    fn a_chord_s_tie_reaches_past_another_voice_s_note_set_after_it() {
+        let head = |x: f64, y: f64| Glyph {
+            code: 0xE0A4,
+            x0: x,
+            x1: x + 1.2,
+            y,
+            size: 4.0,
+        };
+        // a second stemmed up (heads side by side), the other voice's note a space under it
+        // just after, and the same second in the next bar: a flat curve from past the chord
+        // to the second is the chord's tie, though the other note stands nearer its start
+        let bar = vec![
+            vec![
+                Ev::new(vec![head(0.0, 10.0), head(1.2, 9.5)], None, Some(true)),
+                Ev::new(vec![head(3.0, 11.0)], None, Some(false)),
+            ],
+            vec![Ev::new(
+                vec![head(10.0, 10.0), head(11.2, 9.5)],
+                None,
+                Some(true),
+            )],
+        ];
+        let ev = |t: (usize, usize)| &bar[t.0][t.1];
+        let notes = [(0, 0), (0, 1), (1, 0)];
+        let curve = (2.6, 10.0, 9.0, 0.5);
+        let from = start_of_a_tie(&notes[..2], &notes, ev, curve, 1.0);
+        assert_eq!(from, Some(0.0));
+        // the note after the chord has the pitch the curve lands on: it may start there
+        let mut bar2 = bar.clone();
+        bar2[0][1] = Ev::new(vec![head(3.0, 10.0)], None, Some(false));
+        let ev = |t: (usize, usize)| &bar2[t.0][t.1];
+        assert_eq!(start_of_a_tie(&notes[..2], &notes, ev, curve, 1.0), None);
     }
 
     fn note(x: f64, place: i32, dur: Q) -> Ev {

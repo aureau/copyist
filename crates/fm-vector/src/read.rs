@@ -2359,10 +2359,16 @@ fn read_system(
             (e.heads.iter().zip(&e.place_of))
                 .any(|(h, p)| !e.tied.contains(p) && (h.y - cy).abs() < 1.6 * sp)
         };
+        // (or a chord's tie that reaches past another voice's notes set after it)
+        let tied_from =
+            crate::ties::start_of_a_tie(&a_all, &notes, ev, (c.x0, c.x1, cy, c.y1 - c.y0), sp);
         let a = a_all
             .iter()
             .copied()
-            .filter(|&t| ev(t).x > a_x - 1.0 * sp)
+            .filter(|&t| match tied_from {
+                Some(x) => (ev(t).x - x).abs() < 1.0 * sp,
+                None => ev(t).x > a_x - 1.0 * sp,
+            })
             .min_by(|&p, &q| {
                 free(q).cmp(&free(p)).then(dy(p).total_cmp(&dy(q))).then(
                     (c.x0 - ev(p).right())
