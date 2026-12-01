@@ -2618,18 +2618,20 @@ fn read_system(
             continue; // a mark too small to be a slur
         }
         // a slur: from the note at its left end to the note at its right. Its end stands over
-        // (or under) its note's heads, at the stem's side or the heads' middle: the note is the
-        // one whose heads the end is by across the staff
+        // (or under) the middle of its note's heads or, on the side its stem is, between
+        // that and the stem: the note is the one the end is by across the staff
+        let over = c.over();
         let beside = |p: (usize, usize), x: f64| {
             let e = ev(p);
-            (e.left() - 0.3 * sp - x)
-                .max(x - e.right() - 0.3 * sp)
-                .max(0.0)
+            let mid = (e.left() + e.right()) / 2.0;
+            let stem = (e.stem.as_ref())
+                .filter(|_| e.up == Some(over))
+                .map_or(mid, |s| s.x);
+            (mid.min(stem) - x).max(x - mid.max(stem)).max(0.0)
         };
         // of two voices' notes at one end, the one the end is nearer in height: a slur over its
         // notes meets a note at its top (its highest head, or its stem's end), one under them at
         // its foot
-        let over = c.over();
         let outside = |p: (usize, usize), y: f64| {
             let e = ev(p);
             let ys = (e.heads.iter().map(|h| h.y)).chain(e.stem.iter().flat_map(|s| [s.y0, s.y1]));
