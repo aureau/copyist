@@ -191,6 +191,10 @@ struct NoteEv {
     silent: bool,
     slur_starts: u32,
     slur_stops: u32,
+    /// The slurs it starts and ends by name (`(2`, `)2`): each ends the slur of its name,
+    /// whichever voice of the part that started in and whatever others are open.
+    named_slur_starts: Vec<u8>,
+    named_slur_stops: Vec<u8>,
     /// The numbers its slurs take, unique among the slurs open at once in
     /// the part (the reader pairs a part's slurs by number).
     slur_start_nums: Vec<u8>,
@@ -1681,6 +1685,8 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             silent: false,
             slur_starts: 0,
             slur_stops: 0,
+            named_slur_starts: Vec::new(),
+            named_slur_stops: Vec::new(),
             slur_start_nums: Vec::new(),
             slur_stop_nums: Vec::new(),
             articulations: Vec::new(),
@@ -1713,11 +1719,30 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                 }
                 cs = r.strip_prefix('~').unwrap_or(r);
             } else if let Some(r) = cs.strip_prefix('(') {
-                ev.slur_starts += 1;
-                cs = r;
+                // (`(2`: a slur with a name, ended by `)2`)
+                match r.chars().next().and_then(|c| c.to_digit(10)) {
+                    Some(0) => bail!("{t}: a slur's name is 1 to 9"),
+                    Some(k) => {
+                        ev.named_slur_starts.push(k as u8);
+                        cs = &r[1..];
+                    }
+                    None => {
+                        ev.slur_starts += 1;
+                        cs = r;
+                    }
+                }
             } else if let Some(r) = cs.strip_prefix(')') {
-                ev.slur_stops += 1;
-                cs = r;
+                match r.chars().next().and_then(|c| c.to_digit(10)) {
+                    Some(0) => bail!("{t}: a slur's name is 1 to 9"),
+                    Some(k) => {
+                        ev.named_slur_stops.push(k as u8);
+                        cs = &r[1..];
+                    }
+                    None => {
+                        ev.slur_stops += 1;
+                        cs = r;
+                    }
+                }
             } else if let Some(r) = cs.strip_prefix('[') {
                 if in_manual.is_some() {
                     bail!("{t}: a beam group is already open");
@@ -1956,6 +1981,8 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             Kind::Space
                 if !ev.articulations.is_empty()
                     || ev.slur_starts + ev.slur_stops > 0
+                    || !ev.named_slur_starts.is_empty()
+                    || !ev.named_slur_stops.is_empty()
                     || ev.gliss_start =>
             {
                 bail!("{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can");
@@ -2413,6 +2440,8 @@ fn place_bars(
                         silent: false,
                         slur_starts: 0,
                         slur_stops: 0,
+                        named_slur_starts: Vec::new(),
+                        named_slur_stops: Vec::new(),
                         slur_start_nums: Vec::new(),
                         slur_stop_nums: Vec::new(),
                         articulations: Vec::new(),
@@ -2679,6 +2708,9 @@ fn finish_place(doc: &mut Doc, st: PlaceState, warnings: &mut Vec<String>) -> Re
     }
     if let Some(h) = held_ties.first() {
         bail!("{}", h.never_lands());
+    }
+    if let Some(((p, k), (_, b))) = slurs.named.iter().next() {
+        bail!("the slur `({k}` in {p} from bar {b} never ends (`){k}`)");
     }
     for (vk, (open, b)) in slurs.open {
         if open > 0 {
@@ -3005,6 +3037,8 @@ struct Slurs {
     /// they start and end on.
     from: BTreeMap<u64, usize>,
     pairs: Vec<(usize, usize)>,
+    /// The slurs open by name, per part: the note each started on and its bar's number.
+    named: BTreeMap<(String, u8), (usize, i64)>,
 }
 
 /// A bar's slurs paired and numbered, by time across the part's voices' lines: `)` ends its
@@ -3020,8 +3054,10 @@ fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
         for item in items {
             let Item::Note(n) = item else { continue };
             let ev = &doc.notes[*n];
-            if ev.slur_stops + ev.slur_starts > 0 {
-                let mark = (vk.clone(), *n, ev.slur_stops, ev.slur_starts);
+            let named = !ev.named_slur_starts.is_empty() || !ev.named_slur_stops.is_empty();
+            if ev.slur_stops + ev.slur_starts > 0 || named {
+                let ends = ev.slur_stops as usize + ev.named_slur_stops.len();
+                let mark = (vk.clone(), *n, ev.slur_stops, ev.slur_starts, ends);
                 marks.push((ev.onset, vi, mark));
             }
         }
@@ -3030,8 +3066,18 @@ fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
         Order::ByTime,
         marks,
         slurs,
-        |m, _| m.2 > 0,
-        |(vk, n, stops, starts), slurs| {
+        |m, _| m.4 > 0,
+        |(vk, n, stops, starts, _), slurs| {
+            // a slur ended by its name: the one so named in the part, wherever it began
+            for k in doc.notes[n].named_slur_stops.clone() {
+                let Some((start, _)) = slurs.named.remove(&(vk.0.clone(), k)) else {
+                    bail!(
+                        "bar {number}, line {}: the slur `){k}` ends was never begun (`({k}`)",
+                        doc.notes[n].line
+                    );
+                };
+                slurs.pairs.push((start, n));
+            }
             for _ in 0..stops {
                 // its own voice's innermost, else the one opened last in another voice of the
                 // part (its staff's first)
@@ -3087,6 +3133,14 @@ fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
                     .or_default()
                     .push((k, slurs.opened));
                 doc.notes[n].slur_start_nums.push(k);
+            }
+            for k in doc.notes[n].named_slur_starts.clone() {
+                if let Some((_, b)) = slurs.named.insert((vk.0.clone(), k), (n, number)) {
+                    bail!(
+                        "bar {number}, line {}: a slur `({k}` begins while the one of that name from bar {b} is open",
+                        doc.notes[n].line
+                    );
+                }
             }
             Ok(())
         },

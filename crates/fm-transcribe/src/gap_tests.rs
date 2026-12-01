@@ -206,8 +206,7 @@ fn a_trill_with_its_wavy_line() {
         "<notations><ornaments><wavy-line type=\"stop\" number=\"1\"/></ornaments></notations>"
     ));
     // over a barline; a new trill on the note the last one's line ends over; `-tr` stays bare
-    let x =
-        ok("bar 1\nV: c5/1-trstart~\nbar 2\nV: c5/2 d5/4-trstop-trstart e5/4-trstop-tr\n");
+    let x = ok("bar 1\nV: c5/1-trstart~\nbar 2\nV: c5/2 d5/4-trstop-trstart e5/4-trstop-tr\n");
     let n = notes(&x);
     assert_eq!(x.matches("<wavy-line type=\"start\"").count(), 2);
     assert_eq!(x.matches("<wavy-line type=\"stop\"").count(), 2);
@@ -227,4 +226,60 @@ fn a_trill_with_its_wavy_line() {
     assert!(err("bar 1\nV: c5/2-trstart c5/2-trstart\n").contains("is open"));
     assert!(err("bar 1\nV: c5/1-tr-trline\n").contains("one trill a note"));
     assert!(err("bar 1\nV: r/1-trline\n").contains("on a note"));
+}
+
+/// The slurs of a compiled part as (start note, stop note) by the notes' places in the file,
+/// paired by number as a reading program pairs them.
+fn slur_pairs(x: &str) -> Vec<(usize, usize)> {
+    let mut open: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut early: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut pairs = Vec::new();
+    for (i, n) in notes(x).iter().enumerate() {
+        // (on one note the stops are written before the starts)
+        for (at, _) in n.match_indices("<slur type=\"stop\" number=\"") {
+            let k = &n[at + 26..];
+            let k = k[..k.find('"').unwrap()].to_owned();
+            match open.remove(&k) {
+                Some(from) => pairs.push((from, i)),
+                // (its start is in a voice written later)
+                None => assert!(early.insert(k, i).is_none()),
+            }
+        }
+        for (at, _) in n.match_indices("<slur type=\"start\" number=\"") {
+            let k = &n[at + 27..];
+            let k = k[..k.find('"').unwrap()].to_owned();
+            match early.remove(&k) {
+                Some(to) => pairs.push((i, to)),
+                None => assert!(open.insert(k, i).is_none(), "a number taken twice at once"),
+            }
+        }
+    }
+    assert!(open.is_empty() && early.is_empty());
+    pairs.sort();
+    pairs
+}
+
+#[test]
+fn a_slur_with_a_name_ends_where_it_says() {
+    // two slurs that cross (MuseScore numbers them 1 and 2; the first to start ends first):
+    // plain brackets would nest them
+    let x = ok("bar 1\nV: c5/4( d5( e5) f5)\n");
+    assert_eq!(slur_pairs(&x), [(0, 3), (1, 2)]);
+    let x = ok("bar 1\nV: c5/4( d5(2 e5) f5)2\n");
+    assert_eq!(slur_pairs(&x), [(0, 2), (1, 3)]);
+    // a slur that leaves its voice while its new voice has one open: the plain `)` would end
+    // the upper voice's own
+    let x = ok("bar 1\nP.1: c5/4( d5)2 e5) r\nP.1/2: e4/4(2 f4 r/2\n");
+    // (the file's notes: the singer's rest, the upper voice's four, the lower voice's three)
+    assert_eq!(slur_pairs(&x), [(1, 3), (5, 2)]);
+    // over a barline, and the name free again after
+    let x = ok("bar 1\nV: c5/2(1 d5(\nbar 2\nV: e5/2)1 f5)\nbar 3\nV: c5/2(1 d5)1\n");
+    assert_eq!(slur_pairs(&x), [(0, 2), (1, 3), (4, 5)]);
+    // on the whole bar's rest too, as MuseScore ends a slur there
+    let x = ok("bar 1\nV: c5/1(3\nbar 2\nV: R)3\n");
+    assert_eq!(slur_pairs(&x), [(0, 1)]);
+    assert!(err("bar 1\nV: c5/2(2 d5/2\n").contains("never ends"));
+    assert!(err("bar 1\nV: c5/2 d5/2)2\n").contains("never begun"));
+    assert!(err("bar 1\nV: c5/2(2 d5/2(2\n").contains("is open"));
+    assert!(err("bar 1\nV: c5/2(0 d5/2)0\n").contains("1 to 9"));
 }
