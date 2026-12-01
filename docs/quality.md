@@ -28,7 +28,7 @@ fingering, tuplets, glissandos, grace notes, key and time changes, repeats and e
 *missing* when only the key has it, *extra* when only the reading has it, on the *wrong staff*
 when it is missing on one staff and extra on another of the same bar; a direction right but at
 another time in its bar is counted as *moved*. A pedal stop (release) after a bar's last note and one at the next bar's start on the same
-staff are the same mark (as a clef set after a bar's last note is the next bar's first). The key's marks in bars left unread, and in scores
+staff are the same mark when neither has one of its own to match in its bar (as a clef set after a bar's last note is the next bar's first). The key's marks in bars left unread, and in scores
 not compared, are counted apart. It writes `marks.tsv` (the table), `marks-scores.tsv` (a
 score's kinds) and `marks-wrong.tsv` (every mark missing, extra or on the wrong staff: score, bar,
 staff, kind, which, the mark, and whether that staff's bar's notes were right). Lyrics are
