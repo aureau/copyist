@@ -29,6 +29,7 @@ mod between;
 mod columns;
 mod cues;
 mod dashes;
+mod dotways;
 mod doubt;
 mod frac;
 mod judge;

@@ -870,6 +870,7 @@ pub fn read_staff_bar(
         .collect();
     let said = crate::doubt::dots_by_column(&out, &heads, &dots_about, sp);
     let mut all_taken: Vec<(u64, u64)> = Vec::new();
+    let mut partial: Vec<(usize, Vec<f64>)> = Vec::new();
     for (ci, c) in out.iter_mut().enumerate() {
         let (right, ys) = match &c.rest {
             Rest::Printed(g) => (g.x1, vec![g.y]),
@@ -941,8 +942,18 @@ pub fn read_staff_bar(
         if merged.is_empty() {
             dots_taken.last_mut().unwrap().clear();
         }
+        // (every dot by the chord, taken or not: one left to another chord says nothing sure)
+        let by: Vec<f64> = (dots_about.iter())
+            .filter(|g| 0.0 < g.x0 - right && g.x0 - right < 1.4 * sp)
+            .filter(|g| ys.iter().any(|y| (g.y - y).abs() < 0.8 * sp))
+            .map(|g| g.y)
+            .collect();
+        if c.dots_partial && dots == 1 && merged.len() == 1 && by.len() == its_dots.len() {
+            partial.push((ci, by));
+        }
     }
     mark_shared_dots(&mut out, &dots_taken, sp);
+    crate::dotways::part_by_dots(&mut out, &partial, sp);
     let others: Vec<Glyph> = (pg.glyphs.iter())
         .filter(|g| smufl::head(g.code).is_some() && l - 4.0 * sp < g.x0 && g.x0 < r)
         .filter(|g| !heads.iter().any(|h| head_key(h) == head_key(g)))
