@@ -129,13 +129,16 @@ fn printed_marks(pages: &[Page]) -> Vec<Printed> {
     for (pi, pg) in pages.iter().enumerate() {
         // (`(Ped.)` in the pedal's parentheses is the pedal still down, shown again at a
         // system's start: no mark of its own)
+        // (nor is a pedal's sign at the size of words, set in a line of them)
         let again = |g: &Glyph| {
-            matches!(g.code, 0xE650 | 0xE651)
-                && pg.glyphs.iter().any(|p| {
-                    p.code == 0xE676
-                        && (p.y - g.y).abs() < 0.1 * g.size.max(4.0)
-                        && (g.x0 - p.x1).abs() < 0.25 * g.size.max(4.0)
-                })
+            let pedal = matches!(g.code, 0xE650 | 0xE651 | 0xE655 | 0xE656);
+            (pedal && g.size <= 0.6 * pg.size)
+                || (matches!(g.code, 0xE650 | 0xE651)
+                    && pg.glyphs.iter().any(|p| {
+                        p.code == 0xE676
+                            && (p.y - g.y).abs() < 0.1 * g.size.max(4.0)
+                            && (g.x0 - p.x1).abs() < 0.25 * g.size.max(4.0)
+                    }))
         };
         let mut run: Vec<(&Glyph, usize)> = (pg.glyphs.iter())
             .filter(|g| !again(g))

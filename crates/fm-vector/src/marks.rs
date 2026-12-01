@@ -585,8 +585,10 @@ fn pedals(s: &Sys, open: &mut Open) -> Vec<PedalMark> {
     // lowest note's ledger lines): every sign from the system's top staff down to the system
     // below is this system's, and one over the top staff is the system above's
     let (l, r) = (s.bars[0].0 - 3.0 * sp, s.right + sp);
+    // (a sign at the size of words is set in a line of them, `senza Ped.`: no mark)
     let signs = s.pg.glyphs.iter().filter(|g| {
         matches!(g.code, 0xE650 | 0xE651 | 0xE655 | 0xE656)
+            && g.size > 0.6 * s.pg.size
             && l < g.x0
             && g.x0 < r
             && s.top() < g.y
@@ -1622,6 +1624,22 @@ mod tests {
         let marks = pedals_in(&pg, 0.0, &mut Open::default());
         let got: Vec<_> = marks.iter().map(|m| (m.bar, m.staff, m.x, m.tok)).collect();
         assert_eq!(got, [(0, 1, 10.0, "\\ped")]);
+    }
+
+    #[test]
+    fn a_pedal_sign_at_the_size_of_words_is_no_mark() {
+        // `senza Ped.` set as words: the sign is half the music's size, in the line of text
+        let mut pg = page_of(vec![
+            sign(0xE650, 10.0, 12.0, 125.0),
+            Glyph {
+                size: 2.0,
+                ..sign(0xE650, 40.0, 41.0, 125.0)
+            },
+        ]);
+        pg.size = 4.0;
+        let marks = pedals_in(&pg, 0.0, &mut Open::default());
+        let got: Vec<_> = marks.iter().map(|m| m.x).collect();
+        assert_eq!(got, [10.0]);
     }
 
     #[test]
