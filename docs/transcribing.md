@@ -769,7 +769,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-string2` `-fret3` | the string and the fret; a chord's one a note, low to high: `-string432`, `-fret0,2,2` |
 | `-doubletongue` `-tripletongue` `-heel` `-toe` | a wind player's and an organist's marks |
 | `-turnsharp` `-turnflat` `-turnnatural`; `-sharpturn` `-flatturn` `-naturalturn` | a turn with an accidental printed under it (its lower note) or over it (its upper) |
-| `bf4!` `bf4?` | an accidental shown even where not needed, plain or in parentheses (a cautionary) |
+| `bf4!` `bf4?` `bf4??` | an accidental shown even where not needed: plain, in parentheses (a cautionary), in square brackets (an editor's: MusicXML's `bracket="yes"`) |
 | `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed), before the note it leads to |
 | `ga:c5/16` `gsa:c5/16` | a grace note after its note (a trill's closing notes): it follows the note it belongs to, and takes a share of its time |
 | `3:2{ c5/8 d5 ef5 }` | a tuplet: 3 in the time of 2; tuplets nest (`3:2{ c5/4 3:2{ d5/8 e5 f5 } g5/4 }`) |
@@ -794,6 +794,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
 | `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |
+| `\ped:discontinue` `\ped:resume` | a pedal mark left open: it ends here with no release sign printed (`Ped.` with no star after it, a pedal line broken off); and a pedal taken up again with no new press. MusicXML's `<pedal type="discontinue">` and `type="resume"`, as MuseScore writes a pedal whose end is hidden |
 | `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |
 | `\8va:voice` `\15ma:voice` `\8vb:voice` `\15mb:voice` | an ottava line over the notes of its own voice alone (the staff's other voice is as printed); that voice's next `\loco` closes it |
 | `\fig:6/4` `\fig:#6/_` | figured bass: the figures top to bottom, `/` between, `_` an extender |

@@ -143,3 +143,45 @@ fn a_cue_note_is_small_and_silent() {
     assert!(err("bar 1\nV: R-cue:silent\n").contains("only a note or a rest"));
     assert!(err("bar 1\nV: c5/1-cue:loud\n").contains("cannot read"));
 }
+
+#[test]
+fn a_pedal_left_open_and_taken_up_again() {
+    // MuseScore: <direction placement="below"><direction-type>
+    //   <pedal type="discontinue" line="no" sign="no"/></direction-type><staff>2</staff></direction>
+    // and <pedal type="resume" line="yes" sign="yes"/>
+    let x = ok("bar 1\nP.1: R\nP.2: \\ped c3/2 \\ped:discontinue c3/4 \\ped:resume c3/4 \\ped*\n");
+    let pedals: Vec<&str> = x.lines().filter(|l| l.contains("<pedal ")).collect();
+    assert_eq!(pedals.len(), 4);
+    assert!(pedals[1].contains(
+        "<direction placement=\"below\"><direction-type><pedal type=\"discontinue\" line=\"no\" sign=\"no\"/></direction-type><voice>5</voice><staff>2</staff></direction>"
+    ));
+    assert!(pedals[2].contains("<pedal type=\"resume\" line=\"no\" sign=\"yes\"/>"));
+    // neither says the pedal moved: the press and the release do
+    assert!(
+        pedals[0].contains("damper-pedal=\"yes\"") && pedals[3].contains("damper-pedal=\"no\"")
+    );
+    assert!(!pedals[1].contains("<sound") && !pedals[2].contains("<sound"));
+    // and a reading of what sounds takes the mark left as the pedal up, the one resumed as down
+    let ev = readback::parse_events(&x).unwrap();
+    let downs: Vec<bool> = ev.pedals.iter().map(|p| p.down).collect();
+    assert_eq!(downs, [true, false, true, false]);
+    assert!(err("bar 1\nP.1: R\nP.2: \\ped:off c3/1\n").contains("unknown mark"));
+}
+
+#[test]
+fn an_accidental_in_square_brackets() {
+    // MuseScore: <type>eighth</type><accidental bracket="yes">natural</accidental>
+    let x = ok("bar 1\nV: bf4/4 b4?? <d5 fs5??>/4 fs5?/4\n");
+    let n = notes(&x);
+    assert!(n[0].contains("<accidental>flat</accidental>"));
+    assert!(n[1].contains("<type>quarter</type><accidental bracket=\"yes\">natural</accidental>"));
+    assert!(!n[2].contains("<accidental"));
+    assert!(n[3].contains("<accidental bracket=\"yes\">sharp</accidental>"));
+    // parentheses are still `?`
+    assert!(n[4].contains("<accidental parentheses=\"yes\">sharp</accidental>"));
+    // an accidental the bar would not show is shown for the brackets' sake
+    let x = ok("bar 1\nV: c5/2 c5??\n");
+    let bracketed = x.matches("<accidental bracket=\"yes\">natural</accidental>");
+    assert_eq!(bracketed.count(), 1);
+    assert!(err("bar 1\nV: c5/1???\n").contains("square brackets"));
+}

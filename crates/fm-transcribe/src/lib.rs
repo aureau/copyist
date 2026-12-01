@@ -88,6 +88,8 @@ struct Pitch {
     octave: i8,
     /// `!` forces the accidental, `?` shows it in parentheses.
     force: Option<bool>,
+    /// `??`: the accidental is shown in square brackets (an editor's).
+    bracket: bool,
     tie: bool,
     /// The tie is held over the notes that follow (`~~`): it lands on the part's next note of
     /// its pitch, not on its voice's next note.
@@ -229,7 +231,8 @@ enum DirKind {
     Rehearsal(String),
     /// A tempo mark inside the bar (`\tempo:"Più mosso":4=96`).
     Tempo(String, Option<Bpm>),
-    /// The damper pedal: `start`, `change` or `stop`.
+    /// The damper pedal: `start`, `change` or `stop`; `discontinue` (its mark ends with no
+    /// release sign) or `resume` (taken up again with no new press).
     Pedal(&'static str),
     /// An ottava line starts: the octaves the printed notes sound above
     /// (8va 1, 15ma 2) or below (8vb -1, 15mb -2) what is printed; 0 ends it.
@@ -1276,11 +1279,15 @@ fn parse_pitch(s: &str) -> Result<Pitch> {
         bail!("{s:?} has no octave (c4 is middle C)");
     }
     let mut force = None;
+    let mut bracket = false;
     let mut tie = false;
     let mut held = false;
     for c in cs {
         match c {
             '!' => force = Some(false),
+            // (`??`: in square brackets)
+            '?' if force == Some(true) && !bracket => bracket = true,
+            '?' if force == Some(true) => bail!("{s:?}: `?` is parentheses, `??` square brackets"),
             '?' => force = Some(true),
             // (`~~`: the tie is held over the notes that follow)
             '~' if tie => held = true,
@@ -1293,6 +1300,7 @@ fn parse_pitch(s: &str) -> Result<Pitch> {
         alter,
         octave: digits.parse()?,
         force,
+        bracket,
         tie,
         held,
     })
@@ -1460,76 +1468,80 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                     Ok(v.to_owned())
                 }
             };
-            let kind =
-                match d {
-                    "<" => DirKind::Wedge("crescendo", 1),
-                    ">" => DirKind::Wedge("diminuendo", 1),
-                    "!" => DirKind::Wedge("stop", 1),
-                    // a hairpin beside another on its staff: `\<2 ... \!2`
-                    "<2" | "<3" | "<4" => DirKind::Wedge("crescendo", d.as_bytes()[1] - b'0'),
-                    ">2" | ">3" | ">4" => DirKind::Wedge("diminuendo", d.as_bytes()[1] - b'0'),
-                    "!2" | "!3" | "!4" => DirKind::Wedge("stop", d.as_bytes()[1] - b'0'),
-                    "--" => DirKind::DashesStop(0, false),
-                    "ped" => DirKind::Pedal("start"),
-                    "ped^" => DirKind::Pedal("change"),
-                    "ped*" => DirKind::Pedal("stop"),
-                    "8va" => DirKind::Octave(1),
-                    "15ma" => DirKind::Octave(2),
-                    "8vb" => DirKind::Octave(-1),
-                    "15mb" => DirKind::Octave(-2),
-                    "loco" => DirKind::Octave(0),
-                    "8va:voice" => DirKind::OctaveVoice(1),
-                    "15ma:voice" => DirKind::OctaveVoice(2),
-                    "8vb:voice" => DirKind::OctaveVoice(-1),
-                    "15mb:voice" => DirKind::OctaveVoice(-2),
-                    _ if is_dynamic(d) => DirKind::Dynamic(d.to_owned()),
-                    _ => {
-                        if let Some(c) = d.strip_prefix("clef:") {
-                            DirKind::Clef(clef_named(c)?)
-                        } else if let Some(k) = d.strip_prefix("key:") {
-                            // `\key:-3`, `\key:2:minor`
-                            let (f, mode) = k.split_once(':').unwrap_or((k, ""));
-                            let fifths: i8 =
-                                f.parse().ok().filter(|f| (-7..=7).contains(f)).ok_or_else(
-                                    || anyhow!("{t}: a key is its fifths, -7 to 7 (\\key:-3)"),
-                                )?;
-                            if !matches!(mode, "" | "major" | "minor") {
-                                bail!("{t}: mode is major or minor (\\key:-3:minor)");
-                            }
-                            DirKind::Key(fifths, mode.to_owned())
-                        } else if let Some(c) = d.strip_prefix("chord:") {
-                            let c = text_of(c)?;
-                            harmony_xml(&c, None)?;
-                            DirKind::Harmony(c)
-                        } else if let Some(m) = d.strip_prefix("mark:") {
-                            DirKind::Rehearsal(text_of(m)?)
-                        } else if let Some(m) = d.strip_prefix("tempo:") {
-                            // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
-                            let (words, bpm) = if m.starts_with('"') {
-                                let (words, rest) = quoted(m)?;
-                                (words, rest.strip_prefix(':'))
-                            } else {
-                                (String::new(), Some(m))
-                            };
-                            match bpm {
-                                Some(b) => DirKind::Tempo(words, Some(parse_bpm(b)?)),
-                                None => DirKind::Tempo(words, None),
-                            }
-                        } else if let Some(f) = d.strip_prefix("fig:") {
-                            let figs: Vec<String> = f.split('/').map(str::to_owned).collect();
-                            for g in &figs {
-                                figure_xml(g)?;
-                            }
-                            DirKind::Figures(figs)
+            let kind = match d {
+                "<" => DirKind::Wedge("crescendo", 1),
+                ">" => DirKind::Wedge("diminuendo", 1),
+                "!" => DirKind::Wedge("stop", 1),
+                // a hairpin beside another on its staff: `\<2 ... \!2`
+                "<2" | "<3" | "<4" => DirKind::Wedge("crescendo", d.as_bytes()[1] - b'0'),
+                ">2" | ">3" | ">4" => DirKind::Wedge("diminuendo", d.as_bytes()[1] - b'0'),
+                "!2" | "!3" | "!4" => DirKind::Wedge("stop", d.as_bytes()[1] - b'0'),
+                "--" => DirKind::DashesStop(0, false),
+                "ped" => DirKind::Pedal("start"),
+                "ped^" => DirKind::Pedal("change"),
+                "ped*" => DirKind::Pedal("stop"),
+                "ped:discontinue" => DirKind::Pedal("discontinue"),
+                "ped:resume" => DirKind::Pedal("resume"),
+                "8va" => DirKind::Octave(1),
+                "15ma" => DirKind::Octave(2),
+                "8vb" => DirKind::Octave(-1),
+                "15mb" => DirKind::Octave(-2),
+                "loco" => DirKind::Octave(0),
+                "8va:voice" => DirKind::OctaveVoice(1),
+                "15ma:voice" => DirKind::OctaveVoice(2),
+                "8vb:voice" => DirKind::OctaveVoice(-1),
+                "15mb:voice" => DirKind::OctaveVoice(-2),
+                _ if is_dynamic(d) => DirKind::Dynamic(d.to_owned()),
+                _ => {
+                    if let Some(c) = d.strip_prefix("clef:") {
+                        DirKind::Clef(clef_named(c)?)
+                    } else if let Some(k) = d.strip_prefix("key:") {
+                        // `\key:-3`, `\key:2:minor`
+                        let (f, mode) = k.split_once(':').unwrap_or((k, ""));
+                        let fifths: i8 = f
+                            .parse()
+                            .ok()
+                            .filter(|f| (-7..=7).contains(f))
+                            .ok_or_else(|| {
+                                anyhow!("{t}: a key is its fifths, -7 to 7 (\\key:-3)")
+                            })?;
+                        if !matches!(mode, "" | "major" | "minor") {
+                            bail!("{t}: mode is major or minor (\\key:-3:minor)");
+                        }
+                        DirKind::Key(fifths, mode.to_owned())
+                    } else if let Some(c) = d.strip_prefix("chord:") {
+                        let c = text_of(c)?;
+                        harmony_xml(&c, None)?;
+                        DirKind::Harmony(c)
+                    } else if let Some(m) = d.strip_prefix("mark:") {
+                        DirKind::Rehearsal(text_of(m)?)
+                    } else if let Some(m) = d.strip_prefix("tempo:") {
+                        // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
+                        let (words, bpm) = if m.starts_with('"') {
+                            let (words, rest) = quoted(m)?;
+                            (words, rest.strip_prefix(':'))
                         } else {
-                            bail!(
+                            (String::new(), Some(m))
+                        };
+                        match bpm {
+                            Some(b) => DirKind::Tempo(words, Some(parse_bpm(b)?)),
+                            None => DirKind::Tempo(words, None),
+                        }
+                    } else if let Some(f) = d.strip_prefix("fig:") {
+                        let figs: Vec<String> = f.split('/').map(str::to_owned).collect();
+                        for g in &figs {
+                            figure_xml(g)?;
+                        }
+                        DirKind::Figures(figs)
+                    } else {
+                        bail!(
                                 "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
-                             \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped*, \
+                             \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped* \\ped:discontinue \\ped:resume, \
                              \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)"
                             )
-                        }
                     }
-                };
+                }
+            };
             items.push(Item::Dir(DirEv { kind, at: Q::ZERO }));
             continue;
         }
@@ -3480,6 +3492,7 @@ fn pitch_name(k: (char, i8, i8)) -> String {
         alter: k.1,
         octave: k.2,
         force: None,
+        bracket: false,
         tie: false,
         held: false,
     }
@@ -4424,13 +4437,17 @@ fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, number: Opti
             );
         }
         DirKind::Pedal(t) => {
-            let sound = match *t {
-                "stop" => "<sound damper-pedal=\"no\"/>",
-                _ => "<sound damper-pedal=\"yes\"/>",
+            // (a mark left open or taken up again says nothing of the pedal itself: no sign is
+            // printed where it is left, and no <sound>, as MuseScore writes them)
+            let (sign, sound) = match *t {
+                "stop" => ("", "<sound damper-pedal=\"no\"/>"),
+                "discontinue" => (" sign=\"no\"", ""),
+                "resume" => (" sign=\"yes\"", ""),
+                _ => ("", "<sound damper-pedal=\"yes\"/>"),
             };
             let _ = writeln!(
                 x,
-                "      <direction placement=\"below\"><direction-type><pedal type=\"{t}\" line=\"no\"/></direction-type>{vo}{st}{sound}</direction>"
+                "      <direction placement=\"below\"><direction-type><pedal type=\"{t}\" line=\"no\"{sign}/></direction-type>{vo}{st}{sound}</direction>"
             );
         }
         DirKind::Octave(o) | DirKind::OctaveVoice(o) => {
@@ -4892,7 +4909,11 @@ fn write_note(
                 2 => "double-sharp",
                 _ => "natural",
             };
-            let par = if *paren { " parentheses=\"yes\"" } else { "" };
+            let par = match (p.is_some_and(|p| p.bracket), *paren) {
+                (true, _) => " bracket=\"yes\"",
+                (false, true) => " parentheses=\"yes\"",
+                (false, false) => "",
+            };
             let _ = write!(s, "<accidental{par}>{name}</accidental>");
         }
         s.push_str(&time_modification(ev));
