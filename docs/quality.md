@@ -17,6 +17,61 @@ printed between them counts as the one bar the page shows.
 *Of the bars given as read, right* (right / (right + wrong)) is the figure that matters most: an
 unread bar says so and a person can be sent to it; a wrong bar does not.
 
+**The marks that are not notes** (`tools/measure/marks.py`). The measure above is of notes alone,
+and a pedal written on both staves of a piano passes it. So `measure.py score` prints a second
+table (and `measure.py marks` that table alone): in the same staves' bars, by the same pairing,
+the key's marks against the reading's MusicXML, by kind: pedal, dynamics, hairpins, slurs, ties,
+articulations, fermatas, ornaments, tremolos, arpeggios, breaths, chord symbols, lyrics (each
+note's syllable, by verse), clefs, ottavas, words, tempo and rehearsal marks, segno and coda,
+fingering, tuplets, glissandos, grace notes, key and time changes, repeats and endings. A mark is
+*right* when the reading has it on the same staff's bar (a mark on a note: at the same note),
+*missing* when only the key has it, *extra* when only the reading has it, on the *wrong staff*
+when it is missing on one staff and extra on another of the same bar; a direction right but at
+another time in its bar is counted as *moved*. A pedal stop (release) after a bar's last note and one at the next bar's start on the same
+staff are the same mark when neither has one of its own to match in its bar (as a clef set after a bar's last note is the next bar's first). A slur the key starts or ends on a rest (an entry accident) is, once the bars' own slurs are matched, the reading's slur start on the next note after the rest or end on the nearest note before it, on the same staff and in that bar or the next or last. The key's marks in bars left unread, and in scores
+not compared, are counted apart. It writes `marks.tsv` (the table), `marks-scores.tsv` (a
+score's kinds) and `marks-wrong.tsv` (every mark missing, extra or on the wrong staff: score, bar,
+staff, kind, which, the mark, and whether that staff's bar's notes were right). Lyrics are
+compared as text and never written out: a syllable is named by its verse, its note and its length.
+Some of what it counts is the key's way of writing and no fault: MuseScore gives a hairpin or a
+`cresc.` between a piano's staves to the upper staff where the reader gives it to the nearer one
+(most of *wrong staff*), and writes one `6` over six notes where the reader writes two triplets.
+
+**The audit, for a PDF with no key** (`fm_vector::audit_pdf`, the `audit` example). Two things can
+be told from a PDF and its reading alone. *What is printed is what is written*: each pedal sign,
+dynamic, fermata, staccato, accent, tenuto, marcato, ornament, breath and ottava sign is a glyph
+of the music font, counted where it stands, a system at a time, against the marks the `.fmn`
+writes in that system's bars (not in a system with a bar left unread; a pedal's end may be a
+hook and an ottava's sign is printed again where its line runs on, so those are told one way
+only; a pedal's sign is counted for the system it stands under, and `(Ped.)` in parentheses
+or a sign set in words is not counted). And *readings that cannot be right*: a pedal written on two staves where one is printed,
+or on a voice's staff; a pedal let up that was never down, or down twice; the same dynamic in
+one bar on both staves of a piano where one is printed; a slur or hairpin closed that was never
+opened, or never closed; a pedal, dynamic or hairpin on a staff with no note in the bar. Each
+finding has a weight (1 to 4), and a bar's, a system's and a PDF's suspicion are the sums. On
+the working set, where the keys can check it, 89% of the bars it flags do hold a mark the key
+says is wrong (39% of all bars do), but it flags under a fifth of those: it does not see slurs,
+ties, words or lyrics, nor a mark on the wrong staff of a piano.
+
+**The proof sheet** (`tools/audit/proof.py`): one local HTML page for a batch of audited PDFs,
+its most suspect systems first, each as the PDF draws it (`fm_vector::page_svg`) above the same
+bars engraved back from the reading by MuseScore, the audit's reasons beside it. The pages are
+other people's: the sheet is written where it is told to and is never committed or published.
+
+```sh
+# the marks, with the notes (GENDIR the set, GENOUT where the readings and scores go)
+python tools/measure/measure.py read && python tools/measure/measure.py score
+python tools/measure/measure.py marks                  # the marks' table alone
+
+# the audit: one PDF, or a list of them (a path a line), eight at a time; run again to retry
+cargo build --release -p fm-vector --examples
+target/release/examples/audit SCORE.pdf OUT.json [OUT.musicxml [OUT.fmn]]
+python tools/audit/audit.py LIST.txt OUTDIR            # OUTDIR/index.tsv, ranked.tsv
+
+# the proof sheet of one or more audited batches (MUSESCORE: MuseScore 4's executable)
+python tools/audit/proof.py OUTDIR [OUTDIR2 ...] --out PROOFDIR --top 50 --per-pdf 4
+```
+
 **The sets.** All are songs for voice and piano, and some choral, from one catalogue, engraved by
 MuseScore 4 at its default settings unless said otherwise.
 
@@ -32,17 +87,37 @@ Nobody looks into the kept-back, fresh, fresh2 or real sets' bars: only their co
 A fault found there is described, not fixed against them. The catalogue has no unused songs left,
 so a further honest test needs songs from elsewhere.
 
-## Where it stands (copyist main `df0523e`)
+## Where it stands (round 9: pedals, slurs and ties; 1 Dec)
 
 | | working | kept back | fresh | fresh2 | real |
 | --- | --- | --- | --- | --- | --- |
-| right | 98.8% | 98.2% | 96.7% | 97.9% | 73.0% |
+| right | 98.8% | 98.2% | 96.8% | 97.9% | 73.0% |
 | unread, and said so | 1.0% | 1.3% | 2.0% | 1.4% | 1.1% |
-| wrong | 0.2% (106) | 0.5% (168) | 0.5% (268) | 0.4% (215) | 6.4% (162) |
+| wrong | 0.2% (103) | 0.5% (164) | 0.5% (260) | 0.4% (211) | 6.4% (162) |
 | in a score refused whole | 0% | 0% | 0% | 0.2% (1 score) | 19.5% (2 scores) |
 | staves or bars counted otherwise | 0 | 9 bars | 0.8% (1 score) | 24 bars | 0 |
-| of the bars given as read, right | **99.79%** | **99.47%** | **99.52%** | **99.56%** | 91.96% |
-| scores whole and right | 153 | 94 | 121 | 110 | 7 |
+| of the bars given as read, right | **99.80%** | **99.49%** | **99.54%** | **99.57%** | 91.96% |
+| scores whole and right | 153 | 94 | 121 | 112 | 7 |
+
+The marks that are not notes, in the same bars (of the key's marks, the share the reading has
+right, on the right staff; the fresh sets' counts read, never their bars):
+
+| | working | kept back | fresh | fresh2 |
+| --- | --- | --- | --- | --- |
+| pedal | 97.6% of 2,719 | 98.9% of 1,858 | 98.9% of 2,060 | 97.9% of 3,545 |
+| slurs | 97.4% of 37,292 | 96.3% of 24,660 | 97.4% of 37,996 | 97.9% of 36,388 |
+| ties | 96.6% of 9,225 | 95.5% of 6,022 | 95.7% of 9,890 | 95.3% of 8,578 |
+| grace notes | 97.4% | 98.7% | 97.3% | 97.9% |
+| articulations | 95.1% | 95.8% | 92.8% | 91.2% |
+| lyrics (syllables) | 94.4% | 94.1% | 96.1% | 96.6% |
+| tuplets | 91.2% | 94.0% | 91.8% | 95.2% |
+| dynamics | 87.7% | 87.4% | 89.6% | 93.9% |
+| hairpins | 84.9% | 87.1% | 86.2% | 86.2% |
+| fermatas | 69.1% | 65.2% | 66.3% | 60.6% |
+| words (directions) | 55.8% | 56.2% | 58.2% | 59.9% |
+
+Fermatas and words are now the weakest marks: a fermata over a rest is often lost, and directions
+are split, merged or put on the other staff.
 
 On the MuseScore sets, about one staff's bar in 200 to 250 that the reader gives as read is wrong.
 The fresh set's extra unread bars are in scores that leave empty staves out of some systems: where
@@ -77,6 +152,7 @@ only.
 | round 6 | bars running on over a system's end; LilyPond's and MuseScore 1's fonts; systems that leave staves out; repeats read from the bars that print them again; a spacing solver for bars the rules leave; lines of dashes, arpeggios, cue-size notes | 98.8 / 1.0 / 0.2, **99.77%** | 98.1 / 1.3 / 0.5, **99.47%** |
 | round 7 | a choir's joined staves are voices, not a piano; dots two voices' notes share; a split unison's accidentals; ties past another voice's note | 98.8 / 1.0 / 0.2, **99.79%** | 98.2 / 1.3 / 0.5, **99.47%** |
 | round 8 | the review (below); no reading changed | same | same |
+| round 9 | pedals under the system they belong to; slurs and ties by the height of their ends (below); marks measured | 98.8 / 1.0 / 0.2, **99.80%** | 98.2 / 1.3 / 0.5, **99.49%** |
 
 The fresh set, scored before and after the rounds that followed its making:
 
@@ -86,6 +162,7 @@ The fresh set, scored before and after the rounds that followed its making:
 | after round 6 | 96.9 / 1.3 / 0.9, **99.04%** (544) | |
 | before round 7 | | 97.9 / 1.5 / 0.4, **99.55%** (219) |
 | after round 7 | 96.7 / 2.0 / 0.5, **99.52%** (268) | 97.9 / 1.4 / 0.4, **99.56%** (215) |
+| after round 9 | 96.8 / 2.0 / 0.5, **99.54%** (260) | 97.9 / 1.4 / 0.4, **99.57%** (211) |
 
 Over rounds 6 and 7 the fresh set's wrong bars fell from 834 to 268, nearly all in the six scores
 that leave empty staves out of some systems; the other scores' wrong bars, about 210, hardly
@@ -104,6 +181,73 @@ system's parts cannot be told apart, the reader now says so instead of guessing.
 - Doubt signals built afterwards (a classifier over the reader's features, a bar read twice in
   repeats, the spacing solver's verdict) did not catch wrong bars: the reader is wrong
   consistently where it is wrong.
+
+## The pedal (round 9)
+
+By the marks' measure; the notes' figures did not move.
+
+| | working | kept back |
+| --- | --- | --- |
+| the key's pedal marks, in bars given as read | 2,719 | 1,858 |
+| right, before | 2,123 (78.1%) | 1,365 (73.5%) |
+| right, after | 2,654 (97.6%) | 1,838 (98.9%) |
+| missing | 523 to 64 | 471 to 20 |
+| extra | 83 to 27 | 76 to 26 |
+| on the wrong staff | 73 to 1 | 22 to 0 |
+| right, at another time in the bar | 447 to 146 | 187 to 43 |
+
+The signs had been looked for no further than eight spaces under a system; MuseScore sets the
+row clear of the lowest ledger lines, often further down, and a whole system's pedal was lost.
+A sign is now the system's it stands under, down to the next system, and the staff's it stands
+under; `(Ped.)` at a system's start is no second press; a sign at the size of words (`senza
+Ped.`) is words; and each mark is written at the time of the note over it, on whichever staff
+that note is, into blank time where its own staff has none. What is left on the working set is
+mostly the key's and not the page's: pedals the key has that are not printed (two that overlap
+print as one), a star that MuseScore moves right of the next `Ped.` and so into the next bar,
+and a pedal the key ends on the other staff. With every bar of a system read, the audit finds
+no system of the working set whose printed pedal signs are not all written.
+
+## Slurs and ties (round 9)
+
+The marks measure put slurs first among its faults: one slur's end in seven was missing and as
+many again were written where none is printed. A curve had been kept as its bounding box alone;
+it now keeps how high its two ends stand, and most of the rules below read that
+(`docs/pdf-import.md` says them in full). Before and after, in the staves' bars given as read
+(of the key's: right, missing; extra: the reading's alone; the kept-back set scored once, at
+the end):
+
+| | working: slurs | ties | kept back: slurs | ties |
+| --- | --- | --- | --- | --- |
+| before: right | 31,797 of 37,292 (85.3%) | 8,614 of 9,225 (93.4%) | 20,626 of 24,658 (83.6%) | 5,620 of 6,024 (93.3%) |
+| missing / extra / wrong staff | 5,370 / 2,038 / 125 | 611 / 343 | 3,957 / 1,240 / 75 | 404 / 364 |
+| after: right | 36,335 (97.4%) | 8,910 (96.6%) | 23,743 of 24,660 (96.3%) | 5,752 of 6,022 (95.5%) |
+| missing / extra / wrong staff | 905 / 387 / 52 | 315 / 213 | 907 / 296 / 10 | 270 / 263 |
+| notes: wrong bars | 106 to 103 | | 168 to 164 | |
+
+What was wrong, in the order mended (working set, slur ends right after each):
+
+| cause | right |
+| --- | --- |
+| as measured | 31,797 |
+| an end hung on the note inward of its own: it is by the note it stands over, at the heads' middle or the stem | 33,969 |
+| a tie that lands on no note dropped, and the slur it was with it (a figure back to its first note; F sharp to F natural) | 34,934 |
+| a grace note's slur too short to count | 35,400 |
+| a slanting curve between two notes of one pitch read as a tie | 35,581 |
+| a slur from one staff of a piano to the other closed on the staff it left | 35,893 |
+| over a system's end: flat slurs read as ties and long ties as slurs, the curve given to the wrong staff, a slur begun before the system's last bar left out | 36,335 |
+
+(The first two were mended in turn with one another, and the fifth and sixth; each is given
+its own share.) Ties gained most from three smaller rules: the head a tie belongs to is on the
+curve's own side, the note it reaches may be set a head's width aside, and a whole note's tie
+over a system's end is one (8,635 to 8,853 right), and from the curve's staff being chosen by
+the ends that are at notes (to 8,910).
+
+Still wrong on the working set: about 190 slurs between two neighbouring notes of one pitch,
+which the page draws exactly as ties (told apart by nothing the reader has found); about 200
+ties missing and 100 read as slurs, mostly in chords where a tie stands nearer a neighbour's
+head; slurs over a system's end whose two halves the reading does not join (about 100); slurs
+the key hangs on a rest (an entry slip; the scorer pairs them with the nearest note); and the last hundred or so ends on the
+wrong one of two voices' notes.
 
 ## Other engravings
 

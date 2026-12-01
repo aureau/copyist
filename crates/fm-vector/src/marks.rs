@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::frac::Q;
 use crate::jumps::{ending_numbers, jump_named, phrases};
 use crate::page::{Glyph, HLine, Page, Staff};
 use crate::smufl;
@@ -45,6 +46,8 @@ pub struct Sys<'a> {
     pub first_event: f64,
     /// Where the system's band begins above.
     pub ceiling: f64,
+    /// The top of the system below on the page, or 0 when this is the page's last.
+    pub floor: f64,
     /// Staves with words sung under them: no other words are read there.
     pub sung: &'a BTreeSet<usize>,
 }
@@ -77,6 +80,15 @@ impl Sys<'_> {
             }
         }
         above
+    }
+
+    /// The staff a mark at height y is printed under (a pedal's is, however near the staff
+    /// below it stands): the lowest staff that begins over it, or the top one.
+    fn staff_under_which(&self, y: f64) -> usize {
+        (0..self.staves.len())
+            .filter(|&j| self.staves[j].top() < y)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The staff a mark is nearest (above it or below it), and whether the mark is above it.
@@ -141,6 +153,19 @@ fn put_first(bars: &mut Bars, i: usize, tok: String) {
 pub struct Placed {
     /// A bar's tempo (`"Moderately" 2=79`), by the bar's index in the system.
     pub tempos: Vec<(usize, String)>,
+    /// The pedal's marks, left to right: written once the bars' voices are read
+    /// ([`write_pedals`]).
+    pub pedals: Vec<PedalMark>,
+}
+
+/// A pedal's mark: its bar in the system, its staff, where it stands, what it is (`\ped`,
+/// `\ped^`, `\ped*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PedalMark {
+    pub bar: usize,
+    pub staff: usize,
+    pub x: f64,
+    pub tok: &'static str,
 }
 
 /// A drawn line neither level nor upright: x0, y0, x1, y1, width.
@@ -154,12 +179,14 @@ pub fn place(s: &Sys, bars: &mut Bars, open: &mut Open) -> Placed {
     let mut used: Vec<usize> = Vec::new(); // diagonals taken
     hairpins(s, bars, open, &mut used);
     ottavas(s, bars, open);
-    pedals(s, bars, open);
+    let pedals = pedals(s, open);
     glissandos(s, bars, &used);
     let words = band_words(s);
     let mut taken = vec![false; words.len()];
     fingering(s, bars, &words, &mut taken);
-    texts(s, bars, &words, &mut taken, open)
+    let mut placed = texts(s, bars, &words, &mut taken, open);
+    placed.pedals = pedals;
+    placed
 }
 
 /// The page's words in the system's band, not in a chord frame.
@@ -530,26 +557,59 @@ fn above_reach(s: &Sys, g: &Glyph) -> bool {
         .is_some_and(|st| g.y < st.top() - 7.0 * s.sp)
 }
 
+/// Whether a pedal sign stands in the pedal's own parentheses (U+E676, U+E677).
+fn in_parens(pg: &Page, g: &Glyph, sp: f64) -> bool {
+    pg.glyphs
+        .iter()
+        .any(|p| p.code == 0xE676 && (p.y - g.y).abs() < 0.5 * sp && (g.x0 - p.x1).abs() < sp)
+}
+
 /// The pedal: `Ped.` where it goes down and `*` where it comes up, or a line under the notes
 /// from `Ped.` to a hook, notched where it changes.
-fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
+fn pedals(s: &Sys, open: &mut Open) -> Vec<PedalMark> {
     let sp = s.sp;
-    let mut marks: Vec<(f64, usize, &'static str)> = Vec::new();
+    let mut marks: Vec<PedalMark> = Vec::new();
+    let mut mark = |at: f64, x: f64, staff: usize, tok: &'static str| {
+        marks.push(PedalMark {
+            bar: s.bar_at(at),
+            staff,
+            x,
+            tok,
+        })
+    };
     let mut lined: BTreeSet<usize> = BTreeSet::new();
     let mut runs_off: BTreeSet<usize> = BTreeSet::new();
     let mut starts: Vec<(f64, f64, usize)> = Vec::new(); // where a line may start: x, y, staff
 
-    // a pedal is printed under its staff, so one over the system's top staff is the system
-    // above's (drawn under its bottom staff), not a second mark here
-    for g in glyphs_of(s, &[0xE650, 0xE651, 0xE655, 0xE656]).filter(|g| g.y > s.top()) {
-        let i = s.staff_over(g.y);
+    // a pedal is printed under its staff, however far under (the row stands clear of the
+    // lowest note's ledger lines): every sign from the system's top staff down to the system
+    // below is this system's, and one over the top staff is the system above's
+    let (l, r) = (s.bars[0].0 - 3.0 * sp, s.right + sp);
+    // (a sign at the size of words is set in a line of them, `senza Ped.`: no mark)
+    let signs = s.pg.glyphs.iter().filter(|g| {
+        matches!(g.code, 0xE650 | 0xE651 | 0xE655 | 0xE656)
+            && g.size > 0.6 * s.pg.size
+            && l < g.x0
+            && g.x0 < r
+            && s.top() < g.y
+            && (s.floor <= 0.0 || g.y < s.floor)
+    });
+    for g in signs {
+        let i = s.staff_under_which(g.y);
+        // `(Ped.)` at a system's start is the pedal still down from the system before, shown
+        // again, and no second press
+        if matches!(g.code, 0xE650 | 0xE651) && in_parens(s.pg, g, sp) {
+            continue;
+        }
         match g.code {
             0xE650 | 0xE651 => {
-                marks.push((g.x0, i, "\\ped"));
+                mark(g.x0, g.x0, i, "\\ped");
                 starts.push((g.x1, g.y, i));
             }
-            0xE655 => marks.push((g.x0, i, "\\ped*")),
-            _ => marks.push((g.x0, i, "\\ped^")),
+            // (the star ends where the pedal comes up: it stands before that note, and may
+            // reach back under the last note held; its bar is the one it starts in)
+            0xE655 => mark(g.x0, g.x1, i, "\\ped*"),
+            _ => mark(g.x0, g.x0, i, "\\ped^"),
         }
     }
     // a line that runs on from the system before
@@ -560,9 +620,9 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
                 h.x0 < s.first_event
                     && h.x1 > s.first_event
                     && h.y > st.bottom() + sp
-                    && h.y < st.bottom() + 8.0 * sp
+                    && (s.floor <= 0.0 || h.y < s.floor)
                     && h.x1 - h.x0 > 2.0 * sp
-                    && s.staff_over(h.y) == i
+                    && s.staff_under_which(h.y) == i
             }) {
                 starts.push((h.x0, h.y, i));
             }
@@ -577,18 +637,18 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
         }
         lined.insert(i);
         for (a, b) in gaps {
-            marks.push(((a + b) / 2.0, i, "\\ped^"));
+            mark((a + b) / 2.0, (a + b) / 2.0, i, "\\ped^");
         }
         if end > s.right - sp {
             runs_off.insert(i);
         } else {
-            marks.push((end, i, "\\ped*"));
+            mark(end, end, i, "\\ped*");
         }
     }
-    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (x, i, tok) in marks {
-        let name = &s.names[i];
-        match tok {
+    marks.sort_by(|a, b| a.x.total_cmp(&b.x));
+    for m in &marks {
+        let name = &s.names[m.staff];
+        match m.tok {
             "\\ped" => {
                 open.pedal.insert(name.clone());
             }
@@ -597,13 +657,127 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
             }
             _ => {}
         }
-        put(bars, s, i, x, tok.into());
     }
     // a line that goes on into the next system leaves the pedal down
     for i in lined {
         if runs_off.contains(&i) {
             open.pedal.insert(s.names[i].clone());
         }
+    }
+    marks
+}
+
+/// Write a bar's pedal marks into its staves' voices as read (`voices`: per staff, its voices).
+/// A mark is its staff's, at the time of the first note or rest that stands at it or right of
+/// it on any staff of the system: the hand may be on the other staff there, or its notes read
+/// in the other staff's line. On its own staff it goes before what starts at that time; into
+/// blank time, which is split there; else before the staff's next note or rest, or after its
+/// last. `skip`: the staves whose bar is not read. `tol`: how far left of a mark its note may
+/// stand.
+pub fn write_pedals(
+    voices: &mut [Vec<Vec<Ev>>],
+    marks: &[&PedalMark],
+    skip: &dyn Fn(usize) -> bool,
+    tol: f64,
+) {
+    if marks.is_empty() {
+        return;
+    }
+    let timed = |e: &Ev| e.grace.is_none() && e.rest != Rest::Blank;
+    // every staff's notes and rests: where each stands and when it starts (a rest alone in
+    // its bar stands in the middle of it)
+    let mut columns: Vec<(f64, Q)> = Vec::new();
+    for (i, vs) in voices.iter().enumerate() {
+        for v in vs.iter().filter(|_| !skip(i)) {
+            let mut t = Q::ZERO;
+            for e in v {
+                if timed(e) && (e.is_note() || v.iter().filter(|e| timed(e)).count() > 1) {
+                    columns.push((e.x, t));
+                }
+                t += e.takes();
+            }
+        }
+    }
+    for m in marks {
+        let Some(vs) = voices.get_mut(m.staff).filter(|_| !skip(m.staff)) else {
+            continue;
+        };
+        // (a star's end is known to stand before its note; a sign begins a little left of its)
+        let tol = if m.tok == "\\ped*" { 0.3 * tol } else { tol };
+        let at = (columns.iter())
+            .filter(|c| c.0 >= m.x - tol)
+            .map(|c| c.1)
+            .min();
+        write_pedal(vs, at, m, &timed);
+    }
+}
+
+/// One mark into its staff's voices, at time `at` (None: after everything).
+fn write_pedal(vs: &mut [Vec<Ev>], at: Option<Q>, m: &PedalMark, timed: &dyn Fn(&Ev) -> bool) {
+    let tok = m.tok.to_string();
+    // each event's start: (voice, place in it, start)
+    let starts: Vec<(usize, usize, Q)> = (vs.iter().enumerate())
+        .flat_map(|(vi, v)| {
+            let mut t = Q::ZERO;
+            (v.iter().enumerate())
+                .map(|(k, e)| {
+                    let s = t;
+                    t += e.takes();
+                    (vi, k, s)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if let Some(at) = at {
+        // what starts then
+        let on = |&&(vi, k, s): &&(usize, usize, Q)| s == at && timed(&vs[vi][k]);
+        if let Some(&(vi, k, _)) = starts.iter().find(on) {
+            vs[vi][k].before.push(tok);
+            return;
+        }
+        // blank time over it: the mark stands in it
+        let blank = |&&(vi, k, s): &&(usize, usize, Q)| {
+            let e = &vs[vi][k];
+            e.rest == Rest::Blank && e.grace.is_none() && s <= at && at < s + e.dur
+        };
+        if let Some(&(vi, k, s)) = starts.iter().find(blank) {
+            let (head, tail) = (at - s, s + vs[vi][k].dur - at);
+            let plain = |d: Q| crate::write::plain_lengths(d).is_ok();
+            if head.is_zero() {
+                vs[vi][k].before.push(tok);
+                return;
+            }
+            if vs[vi][k].tuplets.is_empty() && plain(head) && plain(tail) {
+                let mut rest = vs[vi][k].clone();
+                rest.dur = tail;
+                rest.x = m.x;
+                rest.before = vec![tok];
+                vs[vi][k].dur = head;
+                vs[vi][k].after.clear();
+                vs[vi].insert(k + 1, rest);
+                return;
+            }
+        }
+        // the staff's next note or rest
+        let next = (starts.iter())
+            .filter(|&&(vi, k, s)| s >= at && timed(&vs[vi][k]))
+            .min_by_key(|&&(vi, _, s)| (s, vi));
+        if let Some(&(vi, k, _)) = next {
+            vs[vi][k].before.push(tok);
+            return;
+        }
+    }
+    // after its last (blank time, where it has nothing else)
+    let last = (starts.iter())
+        .filter(|&&(vi, k, _)| timed(&vs[vi][k]))
+        .max_by_key(|&&(vi, _, s)| (s, std::cmp::Reverse(vi)))
+        .or_else(|| {
+            starts
+                .iter()
+                .rfind(|&&(vi, k, _)| vi == 0 && vs[vi][k].grace.is_none())
+        });
+    if let Some(&(vi, k, _)) = last {
+        vs[vi][k].after.push(tok);
     }
 }
 
@@ -1134,6 +1308,7 @@ mod tests {
             right: 50.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         let eight = |y: f64| Glyph {
@@ -1207,25 +1382,15 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 90.0,
+            floor: 0.0,
             sung: &sung,
         };
-        let mut bars: Bars = vec![
-            vec![
-                notes_at(&[10.0, 20.0], 101.0),
-                notes_at(&[10.0, 20.0], 114.0),
-            ],
-            vec![
-                notes_at(&[35.0, 45.0], 101.0),
-                notes_at(&[35.0, 45.0], 114.0),
-            ],
-        ];
         let mut open = Open::default();
-        pedals(&s, &mut bars, &mut open);
-        assert_eq!(marks_of(&bars[0][1]), ["\\ped|", "|\\ped*"]);
-        for bar in &bars {
-            assert_eq!(marks_of(&bar[0]), ["|", "|"]);
-        }
-        assert_eq!(marks_of(&bars[1][1]), ["|", "|"]);
+        let marks = pedals(&s, &mut open);
+        // one pedal, under the bottom staff (staff 1) in the first bar: down at its sign, up
+        // where its line ends; the sign over the top staff is the system above's
+        let got: Vec<_> = marks.iter().map(|m| (m.bar, m.staff, m.tok)).collect();
+        assert_eq!(got, [(0, 1, "\\ped"), (0, 1, "\\ped*")]);
         assert!(open.pedal.is_empty());
     }
 
@@ -1267,6 +1432,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         assert_eq!(ottava_line(&s, &eight), Some((20.6, Some(false))));
@@ -1333,6 +1499,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         assert_eq!(ottava_line(&s, &eight), Some((26.0, Some(false))));
@@ -1373,6 +1540,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         let (end, low) = ottava_line(&s, &eight).unwrap();
@@ -1404,10 +1572,264 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 116.0,
+            floor: 0.0,
             sung: &sung,
         };
         let mut bars: Bars = vec![vec![notes_at(&[10.0, 30.0], 131.0)]];
         ottavas(&s, &mut bars, &mut Open::default());
         assert_eq!(marks_of(&bars[0][0]), ["|", "|"]);
+    }
+
+    fn sign(code: u32, x0: f64, x1: f64, y: f64) -> Glyph {
+        Glyph {
+            code,
+            x0,
+            x1,
+            y,
+            size: 4.0,
+        }
+    }
+
+    /// The pedal marks of a page read as the piano's system of two bars (0..30, 30..60).
+    fn pedals_in(pg: &Page, floor: f64, open: &mut Open) -> Vec<PedalMark> {
+        let staves = piano_staves();
+        let names = ["P.1".to_string(), "P.2".to_string()];
+        let sung = BTreeSet::new();
+        let s = Sys {
+            pg,
+            staves: &staves,
+            names: &names,
+            bars: &[(0.0, 30.0), (30.0, 60.0)],
+            sp: 1.0,
+            right: 60.0,
+            first_event: 5.0,
+            ceiling: 90.0,
+            floor,
+            sung: &sung,
+        };
+        pedals(&s, open)
+    }
+
+    fn page_of(glyphs: Vec<Glyph>) -> Page {
+        Page {
+            glyphs,
+            ..Page::default()
+        }
+    }
+
+    #[test]
+    fn a_pedal_sign_far_under_the_bottom_staff_is_read_on_it() {
+        // the last system on the page has nothing under it to be mistaken for
+        let pg = page_of(vec![sign(0xE650, 10.0, 12.0, 130.0)]);
+        let marks = pedals_in(&pg, 0.0, &mut Open::default());
+        let got: Vec<_> = marks.iter().map(|m| (m.bar, m.staff, m.x, m.tok)).collect();
+        assert_eq!(got, [(0, 1, 10.0, "\\ped")]);
+    }
+
+    #[test]
+    fn a_pedal_sign_at_the_size_of_words_is_no_mark() {
+        // `senza Ped.` set as words: the sign is half the music's size, in the line of text
+        let mut pg = page_of(vec![
+            sign(0xE650, 10.0, 12.0, 125.0),
+            Glyph {
+                size: 2.0,
+                ..sign(0xE650, 40.0, 41.0, 125.0)
+            },
+        ]);
+        pg.size = 4.0;
+        let marks = pedals_in(&pg, 0.0, &mut Open::default());
+        let got: Vec<_> = marks.iter().map(|m| m.x).collect();
+        assert_eq!(got, [10.0]);
+    }
+
+    #[test]
+    fn a_pedal_sign_under_the_next_system_s_top_is_not_read() {
+        let pg = page_of(vec![
+            sign(0xE650, 10.0, 12.0, 139.0),
+            sign(0xE650, 40.0, 42.0, 145.0),
+        ]);
+        let marks = pedals_in(&pg, 140.0, &mut Open::default());
+        let got: Vec<_> = marks.iter().map(|m| (m.staff, m.x)).collect();
+        assert_eq!(got, [(1, 10.0)]);
+    }
+
+    #[test]
+    fn a_pedal_sign_between_a_piano_s_staves_is_the_upper_staff_s_even_nearer_the_lower() {
+        // a pedal is printed under its staff: 2 over the lower staff's top is 6 under the
+        // upper's bottom, and still the upper's
+        let pg = page_of(vec![sign(0xE650, 10.0, 12.0, 110.0)]);
+        let marks = pedals_in(&pg, 0.0, &mut Open::default());
+        let got: Vec<_> = marks.iter().map(|m| m.staff).collect();
+        assert_eq!(got, [0]);
+    }
+
+    #[test]
+    fn a_pedal_sign_in_parentheses_is_no_mark_and_leaves_the_pedal_as_it_was() {
+        // `(Ped.)` at a system's start shows the pedal still down, and is no second press
+        let mut open = Open::default();
+        open.pedal.insert("P.2".to_string());
+        let pg = page_of(vec![
+            sign(0xE676, 8.0, 10.0, 122.0),
+            sign(0xE650, 10.0, 12.0, 122.0),
+        ]);
+        assert!(pedals_in(&pg, 0.0, &mut open).is_empty());
+        assert!(open.pedal.contains("P.2"));
+        // the same sign with no parenthesis is a press
+        let pg = page_of(vec![sign(0xE650, 10.0, 12.0, 122.0)]);
+        let marks = pedals_in(&pg, 0.0, &mut Open::default());
+        let got: Vec<_> = marks.iter().map(|m| (m.staff, m.tok)).collect();
+        assert_eq!(got, [(1, "\\ped")]);
+    }
+
+    #[test]
+    fn a_pedal_star_stands_at_its_right_edge_in_the_bar_its_left_edge_is_in() {
+        // the star ends where the pedal comes up, but it begins in the earlier bar
+        let pg = page_of(vec![sign(0xE655, 29.5, 31.0, 122.0)]);
+        let marks = pedals_in(&pg, 0.0, &mut Open::default());
+        assert_eq!(
+            marks,
+            [PedalMark {
+                bar: 0,
+                staff: 1,
+                x: 31.0,
+                tok: "\\ped*"
+            }]
+        );
+    }
+
+    fn timed_note(x: f64, dur: Q) -> Ev {
+        let mut e = notes_at(&[x], 101.0).remove(0);
+        e.dur = dur;
+        e
+    }
+
+    fn printed_rest_at(x: f64, dur: Q) -> Ev {
+        let mut e = Ev::new(Vec::new(), None, None);
+        e.rest = Rest::Printed(sign(0xE4E4, x, x + 1.0, 102.0));
+        e.dur = dur;
+        e.x = x;
+        e
+    }
+
+    fn quarters(xs: &[f64]) -> Vec<Ev> {
+        xs.iter().map(|&x| timed_note(x, Q::ONE)).collect()
+    }
+
+    fn pedal_mark(staff: usize, x: f64, tok: &'static str) -> PedalMark {
+        PedalMark {
+            bar: 0,
+            staff,
+            x,
+            tok,
+        }
+    }
+
+    fn length(v: &[Ev]) -> Q {
+        v.iter().fold(Q::ZERO, |t, e| t + e.takes())
+    }
+
+    #[test]
+    fn a_pedal_mark_at_a_note_of_its_own_staff_goes_before_that_note() {
+        let mut voices = vec![
+            vec![quarters(&[10.0, 20.0, 30.0, 40.0])],
+            vec![quarters(&[10.0, 20.0, 30.0, 40.0])],
+        ];
+        let m = pedal_mark(1, 20.0, "\\ped");
+        write_pedals(&mut voices, &[&m], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[1][0]), ["|", "\\ped|", "|", "|"]);
+        assert_eq!(marks_of(&voices[0][0]), ["|", "|", "|", "|"]);
+    }
+
+    #[test]
+    fn a_pedal_mark_in_a_staff_s_blank_time_splits_it_at_the_other_staff_s_note() {
+        // the lower staff has a note and then nothing printed; the upper's note at 30 is where
+        // the mark stands
+        let q = Q::ONE;
+        let mut voices = vec![
+            vec![quarters(&[10.0, 20.0, 30.0, 40.0])],
+            vec![vec![timed_note(10.0, q), Ev::spacer(Q::int(3), 20.0)]],
+        ];
+        let m = pedal_mark(1, 29.5, "\\ped");
+        write_pedals(&mut voices, &[&m], &|_| false, 0.8);
+        let low = &voices[1][0];
+        assert_eq!(low.len(), 3);
+        assert_eq!(low[0].dur, q);
+        assert!(low[1].rest == Rest::Blank && low[1].dur == q);
+        assert!(low[2].rest == Rest::Blank && low[2].dur == Q::int(2));
+        assert_eq!(marks_of(low), ["|", "|", "\\ped|"]);
+        assert_eq!(length(low), Q::int(4));
+    }
+
+    #[test]
+    fn a_pedal_mark_a_held_note_cannot_stand_in_goes_after_it_or_before_the_next_note() {
+        // a whole note on the lower staff covers the time of the upper's note at 30: the mark
+        // is after it, there being nothing later on its staff
+        let mut voices = vec![
+            vec![quarters(&[10.0, 20.0, 30.0, 40.0])],
+            vec![vec![timed_note(10.0, Q::int(4))]],
+        ];
+        let m = pedal_mark(1, 29.5, "\\ped");
+        write_pedals(&mut voices, &[&m], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[1][0]), ["|\\ped"]);
+        // with a note later on the staff (in another voice) it goes before that
+        let mut voices = vec![
+            vec![quarters(&[10.0, 20.0, 30.0, 40.0])],
+            vec![
+                vec![timed_note(10.0, Q::int(3)), timed_note(40.0, Q::ONE)],
+                vec![timed_note(10.0, Q::int(4))],
+            ],
+        ];
+        write_pedals(&mut voices, &[&m], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[1][0]), ["|", "\\ped|"]);
+        assert_eq!(marks_of(&voices[1][1]), ["|"]);
+    }
+
+    #[test]
+    fn a_pedal_star_reaches_back_a_third_as_far_as_a_sign() {
+        // a note 0.5 left of the mark: a sign (0.8) stands at it, a star (0.24) is after it
+        let m_sign = pedal_mark(0, 20.5, "\\ped");
+        let m_star = pedal_mark(0, 20.5, "\\ped*");
+        let mut voices = vec![vec![quarters(&[10.0, 20.0])]];
+        write_pedals(&mut voices, &[&m_sign], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[0][0]), ["|", "\\ped|"]);
+        let mut voices = vec![vec![quarters(&[10.0, 20.0])]];
+        write_pedals(&mut voices, &[&m_star], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[0][0]), ["|", "|\\ped*"]);
+        // and before the next note, where there is one
+        let mut voices = vec![vec![quarters(&[10.0, 20.0, 30.0])]];
+        write_pedals(&mut voices, &[&m_star], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[0][0]), ["|", "|", "\\ped*|"]);
+    }
+
+    #[test]
+    fn a_skipped_staff_gets_no_pedal_mark_and_its_notes_are_no_columns() {
+        let mut voices = vec![
+            vec![vec![
+                timed_note(10.0, Q::ONE),
+                Ev::spacer(Q::int(2), 20.0),
+                timed_note(40.0, Q::ONE),
+            ]],
+            vec![quarters(&[10.0, 20.0, 30.0, 40.0])],
+        ];
+        let (a, b) = (pedal_mark(0, 29.5, "\\ped"), pedal_mark(1, 10.0, "\\ped"));
+        write_pedals(&mut voices, &[&a, &b], &|i| i == 1, 0.8);
+        // the skipped staff's note at 30 is no place for the mark: it goes before the 40
+        assert_eq!(marks_of(&voices[0][0]), ["|", "|", "\\ped|"]);
+        assert_eq!(marks_of(&voices[1][0]), ["|", "|", "|", "|"]);
+    }
+
+    #[test]
+    fn a_rest_alone_in_its_voice_is_no_column_for_a_pedal_mark() {
+        // the upper staff's printed bar rest stands mid-bar at 30, but is no time-0 note
+        let mut voices = vec![
+            vec![vec![printed_rest_at(30.0, Q::int(4))]],
+            vec![vec![
+                timed_note(10.0, Q::int(2)),
+                timed_note(40.0, Q::int(2)),
+            ]],
+        ];
+        let m = pedal_mark(1, 25.0, "\\ped");
+        write_pedals(&mut voices, &[&m], &|_| false, 0.8);
+        assert_eq!(marks_of(&voices[1][0]), ["|", "\\ped|"]);
     }
 }

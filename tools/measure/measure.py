@@ -5,7 +5,12 @@ and compared with what MuseScore engraved, one staff's bar at a time (docs/pdf-i
   measure.py engrave [STYLE] MuseScore: src/* -> pdf/*.pdf, and back/*.musicxml (the key: the score
                              as MuseScore took it in and engraved it)
   measure.py read [STYLE]    the reader on every PDF -> out/ID.fmn, ID.musicxml and ID.log
-  measure.py score [STYLE]   compare, print the measure, write score.tsv and wrong.tsv
+  measure.py score [STYLE]   compare, print the measure, write score.tsv and wrong.tsv; then the
+                             marks that are not notes (marks.py: pedal, dynamics, hairpins, slurs,
+                             ties, articulations, fermatas, ornaments, chord symbols, lyrics, clefs,
+                             ottavas and more, and the staff each is on), written to marks.tsv,
+                             marks-scores.tsv and marks-wrong.tsv
+  measure.py marks [STYLE]   the marks' table alone
 
 With STYLE the set is engraved with the MuseScore style file STYLE.mss (looked for in the set's
 folder, then in tools/measure/styles: another music font, spacing, page and staff size), into
@@ -40,6 +45,8 @@ A fix made by looking at a set's wrong bars says little about that set. A kept-b
 been scored many times is itself worn: pick a fresh one (EXCLUDE both) now and then."""
 import collections, json, os, random, re, shutil, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import marks as marks_py
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction as F
 
@@ -59,7 +66,7 @@ OUT = os.environ.get("GENOUT", G)
 
 
 def sub(name, style):
-    base = OUT if name in ("out", "score", "wrong", "miscounted") else G
+    base = OUT if name in ("out", "score", "wrong", "miscounted", "marks") else G
     return os.path.join(base, name + ("-" + style if style else ""))
 
 
@@ -181,9 +188,10 @@ def load_xml(path):
     return ET.parse(path).getroot()
 
 
-def xml_bars(root):
+def xml_bars(root, spans=None):
     """(staff keys top to bottom, [per measure {staff key: sorted notes}], [measure numbers]); a note is
-    (start, (step, alter, octave), length), grace notes and rests left out."""
+    (start, (step, alter, octave), length), grace notes and rests left out. `spans`, a list, is
+    given each measure's bar and where in the bar the measure begins (marks.py)."""
     staff_keys, per_part, numbers = [], [], []
     per_part_open, per_part_len = [], []
     for pi, part in enumerate(root.findall("part")):
@@ -244,13 +252,16 @@ def xml_bars(root):
         if not joined:
             out.append(merged)
             nums_out.append(numbers[i])
+        if spans is not None:
+            spans.append((len(out) - 1, at))
         joined = all(o[i] for o in per_part_open) and i + 1 < n
         at = at + max(l[i] for l in per_part_len) if joined else F(0)
     return staff_keys, out, nums_out
 
 
-def score(style):
+def score(style, notes=True):
     out, back = sub("out", style), sub("back", style)
+    tally = marks_py.Tally()
     kinds = {l.split("\t")[0]: l.split("\t")[1] for l in open(os.path.join(G, "set.tsv"), encoding="utf-8")}
     tot = collections.Counter()
     per_kind = collections.defaultdict(collections.Counter)
@@ -263,7 +274,9 @@ def score(style):
             continue
         text = open(log, encoding="utf-8").read()
         try:
-            ks, kbars, knums = xml_bars(load_xml(key))
+            kroot, kspans = load_xml(key), []
+            ks, kbars, knums = xml_bars(kroot, kspans)
+            kmarks = marks_py.xml_marks(kroot, kspans, len(kbars))
         except Exception as e:
             tot["keys unreadable"] += 1
             continue
@@ -277,17 +290,20 @@ def score(style):
             w = re.sub(r"bar -?\d+,? ?[\w.]*: ", "", w)
             why[re.sub(r"\d+", "N", w)[:80]] += 1
             status = "refused"
+            tally.lost(i, kmarks, ks)
         else:
             unread = set()
             for l in text.splitlines():
                 if l.startswith("unread\t"):
                     _, b, st, _ = l.split("\t", 3)
                     unread.add((b, st))
-            rs, rbars, rnums = xml_bars(load_xml(os.path.join(out, i + ".musicxml")))
+            rroot, rspans = load_xml(os.path.join(out, i + ".musicxml")), []
+            rs, rbars, rnums = xml_bars(rroot, rspans)
             fmn_staves = staves_of(os.path.join(out, i + ".fmn"))
             if len(rs) != len(ks):
                 c["misaligned"] = nsb
                 status = f"misaligned: {len(rs)} staves, key {len(ks)} staves"
+                tally.lost(i, kmarks, ks)
             else:
                 # the bars paired by what they hold: where the reader counts a bar more or fewer
                 # (a barline it does not see, or sees where there is none) only that bar is lost
@@ -313,6 +329,9 @@ def score(style):
                         else:
                             c["wrong"] += 1
                             wrong.append((i, rnums[rb], name, fmt(kbars[kb].get(kk, [])), fmt(rbars[rb].get(rk, []))))
+                tally.score(i, kmarks, marks_py.xml_marks(rroot, rspans, len(rbars)), ks, rs, pairs, fmn_staves,
+                            rnums, unread,
+                            lambda kb, rb, si: kbars[kb].get(ks[si], []) == rbars[rb].get(rs[si], []))
         tot.update(c)
         tot["scores"] += 1
         tot["scores " + status.split(":")[0].split(",")[0]] += 1
@@ -322,6 +341,10 @@ def score(style):
             tot["scores whole and right"] += 1
         per_kind[kinds[i]].update(c)
         rows.append((i, kinds[i], status, c["right"], c["wrong"], c["unread"], c["refused"] + c["misaligned"] + c["miscounted"]))
+    tally.write(sub("marks", style))
+    if not notes:
+        tally.print()
+        return
     with open(sub("score", style) + ".tsv", "w", encoding="utf-8") as o:
         for r in rows:
             o.write("\t".join(str(x) for x in r) + "\n")
@@ -349,6 +372,7 @@ def score(style):
         print(f"of the bars it gave as read: {100 * tot['right'] / given:.2f}% right ({tot['wrong']} wrong of {given})")
     for w, n in why.most_common(12):
         print(f"  refused {n:3}: {w}")
+    tally.print()
 
 
 def align(kbars, rbars, ks, rs):
@@ -408,4 +432,4 @@ if __name__ == "__main__":
         pick(int(sys.argv[2]), int(sys.argv[3]))
     else:
         style = sys.argv[2] if len(sys.argv) > 2 else ""
-        {"engrave": engrave, "read": read, "score": score}[cmd](style)
+        {"engrave": engrave, "read": read, "score": score, "marks": lambda s: score(s, notes=False)}[cmd](style)

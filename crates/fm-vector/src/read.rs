@@ -586,9 +586,19 @@ fn read_pass(
                         && (msg.contains("hairpin")
                             || msg.contains("ottava")
                             || msg.contains("line of dashes"));
+                    // a slur the reading has running off the system's end, from whichever of
+                    // its bars (or through the whole of it, from a system before)
+                    let slur_on = msg.contains("never ends")
+                        && (read.slurs_out.iter().chain(&read.slurs_in_left)).any(|(n, k)| {
+                            let staff = match n.contains('.') {
+                                true => n.clone(),
+                                false => format!("{n}.1"),
+                            };
+                            *k > 0 && msg.contains(&format!("a slur in {staff}/"))
+                        });
                     if open
                         && si != last_system
-                        && (runs_on || msg.contains(&format!("bar {}", read.last_bar)))
+                        && (runs_on || slur_on || msg.contains(&format!("bar {}", read.last_bar)))
                     {
                         Ok(())
                     } else {
@@ -921,6 +931,39 @@ fn starts_by_a_head(x0: f64, cy: f64, heads: &[Glyph], sp: f64) -> bool {
         let d = x0 - h.x1;
         (h.y - cy).abs() < 1.6 * sp && -1.2 * sp < d && d < 1.5 * sp
     })
+}
+
+/// How far a slur's end at `x` stands from a note across the staff. The end stands over (or
+/// under) the middle of the note's heads or, where the slur is on the side the stem points to
+/// (`over` and stemmed up, or under and stemmed down), anywhere between that and the stem:
+/// nothing there, else the way to the nearer of the two.
+fn slur_end_beside(e: &Ev, x: f64, over: bool) -> f64 {
+    let mid = (e.left() + e.right()) / 2.0;
+    let stem = (e.stem.as_ref())
+        .filter(|_| e.up == Some(over))
+        .map_or(mid, |s| s.x);
+    (mid.min(stem) - x).max(x - mid.max(stem)).max(0.0)
+}
+
+/// How far a slur's end at height `y` is from where the slur meets a note: a slur over its
+/// notes meets a note at its top (its highest head, or its stem's end), one under them at its
+/// foot. Of two voices' notes at one beat the slur's is the one its end is nearer.
+fn slur_end_outside(e: &Ev, y: f64, over: bool) -> f64 {
+    let ys = (e.heads.iter().map(|h| h.y)).chain(e.stem.iter().flat_map(|s| [s.y0, s.y1]));
+    let at = match over {
+        true => ys.fold(f64::MAX, f64::min),
+        false => ys.fold(f64::MIN, f64::max),
+    };
+    (y - at).abs()
+}
+
+/// Whether a head stands on the other side of a curve than a tie's own head does: a tie that
+/// arches upwards stands over its head, one that hangs stands under it.
+fn across_the_curve(c: &crate::page::Curve, h: &Glyph, sp: f64) -> bool {
+    match c.over() {
+        true => h.y < c.ya - 0.2 * sp,
+        false => h.y > c.ya + 0.2 * sp,
+    }
 }
 
 /// A curve ends by a head of such a chord: just before a head at its own height, though past
@@ -2368,6 +2411,7 @@ fn read_system(
     let mut slur_stems: BTreeMap<String, Option<bool>> = BTreeMap::new();
     let bot_last = mine.last().unwrap().bottom();
     let mut curve_doubts: Vec<(usize, usize, usize, &'static str)> = Vec::new();
+    let mut curve_no = 0u32;
     let mut ties_found: Vec<(String, i32, i32)> = Vec::new();
     #[allow(clippy::type_complexity)]
     let mut ties_failed: Vec<((usize, usize), (usize, usize), usize)> = Vec::new();
@@ -2398,14 +2442,20 @@ fn read_system(
             if hs.is_empty() {
                 return 1e18;
             }
-            [c.x0, c.x1]
-                .iter()
-                .map(|&x| {
-                    hs.iter()
-                        .map(|h| (h.x0 - x).abs() + (h.y - cy).abs())
-                        .fold(f64::MAX, f64::min)
-                })
-                .sum()
+            // (each end at its own height; an end at the system's edge is by no note: the
+            // curve runs on over it)
+            [
+                (c.x0, c.ya, c.x0 < first_event - sp),
+                (c.x1, c.yb, c.x1 > right - sp),
+            ]
+            .iter()
+            .filter(|e| !e.2)
+            .map(|&(x, y, _)| {
+                hs.iter()
+                    .map(|h| (h.x0 - x).abs() + (h.y - y).abs())
+                    .fold(f64::MAX, f64::min)
+            })
+            .sum()
         };
         let si = (0..mine.len())
             .min_by(|&a, &b| reach(a).total_cmp(&reach(b)))
@@ -2422,13 +2472,17 @@ fn read_system(
         let near_y = |e: &Ev| e.heads.iter().any(|h| (h.y - cy).abs() < 2.2 * sp);
         // of two voices' notes at one end (stemmed up and down at one beat), the one with a head
         // nearer the curve's height
-        let dy = |t: (usize, usize)| {
-            ev(t)
-                .heads
-                .iter()
-                .map(|h| (h.y - cy).abs())
-                .fold(f64::MAX, f64::min)
+        // (a tie that arches upwards stands over its head, one that hangs under it: a head on
+        // the curve's other side is not the one it ties)
+        let aside = |h: &Glyph| {
+            (h.y - cy).abs()
+                + if across_the_curve(c, h, sp) {
+                    3.0 * sp
+                } else {
+                    0.0
+                }
         };
+        let dy = |t: (usize, usize)| ev(t).heads.iter().map(aside).fold(f64::MAX, f64::min);
         let a_all: Vec<(usize, usize)> = notes
             .iter()
             .copied()
@@ -2477,8 +2531,47 @@ fn read_system(
         let bnext = b_all
             .iter()
             .copied()
-            .filter(|&t| ev(t).x < b_x + 1.0 * sp)
+            // (within a head's width: the other voice's note of a second is set beside)
+            .filter(|&t| ev(t).x < b_x + 1.3 * sp)
             .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+        // a slur: from the note at its left end to the note at its right. Its end stands over
+        // (or under) the middle of its note's heads or, on the side its stem is, between
+        // that and the stem: the note is the one the end is by across the staff
+        let over = c.over();
+        let beside = |p: (usize, usize), x: f64| slur_end_beside(ev(p), x, over);
+        // of two voices' notes at one end, the one the end is nearer in height: a slur over its
+        // notes meets a note at its top (its highest head, or its stem's end), one under them at
+        // its foot
+        let outside = |p: (usize, usize), y: f64| slur_end_outside(ev(p), y, over);
+        // (one from the system before: the voice it left, by its note's stem, where that is known)
+        let name = names[si].clone();
+        let incoming = c.x0 < first_event - sp;
+        let from_stem = carry.slur_stems.get(&name).copied().flatten();
+        let unlike_from =
+            |p: (usize, usize)| incoming && from_stem.is_some() && ev(p).up != from_stem;
+        let best_r = (notes.iter().map(|&p| beside(p, c.x1))).fold(f64::MAX, f64::min);
+        let rights = notes
+            .iter()
+            .copied()
+            .filter(|&p| beside(p, c.x1) < best_r + 0.5 * sp)
+            .min_by(|&p, &q| {
+                unlike_from(p)
+                    .cmp(&unlike_from(q))
+                    .then(outside(p, c.yb).total_cmp(&outside(q, c.yb)))
+                    .then(beside(p, c.x1).total_cmp(&beside(q, c.x1)))
+            })
+            .unwrap();
+        let best = (notes.iter().map(|&p| beside(p, c.x0))).fold(f64::MAX, f64::min);
+        let lefts = notes
+            .iter()
+            .copied()
+            .filter(|&p| beside(p, c.x0) < best + 0.5 * sp)
+            .min_by(|&p, &q| {
+                outside(p, c.ya)
+                    .total_cmp(&outside(q, c.ya))
+                    .then(beside(p, c.x0).total_cmp(&beside(q, c.x0)))
+            })
+            .unwrap();
         // a tie that lands on no note (laissez vibrer): the note is left to ring (`-lv`)
         if let Some(a) = a {
             let later = notes.iter().any(|&u| ev(u).x > ev(a).x + 0.5 * sp);
@@ -2498,12 +2591,17 @@ fn read_system(
         }
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
-            // one running off the system's end is a tie only if it is flat and passes over no
-            // other note of its voice (one stemmed the other way is the other voice's)
-            let other_voice =
-                |u: (usize, usize)| matches!((ev(a).up, ev(u).up), (Some(p), Some(q)) if p != q);
+            // one running off the system's end is a tie only if its two ends stand at one
+            // height (a slur's first half rises or falls to the system's end; a long tie
+            // arches as high as a slur) and it passes over no other note of its voice (one
+            // stemmed the other way is the other voice's, and so is any with a stem where
+            // the tied note has none: a whole note's voice has no other note in its bar)
+            let other_voice = |u: (usize, usize)| {
+                matches!((ev(a).up, ev(u).up), (Some(p), Some(q)) if p != q)
+                    || (ev(a).up.is_none() && ev(u).up.is_some())
+            };
             let runs_off = c.x1 > right - 2.0 * sp
-                && c.y1 - c.y0 < 1.5 * sp
+                && c.level(sp)
                 && !notes.iter().any(|&u| {
                     let x = ev(u).x;
                     x > ev(a).x + 0.5 * sp && x < c.x1 - sp && !other_voice(u)
@@ -2531,7 +2629,7 @@ fn read_system(
                         tied_already(p.0)
                             .cmp(&tied_already(q.0))
                             .then(goes_on(q.1).cmp(&goes_on(p.1)))
-                            .then((p.1.y - cy).abs().total_cmp(&(q.1.y - cy).abs()))
+                            .then(aside(p.1).total_cmp(&aside(q.1)))
                     })
                     .unwrap();
                 let hy = ha.y;
@@ -2551,10 +2649,12 @@ fn read_system(
                     });
                 let is_tie = match bnext {
                     None => true,
+                    // (a tie's two ends stand at one height: a curve that slants is a slur's)
                     Some(bn) => {
                         bn != a
                             && ev(bn).heads.iter().any(|h| (h.y - hy).abs() < 0.2 * sp)
                             && next == Some(bn)
+                            && c.level(sp)
                     }
                 };
                 if is_tie {
@@ -2567,6 +2667,13 @@ fn read_system(
                         per_bar[a.0][si][a.1].tie_close.insert(place);
                     }
                     per_bar[a.0][si][a.1].tied.insert(place);
+                    // (should the tie land on no note, the curve is a slur's to the note it
+                    // ends by)
+                    if let Some(bn) = bnext.filter(|_| c.x1 - c.x0 >= 1.2 * sp) {
+                        curve_no += 1;
+                        (per_bar[a.0][si][a.1].tie_curves).insert(place, curve_no);
+                        per_bar[bn.0][si][bn.1].curve_ends.push(curve_no);
+                    }
                     continue;
                 }
             }
@@ -2606,50 +2713,35 @@ fn read_system(
                 curve_doubts.push((bn.0, si, bn.1, crate::doubt::TIE_ENDS));
             }
         }
+        // a small note's curve to a note of full size is the slur of a grace note to the note
+        // it leads to, never a tie: the note at the curve's right end or, where the curve is too
+        // short to reach one, the next (small notes all through are a part printed small)
+        if ev(lefts).grace.is_some() && !incoming && c.x1 < right - sp {
+            let at = notes.iter().position(|&p| p == lefts).unwrap();
+            let next = (notes.get(at + 1).copied())
+                .filter(|&p| p.0 == lefts.0 && ev(p).left() - c.x1 < 2.0 * sp);
+            let to = Some(rights).filter(|&r| r != lefts).or(next);
+            if let Some(to) = to.filter(|&t| ev(t).grace.is_none()) {
+                per_bar[lefts.0][si][lefts.1].slur_open += 1;
+                per_bar[to.0][si][to.1].slur_close += 1;
+                continue;
+            }
+        }
         if c.x1 - c.x0 < 1.2 * sp {
             continue; // a mark too small to be a slur
         }
-        // a slur: from the note at its left end to the note at its right
-        // of two voices' notes at its right end, the one whose head is nearer its height
-        let off_r = |p: (usize, usize)| (ev(p).right() - c.x1).abs();
-        let best_r = notes.iter().map(|&p| off_r(p)).fold(f64::MAX, f64::min);
-        let height = |p: (usize, usize)| {
-            ev(p)
-                .heads
-                .iter()
-                .map(|h| (h.y - h.y.clamp(c.y0, c.y1)).abs())
-                .fold(f64::MAX, f64::min)
-        };
-        // (one from the system before: the voice it left, by its note's stem, where that is known)
-        let name = names[si].clone();
-        let incoming = c.x0 < first_event - sp;
-        let from_stem = carry.slur_stems.get(&name).copied().flatten();
-        let unlike_from =
-            |p: (usize, usize)| incoming && from_stem.is_some() && ev(p).up != from_stem;
-        let rights = notes
-            .iter()
-            .copied()
-            .filter(|&p| off_r(p) < best_r + 0.5 * sp)
-            .min_by(|&p, &q| {
-                unlike_from(p)
-                    .cmp(&unlike_from(q))
-                    .then(height(p).total_cmp(&height(q)))
-                    .then(off_r(p).total_cmp(&off_r(q)))
-            })
-            .unwrap();
-        // of two voices' notes at its left end, the one stemmed as the note at its right
-        let off = |p: (usize, usize)| (ev(p).x - c.x0).abs();
-        let best = notes.iter().map(|&p| off(p)).fold(f64::MAX, f64::min);
-        let lefts = notes
-            .iter()
-            .copied()
-            .filter(|&p| off(p) < best + 0.5 * sp)
-            .min_by(|&p, &q| {
-                let unlike = |t: (usize, usize)| ev(t).up != ev(rights).up;
-                unlike(p).cmp(&unlike(q)).then(off(p).total_cmp(&off(q)))
-            })
-            .unwrap();
         if incoming {
+            // (a level curve to a note the system before left tied is that tie's second half)
+            let e = ev(rights);
+            let tied_in = c.level(sp)
+                && (e.heads.iter().zip(&e.place_of)).any(|(h, p)| {
+                    (h.y - cy).abs() < 1.6 * sp
+                        && (carry.ties.iter())
+                            .any(|((n, _), t)| *n == names[si] && t.contains_key(p))
+                });
+            if tied_in {
+                continue;
+            }
             // it comes from the system before (else it is a tie's second half)
             if let Some(k) = slurs_in.get_mut(&name).filter(|k| **k > 0) {
                 *k -= 1;
@@ -2663,11 +2755,39 @@ fn read_system(
             *slurs_out.entry(name).or_default() += 1; // it goes on into the next system
             continue;
         }
-        if rights == lefts {
+        // an end that stands by a note of the part's other staff, and by no note of its own
+        // or much nearer the other's in height, is that note's: a slur from one staff of a
+        // piano to the other
+        let part_of = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+        let all = &per_bar;
+        let across = |(x, y): (f64, f64), own: (usize, usize)| -> (usize, (usize, usize)) {
+            let own_off = match beside(own, x) < 0.75 * sp {
+                true => outside(own, y),
+                false => f64::MAX,
+            };
+            let by = |&(j, (b, k)): &(usize, (usize, usize))| {
+                let e = &all[b][j][k];
+                (slur_end_beside(e, x, over), slur_end_outside(e, y, over))
+            };
+            (0..mine.len())
+                .filter(|&j| j != si && part_of(&names[j]) == part_of(&names[si]))
+                .flat_map(|j| {
+                    (0..groups.len())
+                        .flat_map(move |b| (0..all[b][j].len()).map(move |k| (j, (b, k))))
+                })
+                .filter(|&(j, (b, k))| all[b][j][k].is_note())
+                .filter(|t| by(t).0 < 0.25 * sp && by(t).1 < 2.5 * sp)
+                .filter(|t| by(t).1 + 1.0 * sp < own_off)
+                .min_by(|p, q| by(p).1.total_cmp(&by(q).1))
+                .unwrap_or((si, own))
+        };
+        let (sl, lefts) = across((c.x0, c.ya), lefts);
+        let (sr, rights) = across((c.x1, c.yb), rights);
+        if (sl, lefts) == (sr, rights) {
             continue;
         }
-        per_bar[lefts.0][si][lefts.1].slur_open += 1;
-        per_bar[rights.0][si][rights.1].slur_close += 1;
+        per_bar[lefts.0][sl][lefts.1].slur_open += 1;
+        per_bar[rights.0][sr][rights.1].slur_close += 1;
     }
     // a tie into the system whose note the system before did not leave tied: its place as the
     // bar before left it. The curves into one chord take its heads in order of height (the
@@ -2823,6 +2943,7 @@ fn read_system(
         right,
         first_event,
         ceiling,
+        floor,
         sung,
     };
     for &(i, x, c) in &clef_marks {
@@ -3387,6 +3508,11 @@ fn read_system(
                 blank_if_bar_rest(vs, if pickup || short { held * whole } else { whole });
             }
         }
+        // the pedal's marks, into the voices as read
+        let pedals: Vec<&marks::PedalMark> = placed.pedals.iter().filter(|m| m.bar == b).collect();
+        let unread_here =
+            |i: usize| (carry.unread.iter()).any(|u| u.bar == number && u.staff == names[i]);
+        marks::write_pedals(&mut voices_per_staff, &pedals, &unread_here, 0.8 * sp);
         let mut staves = Vec::new();
         let printed_by_staff = printed_on_each_staff(&voices_per_staff, names);
         for (i, vs) in voices_per_staff.into_iter().enumerate() {
@@ -4873,6 +4999,113 @@ mod tests {
         assert!(!curve_ends_by((10.6, 17.5, 19.1), &head, 1.0));
         assert!(!curve_ends_by((12.4, 18.3, 19.27), &head, 1.0));
         assert!(!curve_ends_by((10.6, 18.7, 19.98), &head, 1.0));
+    }
+
+    #[test]
+    fn a_slurs_end_is_by_the_note_whose_middle_or_stem_it_stands_at() {
+        // two notes set close (sixteenths), both stemmed up, the stem at the head's right edge
+        let note = |x: f64, stem: Option<crate::page::VLine>, up: Option<bool>| {
+            let head = Glyph {
+                code: 0xE0A4,
+                x0: x,
+                x1: x + 1.2,
+                y: 20.0,
+                size: 4.0,
+            };
+            Ev::new(vec![head], stem, up)
+        };
+        let stem = |x: f64| {
+            Some(crate::page::VLine {
+                x,
+                y0: 16.5,
+                y1: 20.0,
+                w: 0.1,
+            })
+        };
+        let first = note(10.0, stem(11.2), Some(true));
+        let second = note(11.8, stem(13.0), Some(true));
+        // a slur over them that starts just past the first's stem is nearer the first
+        let (a, b) = (
+            slur_end_beside(&first, 11.3, true),
+            slur_end_beside(&second, 11.3, true),
+        );
+        assert!((a - 0.1).abs() < 1e-9 && (b - 1.1).abs() < 1e-9 && a < b);
+        // between the middle (10.6) and the stem: right at the note
+        assert_eq!(slur_end_beside(&first, 10.9, true), 0.0);
+        // a slur under an up stem has only the middle to stand at
+        assert!((slur_end_beside(&first, 11.2, false) - 0.6).abs() < 1e-9);
+        // a note with no stem: the middle only
+        let bare = note(10.0, None, None);
+        assert!((slur_end_beside(&bare, 11.2, true) - 0.6).abs() < 1e-9);
+        assert_eq!(slur_end_beside(&bare, 10.6, false), 0.0);
+    }
+
+    #[test]
+    fn of_two_voices_notes_a_slurs_end_takes_the_one_it_is_nearer_in_height() {
+        let head = |y: f64| Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y,
+            size: 4.0,
+        };
+        let stem = |y0: f64, y1: f64| {
+            Some(crate::page::VLine {
+                x: 11.2,
+                y0,
+                y1,
+                w: 0.1,
+            })
+        };
+        let up = Ev::new(vec![head(20.0)], stem(16.5, 20.0), Some(true));
+        let down = Ev::new(vec![head(22.0)], stem(22.0, 25.5), Some(false));
+        // over: the end at 16.0 meets the up-stem note's stem end, 0.5 off, not the other's head
+        let (a, b) = (
+            slur_end_outside(&up, 16.0, true),
+            slur_end_outside(&down, 16.0, true),
+        );
+        assert!((a - 0.5).abs() < 1e-9 && (b - 6.0).abs() < 1e-9);
+        // under: the end at 26.0 meets the down-stem note's stem end
+        let (a, b) = (
+            slur_end_outside(&down, 26.0, false),
+            slur_end_outside(&up, 26.0, false),
+        );
+        assert!((a - 0.5).abs() < 1e-9 && (b - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_ties_head_is_on_the_curves_own_side() {
+        let head = |y: f64| Glyph {
+            code: 0xE0A4,
+            x0: 10.0,
+            x1: 11.2,
+            y,
+            size: 4.0,
+        };
+        // a curve that arches up stands over its head: one above its end is across it
+        let over = crate::page::Curve {
+            x0: 10.0,
+            y0: 17.0,
+            x1: 20.0,
+            y1: 18.0,
+            ya: 18.0,
+            yb: 18.0,
+        };
+        assert!(over.over());
+        assert!(!across_the_curve(&over, &head(18.7), 1.0));
+        assert!(across_the_curve(&over, &head(17.0), 1.0));
+        // one that hangs stands under its head
+        let hung = crate::page::Curve {
+            x0: 10.0,
+            y0: 22.0,
+            x1: 20.0,
+            y1: 23.0,
+            ya: 22.0,
+            yb: 22.0,
+        };
+        assert!(!hung.over());
+        assert!(!across_the_curve(&hung, &head(21.3), 1.0));
+        assert!(across_the_curve(&hung, &head(23.0), 1.0));
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
