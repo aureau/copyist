@@ -1,11 +1,28 @@
 //! The score model (`docs/design/score-model.md`): a score as typed data, with `.fmn` text as
 //! one way to say it and MusicXML as one way to write it.
 //!
-//! So far it holds what the `.fmn` compiler (`fm-transcribe`) parses a text into: the types of
-//! [`model`], as that compiler has always held them, now public and in a crate of their own.
-//! The parser, the placing of each bar and the MusicXML writer are still `fm-transcribe`'s.
+//! It holds the types of [`model`], and now also the `.fmn` parser and the placing of each
+//! bar ([`fmn`]), what is worked out from a score ([`derive`]) and the MusicXML writer
+//! ([`musicxml`]). `fm-transcribe` is a face over them.
 
+pub mod derive;
+pub mod fmn;
 pub mod model;
+pub mod musicxml;
 mod q;
+mod tables;
 
 pub use q::{gcd, lcm, Q};
+
+/// Everything the crate's modules share, for `use crate::all::*;`.
+mod all {
+    pub(crate) use crate::derive::*;
+    pub(crate) use crate::fmn::parse::*;
+    pub(crate) use crate::fmn::place::*;
+    pub(crate) use crate::model::*;
+    pub(crate) use crate::musicxml::*;
+    pub(crate) use crate::q::*;
+    pub(crate) use crate::tables::*;
+    pub(crate) use std::fmt::Write as _;
+    pub(crate) use std::ops::{Add as _, Mul as _};
+}

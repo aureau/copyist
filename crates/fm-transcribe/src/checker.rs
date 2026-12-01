@@ -11,8 +11,10 @@
 //! nothing else. Where the text changes something the checkpoint was taken under (an earlier
 //! line altered, a line that is not a bar's), it compiles the whole.
 
-use super::{compile, finish_place, parse_line, place_bars, strip_comment, Bar, PlaceState, Score};
+use crate::compile;
 use anyhow::{Context, Result};
+use fm_score::fmn::{finish_place, parse_line, place_bars, strip_comment, PlaceState};
+use fm_score::model::{Bar, Score};
 
 /// What the document says outside its bars, as text: if it is the same after more lines, the
 /// bars placed under it were placed as the whole text would have placed them.
@@ -109,10 +111,7 @@ impl Checker {
         let new = &prefix[self.text.len()..];
         if !new.is_empty() || self.at.is_none() {
             let mut at = self.at.take().unwrap_or_else(|| Checkpoint {
-                doc: Score {
-                    key: (0, "major".into()),
-                    ..Score::default()
-                },
+                doc: Score::new(),
                 pending: None,
                 placed: 0,
                 state: None,

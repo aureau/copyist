@@ -1,4 +1,4 @@
-use super::*;
+use crate::all::*;
 use anyhow::{bail, Result};
 
 /// The clefs by name: (name, sign, line, the octaves its 8 or 15 moves it).

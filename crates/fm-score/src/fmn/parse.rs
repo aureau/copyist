@@ -1,4 +1,4 @@
-use super::*;
+use crate::all::*;
 use anyhow::{anyhow, bail, Context, Result};
 
 /// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
@@ -80,7 +80,9 @@ pub(crate) fn parse_target(s: &str, doc: &Score) -> Result<VoiceKey> {
     Ok((id.to_owned(), staff, voice))
 }
 
-pub(crate) fn parse(text: &str, doc: &mut Score) -> Result<()> {
+/// The lines of a `.fmn` text taken into a score, one after another: what the text says, with
+/// nothing yet checked between the lines (a bar's fill, a tie's landing: `place_bars`).
+pub fn parse_lines(text: &str, doc: &mut Score) -> Result<()> {
     let mut bar: Option<Bar> = None;
     for (i, raw) in text.lines().enumerate() {
         let ln = i + 1;
@@ -103,7 +105,7 @@ pub(crate) fn parse(text: &str, doc: &mut Score) -> Result<()> {
 
 /// `#` starts a comment at the line's start or after a space, except inside
 /// quotes; inside a word it is a sharp (`\chord:F#7`, `\fig:#6`).
-pub(crate) fn strip_comment(s: &str) -> &str {
+pub fn strip_comment(s: &str) -> &str {
     let mut quoted = false;
     let mut prev = ' ';
     for (i, c) in s.char_indices() {
@@ -117,12 +119,7 @@ pub(crate) fn strip_comment(s: &str) -> &str {
     s
 }
 
-pub(crate) fn parse_line(
-    line: &str,
-    ln: usize,
-    doc: &mut Score,
-    bar: &mut Option<Bar>,
-) -> Result<()> {
+pub fn parse_line(line: &str, ln: usize, doc: &mut Score, bar: &mut Option<Bar>) -> Result<()> {
     let (word, rest) = match line.find(char::is_whitespace) {
         Some(i) => (&line[..i], line[i..].trim()),
         None => (line, ""),

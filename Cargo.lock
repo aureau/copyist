@@ -102,6 +102,9 @@ dependencies = [
 [[package]]
 name = "fm-score"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
 
 [[package]]
 name = "fm-transcribe"

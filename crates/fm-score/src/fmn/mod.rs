@@ -1,0 +1,24 @@
+//! `.fmn` text into a `Score`: its lines parsed, then its bars placed one after another (each
+//! voice fills its bar, ties, slurs, hairpins and lines paired, words given to their notes).
+
+pub(crate) mod parse;
+pub(crate) mod place;
+
+pub use parse::{parse_line, parse_lines, strip_comment};
+pub use place::{check_and_place, finish_place, place_bars, PlaceState};
+
+use crate::model::Score;
+
+/// A `.fmn` text as a score, or why it is not one: the refusal's sentence, as `fm-transcribe`'s
+/// `compile` has always said it. With the score come the warnings: what was left out and said.
+///
+/// The bars are placed one after another, each wholly before the next is looked at (its fill
+/// checked, its ties, slurs and lines paired, its accidentals, beams and stems worked out, its
+/// words given to their notes), so the first refusal is the first bar's.
+pub fn parse(text: &str) -> anyhow::Result<(Score, Vec<String>)> {
+    let mut score = Score::new();
+    parse_lines(text, &mut score)?;
+    let mut warnings = Vec::new();
+    check_and_place(&mut score, &mut warnings)?;
+    Ok((score, warnings))
+}

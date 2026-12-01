@@ -14,34 +14,22 @@
 //! so a committed `score.musicxml` is checked against its `.fmn` by
 //! `tests/transcribed.rs`.
 
-use std::fmt::Write as _;
-use std::ops::{Add as _, Mul as _};
-
 use anyhow::Result;
+use fm_score::model::Kind;
+use fm_score::{fmn, musicxml};
 
 mod checker;
 #[cfg(test)]
 mod gap_tests;
 #[cfg(feature = "keep")]
 pub mod keep;
-mod parse;
-mod place;
 mod rewrite;
-mod tables;
 #[cfg(test)]
 mod tests;
-mod write;
 pub use checker::Checker;
+pub use fm_score::musicxml::is_chord_symbol;
 pub use fm_score::Q;
 pub use rewrite::{replace_bars, BarText};
-pub use write::is_chord_symbol;
-
-use fm_score::model::*;
-use fm_score::{gcd, lcm};
-use parse::*;
-use place::*;
-use tables::*;
-use write::*;
 
 /// What the compiler made, with what is worth saying about it.
 pub struct Compiled {
@@ -61,14 +49,8 @@ pub fn compile(text: &str) -> Result<Compiled> {
 }
 
 fn compile_text(text: &str) -> Result<Compiled> {
-    let mut doc = Score {
-        key: (0, "major".into()),
-        ..Score::default()
-    };
-    parse(text, &mut doc)?;
-    let mut warnings = Vec::new();
-    check_and_place(&mut doc, &mut warnings)?;
-    let musicxml = write(&doc)?;
+    let (doc, warnings) = fmn::parse(text)?;
+    let musicxml = musicxml::write(&doc)?;
     #[cfg(test)]
     tests::keep(text, &musicxml);
     let syllables = doc

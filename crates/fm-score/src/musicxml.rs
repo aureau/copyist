@@ -1,4 +1,6 @@
-use super::*;
+//! A `Score` written as MusicXML.
+
+use crate::all::*;
 use anyhow::{anyhow, bail, Result};
 
 /// What a bar states for each staff of a part (a key, a time): at the first bar what holds
@@ -112,14 +114,20 @@ pub(crate) fn type_name(base: u32) -> &'static str {
     }
 }
 
-pub(crate) fn write(doc: &Score) -> Result<String> {
-    let divisions = doc
-        .notes
+/// The divisions of a quarter note a score is written in: the fewest in which every note's
+/// length and place is a whole number.
+pub fn divisions(doc: &Score) -> i64 {
+    doc.notes
         .iter()
         .map(|n| n.dur.d())
         .chain(doc.notes.iter().map(|n| n.onset.d()))
-        .fold(1, lcm);
-    let dur = |q: Q| -> i64 { q.n() * (divisions / q.d()) };
+        .fold(1, lcm)
+}
+
+/// A score as MusicXML: its head, then each part's measures one after another
+/// ([`write_measure`]).
+pub fn write(doc: &Score) -> Result<String> {
+    let divisions = divisions(doc);
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     x.push_str("<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n");
@@ -226,259 +234,274 @@ pub(crate) fn write(doc: &Score) -> Result<String> {
     }
     x.push_str("  </part-list>\n");
 
-    let header_keys = Held::new(doc.key.clone(), &doc.own_keys);
-    let header_times = doc.time.map(|t| Held::new(t, &doc.own_times));
-    for (pi, p) in doc.parts.iter().enumerate() {
+    for pi in 0..doc.parts.len() {
         let _ = writeln!(x, "  <part id=\"P{}\">", pi + 1);
-        // the part's drums by place, as the instruments its notes name
-        let drums: Vec<(DrumPlace, String)> = doc
-            .drums
-            .iter()
-            .filter(|d| d.0 == p.id)
-            .enumerate()
-            .map(|(k, d)| (d.1, format!("P{}-D{}", pi + 1, k + 1)))
-            .chain(
-                doc.drums
-                    .iter()
-                    .any(|d| d.0 == p.id)
-                    .then(|| (('-', 0, None), format!("P{}-I1", pi + 1))),
-            )
-            .collect();
-        for (bi, bar) in doc.bars.iter().enumerate() {
-            let implicit = if bar.pickup { " implicit=\"yes\"" } else { "" };
-            let _ = writeln!(x, "    <measure number=\"{}\"{implicit}>", bar.number);
-            if bar.new_page {
-                x.push_str("      <print new-page=\"yes\"/>\n");
-            } else if bar.new_system {
-                x.push_str("      <print new-system=\"yes\"/>\n");
-            }
-            // an ending starts where the bar before is in no ending or another,
-            // and ends where the bar after is
-            let ending_starts =
-                bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending);
-            let ending_ends =
-                bar.ending.is_some() && doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending);
-            let start_mark = match (&bar.ending, ending_starts) {
-                (Some(n), true) => format!("<ending number=\"{n}\" type=\"start\">{n}.</ending>"),
-                _ => String::new(),
-            };
-            if bar.left == Some("repeat-start") {
-                let _ = writeln!(x, "      <barline location=\"left\"><bar-style>heavy-light</bar-style>{start_mark}<repeat direction=\"forward\"/></barline>");
-            } else if !start_mark.is_empty() {
-                let _ = writeln!(x, "      <barline location=\"left\">{start_mark}</barline>");
-            }
-            // attributes
-            let mut attrs = String::new();
-            if bi == 0 {
-                let _ = write!(attrs, "<divisions>{divisions}</divisions>");
-            }
-            // the key and the time: the part's, or each staff's where they have their own
-            let first = bi == 0;
-            let keys = stated(
-                first.then_some(&header_keys),
-                bar.key.as_ref(),
-                &bar.own_keys,
-                p,
-            );
-            attrs.push_str(&per_staff(&keys, |(f, m), n| key_xml(*f, m, n)));
-            let times = stated(
-                header_times.as_ref().filter(|_| first),
-                bar.time.as_ref(),
-                &bar.own_times,
-                p,
-            );
-            attrs.push_str(&per_staff(&times, |t, n| {
-                let symbol = t
-                    .symbol
-                    .map(|s| format!(" symbol=\"{s}\""))
-                    .unwrap_or_default();
-                if t.unmeasured() {
-                    return format!("<time{}><senza-misura/></time>", number_attr(n));
-                }
-                format!(
-                    "<time{}{symbol}><beats>{}</beats><beat-type>{}</beat-type></time>",
-                    number_attr(n),
-                    t.beats_text(),
-                    t.beat_type
-                )
-            }));
-            if bi == 0 && p.staves > 1 {
-                let _ = write!(attrs, "<staves>{}</staves>", p.staves);
-            }
-            for st in 1..=p.staves {
-                let c = if bi == 0 {
-                    bar.clefs
-                        .iter()
-                        .chain(doc.clefs.iter())
-                        .find(|c| c.0 == p.id && c.1 == st)
-                        .map(|c| c.2)
-                        .or(Some(if p.drums {
-                            clef_named("percussion")?
-                        } else if p.staves > 1 && st == 2 {
-                            clef_named("bass")?
-                        } else {
-                            clef_named("treble")?
-                        }))
-                } else {
-                    bar.clefs
-                        .iter()
-                        .find(|c| c.0 == p.id && c.1 == st)
-                        .map(|c| c.2)
-                };
-                if let Some(c) = c {
-                    attrs.push_str(&clef_xml(c, if p.staves > 1 { Some(st) } else { None }));
-                }
-            }
-            if bi == 0 {
-                // the staves' lines and strings, then what a transposing part sounds
-                for (_, st, lines, tuning) in doc.staff_details.iter().filter(|d| d.0 == p.id) {
-                    let _ = write!(
-                        attrs,
-                        "<staff-details{}><staff-lines>{}</staff-lines>",
-                        number_attr((p.staves > 1).then_some(*st)),
-                        lines.unwrap_or(tuning.len() as u8)
-                    );
-                    for (i, t) in tuning.iter().enumerate() {
-                        let alter = if t.alter != 0 {
-                            format!("<tuning-alter>{}</tuning-alter>", t.alter)
-                        } else {
-                            String::new()
-                        };
-                        let _ = write!(
-                            attrs,
-                            "<staff-tuning line=\"{}\"><tuning-step>{}</tuning-step>{alter}<tuning-octave>{}</tuning-octave></staff-tuning>",
-                            i + 1,
-                            t.step,
-                            t.octave
-                        );
-                    }
-                    attrs.push_str("</staff-details>");
-                }
-                if let Some((diatonic, chromatic)) = p.transpose {
-                    // (whole octaves apart, as MusicXML has them)
-                    let octaves = chromatic / 12;
-                    let _ = write!(
-                        attrs,
-                        "<transpose><diatonic>{}</diatonic><chromatic>{}</chromatic>",
-                        diatonic - 7 * octaves,
-                        chromatic - 12 * octaves
-                    );
-                    if octaves != 0 {
-                        let _ = write!(attrs, "<octave-change>{octaves}</octave-change>");
-                    }
-                    attrs.push_str("</transpose>");
-                }
-            }
-            if !attrs.is_empty() {
-                let _ = writeln!(x, "      <attributes>{attrs}</attributes>");
-            }
-            // the signs on the first part (the score's structure is the first part's)
-            if pi == 0 {
-                for j in bar.jumps.iter().filter(|j| j.at_start()) {
-                    x.push_str(&jump_xml(*j));
-                }
-            }
-            // tempo on the first part's first staff
-            let tempo = if bi == 0 {
-                bar.tempo.clone().or(doc.tempo.clone())
-            } else {
-                bar.tempo.clone()
-            };
-            if pi == 0 {
-                if let Some((words, bpm)) = tempo {
-                    let staff = if p.staves > 1 { "<staff>1</staff>" } else { "" };
-                    x.push_str(&tempo_xml(&words, bpm, staff));
-                }
-            }
-            let voices: Vec<(&VoiceKey, &Vec<Item>)> =
-                bar.voices.iter().filter(|(k, _)| k.0 == p.id).collect();
-            let mut first = true;
-            let mut prev_total = Q::ZERO;
-            for (vk, items) in voices {
-                let mv = (vk.1 as u32 - 1) * 4 + vk.2 as u32;
-                let staff = if p.staves > 1 { Some(vk.1) } else { None };
-                let total: Q = items.iter().fold(Q::ZERO, |a, i| match i {
-                    Item::Note(n) => a.add(doc.notes[*n].dur),
-                    _ => a,
-                });
-                if !first {
-                    // back to the bar's start for the next voice (over what the voice before
-                    // lasted: staves with times of their own differ)
-                    let _ = writeln!(
-                        x,
-                        "      <backup><duration>{}</duration></backup>",
-                        dur(prev_total)
-                    );
-                }
-                first = false;
-                prev_total = total;
-                let mut pos = Q::ZERO;
-                for (ii, it) in items.iter().enumerate() {
-                    match it {
-                        Item::Dir(d) => {
-                            if d.at != pos {
-                                bail!("internal: a mark out of place");
-                            }
-                            // (the number of the hairpin, the line of dashes or the ottava
-                            // line it starts or ends)
-                            let span = doc.spans.of_mark(&(bi, vk.clone(), ii));
-                            write_dir(&mut x, d, mv, staff, span.map(|s| s.number));
-                        }
-                        Item::Note(n) => {
-                            let ev = &doc.notes[*n];
-                            write_note(&mut x, (*n, doc), mv, staff, &dur, p, &drums)?;
-                            pos = pos.add(ev.dur);
-                        }
-                    }
-                }
-                if pos.lt(total) {
-                    bail!("internal: a voice short of its length");
-                }
-            }
-            if pi == 0 {
-                for j in bar.jumps.iter().filter(|j| !j.at_start()) {
-                    x.push_str(&jump_xml(*j));
-                }
-            }
-            // an ending closed with a hook where it repeats, open where it does not
-            let end_mark = match (&bar.ending, ending_ends) {
-                (Some(n), true) => {
-                    let kind = if bar.right == Some("repeat-end") {
-                        "stop"
-                    } else {
-                        "discontinue"
-                    };
-                    format!("<ending number=\"{n}\" type=\"{kind}\"/>")
-                }
-                _ => String::new(),
-            };
-            // a repeat closing an ending of several passes ("1, 2") is taken
-            // that many times, and the music goes on to the next ending after
-            let times = bar
-                .ending
-                .as_deref()
-                .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
-                .filter(|&last| last >= 2)
-                .map(|last| format!(" times=\"{}\"", last + 1))
-                .unwrap_or_default();
-            if let Some(r) = bar.right {
-                let inner = match r {
-                    "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
-                    "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
-                    _ => format!(
-                        "<bar-style>light-heavy</bar-style>{end_mark}<repeat direction=\"backward\"{times}/>"
-                    ),
-                };
-                let _ = writeln!(x, "      <barline location=\"right\">{inner}</barline>");
-            } else if !end_mark.is_empty() {
-                let _ = writeln!(x, "      <barline location=\"right\">{end_mark}</barline>");
-            }
-            x.push_str("    </measure>\n");
+        for bi in 0..doc.bars.len() {
+            write_measure(&mut x, doc, pi, bi, divisions)?;
         }
         x.push_str("  </part>\n");
     }
     x.push_str("</score-partwise>\n");
     Ok(x)
+}
+
+/// One part's measure of one bar, from `<measure>` to `</measure>`, in `divisions` to the
+/// quarter note. It reads the score and what was worked out for it, and nothing of the
+/// measures written before it.
+pub fn write_measure(
+    x: &mut String,
+    doc: &Score,
+    pi: usize,
+    bi: usize,
+    divisions: i64,
+) -> Result<()> {
+    let (p, bar) = (&doc.parts[pi], &doc.bars[bi]);
+    let dur = |q: Q| -> i64 { q.n() * (divisions / q.d()) };
+    let header_keys = Held::new(doc.key.clone(), &doc.own_keys);
+    let header_times = doc.time.map(|t| Held::new(t, &doc.own_times));
+    // the part's drums by place, as the instruments its notes name
+    let drums: Vec<(DrumPlace, String)> = doc
+        .drums
+        .iter()
+        .filter(|d| d.0 == p.id)
+        .enumerate()
+        .map(|(k, d)| (d.1, format!("P{}-D{}", pi + 1, k + 1)))
+        .chain(
+            doc.drums
+                .iter()
+                .any(|d| d.0 == p.id)
+                .then(|| (('-', 0, None), format!("P{}-I1", pi + 1))),
+        )
+        .collect();
+    let implicit = if bar.pickup { " implicit=\"yes\"" } else { "" };
+    let _ = writeln!(x, "    <measure number=\"{}\"{implicit}>", bar.number);
+    if bar.new_page {
+        x.push_str("      <print new-page=\"yes\"/>\n");
+    } else if bar.new_system {
+        x.push_str("      <print new-system=\"yes\"/>\n");
+    }
+    // an ending starts where the bar before is in no ending or another,
+    // and ends where the bar after is
+    let ending_starts = bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending);
+    let ending_ends =
+        bar.ending.is_some() && doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending);
+    let start_mark = match (&bar.ending, ending_starts) {
+        (Some(n), true) => format!("<ending number=\"{n}\" type=\"start\">{n}.</ending>"),
+        _ => String::new(),
+    };
+    if bar.left == Some("repeat-start") {
+        let _ = writeln!(x, "      <barline location=\"left\"><bar-style>heavy-light</bar-style>{start_mark}<repeat direction=\"forward\"/></barline>");
+    } else if !start_mark.is_empty() {
+        let _ = writeln!(x, "      <barline location=\"left\">{start_mark}</barline>");
+    }
+    // attributes
+    let mut attrs = String::new();
+    if bi == 0 {
+        let _ = write!(attrs, "<divisions>{divisions}</divisions>");
+    }
+    // the key and the time: the part's, or each staff's where they have their own
+    let first = bi == 0;
+    let keys = stated(
+        first.then_some(&header_keys),
+        bar.key.as_ref(),
+        &bar.own_keys,
+        p,
+    );
+    attrs.push_str(&per_staff(&keys, |(f, m), n| key_xml(*f, m, n)));
+    let times = stated(
+        header_times.as_ref().filter(|_| first),
+        bar.time.as_ref(),
+        &bar.own_times,
+        p,
+    );
+    attrs.push_str(&per_staff(&times, |t, n| {
+        let symbol = t
+            .symbol
+            .map(|s| format!(" symbol=\"{s}\""))
+            .unwrap_or_default();
+        if t.unmeasured() {
+            return format!("<time{}><senza-misura/></time>", number_attr(n));
+        }
+        format!(
+            "<time{}{symbol}><beats>{}</beats><beat-type>{}</beat-type></time>",
+            number_attr(n),
+            t.beats_text(),
+            t.beat_type
+        )
+    }));
+    if bi == 0 && p.staves > 1 {
+        let _ = write!(attrs, "<staves>{}</staves>", p.staves);
+    }
+    for st in 1..=p.staves {
+        let c = if bi == 0 {
+            bar.clefs
+                .iter()
+                .chain(doc.clefs.iter())
+                .find(|c| c.0 == p.id && c.1 == st)
+                .map(|c| c.2)
+                .or(Some(if p.drums {
+                    clef_named("percussion")?
+                } else if p.staves > 1 && st == 2 {
+                    clef_named("bass")?
+                } else {
+                    clef_named("treble")?
+                }))
+        } else {
+            bar.clefs
+                .iter()
+                .find(|c| c.0 == p.id && c.1 == st)
+                .map(|c| c.2)
+        };
+        if let Some(c) = c {
+            attrs.push_str(&clef_xml(c, if p.staves > 1 { Some(st) } else { None }));
+        }
+    }
+    if bi == 0 {
+        // the staves' lines and strings, then what a transposing part sounds
+        for (_, st, lines, tuning) in doc.staff_details.iter().filter(|d| d.0 == p.id) {
+            let _ = write!(
+                attrs,
+                "<staff-details{}><staff-lines>{}</staff-lines>",
+                number_attr((p.staves > 1).then_some(*st)),
+                lines.unwrap_or(tuning.len() as u8)
+            );
+            for (i, t) in tuning.iter().enumerate() {
+                let alter = if t.alter != 0 {
+                    format!("<tuning-alter>{}</tuning-alter>", t.alter)
+                } else {
+                    String::new()
+                };
+                let _ = write!(
+                        attrs,
+                        "<staff-tuning line=\"{}\"><tuning-step>{}</tuning-step>{alter}<tuning-octave>{}</tuning-octave></staff-tuning>",
+                        i + 1,
+                        t.step,
+                        t.octave
+                    );
+            }
+            attrs.push_str("</staff-details>");
+        }
+        if let Some((diatonic, chromatic)) = p.transpose {
+            // (whole octaves apart, as MusicXML has them)
+            let octaves = chromatic / 12;
+            let _ = write!(
+                attrs,
+                "<transpose><diatonic>{}</diatonic><chromatic>{}</chromatic>",
+                diatonic - 7 * octaves,
+                chromatic - 12 * octaves
+            );
+            if octaves != 0 {
+                let _ = write!(attrs, "<octave-change>{octaves}</octave-change>");
+            }
+            attrs.push_str("</transpose>");
+        }
+    }
+    if !attrs.is_empty() {
+        let _ = writeln!(x, "      <attributes>{attrs}</attributes>");
+    }
+    // the signs on the first part (the score's structure is the first part's)
+    if pi == 0 {
+        for j in bar.jumps.iter().filter(|j| j.at_start()) {
+            x.push_str(&jump_xml(*j));
+        }
+    }
+    // tempo on the first part's first staff
+    let tempo = if bi == 0 {
+        bar.tempo.clone().or(doc.tempo.clone())
+    } else {
+        bar.tempo.clone()
+    };
+    if pi == 0 {
+        if let Some((words, bpm)) = tempo {
+            let staff = if p.staves > 1 { "<staff>1</staff>" } else { "" };
+            x.push_str(&tempo_xml(&words, bpm, staff));
+        }
+    }
+    let voices: Vec<(&VoiceKey, &Vec<Item>)> =
+        bar.voices.iter().filter(|(k, _)| k.0 == p.id).collect();
+    let mut first = true;
+    let mut prev_total = Q::ZERO;
+    for (vk, items) in voices {
+        let mv = (vk.1 as u32 - 1) * 4 + vk.2 as u32;
+        let staff = if p.staves > 1 { Some(vk.1) } else { None };
+        let total: Q = items.iter().fold(Q::ZERO, |a, i| match i {
+            Item::Note(n) => a.add(doc.notes[*n].dur),
+            _ => a,
+        });
+        if !first {
+            // back to the bar's start for the next voice (over what the voice before
+            // lasted: staves with times of their own differ)
+            let _ = writeln!(
+                x,
+                "      <backup><duration>{}</duration></backup>",
+                dur(prev_total)
+            );
+        }
+        first = false;
+        prev_total = total;
+        let mut pos = Q::ZERO;
+        for (ii, it) in items.iter().enumerate() {
+            match it {
+                Item::Dir(d) => {
+                    if d.at != pos {
+                        bail!("internal: a mark out of place");
+                    }
+                    // (the number of the hairpin, the line of dashes or the ottava
+                    // line it starts or ends)
+                    let span = doc.spans.of_mark(&(bi, vk.clone(), ii));
+                    write_dir(x, d, mv, staff, span.map(|s| s.number));
+                }
+                Item::Note(n) => {
+                    let ev = &doc.notes[*n];
+                    write_note(x, (*n, doc), mv, staff, &dur, p, &drums)?;
+                    pos = pos.add(ev.dur);
+                }
+            }
+        }
+        if pos.lt(total) {
+            bail!("internal: a voice short of its length");
+        }
+    }
+    if pi == 0 {
+        for j in bar.jumps.iter().filter(|j| !j.at_start()) {
+            x.push_str(&jump_xml(*j));
+        }
+    }
+    // an ending closed with a hook where it repeats, open where it does not
+    let end_mark = match (&bar.ending, ending_ends) {
+        (Some(n), true) => {
+            let kind = if bar.right == Some("repeat-end") {
+                "stop"
+            } else {
+                "discontinue"
+            };
+            format!("<ending number=\"{n}\" type=\"{kind}\"/>")
+        }
+        _ => String::new(),
+    };
+    // a repeat closing an ending of several passes ("1, 2") is taken
+    // that many times, and the music goes on to the next ending after
+    let times = bar
+        .ending
+        .as_deref()
+        .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
+        .filter(|&last| last >= 2)
+        .map(|last| format!(" times=\"{}\"", last + 1))
+        .unwrap_or_default();
+    if let Some(r) = bar.right {
+        let inner = match r {
+                "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
+                "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
+                _ => format!(
+                    "<bar-style>light-heavy</bar-style>{end_mark}<repeat direction=\"backward\"{times}/>"
+                ),
+            };
+        let _ = writeln!(x, "      <barline location=\"right\">{inner}</barline>");
+    } else if !end_mark.is_empty() {
+        let _ = writeln!(x, "      <barline location=\"right\">{end_mark}</barline>");
+    }
+    x.push_str("    </measure>\n");
+    Ok(())
 }
 
 pub(crate) fn trim_float(v: f64) -> String {

@@ -590,6 +590,13 @@ pub struct Score {
 }
 
 impl Score {
+    /// A score with nothing in it yet: in C major until a `key` line says otherwise.
+    pub fn new() -> Score {
+        Score {
+            key: (0, "major".into()),
+            ..Score::default()
+        }
+    }
     pub fn meta(&self, k: &str) -> Option<&str> {
         self.meta
             .iter()
