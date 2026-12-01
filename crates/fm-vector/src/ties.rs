@@ -304,10 +304,46 @@ pub fn over_the_end(voices: &[Vec<Ev>]) -> BTreeSet<i32> {
         .collect()
 }
 
+/// The places of each voice's last note in a bar (hidden time after it passed over), where the
+/// bar has notes at all: what a tie out of it can start from. `None` for a bar of rests only or
+/// one not read.
+pub fn last_places(voices: &[Vec<Ev>]) -> Option<BTreeSet<i32>> {
+    if !voices.iter().flatten().any(|e| e.is_note()) {
+        return None;
+    }
+    let ends = (voices.iter()).filter_map(|v| {
+        v.iter()
+            .rev()
+            .find(|e| e.grace.is_none() && e.rest != crate::staff::Rest::Blank)
+    });
+    Some(
+        ends.filter(|e| e.is_note())
+            .flat_map(|e| e.places.iter().copied())
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::page::Glyph;
+
+    #[test]
+    fn a_tie_out_of_a_bar_starts_from_a_voice_s_last_note() {
+        let blank = Ev::spacer(Q::ONE, 9.0);
+        let v = vec![
+            vec![note(0.0, 30, Q::ONE), note(4.0, 32, Q::ONE), blank],
+            vec![note(0.0, 20, Q::int(2))],
+        ];
+        assert_eq!(last_places(&v), Some(BTreeSet::from([20, 32])));
+        // a voice that ends on a rest ends on no note
+        let mut rest = Ev::spacer(Q::ONE, 9.0);
+        rest.rest = crate::staff::Rest::Bar;
+        let v = vec![vec![note(0.0, 30, Q::ONE), rest]];
+        assert_eq!(last_places(&v), Some(BTreeSet::new()));
+        // a bar of rests (or one left unread, written as a rest) says nothing
+        assert_eq!(last_places(&[vec![Ev::spacer(Q::int(4), 0.0)]]), None);
+    }
 
     fn note(x: f64, place: i32, dur: Q) -> Ev {
         let g = Glyph {

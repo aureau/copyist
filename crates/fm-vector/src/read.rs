@@ -144,6 +144,9 @@ struct Carry {
     /// (a system's first bar, staff) -> the alterations in force on the staff's places at the end
     /// of the bar before it: what a tie into the system from a note not found carries.
     altered: BTreeMap<(i64, String), BTreeMap<i32, i32>>,
+    /// (a system's first bar, staff) -> the places of each voice's last note in the bar before
+    /// it, where that bar was read with notes: the notes a tie into the system can come from.
+    ended: BTreeMap<(i64, String), BTreeSet<i32>>,
     /// The bars that run on over a system's end (`longbars.rs`).
     runs: crate::longbars::RunsOn,
     /// Every staff's bar as it stood and was read, for the bars that stand again (`repeats.rs`).
@@ -2587,6 +2590,7 @@ fn read_system(
         let cys: Vec<f64> = into.iter().map(|c| (c.1 + c.2) / 2.0).collect();
         let ys: Vec<f64> = e.heads.iter().map(|h| h.y).collect();
         let before = carry.altered.get(&(first_number, names[si].clone()));
+        let ended = carry.ended.get(&(first_number, names[si].clone()));
         for (c, k) in into
             .iter()
             .zip(crate::ties::heads_in_order(&cys, &ys, 1.5 * sp))
@@ -2601,9 +2605,12 @@ fn read_system(
             let p = e.place_of[k];
             let carried =
                 (carry.ties.iter()).any(|((n, _), t)| *n == names[si] && t.contains_key(&p));
+            // (a tie joins two notes of one pitch: where no voice of the bar before ended on
+            // this one, the curve is a slur's)
+            let from = ended.is_none_or(|s| s.contains(&p));
             if let Some(a) = before
                 .and_then(|b| b.get(&p))
-                .filter(|_| by_head && !carried)
+                .filter(|_| by_head && !carried && from)
             {
                 ties_found.push((names[si].clone(), p, *a));
             }
@@ -3368,6 +3375,10 @@ fn read_system(
             if b + 1 == nb {
                 let left = crate::doubt::in_force(printed, &tied_in);
                 carry.altered.insert((number + 1, name.clone()), left);
+                match crate::ties::last_places(&vs) {
+                    Some(s) => carry.ended.insert((number + 1, name.clone()), s),
+                    None => carry.ended.remove(&(number + 1, name.clone())),
+                };
             }
             staves.push((lines, vs.into_iter().next().unwrap_or_default()));
         }

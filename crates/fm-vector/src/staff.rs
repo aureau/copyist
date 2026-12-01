@@ -930,7 +930,8 @@ pub fn read_staff_bar(
         let dots = said[ci].dots.unwrap_or(dots);
         if said[ci].dots.is_some() {
             c.dots_partial = false;
-            dots_taken.last_mut().unwrap().clear();
+            // (a dot by a head two stems hang from, both notes took: it may be one's only)
+            *dots_taken.last_mut().unwrap() = said[ci].shared.clone();
         }
         let (mut add, mut step) = (Q::ZERO, c.dur / Q::int(2));
         for _ in 0..dots {
@@ -938,7 +939,7 @@ pub fn read_staff_bar(
             step = step / Q::int(2);
         }
         c.dur += add;
-        if merged.is_empty() {
+        if merged.is_empty() && said[ci].shared.is_empty() {
             dots_taken.last_mut().unwrap().clear();
         }
     }
@@ -1069,7 +1070,22 @@ pub fn read_staff_bar(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+    }
+    // (a unison split in two, each note with its own sign: the signs in the order of the heads)
+    let unison_signs = crate::unison::split_unison_signs(&out, &mut accs, sp);
+    for (ci, c) in out.iter_mut().enumerate() {
         for (hi, h) in c.heads.clone().iter().enumerate() {
+            let given = unison_signs.iter().find(|u| (u.0, u.1) == (ci, hi));
+            if let Some(&(_, _, g)) = given {
+                let cautious = parens
+                    .iter()
+                    .any(|p| (p.y - h.y).abs() < 0.6 * sp && (p.x0 - g.x0).abs() < 1.5 * sp);
+                c.accs.insert(
+                    c.place_of[hi],
+                    (smufl::accidental(g.code).unwrap(), cautious),
+                );
+                continue;
+            }
             let mine: Vec<usize> = (0..accs.len())
                 .filter(|&k| {
                     (accs[k].y - h.y).abs() < 0.3 * sp
