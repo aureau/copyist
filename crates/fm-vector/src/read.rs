@@ -586,9 +586,19 @@ fn read_pass(
                         && (msg.contains("hairpin")
                             || msg.contains("ottava")
                             || msg.contains("line of dashes"));
+                    // a slur the reading has running off the system's end, from whichever of
+                    // its bars (or through the whole of it, from a system before)
+                    let slur_on = msg.contains("never ends")
+                        && (read.slurs_out.iter().chain(&read.slurs_in_left)).any(|(n, k)| {
+                            let staff = match n.contains('.') {
+                                true => n.clone(),
+                                false => format!("{n}.1"),
+                            };
+                            *k > 0 && msg.contains(&format!("a slur in {staff}/"))
+                        });
                     if open
                         && si != last_system
-                        && (runs_on || msg.contains(&format!("bar {}", read.last_bar)))
+                        && (runs_on || slur_on || msg.contains(&format!("bar {}", read.last_bar)))
                     {
                         Ok(())
                     } else {
