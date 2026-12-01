@@ -15,8 +15,9 @@ A mark on a note is the same mark when its kind, its value and its note's start 
 same; a direction, a chord symbol or a clef when its kind and value are (a direction the key has at
 another time in the same staff's bar is right, and counted as moved). A breath is compared as a
 direction is (MuseScore hangs it on a hidden rest), and a clef set after a bar's last note is the
-next bar's first (the same clef change, written either way), and so is a pedal stop (release) after a
-bar's last note. Per kind:
+next bar's first (the same clef change, written either way). A pedal stop (release) at a bar's end
+and one at the next bar's start, on the same staff, are the same mark where the key has one and the
+reading the other and neither has a stop of its own to match in its bar (see Tally.score). Per kind:
 
   right        in the key and in the reading, on the same staff's bar
   missing      in the key only
@@ -208,11 +209,11 @@ def measure_length(m, div):
 def xml_marks(root, spans, nbars):
     """[per bar {staff key: {kind: [(start or None, value)]}}], the bars being measure.xml_bars's:
     `spans` gives each measure's bar and where in it the measure begins."""
+    # (the keys (part, staff, "end") and (part, staff, "start") list a bar's pedal stops at its end and start)
     out = [collections.defaultdict(lambda: collections.defaultdict(list)) for _ in range(nbars)]
     for pi, part in enumerate(root.findall("part")):
         div = 1
         carried = []  # clefs set after a bar's last note: the next bar's first
-        carried_stops = []  # pedal stops after a bar's last note: likewise
         for mi, m in enumerate(part.findall("measure")):
             if mi >= len(spans):
                 break
@@ -221,9 +222,6 @@ def xml_marks(root, spans, nbars):
             for st, v in carried:
                 bar[(pi, st)]["clef"].append((at, v))
             carried = []
-            for st in carried_stops:
-                bar[(pi, st)]["pedal"].append((at, "stop"))
-            carried_stops = []
             length = measure_length(m, div)
             t = last = F(0)
             seen = set()  # the chord's marks had once
@@ -253,10 +251,13 @@ def xml_marks(root, spans, nbars):
                     off = el.find("offset")
                     when = at + t + (F(int(float(off.text)), div) if off is not None and off.text else 0)
                     for kind, v in direction_marks(el):
-                        if kind == "pedal" and v == "stop" and t >= length > 0 and mi + 1 < len(spans):
-                            carried_stops.append(st)
-                        else:
-                            bar[(pi, st)][kind].append((when, v))
+                        bar[(pi, st)][kind].append((when, v))
+                        if kind == "pedal" and v == "stop":
+                            # (a stop at a bar's end or start: it may be the other's, across the barline)
+                            if t >= length > 0:
+                                bar[(pi, st, "end")]["stop"].append(when)
+                            elif t == 0:
+                                bar[(pi, st, "start")]["stop"].append(when)
                 elif el.tag == "harmony":
                     st = int(el.findtext("staff") or 1)
                     bar[(pi, st)]["chord symbol"].append((at + t, harmony_mark(el)))
@@ -321,7 +322,43 @@ class Tally:
         names them, `unread` the (bar number, staff name) left unread, `notes_right(kb, rb, si)`
         whether that staff's bar's notes are the key's."""
         c = collections.defaultdict(collections.Counter)
-        for kb, rb in pairs:
+        # A pedal stop at a bar's end and one at the next bar's start, on the same staff, are the same
+        # mark: but only for the stops each side has left once its own bar's are matched (a stop the
+        # other has in its bar, at whatever time, is that one's).
+        cut = collections.defaultdict(lambda: [0, 0])  # (pair, staff) -> stops of the key's, of the reading's, taken
+        left = {}  # (pair, staff) -> [key's left, key's at the end, key's at the start, and the reading's]
+        for p, (kb, rb) in enumerate(pairs):
+            if kb is None or rb is None:
+                continue
+            for si, (kk, rk) in enumerate(zip(ks, rs)):
+                name = names[si] if si < len(names) else "?"
+                if (rnums[rb], name) in unread:
+                    continue
+                km, rm = kmarks[kb], rmarks[rb]
+                k = counted(km.get(kk, {}).get("pedal", []), "pedal")["stop"]
+                r = counted(rm.get(rk, {}).get("pedal", []), "pedal")["stop"]
+                both = min(k, r)
+                left[p, si] = [k - both, min(k - both, len(km.get(kk + ("end",), {}).get("stop", []))),
+                               min(k - both, len(km.get(kk + ("start",), {}).get("stop", []))),
+                               r - both, min(r - both, len(rm.get(rk + ("end",), {}).get("stop", []))),
+                               min(r - both, len(rm.get(rk + ("start",), {}).get("stop", [])))]
+        for (p, si), a in sorted(left.items()):
+            b = left.get((p + 1, si))
+            nxt = pairs[p + 1] if p + 1 < len(pairs) else (None, None)
+            if b is None or pairs[p][0] is None or nxt[0] != pairs[p][0] + 1 or nxt[1] != pairs[p][1] + 1:
+                continue
+            # the key's end with the reading's next start, and the reading's end with the key's next start
+            for from_key in (True, False):
+                x, y = (1, 5) if from_key else (4, 2)
+                n = min(a[x], b[y])
+                if not n:
+                    continue
+                c["pedal"]["right"] += n
+                a[x] -= n
+                b[y] -= n
+                cut[p, si][0 if from_key else 1] += n
+                cut[p + 1, si][1 if from_key else 0] += n
+        for p, (kb, rb) in enumerate(pairs):
             if kb is None:
                 continue
             if rb is None:
@@ -341,6 +378,10 @@ class Tally:
                 ok[si] = notes_right(kb, rb, si)
                 for kind in set(km) | set(rm):
                     k, r = counted(km.get(kind, []), kind), counted(rm.get(kind, []), kind)
+                    if kind == "pedal" and (p, si) in cut:
+                        # (those taken across the barline are counted right, once, above)
+                        k["stop"] -= cut[p, si][0]
+                        r["stop"] -= cut[p, si][1]
                     both = k & r
                     c[kind]["right"] += sum(both.values())
                     if kind not in TIMED:

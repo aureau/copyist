@@ -8,22 +8,34 @@ STOP = '<direction><direction-type><pedal type="stop"/></direction-type><staff>2
 START = '<direction><direction-type><pedal type="start"/></direction-type><staff>2</staff></direction>'
 
 
-def pedals(*measures):
-    body = "".join(f'<measure number="{i + 1}">{m}</measure>' for i, m in enumerate(measures))
+HEAD = "<attributes><divisions>1</divisions></attributes>"
+
+
+def marks_of(*measures):
+    body = "".join(f'<measure number="{i + 1}">{HEAD if not i else ""}{m}</measure>' for i, m in enumerate(measures))
     root = ET.fromstring(f'<score-partwise><part id="P1">{body}</part></score-partwise>')
     spans = [(i, marks.F(0)) for i in range(len(measures))]
-    out = marks.xml_marks(root, spans, len(measures))
-    return [sorted(b[(0, 2)]["pedal"]) if (0, 2) in b else [] for b in out]
+    return marks.xml_marks(root, spans, len(measures))
 
 
-head = "<attributes><divisions>1</divisions></attributes>"
-end = pedals(head + NOTE + STOP, NOTE)   # a stop after bar 1's last note
-start = pedals(head + NOTE, STOP + NOTE)  # a stop at bar 2's start
-assert end[1] == start[1] == [(0, "stop")] and end[0] == [], (end, start)
-mid = pedals(head + STOP + NOTE, NOTE)    # a stop at the bar's start stays in its bar
-assert mid[0] == [(0, "stop")], mid
-st = pedals(head + NOTE + START, NOTE)    # only a stop moves
-assert st[0] == [(4, "start")], st
-last = pedals(head + NOTE + STOP)         # the last bar has no next: it stays
-assert last[0] == [(4, "stop")], last
+def pedal(key, reading):
+    """The pedal row of a key's bars against a reading's (two bars each, one staff)."""
+    t = marks.Tally()
+    n = len(key)
+    t.score("x", marks_of(*key), marks_of(*reading), [(0, 2)], [(0, 2)], [(i, i) for i in range(n)],
+            ["P"], list(range(1, n + 1)), set(), lambda *a: True)
+    return [t.tot["pedal"][c] for c in ("right", "missing", "extra", "moved")]
+
+
+end, start = NOTE + STOP, STOP + NOTE
+assert pedal([end, NOTE], [NOTE, start]) == [1, 0, 0, 0]  # key's end, reading's next start
+assert pedal([NOTE, start], [end, NOTE]) == [1, 0, 0, 0]  # and the other way
+assert pedal([end, NOTE], [end, NOTE]) == [1, 0, 0, 0]
+# a stop at the end of one and in the middle of the other's same bar is that bar's (moved), and
+# the other bar's start stop is still its own
+mid = start
+assert pedal([end, start], [mid, start]) == [2, 0, 0, 1]
+assert pedal([end, NOTE], [NOTE, NOTE]) == [0, 1, 0, 0]
+assert pedal([NOTE, NOTE], [NOTE, start]) == [0, 0, 1, 0]
+assert pedal([end, NOTE], [NOTE + NOTE, NOTE + NOTE + START]) == [0, 1, 1, 0]  # only a stop
 print("ok")
