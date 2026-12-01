@@ -79,7 +79,10 @@ notes' heads, each note then sounding half its length), hairpins (over
 systems too), words above and below the
 staves, a tempo mark with its metronome note, rehearsal marks (boxed
 words), chord symbols (guitar frames are passed over), the pedal (signs
-and brackets), ottava lines, glissandos, fingering, clef changes inside a
+and brackets: a sign is the staff's it stands under, in the system it stands
+under however far, and is written at the time of the note over it, in blank
+time where its own staff has none; `(Ped.)` at a system's start is the pedal
+still down, and a sign set in a line of words is no mark), ottava lines, glissandos, fingering, clef changes inside a
 system, cross-staff notes (beamed with the part's other staff) and
 endings whose bracket runs on into the next system. In a staff of two
 voices it tries which voice each rest and stemless note is of until both

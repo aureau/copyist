@@ -43,7 +43,8 @@ dynamic, fermata, staccato, accent, tenuto, marcato, ornament, breath and ottava
 of the music font, counted where it stands, a system at a time, against the marks the `.fmn`
 writes in that system's bars (not in a system with a bar left unread; a pedal's end may be a
 hook and an ottava's sign is printed again where its line runs on, so those are told one way
-only). And *readings that cannot be right*: a pedal written on two staves where one is printed,
+only; a pedal's sign is counted for the system it stands under, and `(Ped.)` in parentheses
+or a sign set in words is not counted). And *readings that cannot be right*: a pedal written on two staves where one is printed,
 or on a voice's staff; a pedal let up that was never down, or down twice; the same dynamic in
 one bar on both staves of a piano where one is printed; a slur or hairpin closed that was never
 opened, or never closed; a pedal, dynamic or hairpin on a staff with no note in the bar. Each
@@ -158,6 +159,29 @@ system's parts cannot be told apart, the reader now says so instead of guessing.
 - Doubt signals built afterwards (a classifier over the reader's features, a bar read twice in
   repeats, the spacing solver's verdict) did not catch wrong bars: the reader is wrong
   consistently where it is wrong.
+
+**The pedal** (branch `pedal-one-staff`, by the marks' measure; the notes' figures did not move).
+
+| | working | kept back |
+| --- | --- | --- |
+| the key's pedal marks, in bars given as read | 2,719 | 1,858 |
+| right, before | 2,123 (78.1%) | 1,365 (73.5%) |
+| right, after | 2,654 (97.6%) | 1,838 (98.9%) |
+| missing | 523 to 64 | 471 to 20 |
+| extra | 83 to 27 | 76 to 26 |
+| on the wrong staff | 73 to 1 | 22 to 0 |
+| right, at another time in the bar | 447 to 146 | 187 to 43 |
+
+The signs had been looked for no further than eight spaces under a system; MuseScore sets the
+row clear of the lowest ledger lines, often further down, and a whole system's pedal was lost.
+A sign is now the system's it stands under, down to the next system, and the staff's it stands
+under; `(Ped.)` at a system's start is no second press; a sign at the size of words (`senza
+Ped.`) is words; and each mark is written at the time of the note over it, on whichever staff
+that note is, into blank time where its own staff has none. What is left on the working set is
+mostly the key's and not the page's: pedals the key has that are not printed (two that overlap
+print as one), a star that MuseScore moves right of the next `Ped.` and so into the next bar,
+and a pedal the key ends on the other staff. With every bar of a system read, the audit finds
+no system of the working set whose printed pedal signs are not all written.
 
 ## Other engravings
 
