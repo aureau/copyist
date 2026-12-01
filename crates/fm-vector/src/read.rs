@@ -2400,14 +2400,20 @@ fn read_system(
             if hs.is_empty() {
                 return 1e18;
             }
-            [c.x0, c.x1]
-                .iter()
-                .map(|&x| {
-                    hs.iter()
-                        .map(|h| (h.x0 - x).abs() + (h.y - cy).abs())
-                        .fold(f64::MAX, f64::min)
-                })
-                .sum()
+            // (each end at its own height; an end at the system's edge is by no note: the
+            // curve runs on over it)
+            [
+                (c.x0, c.ya, c.x0 < first_event - sp),
+                (c.x1, c.yb, c.x1 > right - sp),
+            ]
+            .iter()
+            .filter(|e| !e.2)
+            .map(|&(x, y, _)| {
+                hs.iter()
+                    .map(|h| (h.x0 - x).abs() + (h.y - y).abs())
+                    .fold(f64::MAX, f64::min)
+            })
+            .sum()
         };
         let si = (0..mine.len())
             .min_by(|&a, &b| reach(a).total_cmp(&reach(b)))
