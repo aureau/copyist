@@ -11,7 +11,10 @@ fn main() {
         let text = std::fs::read_to_string(path).expect("reading a .fmn");
         let made = fm_transcribe::compile(&text);
         let what = fm_transcribe::keep::outcome(&made);
-        out.push_str(&format!("{path}\t{}\n", fm_transcribe::keep::hash(&[&what])));
+        out.push_str(&format!(
+            "{path}\t{}\n",
+            fm_transcribe::keep::hash(&[&what])
+        ));
     }
     print!("{out}");
 }

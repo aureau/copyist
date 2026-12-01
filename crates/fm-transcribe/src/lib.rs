@@ -20,10 +20,10 @@ use std::fmt::Write as _;
 use anyhow::{anyhow, bail, Context, Result};
 
 mod checker;
-#[cfg(feature = "keep")]
-pub mod keep;
 #[cfg(test)]
 mod gap_tests;
+#[cfg(feature = "keep")]
+pub mod keep;
 mod rewrite;
 pub use checker::Checker;
 pub use rewrite::{replace_bars, BarText};
