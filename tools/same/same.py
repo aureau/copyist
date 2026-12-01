@@ -177,7 +177,8 @@ def main():
     if len(args) != 1 or flags - {"--quick", "--freeze"}:
         sys.exit(__doc__)
     golden = os.path.abspath(args[0])
-    work = os.path.join(os.path.dirname(golden), "run")
+    # (a folder of its own for each tree checked, so several can be checked at once)
+    work = os.path.join(os.path.dirname(golden), "run-" + os.path.basename(REPO))
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     said = []
