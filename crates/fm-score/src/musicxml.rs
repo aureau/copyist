@@ -422,7 +422,7 @@ pub fn write_measure(
             x.push_str(&tempo_xml(&words, bpm, staff));
         }
     }
-    let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices(bi).collect();
+    let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
     let mut first = true;
     let mut prev_total = Q::ZERO;
     for (vk, items) in voices {
@@ -453,7 +453,8 @@ pub fn write_measure(
                     // (the number of the hairpin, the line of dashes or the ottava
                     // line it starts or ends)
                     let span = doc.spans.of_mark(d.id);
-                    write_dir(x, d, mv, staff, span.map(|s| s.number));
+                    let derived = doc.derived_marks.get(&d.id).copied().unwrap_or_default();
+                    write_dir(x, d, derived, mv, staff, span.map(|s| s.number));
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
@@ -545,7 +546,14 @@ pub(crate) fn clef_xml(c: Clef, number: Option<u8>) -> String {
     )
 }
 
-pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, number: Option<u8>) {
+pub(crate) fn write_dir(
+    x: &mut String,
+    d: &DirEv,
+    derived: DerivedMark,
+    mv: u32,
+    staff: Option<u8>,
+    number: Option<u8>,
+) {
     let st = staff
         .map(|s| format!("<staff>{s}</staff>"))
         .unwrap_or_default();
@@ -580,23 +588,21 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             dashes,
         } => {
             let pl = if *above { "above" } else { "below" };
-            let line = dashes
-                .map(|n| {
-                    let n = number.unwrap_or(n);
-                    format!(
-                        "<direction-type><dashes type=\"start\" number=\"{n}\"/></direction-type>"
-                    )
-                })
-                .unwrap_or_default();
+            let line = if *dashes {
+                let n = number.unwrap_or(derived.dashes.unwrap_or(0));
+                format!("<direction-type><dashes type=\"start\" number=\"{n}\"/></direction-type>")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><words font-style=\"italic\">{}</words></direction-type>{line}{vo}{st}</direction>",
                 esc(text)
             );
         }
-        DirKind::DashesStop(n, above) => {
-            let n = number.unwrap_or(*n);
-            let pl = if *above { "above" } else { "below" };
+        DirKind::DashesStop => {
+            let n = number.unwrap_or(derived.dashes.unwrap_or(0));
+            let pl = if derived.above { "above" } else { "below" };
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><dashes type=\"stop\" number=\"{n}\"/></direction-type>{vo}{st}</direction>"
@@ -640,6 +646,15 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
                 "      <direction placement=\"below\"><direction-type><pedal type=\"{t}\" line=\"no\"{sign}/></direction-type>{vo}{st}{sound}</direction>"
             );
         }
+        // (`\loco`: the end of the line it ends)
+        DirKind::Octave(0) => {
+            let size = derived.ends_ottava.unwrap_or(8);
+            let number = number_attr(number.filter(|k| *k != 1));
+            let _ = writeln!(
+                x,
+                "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
+            );
+        }
         DirKind::Octave(o) | DirKind::OctaveVoice(o) => {
             // printed lower than it sounds (8va) is a shift `down` from the pitches
             let ty = if *o > 0 { "down" } else { "up" };
@@ -649,13 +664,6 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><octave-shift type=\"{ty}\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
-            );
-        }
-        DirKind::OctaveStop(size) => {
-            let number = number_attr(number.filter(|k| *k != 1));
-            let _ = writeln!(
-                x,
-                "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
             );
         }
         DirKind::Figures(fs) => {
@@ -1019,7 +1027,10 @@ pub(crate) fn write_note(
         Kind::Pitches(ps) => ps.iter().map(Some).collect(),
         _ => vec![None],
     };
-    for (k, p) in pitches.iter().enumerate() {
+    for (k, written) in pitches.iter().enumerate() {
+        // (MusicXML's pitch is the sounding one: under an ottava line, where it sounds)
+        let sounding = written.map(|p| doc.sounding(n, p));
+        let p = sounding.as_ref();
         let mut s = String::from("      <note>");
         if let Some(sl) = ev.grace {
             let slash = if sl { " slash=\"yes\"" } else { "" };
@@ -1062,9 +1073,9 @@ pub(crate) fn write_note(
         if ev.grace.is_none() {
             let _ = write!(s, "<duration>{}</duration>", dur(ev.dur));
         }
-        let (tie_start, tie_stop) = match p {
+        let (tie_start, tie_stop) = match written {
             Some(p) => (
-                p.tie,
+                p.tie && !der.dropped_ties.contains(&p.key()),
                 spans.tied_into(n, p.key(), &[TieWay::Next, TieWay::Held, TieWay::FromGrace]),
             ),
             None => (false, false),

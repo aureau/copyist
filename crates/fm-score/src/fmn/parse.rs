@@ -132,7 +132,10 @@ impl OpenBar {
         }
         for p in doc.parts.iter_mut() {
             let voices = by_part.remove(&p.id).unwrap_or_default();
-            p.measures.push(Measure { voices });
+            p.measures.push(Measure {
+                voices,
+                implied: BTreeMap::new(),
+            });
         }
         doc.bars.push(frame);
         doc.text.bars.push(line);
@@ -725,7 +728,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 "<2" | "<3" | "<4" => DirKind::Wedge("crescendo", d.as_bytes()[1] - b'0'),
                 ">2" | ">3" | ">4" => DirKind::Wedge("diminuendo", d.as_bytes()[1] - b'0'),
                 "!2" | "!3" | "!4" => DirKind::Wedge("stop", d.as_bytes()[1] - b'0'),
-                "--" => DirKind::DashesStop(0, false),
+                "--" => DirKind::DashesStop,
                 "ped" => DirKind::Pedal("start"),
                 "ped^" => DirKind::Pedal("change"),
                 "ped*" => DirKind::Pedal("stop"),
@@ -809,7 +812,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     kind: DirKind::Words {
                         text,
                         above: t.starts_with('^'),
-                        dashes: (rest == "--").then_some(0),
+                        dashes: rest == "--",
                     },
                     at: Q::ZERO,
                     id: doc.new_mark_id(),

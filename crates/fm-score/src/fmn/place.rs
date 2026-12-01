@@ -65,7 +65,8 @@ pub(crate) struct Carry {
 #[derive(Clone)]
 pub struct PlaceState {
     pub(crate) carry: Carry,
-    /// The ties out of grace notes that found no note to land on: (the grace note, its pitch).
+    /// The ties out of grace notes that found no note to land on: (the grace note, its pitch as
+    /// it sounds).
     pub(crate) loose_grace_ties: Vec<(usize, PitchKey)>,
 }
 
@@ -316,11 +317,14 @@ pub fn place_bars(
         if pickup && bi != 0 {
             bail!("bar {number}: only the first bar is a pickup");
         }
-        // every staff of every part has something: a missing staff rests
+        // every staff of every part has something: a missing staff rests, in a line of its own
+        // that is derived, not said (the measure's `implied`; once, should the bar be placed
+        // again). From here on the bar's voices are taken as placed: said and implied.
         let parts: Vec<(String, u8)> = doc.parts.iter().map(|p| (p.id.clone(), p.staves)).collect();
         for (pi, (id, staves)) in parts.iter().enumerate() {
             for st in 1..=*staves {
-                let has = doc.parts[pi].measures[bi].voices.keys().any(|k| k.0 == st);
+                let m = &doc.parts[pi].measures[bi];
+                let has = m.voices.keys().chain(m.implied.keys()).any(|k| k.0 == st);
                 if !has {
                     let odd = odd(*time.of(id, st));
                     let want = want_under(*time.of(id, st));
@@ -368,7 +372,7 @@ pub fn place_bars(
                         }
                     }
                     doc.parts[pi].measures[bi]
-                        .voices
+                        .implied
                         .insert((st, 1), vec![Item::Note(idx)]);
                 }
             }
@@ -376,9 +380,11 @@ pub fn place_bars(
         place_octaves(doc, bi, octaves, voice_octaves)?;
         place_unpitched(doc, bi, percussion);
         // ties and slurs, per voice in order
-        let keys: Vec<VoiceKey> = voice_keys(&doc.parts, bi);
+        let keys: Vec<VoiceKey> = voice_keys_placed(&doc.parts, bi);
         for vk in &keys {
-            let items = voice(&doc.parts, bi, vk).cloned().unwrap_or_default();
+            let items = voice_placed(&doc.parts, bi, vk)
+                .cloned()
+                .unwrap_or_default();
             // what the voice lasts in the bar: a tie out of its last note ends in the next bar
             let total = lengths.iter().find(|l| l.0 == *vk).map(|l| l.1);
             for item in items.iter() {
@@ -431,8 +437,14 @@ pub fn place_bars(
                 }
                 // a grace note's own tie lands on its voice's next note of its pitch, up to
                 // the note it leads to; one that finds none there is not written
-                if let Kind::Pitches(ps) = &ev.kind {
-                    let has = |w: &PitchKey| ps.iter().any(|p| p.key() == *w);
+                // (ties are matched by the pitches as they sound)
+                let sounding: Option<Vec<PitchKey>> = match &doc.notes[*n].kind {
+                    Kind::Pitches(ps) => Some(ps.iter().map(|p| doc.sounding_key(*n, p)).collect()),
+                    _ => None,
+                };
+                let ev = &doc.notes[*n];
+                if let (Kind::Pitches(ps), Some(sounds)) = (&ev.kind, &sounding) {
+                    let has = |w: &PitchKey| sounds.contains(w);
                     let (landed, waiting): (Vec<_>, Vec<_>) = grace_ties
                         .remove(vk)
                         .unwrap_or_default()
@@ -440,14 +452,16 @@ pub fn place_bars(
                         .partition(|(_, w)| has(w));
                     for (g, w) in &landed {
                         let way = SpanKind::Tie(TieWay::FromGrace);
+                        let (from, to) = (doc.written_key(*g, *w), doc.written_key(*n, *w));
                         doc.spans
-                            .push(way, Anchor::Pitch(*g, *w), Anchor::Pitch(*n, *w));
+                            .push(way, Anchor::Pitch(*g, from), Anchor::Pitch(*n, to));
                     }
                     let grace = ev.grace.is_some();
                     let own: Vec<(usize, PitchKey)> = ps
                         .iter()
-                        .filter(|p| p.tie && grace)
-                        .map(|p| (*n, p.key()))
+                        .zip(sounds)
+                        .filter(|(p, _)| p.tie && grace)
+                        .map(|(_, w)| (*n, *w))
                         .collect();
                     if grace {
                         grace_ties.insert(vk.clone(), waiting.into_iter().chain(own).collect());
@@ -457,7 +471,7 @@ pub fn place_bars(
                 } else if ev.kind != Kind::Space {
                     loose_grace_ties.extend(grace_ties.remove(vk).unwrap_or_default());
                 }
-                let ev = &mut doc.notes[*n];
+                let ev = &doc.notes[*n];
                 // a grace note takes no part in the ties of the notes around it, but its
                 // slurs count
                 let pend = if ev.grace.is_some() {
@@ -466,11 +480,8 @@ pub fn place_bars(
                     ties.remove(vk)
                 };
                 let line = doc.text.note(*n);
-                // the note's pitches, if it is one
-                let own: Option<Vec<PitchKey>> = match &ev.kind {
-                    Kind::Pitches(ps) => Some(ps.iter().map(|p| p.key()).collect()),
-                    _ => None,
-                };
+                // the note's pitches as they sound, if it is one
+                let own = sounding;
                 match pend {
                     None => {}
                     // time with nothing written: the tie waits
@@ -482,10 +493,12 @@ pub fn place_bars(
                         // with it, on the note of another voice that starts where the tie ends
                         for w in &tied.pitches {
                             if own.as_ref().is_some_and(|ps| ps.contains(w)) {
+                                let (from, to) =
+                                    (doc.written_key(tied.note, *w), doc.written_key(*n, *w));
                                 doc.spans.push(
                                     SpanKind::Tie(TieWay::Next),
-                                    Anchor::Pitch(tied.note, *w),
-                                    Anchor::Pitch(*n, *w),
+                                    Anchor::Pitch(tied.note, from),
+                                    Anchor::Pitch(*n, to),
                                 );
                             } else if !tie_into_another_voice(doc, vk, tied.note, tied.ends, *w) {
                                 let from_bar = tied.from_bar;
@@ -503,11 +516,12 @@ pub fn place_bars(
                         }
                     }
                 }
-                let ev = &mut doc.notes[*n];
-                if let Kind::Pitches(ps) = &ev.kind {
+                let ev = &doc.notes[*n];
+                if let (Kind::Pitches(ps), Some(sounds)) = (&ev.kind, &own) {
                     let tied = |held: bool| -> Vec<PitchKey> {
-                        let ps = ps.iter().filter(|p| p.tie && p.held == held);
-                        ps.map(|p| p.key()).collect()
+                        let ps = ps.iter().zip(sounds);
+                        let ps = ps.filter(|(p, _)| p.tie && p.held == held);
+                        ps.map(|(_, w)| *w).collect()
                     };
                     let out = tied(false);
                     let end = ev.onset.add(ev.dur);
@@ -599,15 +613,14 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
         voice_octaves,
         ..
     } = carry;
-    // a grace note's tie that lands on no note is left out (and said): a start with no end is
-    // not MusicXML
+    // a grace note's tie that lands on no note is left out of what is written (and said): a
+    // start with no end is not MusicXML
     loose_grace_ties.extend(grace_ties.into_values().flatten());
     for (n, w) in loose_grace_ties {
-        let ev = &mut doc.notes[n];
-        if let Kind::Pitches(ps) = &mut ev.kind {
-            for p in ps.iter_mut().filter(|p| p.key() == w) {
-                p.tie = false;
-            }
+        let written = doc.written_key(n, w);
+        let dropped = &mut doc.derived[n].dropped_ties;
+        if !dropped.contains(&written) {
+            dropped.push(written);
         }
         warnings.push(format!(
             "line {}: the tie on the grace note {} lands on no note, and is left out",
@@ -692,7 +705,7 @@ pub(crate) fn link_lines(
 ) {
     let mut gliss: Vec<(usize, usize)> = Vec::new();
     let mut lines: Vec<MarkPair> = Vec::new();
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         for item in items {
             let Item::Note(n) = item else { continue };
             if doc.derived[*n].gliss_stop {
@@ -706,7 +719,7 @@ pub(crate) fn link_lines(
     // per staff: (when, the mark, whether it opens a line)
     type StaffMarks = Vec<(Q, MarkId, bool)>;
     let mut marks: BTreeMap<(String, u8), StaffMarks> = BTreeMap::new();
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         for item in items {
             let Item::Dir(d) = item else { continue };
             let id = d.id;
@@ -715,7 +728,7 @@ pub(crate) fn link_lines(
                 DirKind::OctaveVoice(_) => {
                     own.insert(vk.clone(), id);
                 }
-                DirKind::OctaveStop(_) => match own.remove(&vk) {
+                DirKind::Octave(0) => match own.remove(&vk) {
                     Some(from) => lines.push((from, id)),
                     None => of_staff.push((d.at, id, false)),
                 },
@@ -757,7 +770,7 @@ pub(crate) fn place_unpitched(
     }
     // the clef changes inside the bar, per staff by time
     let mut changes: BTreeMap<(String, u8), Vec<(Q, bool)>> = BTreeMap::new();
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         for it in items {
             if let Item::Dir(DirEv {
                 kind: DirKind::Clef(c),
@@ -775,7 +788,7 @@ pub(crate) fn place_unpitched(
     for v in changes.values_mut() {
         v.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
     }
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         let st = (vk.0.clone(), vk.1);
         let before = percussion.get(&st).copied().unwrap_or(false);
         let mine = changes.get(&st);
@@ -799,8 +812,9 @@ pub(crate) fn place_unpitched(
 /// held, not a grace note's.
 pub(crate) const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
 
-/// A tie out of a voice's note: its pitches, the bar it is from, and where it ends (the bar's
-/// index and the place in it where the tied note stops sounding).
+/// A tie out of a voice's note: its pitches (as they sound: a tie is matched to the note it
+/// lands on by them), the bar it is from, and where it ends (the bar's index and the place in it
+/// where the tied note stops sounding).
 #[derive(Debug, Clone)]
 pub(crate) struct Tied {
     /// The note it is out of.
@@ -837,7 +851,7 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
     let number = doc.bars[bi].number;
     // each note with a slur's mark: (when, its voice's place, (voice, note, ends, starts))
     let mut marks = Vec::new();
-    for (vi, (vk, items)) in voices(&doc.parts, bi).enumerate() {
+    for (vi, (vk, items)) in voices_placed(&doc.parts, bi).enumerate() {
         for item in items {
             let Item::Note(n) = item else { continue };
             let ev = &doc.notes[*n];
@@ -1009,7 +1023,7 @@ pub(crate) fn marks_of<T>(
     pick: impl Fn(&VoiceKey, usize, &DirEv) -> Option<T>,
 ) -> Vec<(Q, usize, T)> {
     let mut out = Vec::new();
-    for (vi, (vk, items)) in voices(&doc.parts, bi).enumerate() {
+    for (vi, (vk, items)) in voices_placed(&doc.parts, bi).enumerate() {
         for (ii, item) in items.iter().enumerate() {
             if let Item::Dir(d) = item {
                 out.extend(pick(&vk, ii, d).map(|t| (d.at, vi, t)));
@@ -1077,7 +1091,8 @@ pub(crate) fn hairpins_in(
 }
 
 /// A bar's lines of dashes, in time order: each opens in its voice (one at a time there) and
-/// is numbered apart from the others open in the part at that time; `\--` closes its own
+/// is numbered apart from the others open in the part at that time (the number, and a `\--`'s
+/// side of the staff, are its marks' [`DerivedMark`]s); `\--` closes its own
 /// voice's line, or where that has none open, one another voice of its staff opened. (Every bar
 /// whose lines pair a voice's line at a time, as they were taken before, pairs so too.)
 pub(crate) fn pair_dashes(
@@ -1090,10 +1105,8 @@ pub(crate) fn pair_dashes(
     let mut state = (std::mem::take(dashes), std::mem::take(dash_nums));
     let number = doc.bars[bi].number;
     let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
-        DirKind::Words {
-            dashes: Some(_), ..
-        } => Some((vk.clone(), ii, false)),
-        DirKind::DashesStop(..) => Some((vk.clone(), ii, true)),
+        DirKind::Words { dashes: true, .. } => Some((vk.clone(), ii, false)),
+        DirKind::DashesStop => Some((vk.clone(), ii, true)),
         _ => None,
     });
     // the voice whose line a `\--` in `vk` closes
@@ -1110,34 +1123,36 @@ pub(crate) fn pair_dashes(
         |(vk, ii, _), (dashes, dash_nums)| {
             let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
             let used = dash_nums.entry(vk.0.clone()).or_default();
-            let Some(Item::Dir(d)) = voice_mut(&mut doc.parts, bi, &vk).and_then(|v| v.get_mut(ii))
+            let Some(Item::Dir(d)) = voice_placed(&doc.parts, bi, &vk).and_then(|v| v.get(ii))
             else {
                 return Ok(());
             };
             let id = d.id;
-            match &mut d.kind {
+            match &d.kind {
                 DirKind::Words {
-                    dashes: Some(n),
+                    dashes: true,
                     above,
                     ..
                 } => {
                     if let Some((_, _, from, _)) = dashes.get(&vk) {
                         bail!("bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
                     }
-                    *n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
+                    let n = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
                         anyhow!("bar {number}: more than 16 lines of dashes open at once")
                     })?;
-                    used.push(*n);
-                    dashes.insert(vk.clone(), (*n, *above, number, id));
+                    used.push(n);
+                    dashes.insert(vk.clone(), (n, *above, number, id));
+                    doc.derived_marks.entry(id).or_default().dashes = Some(n);
                 }
-                DirKind::DashesStop(n, above) => {
+                DirKind::DashesStop => {
                     let Some((k, up, _, from)) =
                         closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
                     else {
                         bail!("bar {number}: \\-- ends no line of dashes in {who}");
                     };
                     pairs.push((from, id));
-                    (*n, *above) = (k, up);
+                    let derived = doc.derived_marks.entry(id).or_default();
+                    (derived.dashes, derived.above) = (Some(k), up);
                     used.retain(|u| *u != k);
                 }
                 _ => {}
@@ -1149,8 +1164,8 @@ pub(crate) fn pair_dashes(
     done
 }
 
-/// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch, the
-/// bar it is from, and where its note stops sounding.
+/// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch (as it
+/// sounds), the bar it is from, and where its note stops sounding.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldTie {
     pub(crate) from: VoiceKey,
@@ -1187,12 +1202,12 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
             false => (h.ends.0 < bi || h.from_bi < bi).then_some(Q::ZERO),
         };
         let mut found: Option<(Q, (bool, bool), usize)> = None;
-        for (vk, items) in voices(&doc.parts, bi).filter(|(vk, _)| vk.0 == h.from.0) {
+        for (vk, items) in voices_placed(&doc.parts, bi).filter(|(vk, _)| vk.0 == h.from.0) {
             for it in items {
                 let Item::Note(n) = it else { continue };
                 let ev = &doc.notes[*n];
-                let has =
-                    matches!(&ev.kind, Kind::Pitches(ps) if ps.iter().any(|p| p.key() == h.pitch));
+                let has = matches!(&ev.kind, Kind::Pitches(ps)
+                    if ps.iter().any(|p| doc.sounding_key(*n, p) == h.pitch));
                 if !has
                     || ev.grace.is_some()
                     || *n == h.note
@@ -1210,11 +1225,15 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
         }
         match found {
             Some((_, _, n)) => {
-                if !doc.spans.tied_into(n, h.pitch, TIED) {
+                let (from, to) = (
+                    doc.written_key(h.note, h.pitch),
+                    doc.written_key(n, h.pitch),
+                );
+                if !doc.spans.tied_into(n, to, TIED) {
                     doc.spans.push(
                         SpanKind::Tie(TieWay::Held),
-                        Anchor::Pitch(h.note, h.pitch),
-                        Anchor::Pitch(n, h.pitch),
+                        Anchor::Pitch(h.note, from),
+                        Anchor::Pitch(n, to),
                     );
                 }
             }
@@ -1228,7 +1247,7 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
 
 /// A tie whose own voice does not go on with its pitch: the note of that pitch that starts
 /// where the tied note ends, in another voice of the part (on its staff or another of the
-/// part's), is the one it lands on. Whether there is one.
+/// part's), is the one it lands on. Whether there is one. (`w` is the pitch as it sounds.)
 pub(crate) fn tie_into_another_voice(
     doc: &mut Score,
     from: &VoiceKey,
@@ -1239,24 +1258,26 @@ pub(crate) fn tie_into_another_voice(
     if ends.0 >= doc.bars.len() {
         return false;
     }
-    let found = voices(&doc.parts, ends.0)
+    let found = voices_placed(&doc.parts, ends.0)
         .filter(|(vk, _)| vk.0 == from.0 && vk != from)
         .flat_map(|(_, items)| items)
         .find_map(|it| match it {
             Item::Note(n) => {
                 let ev = &doc.notes[*n];
-                let has = matches!(&ev.kind, Kind::Pitches(ps) if ps.iter().any(|p| p.key() == w));
+                let has = matches!(&ev.kind, Kind::Pitches(ps)
+                    if ps.iter().any(|p| doc.sounding_key(*n, p) == w));
                 (has && ev.grace.is_none() && ev.onset == ends.1).then_some(*n)
             }
             Item::Dir(_) => None,
         });
     match found {
         Some(n) => {
-            if !doc.spans.tied_into(n, w, TIED) {
+            let (from, to) = (doc.written_key(note, w), doc.written_key(n, w));
+            if !doc.spans.tied_into(n, to, TIED) {
                 doc.spans.push(
                     SpanKind::Tie(TieWay::Next),
-                    Anchor::Pitch(note, w),
-                    Anchor::Pitch(n, w),
+                    Anchor::Pitch(note, from),
+                    Anchor::Pitch(n, to),
                 );
             }
             true
@@ -1291,9 +1312,9 @@ pub(crate) fn odd_length(
         .map_or(t.length(), |(l, _)| l.1)
 }
 
-/// Ottava lines: the notes printed under one sound the line's octaves away,
-/// so each is moved to where it sounds (MusicXML's pitches are the sounding
-/// ones; the `<octave-shift>` says how they are printed). A line belongs to
+/// Ottava lines: the notes printed under one sound the line's octaves away. Each keeps its
+/// pitches as written; the shift is its [`Derived::ottava`] ([`Score::sounding`]: MusicXML's
+/// pitches are the sounding ones, the `<octave-shift>` says how they are printed). A line belongs to
 /// its staff, whichever of the staff's voices marks it, and runs on across
 /// bars until `\loco`. One opened with `:voice` (`\8va:voice`) is over the notes of
 /// its own voice only, and that voice's next `\loco` closes it.
@@ -1304,12 +1325,13 @@ pub(crate) fn place_octaves(
     open_voice: &mut BTreeMap<VoiceKey, (i8, i64)>,
 ) -> Result<()> {
     let number = doc.bars[bi].number;
-    // the lines over one voice first: what each of its notes is moved by, and its `\loco`
+    // the lines over one voice first: what each of its notes is shifted by, and its `\loco`
     // taken from the staff's
     let mut voice_shift: BTreeMap<usize, i8> = BTreeMap::new();
-    for (vk, items) in voices_mut(&mut doc.parts, bi) {
+    let mut ends: BTreeMap<MarkId, u8> = BTreeMap::new();
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         let mut state = open_voice.get(&vk).copied().unwrap_or((0, number));
-        for it in items.iter_mut() {
+        for it in items {
             match it {
                 Item::Dir(d) => match d.kind {
                     DirKind::OctaveVoice(_) if state.0 != 0 => bail!(
@@ -1321,7 +1343,7 @@ pub(crate) fn place_octaves(
                     ),
                     DirKind::OctaveVoice(o) => state = (o, number),
                     DirKind::Octave(0) if state.0 != 0 => {
-                        d.kind = DirKind::OctaveStop(if state.0.abs() == 2 { 15 } else { 8 });
+                        ends.insert(d.id, if state.0.abs() == 2 { 15 } else { 8 });
                         state = (0, number);
                     }
                     _ => {}
@@ -1336,7 +1358,7 @@ pub(crate) fn place_octaves(
             open_voice.insert(vk.clone(), state);
         }
     }
-    let mut staves: Vec<(String, u8)> = voice_keys(&doc.parts, bi)
+    let mut staves: Vec<(String, u8)> = voice_keys_placed(&doc.parts, bi)
         .into_iter()
         .map(|k| (k.0, k.1))
         .collect();
@@ -1344,7 +1366,7 @@ pub(crate) fn place_octaves(
     for st in staves {
         // the staff's lines in the bar, by time
         let mut marks: Vec<(Q, i8)> = Vec::new();
-        for (vk, items) in voices(&doc.parts, bi) {
+        for (vk, items) in voices_placed(&doc.parts, bi) {
             if (vk.0.clone(), vk.1) != st {
                 continue;
             }
@@ -1352,10 +1374,13 @@ pub(crate) fn place_octaves(
                 if let Item::Dir(DirEv {
                     kind: DirKind::Octave(o),
                     at,
-                    ..
+                    id,
                 }) = it
                 {
-                    marks.push((*at, *o));
+                    // (not a `\loco` that ended its voice's own line)
+                    if !ends.contains_key(id) {
+                        marks.push((*at, *o));
+                    }
                 }
             }
         }
@@ -1392,17 +1417,17 @@ pub(crate) fn place_octaves(
             }
             cur = o;
         }
-        let keys: Vec<VoiceKey> = voice_keys(&doc.parts, bi)
+        let keys: Vec<VoiceKey> = voice_keys_placed(&doc.parts, bi)
             .into_iter()
             .filter(|k| (k.0.clone(), k.1) == st)
             .collect();
+        let mut staff_ends: Vec<(MarkId, u8)> = Vec::new();
         for vk in keys {
-            let items = voice_mut(&mut doc.parts, bi, &vk).expect("listed");
-            for it in items.iter_mut() {
+            let items = voice_placed(&doc.parts, bi, &vk).expect("listed");
+            for it in items {
                 match it {
                     Item::Note(n) => {
-                        let ev = &mut doc.notes[*n];
-                        let mut s = shift_at(ev.onset);
+                        let mut s = shift_at(doc.notes[*n].onset);
                         if let Some(&own) = voice_shift.get(n) {
                             if s != 0 {
                                 bail!(
@@ -1417,23 +1442,26 @@ pub(crate) fn place_octaves(
                         }
                         if s != 0 {
                             doc.derived[*n].ottava = s;
-                            if let Kind::Pitches(ps) = &mut ev.kind {
-                                for p in ps {
-                                    p.octave += s;
-                                }
-                            }
                         }
                     }
                     Item::Dir(d) => {
                         if let DirKind::Octave(0) = d.kind {
-                            let size = sizes.iter().find(|(at, _)| *at == d.at).map_or(8, |s| s.1);
-                            d.kind = DirKind::OctaveStop(size);
+                            if !ends.contains_key(&d.id) {
+                                let size =
+                                    sizes.iter().find(|(at, _)| *at == d.at).map_or(8, |s| s.1);
+                                staff_ends.push((d.id, size));
+                            }
                         }
                     }
                 }
             }
         }
         open.insert(st, state);
+        ends.extend(staff_ends);
+    }
+    // each `\loco` ends a line, of the size it had
+    for (id, size) in ends {
+        doc.derived_marks.entry(id).or_default().ends_ottava = Some(size);
     }
     Ok(())
 }
@@ -1469,7 +1497,7 @@ pub(crate) fn place_lyrics(
     for ((part, staff, voice, verse), (tokens, ln)) in &said.lines {
         let (staff, voice, verse, ln) = (*staff, *voice, *verse, *ln);
         let vk = (part.clone(), staff, voice);
-        let items = doc.voice(bi, &vk).cloned().unwrap_or_default();
+        let items = doc.voice_placed(bi, &vk).cloned().unwrap_or_default();
         let sung: Vec<usize> = items
             .iter()
             .filter_map(|i| {
@@ -1498,7 +1526,7 @@ pub(crate) fn place_lyrics(
             let notes: Vec<String> = sung
                 .iter()
                 .map(|&n| match &doc.notes[n].kind {
-                    Kind::Pitches(ps) => ps[0].name(),
+                    Kind::Pitches(ps) => doc.sounding(n, &ps[0]).name(),
                     _ => String::new(),
                 })
                 .collect();

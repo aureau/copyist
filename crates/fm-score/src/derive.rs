@@ -15,7 +15,7 @@ pub(crate) fn number_spans(doc: &mut Score) -> Result<()> {
     let mut note_at: BTreeMap<usize, Written> = BTreeMap::new();
     let mut mark_at: BTreeMap<MarkId, Written> = BTreeMap::new();
     for bi in 0..doc.bars.len() {
-        for (vk, items) in voices(&doc.parts, bi) {
+        for (vk, items) in voices_placed(&doc.parts, bi) {
             for (ii, item) in items.iter().enumerate() {
                 match item {
                     Item::Note(n) => note_at.insert(*n, (bi, vk.clone(), ii)),
@@ -69,10 +69,10 @@ pub(crate) fn numbers_for(
     // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
     type Place = ((usize, Q), (usize, usize, usize));
     let place = |id: &Written| -> Place {
-        let vi = voices(&doc.parts, id.0)
+        let vi = voices_placed(&doc.parts, id.0)
             .position(|(k, _)| k == id.1)
             .unwrap_or(0);
-        let at = match voice(&doc.parts, id.0, &id.1).and_then(|v| v.get(id.2)) {
+        let at = match voice_placed(&doc.parts, id.0, &id.1).and_then(|v| v.get(id.2)) {
             Some(Item::Dir(d)) => d.at,
             Some(Item::Note(n)) => doc.notes[*n].onset,
             None => Q::ZERO,
@@ -148,7 +148,7 @@ pub(crate) fn key_alter(fifths: i8, step: char) -> i8 {
 pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>) -> Result<()> {
     let mut by_staff: BTreeMap<(String, u8), Vec<usize>> = BTreeMap::new();
     let mut changes: BTreeMap<(String, u8), Vec<(Q, i8)>> = BTreeMap::new();
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         for it in items {
             match it {
                 // (a note drawn on the part's other staff shows its accidental by that staff's
@@ -204,8 +204,9 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
             let mut accs = Vec::new();
             let mut sets = Vec::new();
             for p in ps {
-                // the line or space it is printed on: under an ottava line, not where it sounds
-                let line = (p.step, p.octave - der.ottava);
+                // the line or space it is printed on: as written (under an ottava line, not
+                // where it sounds)
+                let line = (p.step, p.octave);
                 let now = state
                     .get(&line)
                     .copied()
@@ -246,7 +247,7 @@ pub(crate) fn beams_of(base: u32) -> usize {
 /// signature, broken by rests, a group given by `[` `]` kept as written;
 /// grace notes beam among themselves.
 pub(crate) fn place_beams(doc: &mut Score, bi: usize, time: &Held<Time>) {
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         let group = time.of(&vk.0, vk.1).beam_group();
         let ns: Vec<usize> = items
             .iter()
@@ -368,7 +369,7 @@ pub(crate) fn place_beams(doc: &mut Score, bi: usize, time: &Held<Time>) {
 /// Two voices on a staff: the first's stems up, the second's down.
 pub(crate) fn place_stems(doc: &mut Score, bi: usize) {
     let mut count: BTreeMap<(String, u8), Vec<u8>> = BTreeMap::new();
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         let written = items
             .iter()
             .any(|i| matches!(i, Item::Note(n) if matches!(doc.notes[*n].kind, Kind::Pitches(_))));
@@ -376,7 +377,7 @@ pub(crate) fn place_stems(doc: &mut Score, bi: usize) {
             count.entry((vk.0.clone(), vk.1)).or_default().push(vk.2);
         }
     }
-    for (vk, items) in voices(&doc.parts, bi) {
+    for (vk, items) in voices_placed(&doc.parts, bi) {
         let vs = &count
             .get(&(vk.0.clone(), vk.1))
             .cloned()
