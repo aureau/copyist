@@ -2823,6 +2823,7 @@ fn read_system(
         right,
         first_event,
         ceiling,
+        floor,
         sung,
     };
     for &(i, x, c) in &clef_marks {

@@ -45,6 +45,8 @@ pub struct Sys<'a> {
     pub first_event: f64,
     /// Where the system's band begins above.
     pub ceiling: f64,
+    /// The top of the system below on the page, or 0 when this is the page's last.
+    pub floor: f64,
     /// Staves with words sung under them: no other words are read there.
     pub sung: &'a BTreeSet<usize>,
 }
@@ -77,6 +79,15 @@ impl Sys<'_> {
             }
         }
         above
+    }
+
+    /// The staff a mark at height y is printed under (a pedal's is, however near the staff
+    /// below it stands): the lowest staff that begins over it, or the top one.
+    fn staff_under_which(&self, y: f64) -> usize {
+        (0..self.staves.len())
+            .filter(|&j| self.staves[j].top() < y)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The staff a mark is nearest (above it or below it), and whether the mark is above it.
@@ -118,6 +129,23 @@ pub fn put(bars: &mut Bars, s: &Sys, i: usize, x: f64, tok: String) {
         .find(|e| e.x >= x - tol)
     {
         e.before.push(tok);
+    } else if let Some(e) = evs.iter_mut().rev().find(|e| e.grace.is_none()) {
+        e.after.push(tok);
+    }
+}
+
+/// As [`put`] for a pedal's mark, which is its staff's whatever line the notes over it are
+/// read in: where the staff's last notes in the bar were given to the other staff's line (blank
+/// time is left here, and blank time keeps no mark), it goes after the last note that stays.
+fn put_pedal(bars: &mut Bars, s: &Sys, i: usize, x: f64, tok: String) {
+    let b = s.bar_at(x);
+    let tol = 0.8 * s.sp;
+    let evs = &mut bars[b][i];
+    let stays = |e: &&mut Ev| e.rest != Rest::Blank && e.grace.is_none();
+    if let Some(e) = evs.iter_mut().filter(stays).find(|e| e.x >= x - tol) {
+        e.before.push(tok);
+    } else if let Some(e) = evs.iter_mut().rev().find(stays) {
+        e.after.push(tok);
     } else if let Some(e) = evs.iter_mut().rev().find(|e| e.grace.is_none()) {
         e.after.push(tok);
     }
@@ -530,6 +558,13 @@ fn above_reach(s: &Sys, g: &Glyph) -> bool {
         .is_some_and(|st| g.y < st.top() - 7.0 * s.sp)
 }
 
+/// Whether a pedal sign stands in the pedal's own parentheses (U+E676, U+E677).
+fn in_parens(pg: &Page, g: &Glyph, sp: f64) -> bool {
+    pg.glyphs
+        .iter()
+        .any(|p| p.code == 0xE676 && (p.y - g.y).abs() < 0.5 * sp && (g.x0 - p.x1).abs() < sp)
+}
+
 /// The pedal: `Ped.` where it goes down and `*` where it comes up, or a line under the notes
 /// from `Ped.` to a hook, notched where it changes.
 fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
@@ -539,10 +574,24 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
     let mut runs_off: BTreeSet<usize> = BTreeSet::new();
     let mut starts: Vec<(f64, f64, usize)> = Vec::new(); // where a line may start: x, y, staff
 
-    // a pedal is printed under its staff, so one over the system's top staff is the system
-    // above's (drawn under its bottom staff), not a second mark here
-    for g in glyphs_of(s, &[0xE650, 0xE651, 0xE655, 0xE656]).filter(|g| g.y > s.top()) {
-        let i = s.staff_over(g.y);
+    // a pedal is printed under its staff, however far under (the row stands clear of the
+    // lowest note's ledger lines): every sign from the system's top staff down to the system
+    // below is this system's, and one over the top staff is the system above's
+    let (l, r) = (s.bars[0].0 - 3.0 * sp, s.right + sp);
+    let signs = s.pg.glyphs.iter().filter(|g| {
+        matches!(g.code, 0xE650 | 0xE651 | 0xE655 | 0xE656)
+            && l < g.x0
+            && g.x0 < r
+            && s.top() < g.y
+            && (s.floor <= 0.0 || g.y < s.floor)
+    });
+    for g in signs {
+        let i = s.staff_under_which(g.y);
+        // `(Ped.)` at a system's start is the pedal still down from the system before, shown
+        // again, and no second press
+        if matches!(g.code, 0xE650 | 0xE651) && in_parens(s.pg, g, sp) {
+            continue;
+        }
         match g.code {
             0xE650 | 0xE651 => {
                 marks.push((g.x0, i, "\\ped"));
@@ -560,9 +609,9 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
                 h.x0 < s.first_event
                     && h.x1 > s.first_event
                     && h.y > st.bottom() + sp
-                    && h.y < st.bottom() + 8.0 * sp
+                    && (s.floor <= 0.0 || h.y < s.floor)
                     && h.x1 - h.x0 > 2.0 * sp
-                    && s.staff_over(h.y) == i
+                    && s.staff_under_which(h.y) == i
             }) {
                 starts.push((h.x0, h.y, i));
             }
@@ -597,7 +646,7 @@ fn pedals(s: &Sys, bars: &mut Bars, open: &mut Open) {
             }
             _ => {}
         }
-        put(bars, s, i, x, tok.into());
+        put_pedal(bars, s, i, x, tok.into());
     }
     // a line that goes on into the next system leaves the pedal down
     for i in lined {
@@ -1134,6 +1183,7 @@ mod tests {
             right: 50.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         let eight = |y: f64| Glyph {
@@ -1207,6 +1257,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 90.0,
+            floor: 0.0,
             sung: &sung,
         };
         let mut bars: Bars = vec![
@@ -1267,6 +1318,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         assert_eq!(ottava_line(&s, &eight), Some((20.6, Some(false))));
@@ -1333,6 +1385,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         assert_eq!(ottava_line(&s, &eight), Some((26.0, Some(false))));
@@ -1373,6 +1426,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &sung,
         };
         let (end, low) = ottava_line(&s, &eight).unwrap();
@@ -1404,6 +1458,7 @@ mod tests {
             right: 60.0,
             first_event: 5.0,
             ceiling: 116.0,
+            floor: 0.0,
             sung: &sung,
         };
         let mut bars: Bars = vec![vec![notes_at(&[10.0, 30.0], 131.0)]];

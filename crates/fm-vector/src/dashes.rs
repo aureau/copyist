@@ -625,6 +625,7 @@ mod tests {
             right: 60.0,
             first_event: 4.0,
             ceiling: 0.0,
+            floor: 0.0,
             sung: &none,
         };
         let phrases = [
