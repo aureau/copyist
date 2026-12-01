@@ -1075,7 +1075,7 @@ pub(crate) fn write_note(
         }
         let (tie_start, tie_stop) = match written {
             Some(p) => (
-                p.tie,
+                p.tie && !der.dropped_ties.contains(&p.key()),
                 spans.tied_into(n, p.key(), &[TieWay::Next, TieWay::Held, TieWay::FromGrace]),
             ),
             None => (false, false),

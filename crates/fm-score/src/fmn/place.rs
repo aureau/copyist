@@ -608,15 +608,14 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
         voice_octaves,
         ..
     } = carry;
-    // a grace note's tie that lands on no note is left out (and said): a start with no end is
-    // not MusicXML
+    // a grace note's tie that lands on no note is left out of what is written (and said): a
+    // start with no end is not MusicXML
     loose_grace_ties.extend(grace_ties.into_values().flatten());
     for (n, w) in loose_grace_ties {
-        let shift = doc.derived.get(n).map_or(0, |d| d.ottava);
-        if let Kind::Pitches(ps) = &mut doc.notes[n].kind {
-            for p in ps.iter_mut().filter(|p| p.shifted(shift).key() == w) {
-                p.tie = false;
-            }
+        let written = doc.written_key(n, w);
+        let dropped = &mut doc.derived[n].dropped_ties;
+        if !dropped.contains(&written) {
+            dropped.push(written);
         }
         warnings.push(format!(
             "line {}: the tie on the grace note {} lands on no note, and is left out",

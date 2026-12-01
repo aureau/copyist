@@ -154,6 +154,9 @@ pub struct Derived {
     pub beams: Vec<BeamMark>,
     pub stem: Option<&'static str>,
     pub accidentals: Vec<Option<(i8, bool)>>,
+    /// The pitches (as written) of a grace note whose tie lands on no note: the tie is still
+    /// said ([`Pitch::tie`]) but not written, since a tie's start with no end is not MusicXML.
+    pub dropped_ties: Vec<PitchKey>,
 }
 
 #[derive(Debug, Clone)]
