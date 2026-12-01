@@ -116,3 +116,30 @@ fn a_notehead_filled_or_hollow_against_its_value() {
     assert_eq!(hollow_diamonds.count(), 2);
     assert!(err("bar 1\nV: r/1-head:hollow\n").contains("a rest has no notehead"));
 }
+
+#[test]
+fn a_cue_note_is_small_and_silent() {
+    // MuseScore: <note><cue/><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch>
+    //   <duration>2</duration><voice>2</voice><type>eighth</type>...</note>
+    // and a chord's: <note><cue/><chord/><pitch>
+    let x = ok("bar 1\nV: fs4/8-cue:silent <a4 c5>/8-cue:silent r/4-cue:silent g4/4-cue c5/4\n");
+    let n = notes(&x);
+    assert!(n[0].starts_with(
+        "<note><cue/><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>eighth</type>"
+    ));
+    assert!(n[1].starts_with("<note><cue/><pitch><step>A</step>"));
+    assert!(n[2].starts_with("<note><cue/><chord/><pitch><step>C</step>"));
+    assert!(n[3].starts_with("<note><cue/><rest/><duration>2</duration>"));
+    // `-cue` alone stays what it was: small, and played
+    assert!(n[4].contains("<type size=\"cue\">quarter</type>") && !n[4].contains("<cue/>"));
+    assert!(!n[5].contains("cue"));
+    // it takes its time, a syllable and a tie's curve; a grace note may be one
+    let x = ok("bar 1\nV: g:d5/16-cue:silent c5/2-cue:silent~ c5/2-cue:silent\nV lyrics: la\n");
+    let n = notes(&x);
+    assert!(n[0].starts_with("<note><grace/><cue/><pitch>"));
+    assert!(n[1].contains("<tied type=\"start\"/>") && !n[1].contains("<tie "));
+    assert!(n[1].contains("<lyric number=\"1\">"));
+    assert!(n[2].contains("<tied type=\"stop\"/>") && !n[2].contains("<tie "));
+    assert!(err("bar 1\nV: R-cue:silent\n").contains("only a note or a rest"));
+    assert!(err("bar 1\nV: c5/1-cue:loud\n").contains("cannot read"));
+}

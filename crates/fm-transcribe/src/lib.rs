@@ -178,6 +178,8 @@ struct NoteEv {
     head_fill: Option<bool>,
     /// Printed small (a cue note: `<type size="cue">`), the time it takes still its own.
     cue: bool,
+    /// A cue note: small and not played (`-cue:silent`, MusicXML's `<cue/>`).
+    silent: bool,
     slur_starts: u32,
     slur_stops: u32,
     /// The numbers its slurs take, unique among the slurs open at once in
@@ -1648,6 +1650,7 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             notehead: None,
             head_fill: None,
             cue: false,
+            silent: false,
             slur_starts: 0,
             slur_stops: 0,
             slur_start_nums: Vec::new(),
@@ -1776,8 +1779,17 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                 if matches!(ev.kind, Kind::Space | Kind::BarRest) {
                     bail!("{t}: only a note or a rest is printed small");
                 }
-                ev.cue = true;
-                cs = r;
+                // `-cue:silent`: a cue note, small and not played
+                match r.strip_prefix(":silent") {
+                    Some(r) => {
+                        ev.silent = true;
+                        cs = r;
+                    }
+                    None => {
+                        ev.cue = true;
+                        cs = r;
+                    }
+                }
             } else if let Some(r) = cs.strip_prefix("-gliss") {
                 ev.gliss_start = true;
                 cs = r;
@@ -2334,6 +2346,7 @@ fn place_bars(
                         notehead: None,
                         head_fill: None,
                         cue: false,
+                        silent: false,
                         slur_starts: 0,
                         slur_stops: 0,
                         slur_start_nums: Vec::new(),
@@ -4803,6 +4816,9 @@ fn write_note(
                 let _ = write!(s, "<grace{slash}/>");
             }
         }
+        if ev.silent {
+            s.push_str("<cue/>");
+        }
         if k > 0 {
             s.push_str("<chord/>");
         }
@@ -4839,10 +4855,11 @@ fn write_note(
             ),
             None => (false, false),
         };
-        if tie_stop {
+        // (a cue note does not sound, so it has the tie's curve and not its sound)
+        if tie_stop && !ev.silent {
             s.push_str("<tie type=\"stop\"/>");
         }
-        if tie_start {
+        if tie_start && !ev.silent {
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's
