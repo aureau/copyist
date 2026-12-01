@@ -57,7 +57,7 @@ pub(crate) struct PlaceState {
 }
 
 impl PlaceState {
-    pub(crate) fn new(doc: &Doc) -> Result<PlaceState> {
+    pub(crate) fn new(doc: &Score) -> Result<PlaceState> {
         let time = Held::new(
             doc.time
                 .ok_or_else(|| anyhow!("no time signature (`time 2/4` before the first bar)"))?,
@@ -126,7 +126,7 @@ impl PlaceState {
     }
 }
 
-pub(crate) fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Result<()> {
+pub(crate) fn check_and_place(doc: &mut Score, warnings: &mut Vec<String>) -> Result<()> {
     let mut st = PlaceState::new(doc)?;
     let last = doc.bars.len() - 1;
     place_bars(doc, &mut st, 0..doc.bars.len(), last)?;
@@ -136,7 +136,7 @@ pub(crate) fn check_and_place(doc: &mut Doc, warnings: &mut Vec<String>) -> Resu
 /// The bars `range` of the document checked and placed, in order, given the state before them.
 /// `last`: the number of the document's last bar (for what is said of a short one).
 pub(crate) fn place_bars(
-    doc: &mut Doc,
+    doc: &mut Score,
     st: &mut PlaceState,
     range: std::ops::Range<usize>,
     last: usize,
@@ -543,7 +543,7 @@ pub(crate) fn place_bars(
 /// What is left to say once every bar is placed: what never landed, never ended or never
 /// closed, and the spans numbered.
 pub(crate) fn finish_place(
-    doc: &mut Doc,
+    doc: &mut Score,
     st: PlaceState,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -651,7 +651,7 @@ pub(crate) fn finish_place(
 /// than one voice: a voice's whole bar is written before the next voice's. So two of a kind
 /// take the same number only where both orders agree that one is over before the other starts.
 pub(crate) fn number_spans(
-    doc: &mut Doc,
+    doc: &mut Score,
     slurs: &[(usize, usize)],
     wedges: &[Span],
     dashes: &[Span],
@@ -680,7 +680,7 @@ pub(crate) fn number_spans(
         .iter()
         .filter_map(|(a, z)| Some((note_at.get(a)?.clone(), note_at.get(z)?.clone())))
         .collect();
-    let note_of = |doc: &Doc, id: &MarkId| match doc.bars[id.0].voices[&id.1][id.2] {
+    let note_of = |doc: &Score, id: &MarkId| match doc.bars[id.0].voices[&id.1][id.2] {
         Item::Note(n) => Some(n),
         Item::Dir(_) => None,
     };
@@ -712,7 +712,7 @@ pub(crate) fn number_spans(
         }
     }
     // hairpins and lines of dashes: the number on each mark
-    let dir_at = |doc: &mut Doc, id: &MarkId, set: &mut dyn FnMut(&mut DirKind)| {
+    let dir_at = |doc: &mut Score, id: &MarkId, set: &mut dyn FnMut(&mut DirKind)| {
         let item = doc.bars[id.0]
             .voices
             .get_mut(&id.1)
@@ -771,7 +771,7 @@ pub(crate) fn number_spans(
             }
         }
         for (st, mut marks) in marks {
-            marks.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+            marks.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
             for (_, id, starts) in marks {
                 if starts {
                     staff.insert(st.clone(), id);
@@ -794,7 +794,7 @@ pub(crate) fn number_spans(
 /// A number for each of `spans`, all of one kind: the lowest (1 to 16) that no span of its
 /// part has which is not over, both in time and as written, before this one starts or the
 /// other way round.
-pub(crate) fn numbers_for(doc: &Doc, spans: &[Span], what: &str) -> Result<Vec<u8>> {
+pub(crate) fn numbers_for(doc: &Score, spans: &[Span], what: &str) -> Result<Vec<u8>> {
     // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
     type Place = ((usize, Q), (usize, usize, usize));
     let place = |id: &MarkId| -> Place {
@@ -822,7 +822,7 @@ pub(crate) fn numbers_for(doc: &Doc, spans: &[Span], what: &str) -> Result<Vec<u
         let (a, b) = (&placed[i].0, &placed[j].0);
         (a.0 .0)
             .cmp(&b.0 .0)
-            .then((a.0 .1.n * b.0 .1.d).cmp(&(b.0 .1.n * a.0 .1.d)))
+            .then((a.0 .1.n() * b.0 .1.d()).cmp(&(b.0 .1.n() * a.0 .1.d())))
             .then(a.1.cmp(&b.1))
     });
     let mut numbers = vec![1u8; spans.len()];
@@ -855,7 +855,7 @@ pub(crate) fn numbers_for(doc: &Doc, spans: &[Span], what: &str) -> Result<Vec<u
 /// one a treble clef would give the pitch written. `percussion` says which staves are under one
 /// as the bar starts, and is left as they are at its end.
 pub(crate) fn place_unpitched(
-    doc: &mut Doc,
+    doc: &mut Score,
     bi: usize,
     percussion: &mut BTreeMap<(String, u8), bool>,
 ) {
@@ -879,7 +879,7 @@ pub(crate) fn place_unpitched(
         }
     }
     for v in changes.values_mut() {
-        v.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+        v.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
     }
     for (vk, items) in &doc.bars[bi].voices {
         let st = (vk.0.clone(), vk.1);
@@ -934,7 +934,7 @@ pub(crate) struct Slurs {
 /// and ends in another) the one opened last in another voice of its part, its own staff's
 /// before the other's. Slurs open at once in a part take numbers of their own. (Every bar whose
 /// slurs pair a voice's line at a time, as they were taken before, pairs so too.)
-pub(crate) fn pair_slurs(doc: &mut Doc, bi: usize, slurs: &mut Slurs) -> Result<()> {
+pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Result<()> {
     let number = doc.bars[bi].number;
     // each note with a slur's mark: (when, its voice's place, (voice, note, ends, starts))
     let mut marks = Vec::new();
@@ -1067,7 +1067,7 @@ pub(crate) fn in_order<T, S>(
     if order == Order::ByLine {
         return marks.into_iter().try_for_each(|m| apply(m.2, state));
     }
-    marks.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+    marks.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
     while !marks.is_empty() {
         let now = marks.iter().take_while(|m| m.0 == marks[0].0).count();
         // each voice's first mark at this moment
@@ -1105,7 +1105,7 @@ pub(crate) fn by_line_or_by_time<S: Clone>(
 
 /// The marks of a bar that `pick` chooses, as [`in_order`] takes them.
 pub(crate) fn marks_of<T>(
-    doc: &Doc,
+    doc: &Score,
     bi: usize,
     pick: impl Fn(&VoiceKey, usize, &DirEv) -> Option<T>,
 ) -> Vec<(Q, usize, T)> {
@@ -1124,7 +1124,7 @@ pub(crate) fn marks_of<T>(
 /// by the staff's next `\!` of that number, whichever of the staff's voices' lines either is
 /// written on ([`by_line_or_by_time`]).
 pub(crate) fn pair_hairpins(
-    doc: &Doc,
+    doc: &Score,
     bi: usize,
     wedges: &mut Hairpins,
     pairs: &mut Vec<Span>,
@@ -1139,7 +1139,7 @@ pub(crate) fn pair_hairpins(
 
 pub(crate) fn hairpins_in(
     order: Order,
-    doc: &Doc,
+    doc: &Score,
     bi: usize,
     state: &mut (Hairpins, Vec<Span>),
 ) -> Result<()> {
@@ -1182,7 +1182,7 @@ pub(crate) fn hairpins_in(
 /// voice's line, or where that has none open, one another voice of its staff opened. (Every bar
 /// whose lines pair a voice's line at a time, as they were taken before, pairs so too.)
 pub(crate) fn pair_dashes(
-    doc: &mut Doc,
+    doc: &mut Score,
     bi: usize,
     dashes: &mut Dashes,
     dash_nums: &mut BTreeMap<String, Vec<u8>>,
@@ -1278,7 +1278,7 @@ impl HeldTie {
 /// of its pitch that starts where its own note ends or later, in its own bar or the next (the
 /// earliest; of several at once its own voice's, then its own staff's). One with no such note
 /// by the end of the next bar lands nowhere.
-pub(crate) fn land_held_ties(doc: &mut Doc, bi: usize, held: &mut Vec<HeldTie>) -> Result<()> {
+pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>) -> Result<()> {
     let mut waiting = Vec::new();
     for h in std::mem::take(held) {
         // (in its own bar from where its note ends; in the next from the start)
@@ -1331,7 +1331,7 @@ pub(crate) fn land_held_ties(doc: &mut Doc, bi: usize, held: &mut Vec<HeldTie>) 
 /// where the tied note ends, in another voice of the part (on its staff or another of the
 /// part's), is the one it lands on. Whether there is one.
 pub(crate) fn tie_into_another_voice(
-    doc: &mut Doc,
+    doc: &mut Score,
     from: &VoiceKey,
     ends: (usize, Q),
     w: PitchKey,
@@ -1382,7 +1382,7 @@ pub(crate) fn odd_length(
             // (under no time there is no proportion: as long as the others)
             return l.1;
         }
-        return l.1.mul(Q::new(a.n * b.d, a.d * b.n));
+        return l.1.mul(Q::new(a.n() * b.d(), a.d() * b.n()));
     }
     voices()
         .find(|(_, vt)| **vt == t)
@@ -1396,7 +1396,7 @@ pub(crate) fn odd_length(
 /// bars until `\loco`. One opened with `:voice` (`\8va:voice`) is over the notes of
 /// its own voice only, and that voice's next `\loco` closes it.
 pub(crate) fn place_octaves(
-    doc: &mut Doc,
+    doc: &mut Score,
     bi: usize,
     open: &mut BTreeMap<(String, u8), (i8, i64)>,
     open_voice: &mut BTreeMap<VoiceKey, (i8, i64)>,
@@ -1457,7 +1457,7 @@ pub(crate) fn place_octaves(
                 }
             }
         }
-        marks.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+        marks.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
         let mut state = open.get(&st).copied().unwrap_or((0, number));
         // each line opens over none and closes one
         for &(_, o) in &marks {
@@ -1573,7 +1573,7 @@ pub(crate) fn key_alter(fifths: i8, step: char) -> i8 {
 ///
 /// A key change inside the bar (`\key:2`) is its staff's from the note it stands before: the
 /// new signature says every line anew, so what the bar had altered before it is forgotten.
-pub(crate) fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -> Result<()> {
+pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>) -> Result<()> {
     let mut by_staff: BTreeMap<(String, u8), Vec<usize>> = BTreeMap::new();
     let mut changes: BTreeMap<(String, u8), Vec<(Q, i8)>> = BTreeMap::new();
     for (vk, items) in &doc.bars[bi].voices {
@@ -1602,14 +1602,14 @@ pub(crate) fn place_accidentals(doc: &mut Doc, bi: usize, keys: &mut Held<i8>) -
     for (st, mut ns) in by_staff {
         let mut fifths = *keys.of(&st.0, st.1);
         let mut changes = changes.remove(&st).unwrap_or_default();
-        changes.sort_by(|a, b| (a.0.n * b.0.d).cmp(&(b.0.n * a.0.d)));
+        changes.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
         if let Some(last) = changes.last() {
             keys.set(&Scope::Staff(st.0.clone(), st.1), last.1);
         }
         let mut changes = changes.into_iter().peekable();
         ns.sort_by(|a, b| {
             let (x, y) = (&doc.notes[*a], &doc.notes[*b]);
-            let o = x.onset.n * y.onset.d - y.onset.n * x.onset.d;
+            let o = x.onset.n() * y.onset.d() - y.onset.n() * x.onset.d();
             o.cmp(&0)
                 .then_with(|| y.grace.is_some().cmp(&x.grace.is_some()))
                 .then(a.cmp(b))
@@ -1672,7 +1672,7 @@ pub(crate) fn beams_of(base: u32) -> usize {
 /// Beams by the beat: eighths and shorter in one beam group of the time
 /// signature, broken by rests, a group given by `[` `]` kept as written;
 /// grace notes beam among themselves.
-pub(crate) fn place_beams(doc: &mut Doc, bi: usize, time: &Held<Time>) {
+pub(crate) fn place_beams(doc: &mut Score, bi: usize, time: &Held<Time>) {
     for (vk, items) in &doc.bars[bi].voices {
         let group = time.of(&vk.0, vk.1).beam_group();
         let ns: Vec<usize> = items
@@ -1704,7 +1704,7 @@ pub(crate) fn place_beams(doc: &mut Doc, bi: usize, time: &Held<Time>) {
             } else {
                 let g = ev.onset.floor_div(group);
                 let end = ev.onset.add(ev.dur);
-                let g_end = Q::new(g * group.n, group.d).add(group);
+                let g_end = Q::new(g * group.n(), group.d()).add(group);
                 if !end.le(g_end) {
                     // a note that crosses its group's end stands alone
                     if !cur.is_empty() {
@@ -1793,7 +1793,7 @@ pub(crate) fn place_beams(doc: &mut Doc, bi: usize, time: &Held<Time>) {
 }
 
 /// Two voices on a staff: the first's stems up, the second's down.
-pub(crate) fn place_stems(doc: &mut Doc, bi: usize) {
+pub(crate) fn place_stems(doc: &mut Score, bi: usize) {
     let mut count: BTreeMap<(String, u8), Vec<u8>> = BTreeMap::new();
     for (vk, items) in &doc.bars[bi].voices {
         let written = items
@@ -1821,7 +1821,7 @@ pub(crate) fn place_stems(doc: &mut Doc, bi: usize) {
 }
 
 pub(crate) fn place_lyrics(
-    doc: &mut Doc,
+    doc: &mut Score,
     bi: usize,
     state: &mut LyricState,
     langs: &mut BTreeMap<(String, u32), String>,

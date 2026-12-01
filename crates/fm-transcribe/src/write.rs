@@ -45,20 +45,19 @@ pub(crate) fn per_staff<T: PartialEq>(
     out
 }
 
-impl Jump {
-    pub(crate) fn xml(self) -> String {
-        let (mark, sound) = match self {
-            Jump::Segno => ("<segno/>".to_owned(), "segno=\"s1\""),
-            Jump::Coda => ("<coda/>".to_owned(), "coda=\"c1\""),
-            Jump::ToCoda => ("<words>To Coda</words>".to_owned(), "tocoda=\"c1\""),
-            Jump::Fine => ("<words>Fine</words>".to_owned(), "fine=\"yes\""),
-            Jump::DalSegno(al) => (format!("<words>D.S.{al}</words>"), "dalsegno=\"s1\""),
-            Jump::DaCapo(al) => (format!("<words>D.C.{al}</words>"), "dacapo=\"yes\""),
-        };
-        format!(
+/// A jump mark as MusicXML: its sign or words, with the `<sound>` a player follows.
+pub(crate) fn jump_xml(jump: Jump) -> String {
+    let (mark, sound) = match jump {
+        Jump::Segno => ("<segno/>".to_owned(), "segno=\"s1\""),
+        Jump::Coda => ("<coda/>".to_owned(), "coda=\"c1\""),
+        Jump::ToCoda => ("<words>To Coda</words>".to_owned(), "tocoda=\"c1\""),
+        Jump::Fine => ("<words>Fine</words>".to_owned(), "fine=\"yes\""),
+        Jump::DalSegno(al) => (format!("<words>D.S.{al}</words>"), "dalsegno=\"s1\""),
+        Jump::DaCapo(al) => (format!("<words>D.C.{al}</words>"), "dacapo=\"yes\""),
+    };
+    format!(
             "      <direction placement=\"above\"><direction-type>{mark}</direction-type><sound {sound}/></direction>\n"
         )
-    }
 }
 
 /// A tempo mark as MusicXML: its words, the metronome mark where the number is printed, then
@@ -113,14 +112,14 @@ pub(crate) fn type_name(base: u32) -> &'static str {
     }
 }
 
-pub(crate) fn write(doc: &Doc) -> Result<String> {
+pub(crate) fn write(doc: &Score) -> Result<String> {
     let divisions = doc
         .notes
         .iter()
-        .map(|n| n.dur.d)
-        .chain(doc.notes.iter().map(|n| n.onset.d))
+        .map(|n| n.dur.d())
+        .chain(doc.notes.iter().map(|n| n.onset.d()))
         .fold(1, lcm);
-    let dur = |q: Q| -> i64 { q.n * (divisions / q.d) };
+    let dur = |q: Q| -> i64 { q.n() * (divisions / q.d()) };
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     x.push_str("<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n");
@@ -376,7 +375,7 @@ pub(crate) fn write(doc: &Doc) -> Result<String> {
             // the signs on the first part (the score's structure is the first part's)
             if pi == 0 {
                 for j in bar.jumps.iter().filter(|j| j.at_start()) {
-                    x.push_str(&j.xml());
+                    x.push_str(&jump_xml(*j));
                 }
             }
             // tempo on the first part's first staff
@@ -436,7 +435,7 @@ pub(crate) fn write(doc: &Doc) -> Result<String> {
             }
             if pi == 0 {
                 for j in bar.jumps.iter().filter(|j| !j.at_start()) {
-                    x.push_str(&j.xml());
+                    x.push_str(&jump_xml(*j));
                 }
             }
             // an ending closed with a hook where it repeats, open where it does not

@@ -1,0 +1,13 @@
+[package]
+name = "fm-score"
+description = "The score model: what a score says (its parts, bars, notes and marks, as .fmn writes them) and what is worked out from that for the page. The .fmn compiler, the PDF reader and an editor share it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

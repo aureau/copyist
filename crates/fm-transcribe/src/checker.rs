@@ -11,12 +11,12 @@
 //! nothing else. Where the text changes something the checkpoint was taken under (an earlier
 //! line altered, a line that is not a bar's), it compiles the whole.
 
-use super::{compile, finish_place, parse_line, place_bars, strip_comment, Bar, Doc, PlaceState};
+use super::{compile, finish_place, parse_line, place_bars, strip_comment, Bar, PlaceState, Score};
 use anyhow::{Context, Result};
 
 /// What the document says outside its bars, as text: if it is the same after more lines, the
 /// bars placed under it were placed as the whole text would have placed them.
-fn outside_bars(doc: &Doc) -> String {
+fn outside_bars(doc: &Score) -> String {
     format!(
         "{:?}",
         (
@@ -35,7 +35,7 @@ fn outside_bars(doc: &Doc) -> String {
 }
 
 /// `parse`'s lines, from line `base` + 1, into a document whose last bar is not yet taken in.
-fn parse_lines(text: &str, base: usize, doc: &mut Doc, bar: &mut Option<Bar>) -> Result<()> {
+fn parse_lines(text: &str, base: usize, doc: &mut Score, bar: &mut Option<Bar>) -> Result<()> {
     for (i, raw) in text.lines().enumerate() {
         let ln = base + i + 1;
         let line = strip_comment(raw);
@@ -50,7 +50,7 @@ fn parse_lines(text: &str, base: usize, doc: &mut Doc, bar: &mut Option<Bar>) ->
 }
 
 struct Checkpoint {
-    doc: Doc,
+    doc: Score,
     /// The last bar, still open to the lines that follow.
     pending: Option<Bar>,
     /// How many of the document's bars are placed (all but the pending one).
@@ -109,9 +109,9 @@ impl Checker {
         let new = &prefix[self.text.len()..];
         if !new.is_empty() || self.at.is_none() {
             let mut at = self.at.take().unwrap_or_else(|| Checkpoint {
-                doc: Doc {
+                doc: Score {
                     key: (0, "major".into()),
-                    ..Doc::default()
+                    ..Score::default()
                 },
                 pending: None,
                 placed: 0,

@@ -2,7 +2,7 @@ use super::*;
 use anyhow::{anyhow, bail, Context, Result};
 
 /// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
-pub(crate) fn parse_scope(s: &str, doc: &Doc) -> Result<Scope> {
+pub(crate) fn parse_scope(s: &str, doc: &Score) -> Result<Scope> {
     if s.contains('/') {
         bail!("{s:?}: a key or a time is a part's (`P`) or a staff's (`P.2`), not a voice's");
     }
@@ -59,7 +59,7 @@ pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
 }
 
 /// `V`, `P.2`, `P.1/2` -> (part, staff, voice)
-pub(crate) fn parse_target(s: &str, doc: &Doc) -> Result<VoiceKey> {
+pub(crate) fn parse_target(s: &str, doc: &Score) -> Result<VoiceKey> {
     let (head, voice) = match s.split_once('/') {
         Some((h, v)) => (h, v.parse::<u8>().context("voice number")?),
         None => (s, 1),
@@ -80,7 +80,7 @@ pub(crate) fn parse_target(s: &str, doc: &Doc) -> Result<VoiceKey> {
     Ok((id.to_owned(), staff, voice))
 }
 
-pub(crate) fn parse(text: &str, doc: &mut Doc) -> Result<()> {
+pub(crate) fn parse(text: &str, doc: &mut Score) -> Result<()> {
     let mut bar: Option<Bar> = None;
     for (i, raw) in text.lines().enumerate() {
         let ln = i + 1;
@@ -120,7 +120,7 @@ pub(crate) fn strip_comment(s: &str) -> &str {
 pub(crate) fn parse_line(
     line: &str,
     ln: usize,
-    doc: &mut Doc,
+    doc: &mut Score,
     bar: &mut Option<Bar>,
 ) -> Result<()> {
     let (word, rest) = match line.find(char::is_whitespace) {
@@ -479,7 +479,7 @@ pub(crate) fn parse_line(
 
 /// The part or staff a `key` or `time` line names before its value, if it names one (a first
 /// word that starts with a letter): `P -3 major`, `P.2 6/8`.
-pub(crate) fn own_scope<'a>(rest: &'a str, doc: &Doc) -> Result<(Option<Scope>, &'a str)> {
+pub(crate) fn own_scope<'a>(rest: &'a str, doc: &Score) -> Result<(Option<Scope>, &'a str)> {
     let first = rest.split_whitespace().next().unwrap_or("");
     if !first.starts_with(|c: char| c.is_alphabetic()) {
         return Ok((None, rest));
@@ -1188,7 +1188,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
                 taken = taken.add(written(notes[g].base, notes[g].dots));
             }
             // (a share of the note: at most half of it)
-            let pct = (taken.n * 100 * main_len.d) / (taken.d * main_len.n).max(1);
+            let pct = (taken.n() * 100 * main_len.d()) / (taken.d() * main_len.n()).max(1);
             ev.steal = pct.clamp(1, 50) as u32;
             for &g in graces.iter().filter(|&&g| g != idx) {
                 notes[g].steal = ev.steal;
@@ -1255,9 +1255,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
 pub(crate) fn join_split_tuplets(items: &[Item], notes: &mut [NoteEv]) {
     // whether notes worth `w` quarters as written fill `a` equal units of a note value
     let whole = |w: Q, a: u32| {
-        let unit = Q::new(w.n, w.d * a as i64);
+        let unit = Q::new(w.n(), w.d() * a as i64);
         let power = |v: i64| v > 0 && v & (v - 1) == 0;
-        (unit.n == 1 && power(unit.d)) || (unit.d == 1 && power(unit.n))
+        (unit.n() == 1 && power(unit.d())) || (unit.d() == 1 && power(unit.n()))
     };
     // the piece just closed while short: its ratio, what it holds, its last note
     let mut short: Option<(u32, u32, Q, usize)> = None;

@@ -15,6 +15,7 @@
 //! `tests/transcribed.rs`.
 
 use std::fmt::Write as _;
+use std::ops::{Add as _, Mul as _};
 
 use anyhow::Result;
 
@@ -25,23 +26,21 @@ mod gap_tests;
 pub mod keep;
 mod parse;
 mod place;
-mod q;
 mod rewrite;
 mod tables;
 #[cfg(test)]
 mod tests;
-mod types;
 mod write;
 pub use checker::Checker;
-pub use q::Q;
+pub use fm_score::Q;
 pub use rewrite::{replace_bars, BarText};
 pub use write::is_chord_symbol;
 
+use fm_score::model::*;
+use fm_score::{gcd, lcm};
 use parse::*;
 use place::*;
-use q::*;
 use tables::*;
-use types::*;
 use write::*;
 
 /// What the compiler made, with what is worth saying about it.
@@ -62,9 +61,9 @@ pub fn compile(text: &str) -> Result<Compiled> {
 }
 
 fn compile_text(text: &str) -> Result<Compiled> {
-    let mut doc = Doc {
+    let mut doc = Score {
         key: (0, "major".into()),
-        ..Doc::default()
+        ..Score::default()
     };
     parse(text, &mut doc)?;
     let mut warnings = Vec::new();

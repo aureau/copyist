@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fm-vector", "crates/fm-transcribe", "crates/readback"]
+members = ["crates/fm-score", "crates/fm-vector", "crates/fm-transcribe", "crates/readback"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ rust-version = "1.85"
 repository = "https://github.com/fermata-music/copyist"
 
 [workspace.dependencies]
+fm-score = { path = "crates/fm-score" }
 fm-transcribe = { path = "crates/fm-transcribe" }
 anyhow = "1"
 hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }

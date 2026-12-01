@@ -100,10 +100,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fm-score"
+version = "0.1.0"
+
+[[package]]
 name = "fm-transcribe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fm-score",
  "readback",
  "serde",
 ]
