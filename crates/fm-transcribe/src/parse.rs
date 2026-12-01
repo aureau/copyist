@@ -1,0 +1,1362 @@
+use super::*;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
+
+/// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
+pub(crate) fn parse_scope(s: &str, doc: &Doc) -> Result<Scope> {
+    if s.contains('/') {
+        bail!("{s:?}: a key or a time is a part's (`P`) or a staff's (`P.2`), not a voice's");
+    }
+    let (part, staff, _) = parse_target(s, doc)?;
+    Ok(if s.contains('.') {
+        Scope::Staff(part, staff)
+    } else {
+        Scope::Part(part)
+    })
+}
+
+pub(crate) fn quoted(s: &str) -> Result<(String, &str)> {
+    let s = s.trim_start();
+    let rest = s
+        .strip_prefix('"')
+        .ok_or_else(|| anyhow!("expected a quoted name, found {s:?}"))?;
+    let end = rest.find('"').ok_or_else(|| anyhow!("unclosed quote"))?;
+    Ok((rest[..end].to_owned(), &rest[end + 1..]))
+}
+
+/// `4=72` or `4.=60`: the beat's note and its count a minute; `4=72!` where the score prints
+/// the number.
+pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
+    let (unit, n) = s
+        .split_once('=')
+        .ok_or_else(|| anyhow!("tempo {s:?} is not like 4=72"))?;
+    let dotted = unit.ends_with('.');
+    let base: u32 = unit.trim_end_matches('.').parse()?;
+    let shown = n.ends_with('!');
+    let per: f64 = n.trim_end_matches('!').parse()?;
+    if shown && ![1, 2, 4, 8, 16, 32, 64].contains(&base) {
+        bail!("tempo {s:?}: a printed beat is a note, 1 2 4 8 16 32 or 64");
+    }
+    // the count in quarter notes a minute, for <sound tempo>
+    let quarters = 4.0 / base as f64 * if dotted { 1.5 } else { 1.0 };
+    Ok(Bpm {
+        base,
+        dotted,
+        per,
+        quarters: per * quarters,
+        shown,
+    })
+}
+
+pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
+    let (words, after) = quoted(rest)?;
+    let after = after.trim();
+    let bpm = if after.is_empty() {
+        None
+    } else {
+        Some(parse_bpm(after)?)
+    };
+    Ok((words, bpm))
+}
+
+/// `V`, `P.2`, `P.1/2` -> (part, staff, voice)
+pub(crate) fn parse_target(s: &str, doc: &Doc) -> Result<VoiceKey> {
+    let (head, voice) = match s.split_once('/') {
+        Some((h, v)) => (h, v.parse::<u8>().context("voice number")?),
+        None => (s, 1),
+    };
+    let (id, staff) = match head.split_once('.') {
+        Some((p, st)) => (p, st.parse::<u8>().context("staff number")?),
+        None => (head, 1),
+    };
+    let part = doc
+        .part(id)
+        .ok_or_else(|| anyhow!("no part {id:?} (declare it with `part {id} \"Name\" ...`)"))?;
+    if staff == 0 || staff > part.staves {
+        bail!("part {id} has {} staff(s), not staff {staff}", part.staves);
+    }
+    if voice == 0 || voice > 4 {
+        bail!("voices are numbered 1 to 4 on a staff");
+    }
+    Ok((id.to_owned(), staff, voice))
+}
+
+pub(crate) fn parse(text: &str, doc: &mut Doc) -> Result<()> {
+    let mut bar: Option<Bar> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let ln = i + 1;
+        let line = strip_comment(raw);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let r = parse_line(line, ln, doc, &mut bar);
+        r.with_context(|| format!("line {ln}: {}", raw.trim()))?;
+    }
+    if let Some(b) = bar.take() {
+        doc.bars.push(b);
+    }
+    if doc.bars.is_empty() {
+        bail!("no bars");
+    }
+    Ok(())
+}
+
+/// `#` starts a comment at the line's start or after a space, except inside
+/// quotes; inside a word it is a sharp (`\chord:F#7`, `\fig:#6`).
+pub(crate) fn strip_comment(s: &str) -> &str {
+    let mut quoted = false;
+    let mut prev = ' ';
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted && prev.is_whitespace() => return &s[..i],
+            _ => {}
+        }
+        prev = c;
+    }
+    s
+}
+
+pub(crate) fn parse_line(
+    line: &str,
+    ln: usize,
+    doc: &mut Doc,
+    bar: &mut Option<Bar>,
+) -> Result<()> {
+    let (word, rest) = match line.find(char::is_whitespace) {
+        Some(i) => (&line[..i], line[i..].trim()),
+        None => (line, ""),
+    };
+    // metadata: `title: ...` before the first part
+    if let Some(k) = word.strip_suffix(':') {
+        if META_KEYS.contains(&k) {
+            if bar.is_some() || !doc.parts.is_empty() {
+                bail!("metadata ({k}:) goes before the parts");
+            }
+            doc.meta.push((k.to_owned(), rest.to_owned()));
+            return Ok(());
+        }
+    }
+    match word {
+        "part" => {
+            if bar.is_some() {
+                bail!("parts are declared before the first bar");
+            }
+            let mut it = rest.splitn(2, char::is_whitespace);
+            let id = it.next().unwrap_or("").to_owned();
+            if id.is_empty() || id.contains(['.', '/', ':']) {
+                bail!("a part's id is a short name with no . / or :");
+            }
+            let (name, after) = quoted(it.next().unwrap_or(""))?;
+            let mut part = Part {
+                id,
+                name,
+                staves: 1,
+                program: 1,
+                sound: "keyboard.piano".into(),
+                lang: None,
+                drums: false,
+                transpose: None,
+            };
+            for opt in after.split_whitespace() {
+                match opt.split_once('=') {
+                    None if opt == "voice" => {
+                        part.program = 54;
+                        part.sound = "voice.vocals".into();
+                    }
+                    None if opt == "piano" => {
+                        part.program = 1;
+                        part.sound = "keyboard.piano".into();
+                        part.staves = 2;
+                    }
+                    Some(("staves", n)) => part.staves = n.parse()?,
+                    Some(("program", n)) => part.program = n.parse()?,
+                    Some(("sound", s)) => part.sound = s.to_owned(),
+                    Some(("lang", l)) => part.lang = Some(l.to_owned()),
+                    None if opt == "drums" => {
+                        part.sound = "drum.group.set".into();
+                        part.drums = true;
+                    }
+                    // a transposing part, by the note that sounds where c4 is written
+                    Some(("in", p)) => {
+                        let p = parse_pitch(p).context("in= takes the note that sounds for a written c4, like in=bf3")?;
+                        let letter = "CDEFGAB".find(p.step).unwrap_or(0) as i32;
+                        let semis = [0, 2, 4, 5, 7, 9, 11][letter as usize];
+                        part.transpose = Some((
+                            letter + 7 * (p.octave as i32 - 4),
+                            semis + p.alter as i32 + 12 * (p.octave as i32 - 4),
+                        ));
+                    }
+                    _ => bail!("unknown part option {opt:?} (voice, piano, drums, staves=, program=, sound=, lang=, in=)"),
+                }
+            }
+            if doc.part(&part.id).is_some() {
+                bail!("part {} declared twice", part.id);
+            }
+            doc.parts.push(part);
+        }
+        "bar" => {
+            if doc.parts.is_empty() {
+                bail!("declare the parts before the first bar");
+            }
+            if let Some(b) = bar.take() {
+                doc.bars.push(b);
+            }
+            let mut words = rest.split_whitespace();
+            let number: i64 = words
+                .next()
+                .ok_or_else(|| anyhow!("bar needs its number"))?
+                .parse()
+                .context("bar number")?;
+            let mut b = Bar {
+                number,
+                line: ln,
+                ..Bar::default()
+            };
+            for w in words {
+                match w {
+                    "pickup" => b.pickup = true,
+                    "short" => b.short = true,
+                    "free" => b.free = true,
+                    "system" => b.new_system = true,
+                    "page" => b.new_page = true,
+                    _ => bail!("unknown bar option {w:?} (pickup, short, free, system, page)"),
+                }
+            }
+            let expected = doc.bars.last().map(|p| p.number + 1);
+            if let Some(e) = expected {
+                if number != e {
+                    bail!("bar {number} follows bar {}: expected bar {e}", e - 1);
+                }
+            } else if number != 0 && number != 1 {
+                bail!("the first bar is 1 (or 0 for a pickup)");
+            }
+            *bar = Some(b);
+        }
+        "key" => {
+            // `key P -3 major`, `key P.2 0 major`: a part's own, a staff's own
+            let (scope, rest) = own_scope(rest, doc)?;
+            let mut w = rest.split_whitespace();
+            let fifths: i8 = w
+                .next()
+                .ok_or_else(|| anyhow!("key needs its fifths, e.g. `key -2 major`"))?
+                .parse()
+                .context("key fifths (-7 to 7: flats negative)")?;
+            if !(-7..=7).contains(&fifths) {
+                bail!("key fifths run from -7 to 7");
+            }
+            let mode = w.next().unwrap_or("major").to_owned();
+            if mode != "major" && mode != "minor" {
+                bail!("mode is major or minor");
+            }
+            match (scope, bar) {
+                (None, Some(b)) => b.key = Some((fifths, mode)),
+                (None, None) => doc.key = (fifths, mode),
+                (Some(s), Some(b)) => b.own_keys.push((s, (fifths, mode))),
+                (Some(s), None) => doc.own_keys.push((s, (fifths, mode))),
+            }
+        }
+        "time" => {
+            // `time P 6/8`, `time P.2 6/8`: a part's own, a staff's own
+            let (scope, rest) = own_scope(rest, doc)?;
+            let t = match rest.trim() {
+                // the signs: C is 4/4, the cut C 2/2
+                "common" => Time::plain(4, 4, Some("common")),
+                "cut" => Time::plain(2, 2, Some("cut")),
+                // no time printed, and none kept: every bar holds what it holds
+                "none" => Time::plain(0, 0, Some("none")),
+                _ => {
+                    let (a, b2) = rest
+                        .split_once('/')
+                        .ok_or_else(|| anyhow!("time is like 2/4 (or `common`, `cut`, `none`)"))?;
+                    let mut t = Time::plain(0, b2.trim().parse()?, None);
+                    match a.split_once('+') {
+                        // printed as a sum: 3+2/8
+                        Some(_) => {
+                            let groups: Vec<u8> = a
+                                .split('+')
+                                .map(|g| g.trim().parse::<u8>())
+                                .collect::<Result<_, _>>()
+                                .map_err(|_| anyhow!("time is like 2/4 or 3+2/8"))?;
+                            if groups.len() > 6 || groups.contains(&0) {
+                                bail!("a time's sum has six numbers at most, each above 0");
+                            }
+                            t.groups[..groups.len()].copy_from_slice(&groups);
+                            t.beats = groups.iter().map(|g| *g as u32).sum();
+                        }
+                        None => t.beats = a.trim().parse()?,
+                    }
+                    if (scope.is_some() || t.groups[0] > 0) && (t.beats == 0 || t.beat_type == 0) {
+                        bail!("time is like 2/4");
+                    }
+                    t
+                }
+            };
+            match (scope, bar) {
+                (None, Some(b)) => b.time = Some(t),
+                (None, None) => doc.time = Some(t),
+                (Some(s), Some(b)) => b.own_times.push((s, t)),
+                (Some(s), None) => doc.own_times.push((s, t)),
+            }
+        }
+        "clef" => {
+            let mut w = rest.split_whitespace();
+            let target = w
+                .next()
+                .ok_or_else(|| anyhow!("clef needs a staff, e.g. `clef P.2 bass`"))?;
+            let (part, staff, _) = parse_target(target, doc)?;
+            let clef = clef_named(w.next().ok_or_else(|| anyhow!("clef needs its name"))?)?;
+            match bar {
+                Some(b) => b.clefs.push((part, staff, clef)),
+                None => doc.clefs.push((part, staff, clef)),
+            }
+        }
+        "drum" => {
+            // `drum D f4 36 "Bass Drum"`: the drum a place of the part's percussion staves is
+            if bar.is_some() {
+                bail!("a part's drums are said before the first bar");
+            }
+            let mut w = rest.splitn(4, char::is_whitespace);
+            let usage =
+                "drum is a part, a place, its MIDI note and its name: `drum D f4 36 \"Bass Drum\"`";
+            let part = w
+                .next()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow!(usage))?;
+            if doc.part(part).is_none() {
+                bail!("no part {part:?}");
+            }
+            // (`g5:x`: the notes with that head there)
+            let place = w.next().ok_or_else(|| anyhow!(usage))?;
+            let (place, head) = match place.split_once(':') {
+                Some((p, h)) => (p, Some(head_named(h).ok_or_else(|| {
+                    anyhow!("unknown notehead {h:?} (x diamond triangle slash square cross circlex)")
+                })?)),
+                None => (place, None),
+            };
+            let place = parse_pitch(place)?;
+            let midi: u8 = w
+                .next()
+                .and_then(|m| m.parse().ok())
+                .filter(|m| *m < 128)
+                .ok_or_else(|| anyhow!(usage))?;
+            let name = match w.next().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => quoted(n)?.0,
+                None => format!("Drum {midi}"),
+            };
+            let at = (place.step, place.octave, head);
+            if doc.drums.iter().any(|d| d.0 == part && d.1 == at) {
+                bail!("two drums on {} in part {part}", place.name());
+            }
+            doc.drums.push((part.to_owned(), at, midi, name));
+        }
+        "staff" => {
+            // `staff D.1 lines=1`, `staff G.1 tuning=e2,a2,d3,g3,b3,e4`
+            if bar.is_some() {
+                bail!("a staff's lines and tuning are said before the first bar");
+            }
+            let mut w = rest.split_whitespace();
+            let target = w
+                .next()
+                .ok_or_else(|| anyhow!("staff needs a staff, e.g. `staff D.1 lines=1`"))?;
+            let (part, staff, _) = parse_target(target, doc)?;
+            let (mut lines, mut tuning) = (None, Vec::new());
+            for opt in w {
+                match opt.split_once('=') {
+                    Some(("lines", n)) => lines = Some(n.parse::<u8>().context("lines=")?),
+                    Some(("tuning", t)) => {
+                        tuning = t.split(',').map(parse_pitch).collect::<Result<_>>()?;
+                    }
+                    _ => bail!("unknown staff option {opt:?} (lines=, tuning=)"),
+                }
+            }
+            if lines.is_none() && tuning.is_empty() {
+                bail!("staff says its lines (lines=1) or its strings (tuning=e2,a2,d3,g3,b3,e4)");
+            }
+            doc.staff_details.push((part, staff, lines, tuning));
+        }
+        "tempo" => {
+            let t = parse_tempo(rest)?;
+            match bar {
+                Some(b) => b.tempo = Some(t),
+                None => doc.tempo = Some(t),
+            }
+        }
+        "jump" => {
+            let b = bar
+                .as_mut()
+                .ok_or_else(|| anyhow!("jump goes inside a bar"))?;
+            for w in rest.split_whitespace() {
+                let j = Jump::named(w).ok_or_else(|| {
+                    anyhow!(
+                        "unknown jump {w:?} (segno, coda, to-coda, fine, ds, ds-al-coda, \
+                         ds-al-fine, dc, dc-al-coda, dc-al-fine)"
+                    )
+                })?;
+                b.jumps.push(j);
+            }
+        }
+        "ending" => {
+            let b = bar
+                .as_mut()
+                .ok_or_else(|| anyhow!("ending goes inside a bar"))?;
+            let nums: Vec<u32> = rest
+                .split(',')
+                .map(|n| n.trim().parse::<u32>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| anyhow!("ending is its numbers, e.g. `ending 1` or `ending 1,2`"))?;
+            if nums.contains(&0) {
+                bail!("ending numbers start at 1");
+            }
+            b.ending = Some(
+                nums.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        "barline" => {
+            let b = bar
+                .as_mut()
+                .ok_or_else(|| anyhow!("barline goes inside a bar"))?;
+            for w in rest.split_whitespace() {
+                match w {
+                    "final" => b.right = Some("final"),
+                    "double" => b.right = Some("double"),
+                    "repeat-end" => b.right = Some("repeat-end"),
+                    "repeat-start" => b.left = Some("repeat-start"),
+                    _ => bail!("unknown barline {w:?} (final, double, repeat-start, repeat-end)"),
+                }
+            }
+        }
+        _ => {
+            // `TARGET: tokens` or `TARGET lyrics[N]: tokens`
+            let colon = line
+                .find(':')
+                .ok_or_else(|| anyhow!("unknown line (a voice line is `V: ...`)"))?;
+            let head = line[..colon].trim();
+            let body = line[colon + 1..].trim();
+            let b = bar
+                .as_mut()
+                .ok_or_else(|| anyhow!("music goes inside a bar (`bar 1`)"))?;
+            if let Some((target, verse)) = head.split_once(char::is_whitespace) {
+                // `lyrics2`, then what the line says of itself: `lang=en`
+                let mut words = verse.split_whitespace();
+                let verse = words.next().unwrap_or("");
+                let n: u32 = match verse.strip_prefix("lyrics") {
+                    Some("") => 1,
+                    Some(n) => n.parse().context("verse number after lyrics")?,
+                    None => bail!("expected `{target} lyrics:` or `{target} lyrics2:`"),
+                };
+                let (part, staff, voice) = parse_target(target, doc)?;
+                for w in words {
+                    match w.split_once('=') {
+                        Some(("lang", l)) if !l.is_empty() => {
+                            b.lyric_langs.push((part.clone(), n, l.to_owned()));
+                        }
+                        _ => bail!("unknown lyrics option {w:?} (lang=en)"),
+                    }
+                }
+                let tokens = lyric_tokens(body);
+                if b.lyrics
+                    .insert((part, staff, voice, n), (tokens, ln))
+                    .is_some()
+                {
+                    bail!("two lyrics lines for {target} verse {n} in one bar");
+                }
+            } else {
+                let key = parse_target(head, doc)?;
+                if b.voices.contains_key(&key) {
+                    bail!("two lines for {head} in one bar");
+                }
+                let items = parse_music(body, ln, &mut doc.notes)?;
+                b.voices.insert(key, items);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The part or staff a `key` or `time` line names before its value, if it names one (a first
+/// word that starts with a letter): `P -3 major`, `P.2 6/8`.
+pub(crate) fn own_scope<'a>(rest: &'a str, doc: &Doc) -> Result<(Option<Scope>, &'a str)> {
+    let first = rest.split_whitespace().next().unwrap_or("");
+    if !first.starts_with(|c: char| c.is_alphabetic()) {
+        return Ok((None, rest));
+    }
+    // (a mode with no fifths before it is no part's name: the old words for that)
+    if doc.part(first.split('.').next().unwrap_or("")).is_none()
+        && matches!(first, "major" | "minor" | "common" | "cut" | "none")
+    {
+        return Ok((None, rest));
+    }
+    Ok((
+        Some(parse_scope(first, doc)?),
+        rest[first.len()..].trim_start(),
+    ))
+}
+
+pub(crate) fn lex(body: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0;
+        let mut quoted = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '"' {
+                quoted = !quoted;
+            } else if !quoted && c == '<' && (i == start || chars[i - 1] == ':') {
+                depth += 1;
+            } else if !quoted && c == '>' && depth > 0 && !(i > 0 && chars[i - 1] == '-') {
+                depth -= 1;
+            } else if !quoted && depth == 0 && c.is_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        if quoted {
+            bail!("unclosed quote");
+        }
+        out.push(chars[start..i].iter().collect());
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
+    let mut cs = s.chars().peekable();
+    let step = cs
+        .next()
+        .filter(|c| ('a'..='g').contains(c))
+        .ok_or_else(|| anyhow!("{s:?} is not a pitch (a pitch is like bf4, fs5, c4)"))?;
+    let mut alter = 0i8;
+    while let Some(&c) = cs.peek() {
+        match c {
+            's' => alter += 1,
+            'f' => alter -= 1,
+            'n' => {}
+            _ => break,
+        }
+        cs.next();
+    }
+    let mut digits = String::new();
+    while let Some(&c) = cs.peek() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            cs.next();
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        bail!("{s:?} has no octave (c4 is middle C)");
+    }
+    let mut force = None;
+    let mut bracket = false;
+    let mut tie = false;
+    let mut held = false;
+    for c in cs {
+        match c {
+            '!' => force = Some(false),
+            // (`??`: in square brackets)
+            '?' if force == Some(true) && !bracket => bracket = true,
+            '?' if force == Some(true) => bail!("{s:?}: `?` is parentheses, `??` square brackets"),
+            '?' => force = Some(true),
+            // (`~~`: the tie is held over the notes that follow)
+            '~' if tie => held = true,
+            '~' => tie = true,
+            _ => bail!("{s:?}: unexpected {c:?} after the pitch"),
+        }
+    }
+    Ok(Pitch {
+        step: step.to_ascii_uppercase(),
+        alter,
+        octave: digits.parse()?,
+        force,
+        bracket,
+        tie,
+        held,
+    })
+}
+
+/// Whether a note has its trill sign already.
+pub(crate) fn has_trill(ev: &NoteEv) -> bool {
+    ev.articulations.iter().any(|a| a == "trill-mark")
+}
+
+pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    let mut base: Option<(u32, u32)> = None;
+    // the share of that value the notes last, where one was written with it (`/8*2/3`)
+    let mut base_scale: Option<(u32, u32)> = None;
+    // the tuplets open, outermost first: (actual, normal, the next note is
+    // its first, its last note so far, whether it holds anything yet)
+    let mut tuplets: Vec<(u32, u32, bool, Option<usize>, bool)> = Vec::new();
+    // an alternating tremolo waiting for its second note
+    let mut trem_open: Option<u8> = None;
+    // the line's last note that takes time, and the after-grace notes written since it
+    let mut after_of: Option<(usize, Vec<usize>)> = None;
+    let mut beam_group = 0u32;
+    let mut in_manual: Option<u32> = None;
+    for tok in lex(body)? {
+        let t = tok.as_str();
+        // tuplets: `3:2{` ... `}`, one inside another as printed
+        if let Some(r) = t.strip_suffix('{') {
+            let (a, n) = r
+                .split_once(':')
+                .ok_or_else(|| anyhow!("a tuplet opens like 3:2{{"))?;
+            let (a, n): (u32, u32) = (a.parse()?, n.parse()?);
+            if a == 0 || n == 0 {
+                bail!("a tuplet's numbers are above 0 ({t})");
+            }
+            tuplets.push((a, n, true, None, false));
+            continue;
+        }
+        if t == "}" {
+            let (_, _, _, last, holds) = tuplets
+                .pop()
+                .ok_or_else(|| anyhow!("`}}` with no tuplet open"))?;
+            if !holds {
+                bail!("an empty tuplet");
+            }
+            // (one of grace notes alone has no bracket to end)
+            if let Some(last) = last {
+                let level = tuplets.len();
+                notes[last].tuplets[level].3 = true;
+            }
+            continue;
+        }
+        if let Some(d) = t.strip_prefix('\\') {
+            let text_of = |v: &str| -> Result<String> {
+                if v.starts_with('"') {
+                    let (text, rest) = quoted(v)?;
+                    if !rest.is_empty() {
+                        bail!("text after the closing quote of {t}");
+                    }
+                    Ok(text)
+                } else if v.is_empty() {
+                    bail!("{t} needs its text")
+                } else {
+                    Ok(v.to_owned())
+                }
+            };
+            let kind = match d {
+                "<" => DirKind::Wedge("crescendo", 1),
+                ">" => DirKind::Wedge("diminuendo", 1),
+                "!" => DirKind::Wedge("stop", 1),
+                // a hairpin beside another on its staff: `\<2 ... \!2`
+                "<2" | "<3" | "<4" => DirKind::Wedge("crescendo", d.as_bytes()[1] - b'0'),
+                ">2" | ">3" | ">4" => DirKind::Wedge("diminuendo", d.as_bytes()[1] - b'0'),
+                "!2" | "!3" | "!4" => DirKind::Wedge("stop", d.as_bytes()[1] - b'0'),
+                "--" => DirKind::DashesStop(0, false),
+                "ped" => DirKind::Pedal("start"),
+                "ped^" => DirKind::Pedal("change"),
+                "ped*" => DirKind::Pedal("stop"),
+                "ped:discontinue" => DirKind::Pedal("discontinue"),
+                "ped:resume" => DirKind::Pedal("resume"),
+                "8va" => DirKind::Octave(1),
+                "15ma" => DirKind::Octave(2),
+                "8vb" => DirKind::Octave(-1),
+                "15mb" => DirKind::Octave(-2),
+                "loco" => DirKind::Octave(0),
+                "8va:voice" => DirKind::OctaveVoice(1),
+                "15ma:voice" => DirKind::OctaveVoice(2),
+                "8vb:voice" => DirKind::OctaveVoice(-1),
+                "15mb:voice" => DirKind::OctaveVoice(-2),
+                _ if is_dynamic(d) => DirKind::Dynamic(d.to_owned()),
+                _ => {
+                    if let Some(c) = d.strip_prefix("clef:") {
+                        DirKind::Clef(clef_named(c)?)
+                    } else if let Some(k) = d.strip_prefix("key:") {
+                        // `\key:-3`, `\key:2:minor`
+                        let (f, mode) = k.split_once(':').unwrap_or((k, ""));
+                        let fifths: i8 = f
+                            .parse()
+                            .ok()
+                            .filter(|f| (-7..=7).contains(f))
+                            .ok_or_else(|| {
+                                anyhow!("{t}: a key is its fifths, -7 to 7 (\\key:-3)")
+                            })?;
+                        if !matches!(mode, "" | "major" | "minor") {
+                            bail!("{t}: mode is major or minor (\\key:-3:minor)");
+                        }
+                        DirKind::Key(fifths, mode.to_owned())
+                    } else if let Some(c) = d.strip_prefix("chord:") {
+                        let c = text_of(c)?;
+                        harmony_xml(&c, None)?;
+                        DirKind::Harmony(c)
+                    } else if let Some(m) = d.strip_prefix("mark:") {
+                        DirKind::Rehearsal(text_of(m)?)
+                    } else if let Some(m) = d.strip_prefix("tempo:") {
+                        // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
+                        let (words, bpm) = if m.starts_with('"') {
+                            let (words, rest) = quoted(m)?;
+                            (words, rest.strip_prefix(':'))
+                        } else {
+                            (String::new(), Some(m))
+                        };
+                        match bpm {
+                            Some(b) => DirKind::Tempo(words, Some(parse_bpm(b)?)),
+                            None => DirKind::Tempo(words, None),
+                        }
+                    } else if let Some(f) = d.strip_prefix("fig:") {
+                        let figs: Vec<String> = f.split('/').map(str::to_owned).collect();
+                        for g in &figs {
+                            figure_xml(g)?;
+                        }
+                        DirKind::Figures(figs)
+                    } else {
+                        bail!(
+                                "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
+                             \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped* \\ped:discontinue \\ped:resume, \
+                             \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)"
+                            )
+                    }
+                }
+            };
+            items.push(Item::Dir(DirEv { kind, at: Q::ZERO }));
+            continue;
+        }
+        if let Some(w) = t.strip_prefix('^').or_else(|| t.strip_prefix('_')) {
+            if w.starts_with('"') {
+                let (text, rest) = quoted(w)?;
+                // `--` after the words: a line of dashes runs on from them, to `\--`
+                if !rest.is_empty() && rest != "--" {
+                    bail!("text after the closing quote of {t}");
+                }
+                items.push(Item::Dir(DirEv {
+                    kind: DirKind::Words {
+                        text,
+                        above: t.starts_with('^'),
+                        dashes: (rest == "--").then_some(0),
+                    },
+                    at: Q::ZERO,
+                }));
+                continue;
+            }
+        }
+        let mut s = t;
+        let mut grace = None;
+        let mut after = false;
+        if let Some(r) = s.strip_prefix("gsa:") {
+            grace = Some(true);
+            after = true;
+            s = r;
+        } else if let Some(r) = s.strip_prefix("ga:") {
+            grace = Some(false);
+            after = true;
+            s = r;
+        } else if let Some(r) = s.strip_prefix("gs:") {
+            grace = Some(true);
+            s = r;
+        } else if let Some(r) = s.strip_prefix("g:") {
+            grace = Some(false);
+            s = r;
+        }
+        // the body: chord, rest or pitch, up to the duration's slash
+        let (head, tail) = if s.starts_with('<') {
+            let end = s.find('>').ok_or_else(|| anyhow!("unclosed chord {t}"))?;
+            (&s[..=end], &s[end + 1..])
+        } else {
+            let end = s
+                .find(['/', '(', ')', '-', '[', ']', '@'])
+                .unwrap_or(s.len());
+            // a pitch's own ! ? ~ stay with it; `~` after the duration is the note's
+            (&s[..end], &s[end..])
+        };
+        let kind = if head.starts_with('<') {
+            let inner = &head[1..head.len() - 1];
+            let ps: Vec<Pitch> = inner
+                .split_whitespace()
+                .map(parse_pitch)
+                .collect::<Result<_>>()?;
+            if ps.len() < 2 {
+                bail!("a chord {t} needs two pitches or more");
+            }
+            Kind::Pitches(ps)
+        } else if head == "r" {
+            Kind::Rest
+        } else if head == "R" {
+            Kind::BarRest
+        } else if head == "s" {
+            Kind::Space
+        } else {
+            Kind::Pitches(vec![parse_pitch(head)?])
+        };
+        // duration
+        let mut rest = tail;
+        let mut own: Option<(u32, u32)> = None;
+        let mut own_scale: Option<(u32, u32)> = None;
+        if let Some(r) = rest.strip_prefix('/') {
+            let digits: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let after = &r[digits.len()..];
+            let dots = after.chars().take_while(|&c| c == '.').count() as u32;
+            let b: u32 = match digits.as_str() {
+                "0" => BREVE,
+                "00" => LONG,
+                "000" => MAXIMA,
+                d => d.parse().context("duration after /")?,
+            };
+            if ![1, 2, 4, 8, 16, 32, 64, 128, 256, BREVE, LONG, MAXIMA].contains(&b) {
+                bail!(
+                    "{t}: a duration is /1 /2 /4 /8 /16 /32 /64 /128 or /256, /0 (a double whole \
+                     note), /00 (a long) or /000"
+                );
+            }
+            own = Some((b, dots));
+            rest = &after[dots as usize..];
+            // `*2/3`, `*2`: the note lasts that share of the value written
+            if let Some(r) = rest.strip_prefix('*') {
+                let n: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let mut r = &r[n.len()..];
+                let mut d = String::from("1");
+                if let Some(q) = r.strip_prefix('/') {
+                    d = q.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    r = &q[d.len()..];
+                }
+                let share = n.parse::<u32>().ok().zip(d.parse::<u32>().ok());
+                let Some((n, d)) = share.filter(|&(n, d)| n > 0 && d > 0 && n != d) else {
+                    bail!(
+                        "{t}: after `*` comes the share of its value the note lasts, like /8*2/3 or /4*3/2"
+                    );
+                };
+                if grace.is_some() || kind == Kind::BarRest {
+                    bail!("{t}: only what takes its written time can last a share of it");
+                }
+                own_scale = Some((n, d));
+                rest = r;
+            }
+        } else if grace.is_some() {
+            bail!("{t}: a grace note gives its own duration (like g:d5/16)");
+        } else if kind == Kind::BarRest {
+            // R takes the bar's length later
+        } else if base.is_none() {
+            bail!("{t}: the line's first note needs its duration (like /8)");
+        }
+        // a grace note's value is its own and leaves the line's running one
+        if grace.is_none() && own.is_some() {
+            base = own;
+            base_scale = own_scale;
+        }
+        // (the share goes with the value: it carries on with it, and a new value ends it)
+        let scale = match (own, grace) {
+            (Some(_), _) => own_scale,
+            (None, None) if kind != Kind::BarRest => base_scale,
+            _ => None,
+        };
+        let (b, dots) = own.or(base).unwrap_or((1, 0));
+        let mut ev = NoteEv {
+            kind,
+            base: b,
+            dots,
+            tuplets: Vec::new(),
+            fingers: Vec::new(),
+            tremolo: None,
+            gliss_start: false,
+            gliss_stop: false,
+            gliss_nums: (1, 1),
+            on_staff: None,
+            ottava: 0,
+            unpitched: false,
+            grace,
+            steal: 0,
+            notehead: None,
+            head_fill: None,
+            cue: false,
+            scale,
+            wavy_start: false,
+            wavy_stop: false,
+            wavy_whole: false,
+            wavy_nums: (1, 1),
+            silent: false,
+            slur_starts: 0,
+            slur_stops: 0,
+            named_slur_starts: Vec::new(),
+            named_slur_stops: Vec::new(),
+            slur_start_nums: Vec::new(),
+            slur_stop_nums: Vec::new(),
+            articulations: Vec::new(),
+            dur: Q::ZERO,
+            onset: Q::ZERO,
+            tie_stop: Vec::new(),
+            grace_tie_stop: Vec::new(),
+            held_stop: Vec::new(),
+            lyrics: BTreeMap::new(),
+            beams: Vec::new(),
+            manual_beam: in_manual,
+            stem: None,
+            accidentals: Vec::new(),
+            line: ln,
+        };
+        // suffixes
+        let mut cs = rest;
+        let mut ends_manual = false;
+        while !cs.is_empty() {
+            if let Some(r) = cs.strip_prefix('~') {
+                // (`~~`: held over the notes that follow, to the part's next note of the pitch)
+                let held = r.starts_with('~');
+                if let Kind::Pitches(ps) = &mut ev.kind {
+                    for p in ps {
+                        p.tie = true;
+                        p.held |= held;
+                    }
+                } else {
+                    bail!("{t}: a rest cannot be tied");
+                }
+                cs = r.strip_prefix('~').unwrap_or(r);
+            } else if let Some(r) = cs.strip_prefix('(') {
+                // (`(2`: a slur with a name, ended by `)2`)
+                match r.chars().next().and_then(|c| c.to_digit(10)) {
+                    Some(0) => bail!("{t}: a slur's name is 1 to 9"),
+                    Some(k) => {
+                        ev.named_slur_starts.push(k as u8);
+                        cs = &r[1..];
+                    }
+                    None => {
+                        ev.slur_starts += 1;
+                        cs = r;
+                    }
+                }
+            } else if let Some(r) = cs.strip_prefix(')') {
+                match r.chars().next().and_then(|c| c.to_digit(10)) {
+                    Some(0) => bail!("{t}: a slur's name is 1 to 9"),
+                    Some(k) => {
+                        ev.named_slur_stops.push(k as u8);
+                        cs = &r[1..];
+                    }
+                    None => {
+                        ev.slur_stops += 1;
+                        cs = r;
+                    }
+                }
+            } else if let Some(r) = cs.strip_prefix('[') {
+                if in_manual.is_some() {
+                    bail!("{t}: a beam group is already open");
+                }
+                beam_group += 1;
+                in_manual = Some(beam_group);
+                ev.manual_beam = in_manual;
+                cs = r;
+            } else if let Some(r) = cs.strip_prefix(']') {
+                if in_manual.is_none() {
+                    bail!("{t}: `]` with no beam group open");
+                }
+                ends_manual = true;
+                cs = r;
+            } else if let Some(r) = cs.strip_prefix('@') {
+                // drawn on another staff of the part: `@2`
+                let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let st: u8 = d.parse().map_err(|_| {
+                    anyhow!("{t}: `@` names the staff the note is drawn on, like @2")
+                })?;
+                if st == 0 {
+                    bail!("{t}: staves count from 1");
+                }
+                ev.on_staff = Some(st);
+                cs = &r[d.len()..];
+            } else if let Some(r) = cs
+                .strip_prefix("-f")
+                .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                // fingering: `-f3`, or one per chord note `-f135`
+                let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                ev.fingers = d.bytes().map(|b| b - b'0').collect();
+                if ev.fingers.iter().any(|&f| !(1..=5).contains(&f)) {
+                    bail!("{t}: fingers are 1 to 5");
+                }
+                let n = match &ev.kind {
+                    Kind::Pitches(ps) => ps.len(),
+                    _ => bail!("{t}: a rest has no fingering"),
+                };
+                if ev.fingers.len() != 1 && ev.fingers.len() != n {
+                    bail!("{t}: one finger, or one for each of the chord's {n} notes");
+                }
+                cs = &r[d.len()..];
+            } else if let Some(r) = cs.strip_prefix("-trem") {
+                // tremolo strokes: `-trem3`, `-trem3=` with the next note
+                let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let k: u8 = d
+                    .parse()
+                    .map_err(|_| anyhow!("{t}: a tremolo gives its strokes, like -trem3"))?;
+                if !(1..=4).contains(&k) {
+                    bail!("{t}: a tremolo has 1 to 4 strokes");
+                }
+                let r = &r[d.len()..];
+                if let Some(r) = r.strip_prefix('=') {
+                    ev.tremolo = Some((k, "start"));
+                    cs = r;
+                } else {
+                    ev.tremolo = Some((k, "single"));
+                    cs = r;
+                }
+                if !matches!(ev.kind, Kind::Pitches(_)) {
+                    bail!("{t}: a rest has no tremolo");
+                }
+            } else if let Some(r) = cs.strip_prefix("-head:") {
+                let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                // filled or hollow against its value, whatever its shape; else the shape
+                match w.as_str() {
+                    "filled" => ev.head_fill = Some(true),
+                    "hollow" => ev.head_fill = Some(false),
+                    _ => {
+                        ev.notehead = Some(head_named(&w).ok_or_else(|| {
+                            anyhow!(
+                                "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none, filled hollow)"
+                            )
+                        })?)
+                    }
+                }
+                if !matches!(ev.kind, Kind::Pitches(_)) {
+                    bail!("{t}: a rest has no notehead");
+                }
+                cs = &r[w.len()..];
+            } else if let Some(r) = cs
+                .strip_prefix("-cue")
+                .filter(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            {
+                // printed small, taking its time (a second verse's other rhythm, an ossia)
+                if matches!(ev.kind, Kind::Space | Kind::BarRest) {
+                    bail!("{t}: only a note or a rest is printed small");
+                }
+                // `-cue:silent`: a cue note, small and not played
+                match r.strip_prefix(":silent") {
+                    Some(r) => {
+                        ev.silent = true;
+                        cs = r;
+                    }
+                    None => {
+                        ev.cue = true;
+                        cs = r;
+                    }
+                }
+            } else if let Some((w, r)) = ["-trline", "-trstart", "-trstop"]
+                .iter()
+                .find_map(|w| Some((*w, cs.strip_prefix(w)?)))
+                .filter(|(_, r)| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
+            {
+                // a trill with its wavy line: over this note alone (`-trline`), or from this
+                // note (`-trstart`) to the end of a later one (`-trstop`)
+                if !matches!(ev.kind, Kind::Pitches(_)) {
+                    bail!("{t}: a trill's line starts and ends on a note");
+                }
+                match w {
+                    "-trline" => ev.wavy_whole = true,
+                    "-trstart" => ev.wavy_start = true,
+                    _ => ev.wavy_stop = true,
+                }
+                if (ev.wavy_whole && ev.wavy_start) || (w != "-trstop" && has_trill(&ev)) {
+                    bail!("{t}: one trill a note (-tr, -trline or -trstart)");
+                }
+                if w != "-trstop" {
+                    ev.articulations.push("trill-mark".to_owned());
+                }
+                cs = r;
+            } else if let Some(r) = cs.strip_prefix("-gliss") {
+                ev.gliss_start = true;
+                cs = r;
+            } else if let Some(r) = cs
+                .strip_prefix("-string")
+                .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                // the string a note is played on: `-string2`, or one per chord note `-string432`
+                let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let n = match &ev.kind {
+                    Kind::Pitches(ps) => ps.len(),
+                    _ => bail!("{t}: a rest is on no string"),
+                };
+                if d.contains('0') || (d.len() != 1 && d.len() != n) {
+                    bail!("{t}: one string (from 1), or one for each of the chord's {n} notes");
+                }
+                ev.articulations.push(format!("string:{d}"));
+                cs = &r[d.len()..];
+            } else if let Some(r) = cs
+                .strip_prefix("-fret")
+                .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                // the fret: `-fret3`, a chord's low to high `-fret0,2,2`
+                let d: String = r
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == ',')
+                    .collect();
+                let d = d.trim_end_matches(',');
+                let n = match &ev.kind {
+                    Kind::Pitches(ps) => ps.len(),
+                    _ => bail!("{t}: a rest has no fret"),
+                };
+                let frets = d.split(',').count();
+                if d.split(',').any(|f| f.parse::<u8>().is_err()) || (frets != 1 && frets != n) {
+                    bail!("{t}: one fret, or one for each of the chord's {n} notes (-fret0,2,2)");
+                }
+                ev.articulations.push(format!("fret:{d}"));
+                cs = &r[d.len()..];
+            } else if let Some(r) = cs.strip_prefix('-') {
+                let (name, len) = match r.chars().next() {
+                    Some('.') => ("staccato", 1),
+                    Some('>') => ("accent", 1),
+                    Some('_') => ("tenuto", 1),
+                    Some('^') => ("strong-accent", 1),
+                    Some('\'') => ("staccatissimo", 1),
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                        // a turn with an accidental printed under it (its lower note) or over it (its upper)
+                        let turn_mark = match w.as_str() {
+                            "turnsharp" => Some("below:sharp"),
+                            "turnflat" => Some("below:flat"),
+                            "turnnatural" => Some("below:natural"),
+                            "sharpturn" => Some("above:sharp"),
+                            "flatturn" => Some("above:flat"),
+                            "naturalturn" => Some("above:natural"),
+                            _ => None,
+                        };
+                        if let Some(mark) = turn_mark {
+                            ev.articulations.push(format!("accidental-mark:{mark}"));
+                        }
+                        // a harmonic is a note's; an artificial one a chord's: the stopped
+                        // note, the one touched, and the one that sounds if printed
+                        let pitches = match &ev.kind {
+                            Kind::Pitches(ps) => ps.len(),
+                            _ => 0,
+                        };
+                        if w == "harm" && pitches == 0 {
+                            bail!("{t}: a rest has no harmonic");
+                        }
+                        if w == "lv" && pitches == 0 {
+                            bail!("{t}: a rest does not ring on");
+                        }
+                        if w == "aharm" && !(2..=3).contains(&pitches) {
+                            bail!(
+                                "{t}: an artificial harmonic is a chord of the stopped note and the one touched (and the one that sounds)"
+                            );
+                        }
+                        let n = match w.as_str() {
+                            "fermata" => "fermata",
+                            "fermatabelow" => "fermata:inverted:",
+                            "shortfermata" => "fermata:upright:angled",
+                            "longfermata" => "fermata:upright:square",
+                            "tr" => "trill-mark",
+                            "turn" => "turn",
+                            _ if turn_mark.is_some() => "turn",
+                            "mordent" => "mordent",
+                            "prall" => "inverted-mordent",
+                            "arp" => "arpeggiate",
+                            "breath" => "breath-mark",
+                            _ => match MARKS.iter().find(|m| m.0 == w) {
+                                Some(m) => m.1,
+                                None => bail!("{t}: unknown mark -{w} (-. -> -_ -^ -' -fermata -tr -turn -turnsharp -turnflat -turnnatural -sharpturn -flatturn -naturalturn -mordent -prall -arp -breath -upbow -downbow -harm -aharm -open -stopped -snap ...)"),
+                            },
+                        };
+                        (n, w.len())
+                    }
+                    _ => bail!("{t}: `-` must be followed by a mark"),
+                };
+                if name == "trill-mark" && has_trill(&ev) {
+                    bail!("{t}: one trill a note (-tr, -trline or -trstart)");
+                }
+                // one turn, however many accidentals it carries
+                if !(name == "turn" && ev.articulations.iter().any(|a| a == "turn")) {
+                    ev.articulations.push(name.to_owned());
+                }
+                cs = &r[len..];
+            } else {
+                bail!("{t}: cannot read {cs:?}");
+            }
+        }
+        // a mark that could not be written is refused, not dropped: time with nothing written
+        // carries none, and a rest none that is a note's alone
+        match &ev.kind {
+            Kind::Space
+                if !ev.articulations.is_empty()
+                    || ev.slur_starts + ev.slur_stops > 0
+                    || !ev.named_slur_starts.is_empty()
+                    || !ev.named_slur_stops.is_empty()
+                    || ev.gliss_start =>
+            {
+                bail!("{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can");
+            }
+            Kind::Rest | Kind::BarRest => {
+                let of_notes = |a: &&String| TECHNICAL.contains(&a.as_str()) || *a == "arpeggiate";
+                if let Some(a) = ev.articulations.iter().find(of_notes) {
+                    bail!("{t}: a rest has no {a}");
+                }
+            }
+            _ => {}
+        }
+        let idx = notes.len();
+        if after {
+            let Some((main, graces)) = after_of.as_mut() else {
+                bail!("{t}: a grace note after its note (ga:) follows a note in its line");
+            };
+            if !matches!(ev.kind, Kind::Pitches(_)) {
+                bail!("{t}: a grace note is a note, not a rest");
+            }
+            graces.push(idx);
+            let main_len = written(notes[*main].base, notes[*main].dots);
+            let mut taken = written(ev.base, ev.dots);
+            for &g in graces.iter().filter(|&&g| g != idx) {
+                taken = taken.add(written(notes[g].base, notes[g].dots));
+            }
+            // (a share of the note: at most half of it)
+            let pct = (taken.n * 100 * main_len.d) / (taken.d * main_len.n).max(1);
+            ev.steal = pct.clamp(1, 50) as u32;
+            for &g in graces.iter().filter(|&&g| g != idx) {
+                notes[g].steal = ev.steal;
+            }
+        } else if ev.grace.is_some() {
+            after_of = None;
+        } else if matches!(ev.kind, Kind::Pitches(_)) {
+            after_of = Some((idx, Vec::new()));
+        } else {
+            after_of = None;
+        }
+        if ev.grace.is_none() {
+            // the second note of an alternating tremolo
+            if let Some(k) = trem_open.take() {
+                if ev.tremolo.is_some() {
+                    bail!("{t}: the tremolo before pairs with this note, which has its own");
+                }
+                if !matches!(ev.kind, Kind::Pitches(_)) {
+                    bail!("{t}: a tremolo's second note is a note, not a rest");
+                }
+                ev.tremolo = Some((k, "stop"));
+            } else if let Some((k, "start")) = ev.tremolo {
+                trem_open = Some(k);
+            }
+        } else if ev.tremolo.is_some() {
+            bail!("{t}: a grace note has no tremolo");
+        }
+        // a tuplet's bracket starts and ends on what takes its time: a note, a rest, or time
+        // with nothing written (which MusicXML gets as a rest that is not printed, so that the
+        // tuplet is whole); a grace note is no end of it
+        let ends = ev.grace.is_none();
+        for tp in tuplets.iter_mut() {
+            ev.tuplets.push((tp.0, tp.1, tp.2 && ends, false));
+            tp.4 = true;
+            if ends {
+                tp.2 = false;
+                tp.3 = Some(idx);
+            }
+        }
+        notes.push(ev);
+        items.push(Item::Note(idx));
+        if ends_manual {
+            in_manual = None;
+        }
+    }
+    if !tuplets.is_empty() {
+        bail!("a tuplet is still open at the end of the line");
+    }
+    if trem_open.is_some() {
+        bail!("a tremolo (`-trem…=`) has no second note in its line");
+    }
+    if in_manual.is_some() {
+        bail!("a beam group is still open at the end of the line");
+    }
+    join_split_tuplets(&items, notes);
+    Ok(items)
+}
+
+/// A tuplet written as pieces around its grace notes (`3:2{ c5/8 } g:e5/16 3:2{ d5/8 e5 }`) is
+/// one tuplet: where a piece is short of its members (its notes are no whole number of the
+/// tuplet's units), a grace note follows it, and the next piece has its ratio, the
+/// two take one bracket. A piece left short is written as it is; a reading program then makes
+/// of it what it can.
+pub(crate) fn join_split_tuplets(items: &[Item], notes: &mut [NoteEv]) {
+    // whether notes worth `w` quarters as written fill `a` equal units of a note value
+    let whole = |w: Q, a: u32| {
+        let unit = Q::new(w.n, w.d * a as i64);
+        let power = |v: i64| v > 0 && v & (v - 1) == 0;
+        (unit.n == 1 && power(unit.d)) || (unit.d == 1 && power(unit.n))
+    };
+    // the piece just closed while short: its ratio, what it holds, its last note
+    let mut short: Option<(u32, u32, Q, usize)> = None;
+    let mut held = Q::ZERO;
+    // whether a grace note came after it
+    let mut graced = false;
+    for item in items {
+        let Item::Note(n) = item else { continue };
+        if notes[*n].grace.is_some() {
+            graced = short.is_some();
+            continue;
+        }
+        let &[(a, normal, first, last)] = notes[*n].tuplets.as_slice() else {
+            short = None;
+            continue;
+        };
+        if first {
+            held = Q::ZERO;
+            let joins = |s: &&(u32, u32, Q, usize)| graced && (s.0, s.1) == (a, normal);
+            if let Some((_, _, before, end)) = short.as_ref().filter(joins).copied() {
+                notes[end].tuplets[0].3 = false;
+                notes[*n].tuplets[0].2 = false;
+                held = before;
+            }
+        }
+        held = held.add(written(notes[*n].base, notes[*n].dots));
+        short = (last && !whole(held, a)).then_some((a, normal, held, *n));
+        graced = false;
+    }
+}
+
+/// A syllable with its apostrophes straight: the right single quote and
+/// the modifier letter apostrophe (`s’io`, what an OCR or a model copying
+/// it writes) become `'`, so a transcription spells them one way whatever
+/// it was read from.
+/// A line of words as its tokens: apart at spaces, but for a space with a backslash before it
+/// (`to\ the`: two words under one note).
+pub(crate) fn lyric_tokens(body: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut escaped = false;
+    for c in body.chars() {
+        if c.is_whitespace() && !escaped {
+            out.push(String::new());
+        } else if let Some(t) = out.last_mut() {
+            t.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out.retain(|t| !t.is_empty());
+    out
+}
+
+/// A lyric token's text, and whether its word goes on (a `-` at its end). A backslash takes the
+/// character after it as it stands: `\ ` a space, `\_` `\*` `\#` `\-` `\\` the marks the format
+/// reads otherwise.
+pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
+    let mut text = String::new();
+    // (the hyphens at its end that are the format's, not the text's)
+    let mut hyphens = 0;
+    let mut cs = tok.chars();
+    while let Some(c) = cs.next() {
+        match (c, cs.clone().next()) {
+            ('\\', Some(next)) => {
+                cs.next();
+                match next {
+                    '_' => text.push_str(LYRIC_UNDERSCORE),
+                    c => text.push(c),
+                }
+                hyphens = 0;
+            }
+            ('-', _) => {
+                text.push('-');
+                hyphens += 1;
+            }
+            _ => {
+                text.push(c);
+                hyphens = 0;
+            }
+        }
+    }
+    text.truncate(text.len() - hyphens);
+    (text, hyphens > 0)
+}
+
+pub(crate) fn straight_apostrophes(s: &str) -> String {
+    s.replace(['\u{2019}', '\u{02BC}'], "'")
+}
