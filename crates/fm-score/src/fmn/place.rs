@@ -724,7 +724,7 @@ pub(crate) fn link_lines(
                 DirKind::OctaveVoice(_) => {
                     own.insert(vk.clone(), id);
                 }
-                DirKind::OctaveStop(_) => match own.remove(&vk) {
+                DirKind::Octave(0) => match own.remove(&vk) {
                     Some(from) => lines.push((from, id)),
                     None => of_staff.push((d.at, id, false)),
                 },
@@ -1320,12 +1320,13 @@ pub(crate) fn place_octaves(
     open_voice: &mut BTreeMap<VoiceKey, (i8, i64)>,
 ) -> Result<()> {
     let number = doc.bars[bi].number;
-    // the lines over one voice first: what each of its notes is moved by, and its `\loco`
+    // the lines over one voice first: what each of its notes is shifted by, and its `\loco`
     // taken from the staff's
     let mut voice_shift: BTreeMap<usize, i8> = BTreeMap::new();
-    for (vk, items) in voices_mut(&mut doc.parts, bi) {
+    let mut ends: BTreeMap<MarkId, u8> = BTreeMap::new();
+    for (vk, items) in voices(&doc.parts, bi) {
         let mut state = open_voice.get(&vk).copied().unwrap_or((0, number));
-        for it in items.iter_mut() {
+        for it in items {
             match it {
                 Item::Dir(d) => match d.kind {
                     DirKind::OctaveVoice(_) if state.0 != 0 => bail!(
@@ -1337,7 +1338,7 @@ pub(crate) fn place_octaves(
                     ),
                     DirKind::OctaveVoice(o) => state = (o, number),
                     DirKind::Octave(0) if state.0 != 0 => {
-                        d.kind = DirKind::OctaveStop(if state.0.abs() == 2 { 15 } else { 8 });
+                        ends.insert(d.id, if state.0.abs() == 2 { 15 } else { 8 });
                         state = (0, number);
                     }
                     _ => {}
@@ -1368,10 +1369,13 @@ pub(crate) fn place_octaves(
                 if let Item::Dir(DirEv {
                     kind: DirKind::Octave(o),
                     at,
-                    ..
+                    id,
                 }) = it
                 {
-                    marks.push((*at, *o));
+                    // (not a `\loco` that ended its voice's own line)
+                    if !ends.contains_key(id) {
+                        marks.push((*at, *o));
+                    }
                 }
             }
         }
@@ -1412,9 +1416,10 @@ pub(crate) fn place_octaves(
             .into_iter()
             .filter(|k| (k.0.clone(), k.1) == st)
             .collect();
+        let mut staff_ends: Vec<(MarkId, u8)> = Vec::new();
         for vk in keys {
-            let items = voice_mut(&mut doc.parts, bi, &vk).expect("listed");
-            for it in items.iter_mut() {
+            let items = voice(&doc.parts, bi, &vk).expect("listed");
+            for it in items {
                 match it {
                     Item::Note(n) => {
                         let mut s = shift_at(doc.notes[*n].onset);
@@ -1436,14 +1441,22 @@ pub(crate) fn place_octaves(
                     }
                     Item::Dir(d) => {
                         if let DirKind::Octave(0) = d.kind {
-                            let size = sizes.iter().find(|(at, _)| *at == d.at).map_or(8, |s| s.1);
-                            d.kind = DirKind::OctaveStop(size);
+                            if !ends.contains_key(&d.id) {
+                                let size =
+                                    sizes.iter().find(|(at, _)| *at == d.at).map_or(8, |s| s.1);
+                                staff_ends.push((d.id, size));
+                            }
                         }
                     }
                 }
             }
         }
         open.insert(st, state);
+        ends.extend(staff_ends);
+    }
+    // each `\loco` ends a line, of the size it had
+    for (id, size) in ends {
+        doc.derived_marks.entry(id).or_default().ends_ottava = Some(size);
     }
     Ok(())
 }

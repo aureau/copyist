@@ -453,7 +453,8 @@ pub fn write_measure(
                     // (the number of the hairpin, the line of dashes or the ottava
                     // line it starts or ends)
                     let span = doc.spans.of_mark(d.id);
-                    write_dir(x, d, mv, staff, span.map(|s| s.number));
+                    let derived = doc.derived_marks.get(&d.id).copied().unwrap_or_default();
+                    write_dir(x, d, derived, mv, staff, span.map(|s| s.number));
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
@@ -545,7 +546,14 @@ pub(crate) fn clef_xml(c: Clef, number: Option<u8>) -> String {
     )
 }
 
-pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, number: Option<u8>) {
+pub(crate) fn write_dir(
+    x: &mut String,
+    d: &DirEv,
+    derived: DerivedMark,
+    mv: u32,
+    staff: Option<u8>,
+    number: Option<u8>,
+) {
     let st = staff
         .map(|s| format!("<staff>{s}</staff>"))
         .unwrap_or_default();
@@ -640,6 +648,15 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
                 "      <direction placement=\"below\"><direction-type><pedal type=\"{t}\" line=\"no\"{sign}/></direction-type>{vo}{st}{sound}</direction>"
             );
         }
+        // (`\loco`: the end of the line it ends)
+        DirKind::Octave(0) => {
+            let size = derived.ends_ottava.unwrap_or(8);
+            let number = number_attr(number.filter(|k| *k != 1));
+            let _ = writeln!(
+                x,
+                "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
+            );
+        }
         DirKind::Octave(o) | DirKind::OctaveVoice(o) => {
             // printed lower than it sounds (8va) is a shift `down` from the pitches
             let ty = if *o > 0 { "down" } else { "up" };
@@ -649,13 +666,6 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><octave-shift type=\"{ty}\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
-            );
-        }
-        DirKind::OctaveStop(size) => {
-            let number = number_attr(number.filter(|k| *k != 1));
-            let _ = writeln!(
-                x,
-                "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
             );
         }
         DirKind::Figures(fs) => {

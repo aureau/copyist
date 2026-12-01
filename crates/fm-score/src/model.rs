@@ -184,14 +184,23 @@ pub enum DirKind {
     /// release sign) or `resume` (taken up again with no new press).
     Pedal(&'static str),
     /// An ottava line starts: the octaves the printed notes sound above
-    /// (8va 1, 15ma 2) or below (8vb -1, 15mb -2) what is printed; 0 ends it.
+    /// (8va 1, 15ma 2) or below (8vb -1, 15mb -2) what is printed; 0 ends it (`\loco`: the
+    /// line it ends and its size are [`DerivedMark::ends_ottava`]).
     Octave(i8),
     /// An ottava line over the notes of its own voice alone (`\8va:voice`).
     OctaveVoice(i8),
-    /// The end of an ottava line, with the line's size (8 or 15), once known.
-    OctaveStop(u8),
     /// Figured bass, top figure first (`6`, `#`, `b7`, `4+`).
     Figures(Vec<String>),
+}
+
+/// What is worked out for a mark from what the text says of it and of the marks around it
+/// (`place`): never said, and made anew whenever the bars are placed.
+/// `Score::derived_marks[id]` is the mark [`MarkId`] `id`'s; a mark with nothing worked out
+/// has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DerivedMark {
+    /// `\loco`: the size (8 or 15) of the ottava line it ends.
+    pub ends_ottava: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -688,6 +697,8 @@ pub struct Score {
     pub derived: Vec<Derived>,
     /// What starts in one place and ends in another, as far as the bars are placed.
     pub spans: Spans,
+    /// What placing worked out for the marks ([`DerivedMark`]), by id, as far as they are placed.
+    pub derived_marks: BTreeMap<MarkId, DerivedMark>,
     /// Where in the `.fmn` text each bar and each note was said, for what is said of them.
     pub text: TextMap,
     /// How many mark ids are given: the next is this one.
