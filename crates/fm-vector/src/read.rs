@@ -2714,14 +2714,16 @@ fn read_system(
             *slurs_out.entry(name).or_default() += 1; // it goes on into the next system
             continue;
         }
-        // an end that stands by no note of its staff, and by a note of the part's other staff,
-        // is that note's: a slur from one staff of a piano to the other
+        // an end that stands by a note of the part's other staff, and by no note of its own
+        // or much nearer the other's in height, is that note's: a slur from one staff of a
+        // piano to the other
         let part_of = |n: &str| n.split('.').next().unwrap_or(n).to_string();
         let all = &per_bar;
         let across = |(x, y): (f64, f64), own: (usize, usize)| -> (usize, (usize, usize)) {
-            if beside(own, x) < 0.75 * sp {
-                return (si, own);
-            }
+            let own_off = match beside(own, x) < 0.75 * sp {
+                true => outside(own, y),
+                false => f64::MAX,
+            };
             let by = |&(j, (b, k)): &(usize, (usize, usize))| {
                 let e = &all[b][j][k];
                 (beside_it(e, x), outside_it(e, y))
@@ -2734,12 +2736,12 @@ fn read_system(
                 })
                 .filter(|&(j, (b, k))| all[b][j][k].is_note())
                 .filter(|t| by(t).0 < 0.25 * sp && by(t).1 < 2.5 * sp)
+                .filter(|t| by(t).1 + 1.0 * sp < own_off)
                 .min_by(|p, q| by(p).1.total_cmp(&by(q).1))
                 .unwrap_or((si, own))
         };
         let (sl, lefts) = across((c.x0, c.ya), lefts);
         let (sr, rights) = across((c.x1, c.yb), rights);
-        if sl != si || sr != si {}
         if (sl, lefts) == (sr, rights) {
             continue;
         }
