@@ -119,6 +119,12 @@ right, on the right staff; the fresh sets' counts read, never their bars):
 Fermatas and words are now the weakest marks: a fermata over a rest is often lost, and directions
 are split, merged or put on the other staff.
 
+Since then (branch `fmn-gaps`, working set only, the other sets not scored again): the compiler
+writes the fermata on a whole bar's rest (`R-fermata` had compiled and lost it), so the working
+set's fermatas are 70.9% right (919 of 1,296, from 895); an articulation or ornament read over a
+staff of rests alone is no longer written (3 fewer written where none is printed). The notes are
+as they were: 99.80% of the bars given as read right, 103 wrong.
+
 On the MuseScore sets, about one staff's bar in 200 to 250 that the reader gives as read is wrong.
 The fresh set's extra unread bars are in scores that leave empty staves out of some systems: where
 nothing on the page says which parts a short system shows, its bars are left unread.

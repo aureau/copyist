@@ -2901,6 +2901,12 @@ fn read_system(
                 .copied()
                 .filter(|&(b, k)| per_bar[b][i][k].is_note() && per_bar[b][i][k].grace.is_none())
                 .collect();
+            // (a staff of rests alone keeps a fermata, on a rest; an articulation or an ornament
+            // is a note's, and one read over rests alone is a misreading: the compiler now
+            // writes what a whole bar's rest carries, so it is left out here)
+            if notes.is_empty() && smufl::fermata(g.code).is_none() {
+                continue;
+            }
             let pool = if notes.is_empty() { &all } else { &notes };
             // (an arpeggio's line stands before its chord, past the chord's accidentals: the
             // first notes right of it, never the note before)
