@@ -127,7 +127,18 @@ fn printed_marks(pages: &[Page]) -> Vec<Printed> {
     let ottava = KINDS.iter().position(|&n| n == "ottava").unwrap_or(0);
     let mut out = Vec::new();
     for (pi, pg) in pages.iter().enumerate() {
+        // (`(Ped.)` in the pedal's parentheses is the pedal still down, shown again at a
+        // system's start: no mark of its own)
+        let again = |g: &Glyph| {
+            matches!(g.code, 0xE650 | 0xE651)
+                && pg.glyphs.iter().any(|p| {
+                    p.code == 0xE676
+                        && (p.y - g.y).abs() < 0.1 * g.size.max(4.0)
+                        && (g.x0 - p.x1).abs() < 0.25 * g.size.max(4.0)
+                })
+        };
         let mut run: Vec<(&Glyph, usize)> = (pg.glyphs.iter())
+            .filter(|g| !again(g))
             .filter_map(|g| {
                 if smufl::dynamic_text(g.code).is_some() {
                     Some((g, dynamic))
@@ -375,23 +386,26 @@ pub(crate) fn audit(
 
     // 1. what is printed, by system and bar
     let mut printed_bar: BTreeMap<(usize, usize), [usize; 11]> = BTreeMap::new();
+    let pedal = |k: usize| KINDS[k].starts_with("pedal");
     for m in printed_marks(pages) {
         // the system it stands nearest (in, over or under), on its page; a mark far from every
-        // system (a title's, a legend's) is none's
+        // system (a title's, a legend's) is none's. A pedal's sign is the system's it stands
+        // under, however far under and however near the next
         let near = (systems.iter().enumerate())
             .filter(|(_, s)| s.page == m.page && s.frame[0] - 40.0 < m.x && m.x < s.frame[2] + 20.0)
+            .filter(|(_, s)| !pedal(m.kind) || s.frame[1] < m.y)
             .map(|(i, s)| {
                 let d = if m.y < s.frame[1] {
                     s.frame[1] - m.y
                 } else {
                     (m.y - s.frame[3]).max(0.0)
                 };
-                (d, i)
+                (if pedal(m.kind) { m.y - s.frame[1] } else { d }, d, i)
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((d, si)) = near else { continue };
+        let Some((_, d, si)) = near else { continue };
         let s = &mut systems[si];
-        if d > 0.6 * (s.frame[3] - s.frame[1]).max(60.0) {
+        if !pedal(m.kind) && d > 0.6 * (s.frame[3] - s.frame[1]).max(60.0) {
             continue;
         }
         s.printed[m.kind] += 1;

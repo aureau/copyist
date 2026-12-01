@@ -3388,6 +3388,11 @@ fn read_system(
                 blank_if_bar_rest(vs, if pickup || short { held * whole } else { whole });
             }
         }
+        // the pedal's marks, into the voices as read
+        let pedals: Vec<&marks::PedalMark> = placed.pedals.iter().filter(|m| m.bar == b).collect();
+        let unread_here =
+            |i: usize| (carry.unread.iter()).any(|u| u.bar == number && u.staff == names[i]);
+        marks::write_pedals(&mut voices_per_staff, &pedals, &unread_here, 0.8 * sp);
         let mut staves = Vec::new();
         let printed_by_staff = printed_on_each_staff(&voices_per_staff, names);
         for (i, vs) in voices_per_staff.into_iter().enumerate() {
