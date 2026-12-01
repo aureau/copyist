@@ -20,6 +20,8 @@ use std::fmt::Write as _;
 use anyhow::{anyhow, bail, Context, Result};
 
 mod checker;
+#[cfg(test)]
+mod gap_tests;
 mod rewrite;
 pub use checker::Checker;
 pub use rewrite::{replace_bars, BarText};
@@ -1869,6 +1871,26 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             } else {
                 bail!("{t}: cannot read {cs:?}");
             }
+        }
+        // a mark that could not be written is refused, not dropped: time with nothing written
+        // carries none, and a rest none that is a note's alone
+        match &ev.kind {
+            Kind::Space
+                if !ev.articulations.is_empty()
+                    || ev.slur_starts + ev.slur_stops > 0
+                    || ev.gliss_start =>
+            {
+                bail!(
+                    "{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can"
+                );
+            }
+            Kind::Rest | Kind::BarRest => {
+                let of_notes = |a: &&String| TECHNICAL.contains(&a.as_str()) || *a == "arpeggiate";
+                if let Some(a) = ev.articulations.iter().find(of_notes) {
+                    bail!("{t}: a rest has no {a}");
+                }
+            }
+            _ => {}
         }
         let idx = notes.len();
         if after {
@@ -4750,16 +4772,10 @@ fn write_note(
             );
             return Ok(());
         }
-        Kind::BarRest => {
-            let _ = writeln!(
-                x,
-                "      <note><rest measure=\"yes\"/><duration>{}</duration><voice>{mv}</voice>{st}</note>",
-                dur(ev.dur)
-            );
-            return Ok(());
-        }
         _ => {}
     }
+    // the whole bar's rest: no value of its own, its marks (a fermata, a slur's end) as any rest's
+    let bar_rest = ev.kind == Kind::BarRest;
     let pitches: Vec<Option<&Pitch>> = match &ev.kind {
         Kind::Pitches(ps) => ps.iter().map(Some).collect(),
         _ => vec![None],
@@ -4798,6 +4814,7 @@ fn write_note(
                     p.step, p.octave
                 );
             }
+            None if bar_rest => s.push_str("<rest measure=\"yes\"/>"),
             None => s.push_str("<rest/>"),
         }
         if ev.grace.is_none() {
@@ -4831,13 +4848,12 @@ fn write_note(
             let _ = write!(s, "<instrument id=\"{}\"/>", drum.1);
         }
         let size = if ev.cue { " size=\"cue\"" } else { "" };
-        let _ = write!(
-            s,
-            "<voice>{mv}</voice><type{size}>{}</type>",
-            type_name(ev.base)
-        );
-        for _ in 0..ev.dots {
-            s.push_str("<dot/>");
+        let _ = write!(s, "<voice>{mv}</voice>");
+        if !bar_rest {
+            let _ = write!(s, "<type{size}>{}</type>", type_name(ev.base));
+            for _ in 0..ev.dots {
+                s.push_str("<dot/>");
+            }
         }
         if let Some(Some((alter, paren))) = ev.accidentals.get(k) {
             let name = match alter {
