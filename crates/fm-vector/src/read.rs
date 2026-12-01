@@ -2357,6 +2357,7 @@ fn read_system(
 
     cross_staff(&mut per_bar, names);
 
+    trace_notes(&per_bar, names, first_number);
     // ties and slurs: the filled curves
     let mut slurs_in = BTreeMap::new();
     for n in names {
@@ -2552,12 +2553,14 @@ fn read_system(
         }
         // a tie: to the next note on that staff, at the same place
         if let Some(a) = a {
-            // one running off the system's end is a tie only if it is flat and passes over no
-            // other note of its voice (one stemmed the other way is the other voice's)
+            // one running off the system's end is a tie only if its two ends stand at one
+            // height (a slur's first half rises or falls to the system's end; a long tie
+            // arches as high as a slur) and it passes over no other note of its voice (one
+            // stemmed the other way is the other voice's)
             let other_voice =
                 |u: (usize, usize)| matches!((ev(a).up, ev(u).up), (Some(p), Some(q)) if p != q);
             let runs_off = c.x1 > right - 2.0 * sp
-                && c.y1 - c.y0 < 1.5 * sp
+                && (c.ya - c.yb).abs() < 0.1 * sp
                 && !notes.iter().any(|&u| {
                     let x = ev(u).x;
                     x > ev(a).x + 0.5 * sp && x < c.x1 - sp && !other_voice(u)
@@ -2687,6 +2690,17 @@ fn read_system(
             continue; // a mark too small to be a slur
         }
         if incoming {
+            // (a level curve to a note the system before left tied is that tie's second half)
+            let e = ev(rights);
+            let tied_in = (c.ya - c.yb).abs() < 0.1 * sp
+                && (e.heads.iter().zip(&e.place_of)).any(|(h, p)| {
+                    (h.y - cy).abs() < 1.6 * sp
+                        && (carry.ties.iter())
+                            .any(|((n, _), t)| *n == names[si] && t.contains_key(p))
+                });
+            if tied_in {
+                continue;
+            }
             // it comes from the system before (else it is a tie's second half)
             if let Some(k) = slurs_in.get_mut(&name).filter(|k| **k > 0) {
                 *k -= 1;
