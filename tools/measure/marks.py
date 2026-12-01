@@ -17,7 +17,10 @@ another time in the same staff's bar is right, and counted as moved). A breath i
 direction is (MuseScore hangs it on a hidden rest), and a clef set after a bar's last note is the
 next bar's first (the same clef change, written either way). A pedal stop (release) at a bar's end
 and one at the next bar's start, on the same staff, are the same mark where the key has one and the
-reading the other and neither has a stop of its own to match in its bar (see Tally.score). Per kind:
+reading the other and neither has a stop of its own to match in its bar (see Tally.score). A slur the
+key starts or ends on a rest (an entry accident) is, once the bars' own are matched, the reading's slur
+start on the next note after that rest or end on the nearest note before it, on the same staff, in
+that bar or the next or last one. Per kind:
 
   right        in the key and in the reading, on the same staff's bar
   missing      in the key only
@@ -33,7 +36,7 @@ apostrophe as a plain one; words MuseScore keeps as a dynamic (`dolce`) are word
 compared as text and never printed: marks-wrong.tsv names a syllable by its verse, its
 note's start and its length only.
 """
-import collections, hashlib, os, re
+import bisect, collections, hashlib, os, re
 from fractions import Fraction as F
 
 STEPS = "cdefgab"
@@ -214,6 +217,7 @@ def xml_marks(root, spans, nbars):
     for pi, part in enumerate(root.findall("part")):
         div = 1
         carried = []  # clefs set after a bar's last note: the next bar's first
+        notes, rests = collections.defaultdict(list), []  # staff -> note onsets; slurs on rests
         for mi, m in enumerate(part.findall("measure")):
             if mi >= len(spans):
                 break
@@ -274,6 +278,10 @@ def xml_marks(root, spans, nbars):
                     if not chord:
                         seen = set()
                     own, once = note_marks(el)
+                    if el.find("rest") is None:
+                        notes[st].append((bi, at + onset))
+                    else:
+                        rests.extend((st, bi, at + onset, v) for kind, v in once if kind == "slur")
                     for kind, v in own:
                         bar[(pi, st)][kind].append((at + onset, v))
                     for kind, v in once:
@@ -283,6 +291,15 @@ def xml_marks(root, spans, nbars):
                     if not chord and not grace:
                         last = t
                         t += dur
+        # (a slur on a rest stays where it is; where the nearest note is, beside it, for Tally.score)
+        for st in notes:
+            notes[st].sort()
+        for st, bi, when, v in rests:
+            ns = notes[st]
+            i = bisect.bisect_right(ns, (bi, when)) if v == "start" else bisect.bisect_left(ns, (bi, when)) - 1
+            if 0 <= i < len(ns):
+                out[bi][(pi, st, "rest")]["slur"].append((when, v, *ns[i]))
+        rests.clear()
     return out
 
 
@@ -358,6 +375,30 @@ class Tally:
                 b[y] -= n
                 cut[p, si][0 if from_key else 1] += n
                 cut[p + 1, si][1 if from_key else 0] += n
+        # A slur the key starts or ends on a rest: the reading's, on the nearest note, if each side has
+        # that one left once its own bar's are matched.
+        take_k, take_r = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+        at_bar = {kb: p for p, (kb, rb) in enumerate(pairs) if kb is not None and rb is not None}
+        spare = {}  # (pair, staff) -> the key's slurs left, the reading's left
+        for p, (kb, rb) in enumerate(pairs):
+            if kb is None or rb is None:
+                continue
+            for si, (kk, rk) in enumerate(zip(ks, rs)):
+                if (rnums[rb], names[si] if si < len(names) else "?") in unread:
+                    continue
+                k = counted(kmarks[kb].get(kk, {}).get("slur", []), "slur")
+                r = counted(rmarks[rb].get(rk, {}).get("slur", []), "slur")
+                spare[p, si] = (k - r, r - k)
+        for (p, si), (lk, _) in sorted(spare.items()):
+            for when, v, tb, tt in sorted(kmarks[pairs[p][0]].get(ks[si] + ("rest",), {}).get("slur", [])):
+                q = at_bar.get(tb)
+                if q is None or (q, si) not in spare or lk[(when, v)] <= 0 or spare[q, si][1][(tt, v)] <= 0:
+                    continue
+                lk[(when, v)] -= 1
+                spare[q, si][1][(tt, v)] -= 1
+                take_k[p, si][(when, v)] += 1
+                take_r[q, si][(tt, v)] += 1
+                c["slur"]["right"] += 1
         for p, (kb, rb) in enumerate(pairs):
             if kb is None:
                 continue
@@ -378,6 +419,8 @@ class Tally:
                 ok[si] = notes_right(kb, rb, si)
                 for kind in set(km) | set(rm):
                     k, r = counted(km.get(kind, []), kind), counted(rm.get(kind, []), kind)
+                    if kind == "slur":
+                        k, r = k - take_k[p, si], r - take_r[p, si]
                     if kind == "pedal" and (p, si) in cut:
                         # (those taken across the barline are counted right, once, above)
                         k["stop"] -= cut[p, si][0]

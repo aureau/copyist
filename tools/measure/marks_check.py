@@ -18,13 +18,13 @@ def marks_of(*measures):
     return marks.xml_marks(root, spans, len(measures))
 
 
-def pedal(key, reading):
-    """The pedal row of a key's bars against a reading's (two bars each, one staff)."""
+def pedal(key, reading, kind="pedal"):
+    """A kind's row of a key's bars against a reading's (one staff)."""
     t = marks.Tally()
     n = len(key)
     t.score("x", marks_of(*key), marks_of(*reading), [(0, 2)], [(0, 2)], [(i, i) for i in range(n)],
             ["P"], list(range(1, n + 1)), set(), lambda *a: True)
-    return [t.tot["pedal"][c] for c in ("right", "missing", "extra", "moved")]
+    return [t.tot[kind][c] for c in ("right", "missing", "extra", "moved")]
 
 
 end, start = NOTE + STOP, STOP + NOTE
@@ -38,4 +38,28 @@ assert pedal([end, start], [mid, start]) == [2, 0, 0, 1]
 assert pedal([end, NOTE], [NOTE, NOTE]) == [0, 1, 0, 0]
 assert pedal([NOTE, NOTE], [NOTE, start]) == [0, 0, 1, 0]
 assert pedal([end, NOTE], [NOTE + NOTE, NOTE + NOTE + START]) == [0, 1, 1, 0]  # only a stop
+
+# a slur on a rest: the key's (an entry accident) is the reading's on the nearest note
+def n(slur="", rest=False, staff=2):
+    sl = f'<notations><slur type="{slur}" number="1"/></notations>' if slur else ""
+    body = "<rest/>" if rest else "<pitch><step>C</step><octave>4</octave></pitch>"
+    return f"<note>{body}<duration>1</duration><staff>{staff}</staff>{sl}</note>"
+
+
+def slur(key, reading):
+    return pedal(key, reading, "slur")
+
+
+r = n(rest=True)
+# start on a rest, the reading's on the next note (same bar, and in the next bar)
+assert slur([r + n("start", True) + n() + n("stop")], [r + r + n("start") + n("stop")]) == [2, 0, 0, 0]
+assert slur([n() + n("start", True), n("") + n("stop")], [n() + r, n("start") + n("stop")]) == [2, 0, 0, 0]
+# an end on a rest, the reading's on the note before (in the bar before)
+assert slur([n("start") + n(), n("stop", True)], [n("start") + n("stop"), r]) == [2, 0, 0, 0]
+# the key's own bar's slur wins: nothing is taken from a slur that matches where it stands
+assert slur([n("start", True) + n("start")], [n("start", True) + n("start")]) == [2, 0, 0, 0]
+# not on a rest: no match across notes
+assert slur([n("start") + n()], [n() + n("start")]) == [0, 1, 1, 0]
+# only a start matches a start
+assert slur([n() + n("start", True) + n()], [n() + r + n("stop")]) == [0, 1, 1, 0]
 print("ok")
