@@ -1,6 +1,7 @@
 # The score model at the centre
 
-A design, 2026-12-01. Nothing here is built, and this note changes no code. References are to
+A design, 2026-12-01, with the user's decisions of the same day worked in ("Decisions", at the
+end). References are to
 copyist branch `fmn-gaps` at 96139f7 (`lib.rs` is `crates/fm-transcribe/src/lib.rs`), to Fermata
 branch `pdf-vector-reader` at fc915eec (`pdf-review-kept.md`, `pdf-bar-editor.md`, `bar_edit.rs`,
 `crates/fm-musicxml`), and to the gap scan of 1 Dec (`report.md`, `stats_catalogue.md`).
@@ -22,10 +23,12 @@ makes that middle a public, typed model with several ways in and several ways ou
 - **The model says what the music is, not how it is drawn.** Written pitches, exact lengths as
   fractions, voices as sequences, spans as objects with a start id and an end id. What is drawn
   is derived. What an imported file drew differently is kept beside the note as a *given* hint.
-- **Anything the model cannot say is sealed, not refused.** The file's own XML for it hangs on
-  its note, its place in the bar, its barline or its measure, and is written back unchanged. The
-  0.99% of catalogue bars the scan counts as locked become bars with a sealed mark on one note.
-  A bar is closed to editing only when its measure cannot be read at all.
+- **Anything the model cannot say is a gap, and a gap is work.** Nothing unknown is carried
+  inside the model: no XML kept beside a note, no opaque fragment. What neither the model nor
+  `.fmn` can say is implemented in both (the gap scan's table is the list). Until a gap is
+  closed, the MusicXML reader marks the bar it is in as **not editable**, with a reason naming
+  the gap. The bar's bytes are still the file's, so the file is written back whole. That is
+  0.99% of the catalogue's bars today (800 of 80,757, in 23 categories).
 - **An untouched measure is the file's own bytes.** Every measure read from a file remembers
   where its bytes are. Writing copies them. Only a measure an edit reached is written anew.
 - **An edit is an operation on the model.** It names notes by id, so a tie or a slur across a
@@ -34,18 +37,23 @@ makes that middle a public, typed model with several ways in and several ways ou
   changes anything. The 27.6% of bars with a span end or a word across a bar line need no
   special handling: the span is an object and the far end is not rewritten.
 - **The compiler does not change by one byte on the way.** The refactor is seven steps, each
-  proved by comparing every compiled file, and every refusal's words, over three corpora. The
+  proved by comparing every compiled file, and every refusal's words, over frozen corpora. The
   PDF reader's measure (99.80% of bars given as read right, 103 wrong, working set) is one of
   the checks.
-- **The cost is higher and comes earlier than the current plan's.** About 19 days in copyist
+- **The cost is higher and comes earlier than the current plan's.** About 18.5 days in copyist
   before the first edit lands, against about 8 for the bar converter and its word functions.
-  Through "any score is editable" it is about 40 days against 32 to 34, and the current plan
-  then still owes the `.fmn` work for the locked bars (15 to 18 days by the scan's sizes), has
-  no answer to keeping an imported file's stems and beams, and has no analysis output.
+  Through "any score is editable" it is about 38 days against 32 to 34. Both plans then owe the
+  same `.fmn` work for the bars with a gap (15 to 18 days by the scan's sizes). The current plan
+  also has no answer to keeping an imported file's stems and beams, and has no analysis output.
+- **One MusicXML reader for the whole system, in copyist.** Fermata's player stops having its
+  own: what it reads today (`fm-musicxml`'s `read_events` and `parse_str`) becomes a view of
+  this model, and `fm-musicxml` shrinks to a thin adapter or goes. A phase of its own (MR,
+  section 2 and section 8), after the reader exists; about 8 days.
 - **Fermata's phases 1 (kept), 3 (reopened) and 4 (the same PDF again) are not affected** and
-  can start now. One seam in phase 3 is named below.
+  can start now. Phase 3's reopened review takes no answers until a score can be edited (M6):
+  there is no bridge.
 
-Six questions at the end.
+The six questions this design asked are answered at the end. One is still open.
 
 ## What exists today
 
@@ -81,13 +89,14 @@ refactor has to do.
 | **Said** | The music: pitches, lengths, voices, spans, words, marks, keys, times, clefs, repeats. Also deliberate overrides: a forced or bracketed accidental (`!`, `?`, `??`), a beam said by hand (`[ ]`). | The text, or the file | Always |
 | **Derived** | Accidentals shown, beams, stems, tuplet brackets, span numbers, syllable begin/middle/end, MusicXML voice numbers, `<backup>` and `<forward>`, sounding pitch | Worked out from the said layer and the `Carry` | Never: it is not stored |
 | **Given** | What an imported file drew where the derivation would draw otherwise: a stem, a beam group, a hidden tuplet bracket, a dynamic above the staff, `<sound dynamics>`, a note's `id`, the file's voice numbers, the file's span numbers | The MusicXML reader | Only on request |
-| **Sealed** | The file's XML for what the model has no field for | The MusicXML reader | As a reference or inline (section 6) |
 | **Source** | The byte range of each measure and of the header in the file read | The MusicXML reader | No |
 
 The rule that keeps the model and `.fmn` together: **a field enters the said layer in the same
-change that gives it `.fmn` syntax.** Until then the thing is sealed. This is the standing rule
-("a limit of `.fmn` is work in `.fmn`") turned into the model's definition, and it is what lets
-`parse(print(m)) == m` be stated at all.
+change that gives it `.fmn` syntax.** Until then the thing is a **gap**: it is in neither, and a
+bar of a file that holds one is not editable ("Gaps", below). This is the standing rule ("a
+limit of `.fmn` is work in `.fmn`") turned into the model's definition, and it is what lets
+`parse(print(m)) == m` be stated at all. There is no layer for unknown content: the model never
+holds XML.
 
 ### Time
 
@@ -127,7 +136,6 @@ pub struct Part {
     pub transpose: Option<Transpose>,   // written to sounding: diatonic, chromatic
     pub staff_details: Vec<StaffDetail>,  // lines, tablature tuning
     pub measures: Vec<Measure>,   // measures[i] is this part's share of bars[i]
-    pub sealed: Vec<Sealed>,
 }
 
 /// What a bar is for every part: its number, its barlines, where a repeat sends the music.
@@ -139,15 +147,14 @@ pub struct BarFrame {
     pub ending: Option<Ending>,   // the volta it is in: its numbers
     pub jumps: Vec<Jump>,         // Segno, Coda, ToCoda, Fine, DalSegno(al), DaCapo(al)
     pub breaks: Break,            // none | system | page
-    pub sealed: Vec<Sealed>,
 }
 
 pub struct Measure {
     pub changes: Vec<Change>,     // a key, a time, a clef, a tempo: at an onset, with its scope
     pub voices: BTreeMap<VoiceKey, Voice>,   // (staff, voice): `.fmn`'s P.1/2
     pub loose: Vec<Direction>,    // a direction at an onset where no voice has an event
-    pub sealed: Vec<SealedAt>,    // the file's XML at an onset on a staff
     pub given: Option<Box<MeasureGiven>>,   // the file's voice numbers, its own barline, `implicit`
+    pub closed: Option<Closed>,   // not editable: the gap (or the misreading) and where it is
     src: Option<Range<u32>>,      // the measure's bytes in `source`
     stamp: u64,                   // its content as read; equal again after an undo
     carry_out: Carry,             // what it hands to the next measure
@@ -170,14 +177,12 @@ pub struct Event {
     pub beam: Option<BeamSaid>,   // `[ ]`
     pub lyrics: Vec<Syllable>,    // by verse
     pub given: Option<Box<Given>>,
-    pub sealed: Vec<Sealed>,
 }
 
 pub struct Note {                 // one pitch of a chord
     pub step: Step, pub alter: i8, pub octave: i8,   // as written
     pub shown: Shown,             // Auto | Forced | Parens | Brackets
     pub head: Option<Head>,
-    pub sealed: Vec<Sealed>,      // what one note of a chord has that the others have not
 }
 
 pub struct Syllable {
@@ -194,7 +199,6 @@ pub struct Direction {
     pub staff: u8,
     pub kind: DirKind,            // Dynamic | Words{above} | Tempo | Rehearsal | Harmony | Figures | Pedal
     pub given: Option<Box<Given>>,
-    pub sealed: Vec<Sealed>,
 }
 ```
 
@@ -211,7 +215,6 @@ pub struct Span {
     pub start: Anchor,    // an event (and for a tie, which pitch of it), or a direction
     pub end: Option<Anchor>,   // none: it ends nowhere (a tie into a second ending, l.v.)
     pub given: Option<Box<SpanGiven>>,   // the file's number, placement
-    pub sealed: Vec<Sealed>,             // line-type="dashed", bezier points
 }
 ```
 
@@ -219,8 +222,8 @@ pub struct Span {
 - A slur that overlaps another or leaves its voice is two spans with their own ends. The
   `.fmn` printer says them as named slurs (`(2 … )2`) where the plain rule would pair them
   otherwise.
-- A tie with one end missing is `end: None`. The printer needs syntax for a tie in from nowhere;
-  until `.fmn` has it, that end is sealed on its note (it is one of the scan's 23 categories).
+- A tie whose far end is missing is `end: None`. A tie in from nowhere has no `.fmn` syntax
+  yet: it is one of the scan's 23 gaps, and until it is closed its bar is not editable.
 - **A span's number is derived for a compiled score and given for a read one.** `number_spans`
   stays the rule for a score from `.fmn`. In a file, a span left alone keeps the number the file
   gave it, so its far end still matches, and a new span takes the lowest number no span over the
@@ -239,44 +242,74 @@ syllable is simply on its note.
 
 - **Key, time, clef**: a `Change` in a measure, at an onset, with a scope (the score's, a
   part's, one staff's), as `Held<T>` resolves them today. The header's are the first bar's.
-- **Transposition**: on the part. A change of instrument inside a piece is sealed until `.fmn`
-  can say it.
+- **Transposition**: on the part. A change of instrument inside a piece is a gap until `.fmn`
+  and the model can say it.
 - **Repeats, endings, jumps**: on the `BarFrame`, as `.fmn`'s `barline`, `ending` and `jump`
   lines. `Score::playback_order()` gives the bars as played (`readback`'s `expand.rs` moves here).
 - A part whose measure disagrees with the frame in a file (its own barline style, a fermata over
-  its barline) keeps the difference in `MeasureGiven` or sealed on the barline.
+  its barline) keeps a difference of drawing in `MeasureGiven`. A difference of content (a
+  fermata over a barline, an invisible barline) is a gap.
 
-### Sealed
+### Gaps
+
+A gap is something a file says that the model and `.fmn` have no word for. The rule (decided):
+**a gap is implemented in `.fmn` and the model; it is never carried around opaquely.** There is
+no sealed layer, no XML in the model, and no `\xml:"…"` in `.fmn`.
 
 ```rust
-pub struct Sealed {
-    pub slot: Slot,        // where the writer puts it back
-    pub xml: Box<str>,     // the file's bytes for it
-    pub what: &'static str // "non-arpeggiate bracket": said to the person, and counted
+pub struct Closed {
+    pub why: Why,            // Gap | Misread | Unreadable
+    pub what: &'static str,  // "non-arpeggiate bracket": said to the person, and counted
+    pub at: Option<(Q, u8)>, // where in the measure, when it has a place: onset, staff
 }
-pub struct SealedAt { pub at: Q, pub staff: u8, pub voice: Option<u8>, pub seq: u16, pub sealed: Sealed }
 ```
 
-| Where it hangs | What goes there | From the scan's 23 categories |
+- **Until a gap is closed, the bar it is in is not editable.** The MusicXML reader sets
+  `closed` on the part's measure, with the gap's name. Every operation that would write that
+  measure anew is refused with that reason ("bar 27 holds a non-arpeggiate bracket, which cannot
+  be edited yet").
+- **The bar is still read as far as it is known**, for the tables, for the playing order, and
+  so that spans and words that cross it are linked: the bars around it are not closed with it.
+- **Its bytes are the file's** (the source layer), so the file is written back whole and the
+  gap is still in it. That is the file's own text copied, not content the model holds.
+- **A file with a closed bar has no complete `.fmn` form.** `fmn::print` refuses it, naming the
+  first gap. `fmn::print_bar` prints any bar that is not closed.
+- `score.gaps()` lists every closed measure with its `what`. Run over the catalogue it is the
+  scan's gap table, kept current: the to-do list.
+
+The scan's 23 categories (`stats_catalogue.md`: 800 bars of 80,757, 0.99%) are that list, each a
+work item in `.fmn` and the model together:
+
+| Kind | Gaps (bars in the catalogue) |
+| --- | --- |
+| A note or chord | chord whose notes differ in head, size or staff (92); non-arpeggiate bracket (81); notehead in parentheses (52); accidental on a trill or mordent (28); lyric on a rest or grace note (21); fingering other than 1 to 5 (8); slide (8); arpeggio with an arrow (3); a head (2), an ornament (1), a technical mark (1) with no name in `.fmn` |
+| A span | dashed slur or tie (57); tie with one end missing (55) |
+| A place in the measure | loose symbol placed by hand (117); bracket line over the staff (51); metronome mark without a plain number (42); barline inside a bar (26); instrument change (24); second segno or coda (13) |
+| A barline | invisible barline (63); fermata over a barline (61); dashed or dotted barline (8) |
+| A whole measure | more than four voices on a staff (4) |
+
+The scan's greedy order (its last table) is the order to close them in.
+
+**Every element and attribute of a file is on one of four lists**, and nothing is on none:
+
+| List | What happens to it | Examples |
 | --- | --- | --- |
-| A note of a chord | a child or attribute of one `<note>` the chord's others lack | chord whose notes differ |
-| An event | a child of `<note>`, `<notations>`, `<ornaments>`, `<technical>`, `<articulations>`; an attribute on an element the model writes | non-arpeggiate, notehead in parentheses, accidental on a trill, fingering other than 1 to 5, slide, arrowed arpeggio, unnamed head, ornament, technical mark, lyric on a rest or grace note, a tie's missing end |
-| A span | attributes of its start and stop elements | dashed slur or tie |
-| A place in the measure | a whole `<direction>`, `<harmony>`, `<sound>`, mid-bar `<barline>` | loose symbol, bracket line, metronome without a plain number, barline inside a bar, instrument change, second segno or coda, a chord diagram |
-| A barline | a child of `<barline>`, its `<bar-style>` | invisible barline, dashed or dotted barline, fermata over a barline |
-| A measure | `<print>` beyond a break, `<measure-style>`, `<staff-details>` after the first bar | (the scan's "kept by the splice") |
-| A part, the score | `<defaults>`, `<credit>`, the `<part-list>`, `<identification>`: the header's bytes whole | |
-| A whole measure | a measure that cannot be read (below) | more than four voices on a staff; a length that is not its value's and fits no rule |
+| **Known** | into the said layer | notes, spans, words, marks, breaks |
+| **Given** | a typed hint beside the thing it draws, kept when its measure is written anew (section 5) | stems, beams, a shown accidental, placement, `<sound dynamics>`, a note's `id`, a staff hidden or resized from a bar on |
+| **Layout** | not in the model. It lives in the measure's bytes and is dropped only when that measure is written anew | `default-x`, `relative-y`, fonts, bezier points, a measure's `width`, the margins and distances in `<print>`, `<measure-style>` for a multi-measure rest |
+| **Gap** | the measure is closed | the table above, and any element or attribute on none of the other lists, with its name as the reason |
 
-A `Slot` is one of a short list of places in the writer's output (`NoteChild(after)`,
-`Notations`, `Ornaments`, `Technical`, `Articulations`, `Attr(element, name)`, `BarlineChild`,
-`MeasureStart`). The writer has a hook at each. MusicXML's child order is fixed by its schema, so
-the list follows the schema.
+The given layer is typed, never text: a hint is a drawing choice for something the model says
+(which way a stem goes), so it has a field. What has no field is a gap.
 
-**A measure sealed whole** is the last resort and the only thing still "locked". It is a measure
-whose reading does not come back as the same facts (section 4, the check). It is written as its
-bytes and never anew. Spans whose ends lie in it are still linked: the reader takes the starts
-and stops it finds there, as stubs, so the bars around it are not locked with it.
+The header (`<work>`, `<identification>`, `<defaults>`, `<credit>`, the `<part-list>`) is read
+for what the model's `Header` and `Part` say. Its bytes are the source's, and no operation in
+this design writes the header anew, so nothing in it needs carrying.
+
+**A measure that cannot be read at all**, or whose reading does not come back as the same facts
+(section 4, the check), is closed the same way, with `Why::Unreadable` or `Why::Misread`. Spans
+whose ends lie in a closed measure are still linked: the reader takes the starts and stops it
+finds there, so the bars around it stay open.
 
 ## 2. Where it lives
 
@@ -295,7 +328,8 @@ and stops it finds there, as stubs, so the bars around it are not locked with it
 | `fm_score::derive` | accidentals, beams, stems, numbers, syllabic; `Carry` in, `Carry` out | model |
 | `fm_score::musicxml` | `write`, `write_measure`; `read` behind the feature `read` | model, derive; `roxmltree` for `read` |
 | `fm_score::ops` | `Op`, `Edit`, `fill`, `words` | model, derive |
-| `fm_score::table` | time slices, notes; `**kern`. Behind the feature `analysis` | model |
+| `fm_score::table` | time slices, notes. Behind the feature `analysis` | model |
+| `fm_score::sound` | what is heard: sounding pitch, ties merged, the playing order (for the player's view) | model |
 
 Errors are the crate's own type (`Refusal`: a kind, a bar, a voice, and `Display` giving today's
 sentence), not `anyhow`. `serde` stays optional. `fm-transcribe` keeps `compile`, `Compiled`,
@@ -310,9 +344,10 @@ sentence), not `anyhow`. `serde` stays optional. `fm-transcribe` keeps `compile`
   Those entries are not workspace members and are never checked (`layers()` walks members only);
   they are kept for the record. `WASM_CRATES` gains `fm-score`, so `cargo xtask ci` checks it for
   `wasm32-unknown-unknown`.
-- **Who may use it:** the apps (`fermata-web`, `fermata-cli`) and `fm-ui-egui`, all in `APPS`
-  and free of the layer rule. No library crate depends on it in this design. `fm-ui-egui` does
-  not need to at first: the app hands it plain data, as `pdf-review-kept.md` already says.
+- **Who may use it:** for editing, the apps (`fermata-web`, `fermata-cli`) and `fm-ui-egui`,
+  all in `APPS` and free of the layer rule; `fm-ui-egui` does not need to at first, since the
+  app hands it plain data, as `pdf-review-kept.md` already says. For reading, `fm-musicxml`
+  (below), once the phase MR is done.
 - **Wasm size.** `fm-transcribe` is already in the page's wasm (11.0 MB raw as measured in
   `deploy.yml:171`), so the model, the parser, the derivations and the writer add nothing: they
   are the same code moved. New in the page: the reader, the printer and the operations.
@@ -320,24 +355,115 @@ sentence), not `anyhow`. `serde` stays optional. `fm-transcribe` keeps `compile`
   100 KB gzipped; it is not measured, and the deploy's size table (`deploy.yml:181-195`) will
   say at the first pin bump. The `analysis` feature stays off in the web build.
 
-### Fermata's own `fm-musicxml`: converge, in two steps, later
+### One reader: Fermata's `fm-musicxml` moves onto the model
 
-Stay separate now. There will be three MusicXML readers for a while (`readback`, `fm-musicxml`,
-`fm-score`). That is useful while the new one is being proved, because the other two are
-independent witnesses.
+Decided: **there is one MusicXML reader in the system, and it is this one, in copyist.**
+Fermata's player stops having its own. Nothing in Fermata changes in this stage; this is the
+plan for the phase (MR in section 8).
 
-1. **The two readers as views (after the catalogue round trip passes).** `read_events` and
-   `parse_str` become functions of the model: `Score -> ScoreEvents`, `Score -> fm_model::Score`.
-   The gate is a test over the catalogue: the events from the model equal the events
-   `fm-musicxml` reads today. It needs `fm-musicxml: [fm-model, fm-score]` in `LAYERS`, which
-   puts a private, pinned crate under Fermata's lower layers (question 5).
-2. **The text-to-text transforms stay where they are.** `repair`, `clefs`, `closed`, `cues`,
-   `fold`, `strip` prepare text for the engraver and need no model. `extract_line`, `only_voice`
-   and `unroll` would be shorter as model operations, and can move one at a time when one next
-   needs work. No date.
+**What Fermata reads today** (`crates/fm-musicxml`, 14,260 lines, 204 tests; Fermata branch
+`pdf-vector`):
 
-`readback` stays as it is: a second reader that shares no code with the writer is what a test of
-the writer wants.
+| Piece | Lines | What it gives | Who calls it |
+| --- | ---: | --- | --- |
+| The structure reader: `parse_str`, `read_bytes`, `read_path`, `read_credits` (`lib.rs`) | 481 | `fm_model::Score { title, bars }`: each bar's label, pickup, time, measured length, repeats with their times, endings, segno, coda, to-coda, fine, da capo, dal segno, key, chord symbols (root, kind, bass), rehearsal mark. From the first part. | `fm-render` (the player), `fm-engrave` (bar order for unrolling), `fm-diction`, both apps, the CLI (about 41 calls) |
+| The event reader: `read_events`, `parse_events` (`notes.rs`, `lyrics.rs`, `harmony.rs`, `feel.rs`) | 2,272 | `fm_model::ScoreEvents`, 960 ticks a quarter: parts (name, program, percussion); notes (part, staff, voice, bar, onset, length with ties merged, sounding MIDI pitch with the part's transposition, cents, chord, grace kind, five articulations, slurred, fermata, arpeggio, the note's `id`, its syllables by verse, tuplet, small, breath after); dynamics as velocities and hairpin starts and stops; tempos (with implied, returning, shown) and tempo words; pedal down and up; swing | `fm-render` (11 places), `fermata-renderer` (the worker), both apps, `fm-ui-egui`, `fm-engrave`'s line preview, the CLI (about 33 calls) |
+| Bytes to text: `encoding::text`, `decode`, `unzip_mxl` | 190 | UTF-16, BOMs, `.mxl` | everywhere a file is opened |
+| Text-to-text for the engraver: `repair`, `clefs`, `closed`, `cues`, `fold`, `strip`, `chords`, `chord_guess`, `ties`, `voices`, `source` (`mend_source`), `extract`, `voice_cut` (`only_voice`), `unroll` | 11,300 | MusicXML in, MusicXML out | `fm-engrave`, the CLI, `fm-ui-egui` |
+
+Repeats and jumps are not in the events: notes are in written order, `fm_model::Score::
+playback_order()` gives the bars as played, and `fm_perform::perform(&score, &events, &style)`
+puts the two together. Ornaments are not played (a warning), and neither tremolos nor ottavas
+are looked at. Fermatas, grace notes and swing are performed by `fm-perform`, not by the reader.
+
+**What moves, and how.**
+
+1. **The two readers become views of the model.** `fm-musicxml` keeps its names and signatures
+   (`read_events`, `parse_events`, `parse_str`, `read_bytes`, `read_credits`, `Error`), so no
+   caller changes, and their bodies become `events_of(&fm_score::musicxml::read(text)?)` and
+   `structure_of(..)`. The two functions that turn a model `Score` into `ScoreEvents` and into
+   `fm_model::Score` live in Fermata (the types are Fermata's). What they need that is a fact
+   about the music (the sounding pitch, a tie chain's whole length, the playing order) is
+   `fm_score::sound`, in copyist, so the tables of section 7 and the player agree by
+   construction. About 2,750 lines of reader leave Fermata.
+2. **Bytes to text** moves with the reader (`fm_score::musicxml::text`, the `.mxl` part behind a
+   feature `mxl` so the model alone needs no `zip`). `fm-musicxml::encoding` forwards to it.
+3. **The text-to-text transforms stay in Fermata** for now, as what is left of `fm-musicxml`:
+   they prepare text for the engraver and read no score. They are not a second reader of the
+   music, but each parses XML for itself, so "goes away entirely" is reached only as they
+   become model operations (`extract_line`, `only_voice`, `unroll`, `repair_ties` and
+   `mend_source` would be shorter as such), one at a time when one next needs work. No date.
+   One seam is needed at once: `only_voice` uses the event reader's `Sources` (which bytes a
+   note came from). The model's reader gives each event's byte range on request, beside each
+   measure's.
+
+**What the model must add to cover the player.** Most is already in the design; the list is
+what the events view reads, so each is a field with `.fmn` syntax or a typed given hint, and
+anything else is a gap by the same rule as everywhere (no sealed XML):
+
+| The player's fact | In the model |
+| --- | --- |
+| Sounding pitch | derived: written pitch, the part's `transpose`, the ottava in force (`fm_score::sound`) |
+| Cents (quarter tones) | `Note.alter` becomes a fraction of a semitone. `.fmn` has no quarter-tone accidental yet: a gap to close |
+| A note's length with its ties merged | derived from the tie spans |
+| Program, percussion, a drum's MIDI note | `Part.sound` (there). Several instruments in one part and `<instrument>` on a note: a given hint in M7's soft table |
+| Repeats with their times, endings, jumps, the playing order | `BarFrame`, `Score::playback_order()` (there). A repeat's `times`: `.fmn` says it already or it is a gap |
+| A bar's measured length, pickup | derived from the measure; `BarKind` |
+| Tempo: beats a minute, implied by words, "a tempo", shown or sound only | `DirKind::Tempo` with the number; `<sound tempo>` with nothing printed is a given hint on its place. The words-to-tempo table stays Fermata's |
+| Dynamics as velocity; `<sound dynamics>` | `DirKind::Dynamic`; the velocity table stays Fermata's (`velocity_for_mark`); `<sound dynamics>` is a given hint (already listed) |
+| Hairpins, pedal down and up | spans (there) |
+| Swing | from the words (there) or from `<sound><swing>`: a given hint; the rule (`feel.rs`) stays Fermata's |
+| Articulations, slurred, fermata, arpeggio, breath, grace kind, tuplet, small, the note's `id`, syllables by verse | `Marks`, spans, `Grace`, `Size`, `Given.id`, `Syllable` (there). "Small" also means a parenthesised head today: a gap in the table of section 1 |
+| Chord symbols as root, kind, bass; rehearsal marks; keys | `DirKind::Harmony`, `Rehearsal`, `Change` (there); the chord parser (`harmony.rs`) stays Fermata's view of the symbol's text |
+| Title, composer, lyricist | `Header` |
+
+Two things the player needs that editing does not:
+
+- **A bar closed to editing is still played.** `closed` stops operations, never the views. The
+  reader takes every measure's notes, lengths and marks as far as it knows them, and the
+  events view reads closed measures like any other. This is stronger than "read as far as it
+  is known" for analysis: for the player it is the gate below.
+- **Mending is a view's choice.** The old reader mends as it reads (ties across voices, a
+  wedge with no stop). The model's reader is faithful (section 4); the events view applies the
+  same mending to what it hears, and the model is not changed by it.
+
+**How it is proved that the player hears the same.** Before the old reader is deleted, both
+run side by side in Fermata's tests (the old one kept as a `legacy` module):
+
+- `events_of(read(x)) == legacy::read_events(x)` and `structure_of(read(x)) ==
+  legacy::parse_str(x)`, field for field, for every file of Fermata's fixtures (126 files in
+  `fixtures/`), the 1,458 catalogue scores, the real set, and corpora A and B (the compiler's
+  own output). Warnings are compared as a set of kinds, not as words.
+- Every difference is one of two things: the model's reader is wrong (it is fixed), or the old
+  reader was (it is listed with its file and bar, the user agrees, and the expected events
+  change with it). No third kind is accepted.
+- Fermata's own tests that hear a score (`fixtures/golden`, `fm-perform`'s and `fm-render`'s,
+  the CLI's `transcribed.rs` and `ties.rs`) pass unchanged.
+- Only then are `notes.rs`, `lyrics.rs` and the reading half of `lib.rs` deleted.
+
+**Layers and wasm in `cargo xtask ci`.**
+
+- Root `Cargo.toml`: `fm-score = { git = …copyist, rev = … }` beside `fm-transcribe` and
+  `fm-vector`, one `rev` for all three.
+- `LAYERS`: `("fm-score", &[])`; `("fm-musicxml", &["fm-model", "fm-score"])`;
+  `("fm-transcribe", &["fm-score"])`. `layers()` checks every dependency whose name starts
+  with `fm-`, so the entry is needed. `fm-model` stays free of it: the events and structure
+  types remain Fermata's. Everything above `fm-musicxml` (`fm-engrave`, `fm-diction`,
+  `fm-render`, `fm-engine`) then has a private, pinned crate beneath it; that is the price of
+  one reader, and it was the open question.
+- `WASM_CRATES` gains `fm-score`. It must build for `wasm32-unknown-unknown` alone and inside
+  the worker (`fermata-renderer` calls `read_events`): no threads, no files, `roxmltree` only,
+  `zip` only behind `mxl` (the list's own comment records that `zip`'s `flate2` backend once
+  failed to build in a worker).
+- **Size.** The worker and the worklet gain the model and its reader and lose the old reader
+  (2,750 lines); the page already carries both sides. `fm-score`'s parser, printer, writer and
+  operations must not be pulled into the worker: the adapter depends on `fm-score` with only
+  the `read` feature, and the views use nothing else. My estimate is within 100 KB raw either
+  way for the worker; it is not measured, and the deploy's size table (`deploy.yml:181-195`,
+  not a gate) will say at the pin bump that makes the switch.
+
+`readback` stays as it is in copyist: a second reader that shares no code with the writer is
+what a test of the writer wants. It is a test tool, not a reader of the system.
 
 ## 3. The refactor, without changing a byte
 
@@ -357,21 +483,24 @@ For every text in the corpora, before and after each step:
 | --- | --- | --- | --- |
 | A | **copyist's tests.** Every text any test compiles, in `fm-transcribe` and in `fm-vector`, with its MusicXML or its refusal | several hundred texts | `FMN_KEEP` today keeps only `fm-transcribe`'s own tests and only successes. Step 0 makes the hook a `keep` feature that also records refusals and is on for `fm-vector`'s tests. |
 | B | **The working set's readings.** The 298 scores' PDFs read by the reader at the base commit: each `out/ID.fmn`, `ID.musicxml`, `ID.log`, and `score.tsv` | 298 scores, 51,160 bars | `measure.py read && measure.py score`. The copies in the session scratch folder are from 29 Nov and an older reader (280 texts; a stored MusicXML no longer matches its text), so step 0 makes them anew. Because the reader compiles every system as it goes and mends from refusals, **the same `out/*.fmn` after a step proves the refusals too**, on every path the reader takes. |
-| C | **The catalogue by way of `.fmn`.** Each of the 1,458 catalogue scores read into the model and printed as `.fmn`, then compiled | 80,757 bars | Cannot exist before the reader and the printer do (steps beyond the refactor). From then on it is frozen and joins A and B for every later change. |
+| K | **The kept-back sets' readings** (held, fresh, fresh2, real): the same as B, by the same reader, never opened and never scored for a step | 786 PDFs | `measure.py read`. Compared by hash only. |
+| C | **The catalogue by way of `.fmn`.** Each catalogue score with no closed bar read into the model and printed as `.fmn`, then compiled | 1,129 of the 1,458 scores today | Cannot exist before the reader and the printer do (steps beyond the refactor). From then on it is frozen and joins A and B for every later change. |
 
-The kept-back sets are not looked into. Their readings may serve as texts to compile (question 6):
-a byte comparison reads no bar. If one differs, the fault is reproduced in A or B before anyone
-opens the file.
+The kept-back sets are compiled and read for the byte check and may be measured (decided), and
+nothing is tuned on them. If one differs after a step, the difference is first reproduced in A
+or B; nobody opens a kept-back file to find it.
 
-The check is one command, `cargo run -p fm-score --example same -- GOLDEN_DIR`, which compiles
-every text and compares hashes, plus the two `measure.py` commands. A step is done when it
-prints no difference and the working set scores 99.80% and 103 wrong.
+The check is one command, `python tools/same/same.py GOLDEN_DIR`, which answers `SAME` or
+`DIFFERENT`: it runs the tests with the `keep` hook, reads every set's PDFs again with the
+reader as built, compiles every frozen text, compares all of it with the frozen hashes, and
+scores the working set. A step is done when it prints `SAME` (the working set at 99.80% of the
+bars given as read right, 103 wrong) and `cargo test` is green.
 
 ### The steps
 
 | # | Step | What moves | Proved on | Days |
 | --- | --- | --- | --- | --- |
-| 0 | **Freeze.** The `keep` hook, the `same` example, corpus B made anew, hashes stored outside the repo | nothing | | 1 |
+| 0 | **Freeze.** The `keep` hook, the `same` check, corpora B and K made anew, hashes stored outside the repo | nothing | | 1 |
 | 1 | **Split `lib.rs` by moving.** `q.rs`, `types.rs`, `parse.rs`, `place/*.rs`, `write.rs`, `tables.rs`. No line changes meaning. | files | A, B | 0.5 |
 | 2 | **Said apart from derived.** `NoteEv` loses `beams`, `stem`, `accidentals`, the span numbers, `tie_stop`, `held_stop`, the syllables' `syllabic`: they go to a `Derived` table beside the notes, filled by the same code in the same order. `write` reads both. | fields | A, B | 1.5 |
 | 3 | **`fm-score` exists; the said types move there and become public.** `Doc` becomes `Score` plus what only the parser needs (each event's line in the text, for refusals). `fm-transcribe` uses them. | types | A, B | 1.5 |
@@ -403,8 +532,9 @@ After step 6 nothing a user sees has changed, and the model is public.
    on one of three lists, as `pdf-review-kept.md` asks ("nothing is dropped unseen"):
    **known** (into the model), **layout** (positions, widths, fonts: not kept in the model; they
    survive in the measure's own bytes and are dropped only if the measure is written anew), or
-   neither, which is **sealed** where it stands. Nothing is skipped silently: an element on no
-   list is sealed with its name as the reason.
+   neither, which is a **gap**: the measure is closed to editing, with the element's name as
+   the reason (section 1, "Gaps"). Nothing is skipped silently and nothing unknown is kept in
+   the model. A closed measure is still read as far as it is known.
 3. **Spans linked** by number in file order (MuseScore reuses a slur number across voices; the
    scan's first false positive).
 4. **Given, as differences.** The derivations are run on what was read. Where the file agrees,
@@ -416,12 +546,12 @@ After step 6 nothing a user sees has changed, and the model is public.
    either be lost or would change bytes nobody edited. Mending (`fm-musicxml`'s `mend_source`,
    `repair_ties`) is an operation someone asks for.
 
-### The check that makes sealing safe
+### The check that makes writing a measure anew safe
 
 Before a measure is first written anew, it is written anew **unedited** and the facts of that
 writing are compared with the facts of its bytes. If they differ, the reader has misread
-something it thought it knew: the measure is sealed whole, reported, and the edit refused with
-the reason. So a misreading costs one bar's editing and never the music. The app pays this once
+something it thought it knew: the measure is closed (`Why::Misread`), reported, and the edit
+refused with the reason. So a misreading costs one bar's editing and never the music. The app pays this once
 per measure edited. The test bed pays it for every measure of the catalogue, which is how the
 reader is developed.
 
@@ -429,11 +559,11 @@ reader is developed.
 
 | Round | Reads | By |
 | --- | --- | --- |
-| 1 | **The compiler's own MusicXML**, whole: everything `write`, `write_note` and `write_dir` emit. Nothing sealed, nothing given. | the inverse of the writer, element by element |
+| 1 | **The compiler's own MusicXML**, whole: everything `write`, `write_note` and `write_dir` emit. No gap, nothing given. | the inverse of the writer, element by element |
 | 2 | **MuseScore's, by the scan's "expressible" table from the top**: notes and rests, lyrics with verses and extenders, slurs (also voice to voice), two to four voices a staff, dynamics, whole-bar rests, hairpins, articulations, words, tuplets (nested too), hidden rests and `<forward>`, pedal with discontinue and resume, cross-staff notes, clefs in a bar, arpeggios, time and key, tempo, grace notes plain, slashed and after, fermatas (on whole-bar rests too), barlines, tremolos, breath marks, bars longer or shorter than their time, ottavas, a part's own time, headless and cue notes, pickups, repeats and endings, ornaments, trill lines, bracketed accidentals, fingering, jumps, rehearsal marks, figured bass, chord symbols | the table's 70 rows are the checklist; each row is a test |
 | 2 | **The scan's "soft" table as given hints**: `<sound dynamics>`, a dynamic or hairpin above the staff, a hidden tuplet number, `<instrument>` on a note, a breath mark's shape, `stem none`, a direction's offset, a rest's height, a repeat's `times`, hidden time, key and clef signatures, a pedal drawn as a line | 23 rows |
-| 2 | **The scan's 23 gap categories, sealed** as the table in section 1 says | 23 rows; 800 bars of 80,757 |
-| 3 | **Dorico, Finale, Soundslice, capella** (the 17-file real set and Fermata's fixtures): chord diagrams sealed inside their `<harmony>`, chord kinds outside the table sealed, the quirks below | the real set's 7 categories |
+| 2 | **The scan's 23 gap categories, each recognised and named**, its measure closed. As each gap is closed in `.fmn` and the model, its row moves to the first list | 23 rows; 800 bars of 80,757 |
+| 3 | **Dorico, Finale, Soundslice, capella** (the 17-file real set and Fermata's fixtures): chord diagrams and chord kinds outside the table as gaps, the quirks below | the real set's 7 categories |
 
 ### The stretched rests
 
@@ -449,7 +579,7 @@ reader is developed.
 The measure keeps its bytes, so nothing changes in the file until someone edits that bar; then
 it is written at the part's own length, as the note decides. The fact comparison leaves out the
 two durations the rule sets aside. A `<forward>` inside such a bar has no rule yet ("Not yet
-known" in that note): if the bar then does not fill its own time, the check above seals it whole.
+known" in that note): if the bar then does not fill its own time, the check above closes it.
 
 ### Exporter quirks
 
@@ -459,7 +589,7 @@ known" in that note): if the bar then does not fill its own time, the check abov
 | MuseScore | `<staves>` restated at a section's start | not a change |
 | MuseScore | stretched rests under a local time | the rule above |
 | MuseScore | a headless, stemless note for a tie into a second ending | `-head:none`, as said |
-| MuseScore | a hidden tuplet with mis-sized lengths | a share of the value; if the bar does not fill, sealed whole |
+| MuseScore | a hidden tuplet with mis-sized lengths | a share of the value; if the bar does not fill, closed |
 | Dorico | `<tie>` beside `<tied>` with reused numbers, ties across voices, a start with no stop | links by pitch and staff as `repair_ties` does; an end with no partner is `end: None` |
 | Dorico, capella | a tuplet with no `<time-modification>`; quarters that last three eighths | a share of the value |
 | Soundslice | a wedge start with no stop | a span with no end |
@@ -474,13 +604,13 @@ known" in that note): if the bar then does not fill its own time, the check abov
 | R1 | `write(read(x)) == x`, the same bytes | every file (it holds by construction: every measure is its bytes) |
 | R2 | **`write(anew(read(x))) == x`, the same bytes**, where `anew` marks every measure to be written anew | every compiler-written file: corpora A and B. This is the real test of round 1. |
 | R3 | `facts(write(anew(read(x)))) == facts(x)`, bar by bar | the catalogue, the real set, the fixtures. The facts are the scan's (`barfacts.py`): pitch, onset, length, value, ties, slurs, tuplets, articulations, fermatas, arpeggios, lyrics, dynamics, hairpins, pedal, ottava, clefs, time, barlines. `barfacts.py` stays the judge: it shares no code with the reader. |
-| R4 | `facts(compile(print(read(x)))) == facts(x)` for every bar with nothing sealed | the catalogue. The scan's own caveat asked for this ("a full round trip of every clean bar through a real converter would be the stronger test"). |
+| R4 | `facts(compile(print(read(x)))) == facts(x)` for every bar that is not closed | the catalogue. The scan's own caveat asked for this ("a full round trip of every clean bar through a real converter would be the stronger test"). |
 | R5 | One note changed: every other measure is the same bytes, but a neighbour the edit reached | one edit per score of corpus B and of the catalogue |
 
-Targets for the catalogue at the end of round 2: no bar fails R3; measures sealed whole under
-0.1% of bars (the one candidate the scan counts, more than four voices on a staff, is 4 bars;
-lengths that fit no rule it did not count apart); bars with something sealed about 1%, the
-scan's 800.
+Targets for the catalogue at the end of round 2: no open bar fails R3 or R4; bars closed for a
+gap are the scan's 800 (about 1%), each with its category's name, and `score.gaps()` over the
+catalogue reproduces the scan's table; bars closed as misread or unreadable under 0.1%. From
+there the closed share only falls, a gap at a time.
 
 ## 5. Editing
 
@@ -521,7 +651,7 @@ impl Edit<'_> {
     pub fn apply(&mut self, op: Op) -> Result<Applied, Refusal>;
     pub fn fill(&self, bar: usize) -> Vec<VoiceFill>;
     pub fn reaches(&self) -> Vec<usize>;            // every bar the draft changes, for "Also changes bar 64"
-    pub fn loses(&self) -> Vec<Lost>;               // sealed things and hints the draft would drop
+    pub fn loses(&self) -> Vec<Lost>;               // given hints the draft would drop
     pub fn commit(self) -> Result<Vec<usize>, Refusal>;   // the bars to write anew
 }
 ```
@@ -541,8 +671,8 @@ impl Edit<'_> {
 and it keeps working: `fmn::print_bar(score, bar)` gives it the text, and `ReplaceVoices` takes
 the text back. The text is parsed in the bar's context (its `Carry`: the keys, times and clefs in
 force, the ties and spans open), then **reconciled** with what was there: an event of the same
-onset, pitches and length in the same voice is the same event and keeps its id, its hints and
-what is sealed on it. Only an exact match keeps them. What is not matched is new, and what was
+onset, pitches and length in the same voice is the same event and keeps its id and its hints.
+Only an exact match keeps them. What is not matched is new, and what was
 there and is gone is in `loses()`. So the text editor gains the model's properties without
 changing, and it can move to operations by id one key at a time.
 
@@ -611,8 +741,9 @@ measure nobody edited. MusicXML allows `<attributes>` anywhere in a measure; whe
 MuseScore both take a closing one is to be tried in the first week (a risk below).
 
 **The measure's tag** keeps its `number`, `implicit` and `id`, and loses its `width`, as
-`pdf-review-kept.md` has it. `<print>`, `<barline>` and jump signs are the frame's or sealed on
-the measure and are written back in their places.
+`pdf-review-kept.md` has it. Barlines, breaks and jump signs are the frame's and are written
+back in their places. The margins and distances in a `<print>` are layout and are dropped with
+the positions.
 
 ### Given hints in an edited bar
 
@@ -644,8 +775,8 @@ the compiler sees both ends of everything. Here:
   from the written ones.
 - A bar that starts in the middle of a word derives `middle` or `end` from the `Carry`'s verse
   state. The 14,652 such bars need no lead-in bar.
-- An operation whose far end would be in a measure sealed whole is refused, in words. A span
-  that merely passes over such a measure is unaffected.
+- An operation whose far end would be in a closed measure is refused, in words, with the
+  measure's reason. A span that merely passes over such a measure is unaffected.
 
 ## 6. `.fmn` as a view
 
@@ -657,26 +788,27 @@ named only where the plain rule would pair it otherwise, pitches as written.
 
 | Law | Holds? |
 | --- | --- |
-| `parse(print(m)) == m` on the said layer | **Yes**, and it is the printer's test: over corpora A and B, and over the catalogue for bars with nothing sealed (R4 is the same law seen from the MusicXML side). |
+| `parse(print(m)) == m` on the said layer | **Yes**, and it is the printer's test: over corpora A and B, and over the catalogue for bars that are not closed (R4 is the same law seen from the MusicXML side). |
 | `compile(print(parse(t))) == compile(t)`, the same bytes | Yes: corpora A and B. This is how the printer is proved before any reader exists. |
 | `print(parse(t)) == t` | No. The text comes back in the normal form, its comments gone. |
 | Ids | Equal up to renaming. Ids are given in reading order and are not kept between sessions; what Fermata stores for a half-edited bar stays the bar and its text. |
 | Given hints | Not printed by default, so not kept. `print` with `given: true` prints those `.fmn` can say (`[ ]`). A stem has no `.fmn` word. |
 | Source bytes | Not in the text. A score parsed from `.fmn` is written anew whole. |
-| The header's sealed bytes, `<print>`, page layout | Not in the text. `.fmn`'s header carries its own twelve lines. |
+| The header's bytes, `<print>`, page layout | Not in the text. `.fmn`'s header carries its own twelve lines. |
 
-### Sealed, in `.fmn`
+### What `.fmn` cannot say yet
 
-Two forms, chosen by the caller:
+Nothing stands in for it. There is no `\xml:"…"` and no reference to a fragment: `.fmn` says
+music or it says nothing.
 
-- **By reference**, for a bar's text in the editor: `-x:17` after a note, `\x:17` at a place.
-  The number names a sealed fragment of the score the text came from. `ReplaceVoices` resolves
-  it; moving the token moves the fragment; deleting it is a loss the draft reports. A plain
-  `compile` refuses it ("sealed fragment 17 has no score to come from").
-- **Inline**, for a file: `-xml:"<notehead parentheses=\"yes\">normal</notehead>"`,
-  `\xml:"<direction>…</direction>"`, using the `\"` escape `pdf-review-kept.md` already adds to
-  quoted words. Ugly, whole, and it makes the first law hold for sealed things too. A measure
-  sealed whole prints as one such line for its part. (Question 3.)
+- `print_bar` of a closed bar is refused with the bar's reason; the editor shows the locked
+  screen `pdf-review-kept.md` already has.
+- `print` of a score with a closed bar is refused, naming the first. So an imported score has a
+  complete `.fmn` form exactly when it has no gap: 1,129 of the catalogue's 1,458 today, and
+  more with each gap closed.
+- Closing a gap is one change in three places: the `.fmn` syntax and its parser, the model's
+  field, and the reader's and writer's handling of the element, with the gap's catalogue bars
+  as the test (they open, and R3 and R4 hold for them).
 
 ### The PDF reader
 
@@ -704,7 +836,7 @@ scanners needs real work.
 
 `fm_score::table`, behind the feature `analysis`, and a `score-table` example binary.
 
-**Slices** (wide, Humdrum-like): one row per onset at which any voice starts something, one
+**Slices** (wide): one row per onset at which any voice starts something, one
 column per voice.
 
 | Column | Holds |
@@ -730,15 +862,11 @@ exactly these.
 
 TSV first; Parquet if wanted, behind its own feature.
 
-A third, free: `score.sealed()` lists every sealed thing with its `what`. Run over the
-catalogue it is the scan's gap table, kept current, and each row is an `.fmn` work item.
+A third, free: `score.gaps()` lists every closed measure with its `what`. Run over the
+catalogue it is the scan's gap table, kept current, and each row is a work item in `.fmn` and
+the model.
 
-### `**kern`
-
-Possible and not first. It is the slices table with other tokens (`4.c`, `[` `]` `_` for ties,
-`*^` and `*v` where a staff's voices come and go, `**text` and `**dynam` spines). About 2 days
-after the slices. One way only, and lossy (cross-staff notes, sealed things). It is worth it only
-if Humdrum's tools or music21's reader are wanted on the catalogue (question 4).
+`**kern` and Humdrum output are not built (decided). The slices table is the corpus output.
 
 ### Speed
 
@@ -760,16 +888,31 @@ Days are one person's, rough, in the same coin as `pdf-review-kept.md`.
 
 | # | Phase | Proved by | Days |
 | --- | --- | --- | --- |
-| M0 | Freeze: the `keep` hook, `same`, corpus B anew | | 1 |
+| M0 | Freeze: the `keep` hook, `same`, corpora B and K anew | | 1 |
 | M1 | The model extracted: steps 1 to 3 of section 3 | A, B | 3.5 |
 | M2 | Parser to model: step 4 | A, B | 3 |
 | M3 | Model to writer, a measure at a time: steps 5 and 6 | A, B, the measure | 1.5 |
 | M4 | The `.fmn` printer, a score and a bar | `compile(print(parse(t))) == compile(t)` on A, B | 2 |
 | M5 | The MusicXML reader, round 1: the compiler's own | R1, R2 on A, B | 3.5 |
-| M6 | Operations, drafts, `Carry` followed forward, the splice, `ReplaceVoices` with reconciling, fill in words, words | R5; the splice's tests from `pdf-review-kept.md` | 4.5 |
-| M7 | The reader, rounds 2 and 3: MuseScore and the others, given hints, sealing, the stretched rests, the check | R3, R4 on the catalogue; corpus C frozen | 6 |
+| M6 | Operations, drafts, `Carry` followed forward, the splice, `ReplaceVoices` with reconciling, fill in words, words | R5; the splice's tests from `pdf-review-kept.md` | 4 |
+| M7 | The reader, rounds 2 and 3: MuseScore and the others, given hints, gaps named and their bars closed, the stretched rests, the check | R3, R4 on the catalogue; `gaps()` equal to the scan's table; corpus C frozen | 5 |
 | M8 | The two tables and the binary | the notes table against `barfacts.py` | 1.5 |
-| M9 | *Optional.* `**kern` | | 2 |
+| MR | **One reader.** Fermata's player and structure reader as views of the model; `fm-musicxml` an adapter over `fm-score`. Starts after M5 (on the compiler's own output), complete after M7 | the same events and structure as the old reader over Fermata's fixtures, the catalogue, the real set, A and B; Fermata's own tests | 8 |
+
+M6 is half a day less and M7 a day less than first written: with no sealed layer there are no
+slots in the writer, no sealed syntax in `.fmn`, and nothing sealed to reconcile or to report as
+lost. (M9, `**kern`, is dropped.)
+
+MR in parts:
+
+| | Part | After | Days |
+| --- | --- | --- | ---: |
+| MR1 | `fm_score::sound` (sounding pitch, ties merged, playing order) and the two views in Fermata, on the compiler's own MusicXML; the side-by-side test with the `legacy` module, over corpora A and B | M5 | 2 |
+| MR2 | What the player needs beyond M7's lists: quarter-tone `alter`, tempo's implied, returning and unprinted forms, swing from `<sound>`, a repeat's times, several instruments in a part; each a field with syntax, a given hint, or a named gap | M7 | 1.5 |
+| MR3 | The side-by-side test over Fermata's fixtures, the catalogue and the real set; every difference fixed or listed and agreed | M7 | 3 |
+| MR4 | Bytes to text moved; `only_voice`'s seam; `LAYERS`, `WASM_CRATES`, the worker's build and the size read off the deploy table; the old reader deleted | MR3 | 1.5 |
+
+MR3 is the uncertain one, as M7 is: no file has been through both readers yet.
 
 ### Side by side
 
@@ -778,26 +921,27 @@ Days are one person's, rough, in the same coin as `pdf-review-kept.md`.
 | Fermata 1, kept | as written | 1.5 | **the same, start now** | 1.5 |
 | Fermata 3, reopened | as written | 2.5 | **the same, start now** (one seam, below) | 2.5 |
 | Fermata 4, the same PDF again | as written | 1 | **the same, start now** | 1 |
-| A bar out of a compiler-written score and back (phase 2, copyist) | `bar_text`, `put_bars`, `check_bars`, `settle_words`, `bar_alone`; a scratch score compiled twice | 6 to 6.5 | M0 to M6 less the word operations | 18.5 |
+| A bar out of a compiler-written score and back (phase 2, copyist) | `bar_text`, `put_bars`, `check_bars`, `settle_words`, `bar_alone`; a scratch score compiled twice | 6 to 6.5 | M0 to M6 less the word operations | 18 |
 | The same, Fermata's side (phase 2) | `InApp` on the score | 1.5 | `InApp` holds a `Score`; answers are drafts | 1.5 |
 | Fix bar N (phase 5) | | 1 | the same | 1 |
 | Either side (phase 6) | several bars' texts per edit; `settle_words` | 3 | neighbours from the model; a tie across is one operation | 2 |
 | The word (phase 7) | `\"`, `bar_words`, `set_word` (1.5); Fermata (2.5) | 4 | `SetSyllable`, `SetWords`, `words()` (0.5, in M6); `\"` is still wanted but no longer on this path; Fermata (2) | 2.5 |
-| **Everything asked for now (1 to 7)** | | **20.5** | | **30.5** |
+| **Everything asked for now (1 to 7)** | | **20.5** | | **30** |
 | The word from the score's popup (phase 9) | a `<text>` changed in place, by its own code | 1 | the same operation | 0.5 |
-| Any score editable (phase 10), copyist | first run (1), converter widened (5 to 7), spans across a locked bar (2) | 8 to 10 | M7 | 6 |
+| Any score editable (phase 10), copyist | first run (1), converter widened (5 to 7), spans across a locked bar (2) | 8 to 10 | M7 | 5 |
 | The same, Fermata's side | | 2.5 | the same | 2.5 |
-| **Through any score** | | **32 to 34** | | **39.5** |
-| The bars still locked (0.99%, 23 categories) | each an `.fmn` work item before its bars open: 14 small, 6 medium, 3 unnamed in the scan; at half a day and a day and a half, **15 to 18 days** | (15 to 18) | sealed on their notes; the same work items remain, by choice and in any order | 0 |
+| **Through any score** | | **32 to 34** | | **38** |
+| The bars still locked (0.99%, 23 categories) | each an `.fmn` work item before its bars open: 14 small, 6 medium, 3 unnamed in the scan; at half a day and a day and a half, **15 to 18 days** | (15 to 18) | the same: closed until its gap is implemented in `.fmn` and the model, in the scan's greedy order | (15 to 18) |
 | An imported file's stems, beams and ids in an edited bar | lost (its question 6) | | kept | 0 |
 | A table for corpus analysis | none | | M8 | 1.5 |
+| One MusicXML reader for the player and the editor | two readers (three with the converter's) | | MR | 8 |
 | Corrections carried to a new reading (phase 8) | | 2.5 | the same | 2.5 |
 
-What the extra ten days before the first edit buy: no scratch score and no second compile; no
-bar locked for what `.fmn` lacks; spans and words across bar lines as ordinary data; hints
-kept; the printer, so `.fmn` is a view; the reader's second half at 6 days, not 8 to 10; and
-nine of those days are a refactor with a yes-or-no check after each step, where the current
-plan's six are new code whose proof is tests still to write.
+What the extra ten days before the first edit buy: no scratch score and no second compile;
+spans and words across bar lines as ordinary data; hints kept; the printer, so `.fmn` is a view;
+the reader's second half at 5 days, not 8 to 10; and nine of those days are a refactor with a
+yes-or-no check after each step, where the current plan's six are new code whose proof is tests
+still to write. It does not open the bars with a gap: those cost the same in either plan.
 
 What it costs: the first thing a user sees from editing comes about ten working days later.
 Nothing that works today stops working meanwhile: the review before Done runs on the `.fmn` the
@@ -808,17 +952,17 @@ app holds, as now.
 | Section | Change |
 | --- | --- |
 | "Decided" | Stands. The MusicXML is still the master; `.fmn` is still not kept. Add: the model is what an edit is made on. |
-| "A bar out of the MusicXML, and back": the five functions | Replaced by `musicxml::read`, `Score::edit`, `Op`, `fmn::print_bar`, `musicxml::write`. `bar_alone` is `write` of one bar in its `Carry`. `Locked` remains only for a measure sealed whole. |
+| "A bar out of the MusicXML, and back": the five functions | Replaced by `musicxml::read`, `Score::edit`, `Op`, `fmn::print_bar`, `musicxml::write`. `bar_alone` is `write` of one bar in its `Carry`. `Locked` remains, as a measure's `closed` with its reason. |
 | "How it is done", steps 1 to 3 | Replaced by section 5 here: read once, operate, write the touched measures. Step 4 (nothing changed, nothing written) holds by the `stamp`. |
-| "The splice's rules" | Stand as the writer's rules for a touched measure, but three: `<divisions>` is restated at the measure's own end; note ids and hints are kept on unchanged notes; "a span's end in a locked bar: refused" applies only to a measure sealed whole. |
-| "What it must round-trip" | R1 to R5 here. "Anything on neither list locks the bar" becomes "is sealed where it stands". |
-| "Flag to edit", item 5 (a locked bar) | The screen stays, for a measure sealed whole. New and small: a note with something sealed on it shows a mark, and a draft that would drop it says what ("this removes a non-arpeggiate bracket") before "Use this bar". |
+| "The splice's rules" | Stand as the writer's rules for a touched measure, but three: `<divisions>` is restated at the measure's own end; note ids and hints are kept on unchanged notes; "a span's end in a locked bar: refused" stands, for a closed measure. |
+| "What it must round-trip" | R1 to R5 here. "Anything on neither list locks the bar" stands: it is a gap, and the bar is closed with the gap's name. |
+| "Flag to edit", item 5 (a locked bar) | Stands. The reason shown is the gap's name. A draft that would drop a given hint says so before "Use this bar". |
 | "The bars either side" | The surface stands. `ReviewAction::Write` and `Check` carry a draft, not a list of bars and texts; "Also changes bar 64" is `reaches()`. |
 | "Quick word fix": `bar_words`, `set_word`, `Word { line, token }` | Replaced by `words(bar)` (each with its event's id) and `SetSyllable`, `SetWords`. While the editor is on text, `print_bar` gives the line and token for each. `\"` is still added to `.fmn`, as its own work item. |
 | "How it goes in", the popup (phase 9) | The same operation. No separate code that edits `<text>` in place. |
-| "Scores not read from a PDF" | "The converter, widened" is M7. "One thing a locked bar costs its neighbours" and its 2 days go. "A bar `.fmn` cannot say" becomes a sealed mark on a note. |
+| "Scores not read from a PDF" | "The converter, widened" is M7. "One thing a locked bar costs its neighbours" and its 2 days go (spans are linked through a closed measure). "A bar `.fmn` cannot say" stands: closed, with its reason, until the gap is implemented. |
 | "Module changes": copyist's row | `fm-score`, as section 2. `pdf_answer.rs`'s `apply` and `bar_score` become a draft and a one-bar write. |
-| "Tests": the converter's | Stand, restated on operations. `a_locked_bar_says_why_and_offers_only_close` stays, for a measure sealed whole. |
+| "Tests": the converter's | Stand, restated on operations. `a_locked_bar_says_why_and_offers_only_close` stays. |
 | "Phases" | 2 is M0 to M6. 9 folds into 7. 10's copyist part is M7. |
 | Question 6 | Answered: kept, except positions. |
 | "What is kept, and where", "Lifecycle", "A newer reader", "Pieces imported before", "Failure cases" (all but the locked rows) | Unchanged. |
@@ -827,11 +971,11 @@ app holds, as now.
 
 - **Phase 1 (kept)** and **phase 4 (the same PDF again)** touch the package, the store and
   intake. Nothing in them knows how a bar is edited.
-- **Phase 3 (reopened)** can start, with one seam. After a reload the app no longer holds the
-  working `.fmn`, so an answer given then has nothing to be applied to until a score can be
-  edited (M6). Either the reopened review is read-only for answers until M6, or the working
-  `.fmn` is kept in `PieceState` as a bridge and removed at M6 (question 2). Restoring the
-  card, Done closing it, the worker's `hold`, the menu entries and half-edited bars do not wait.
+- **Phase 3 (reopened)** can start. After a reload the app no longer holds the working `.fmn`,
+  so an answer given then has nothing to be applied to until a score can be edited (M6).
+  Decided: **no bridge.** Until M6 a reopened review shows its questions and takes no answers.
+  There are no users yet to miss it. Restoring the card, Done closing it, the worker's `hold`,
+  the menu entries and half-edited bars do not wait.
 - **M0** can start the same day; it changes no behaviour.
 
 ## 9. Risks
@@ -841,31 +985,33 @@ app holds, as now.
 | Step 4 changes which refusal comes first, and the reader's measure moves | The pass keeps its order. Corpus B's `out/*.fmn` shows any such change at once. |
 | `fm-vector` depends on refusals' words | The words are frozen by corpora A and B. `Refusal`'s kinds let it stop depending on them, a site at a time. |
 | A closing `<attributes><divisions>` is misread by Verovio or MuseScore | Tried in M0's week on five files with `tools/validate/trip.py` and Fermata's engraver. The fallback is one inserted line at the next measure's start, the rest of it its bytes. |
-| The reader thinks it knows an element and misreads it | The check before a measure is first written anew, and R3 over 80,757 bars. A misreading seals a bar; it does not change music. |
-| Reconciling a text edit pins a hint or a sealed thing to the wrong note | Only an exact match (voice, onset, pitches, length) keeps them. Otherwise the draft reports a loss. |
-| A sealed fragment is written back in an order the schema forbids | Slots follow the schema's order; `tools/validate/xsdcheck.py` on every measure written anew in the test bed. |
+| The reader thinks it knows an element and misreads it | The check before a measure is first written anew, and R3 over 80,757 bars. A misreading closes a bar; it does not change music. |
+| Reconciling a text edit pins a hint to the wrong note | Only an exact match (voice, onset, pitches, length) keeps them. Otherwise the draft reports a loss. |
+| A measure written anew breaks the schema's order | `tools/validate/xsdcheck.py` on every measure written anew in the test bed. |
+| The player hears something else after MR | The side-by-side test over every fixture and the catalogue before the old reader is deleted; a closed bar is still read for the views. |
+| A private, pinned crate under Fermata's lower layers | Accepted with one reader. `fm-model` stays free of it; one `rev` pins all three copyist crates. |
 | The model grows past `.fmn` | The rule of section 1: a field enters with its syntax. |
 | Ten days more before the first edit | Phases 1, 3 and 4 fill them on Fermata's side. Each of M0 to M3 ends in a check that says yes or no. |
-| Three MusicXML readers | Two are witnesses for the third. Convergence is section 2's two steps, after R3. |
+| Two readers of the system until MR is done (and `readback`, a test tool) | The old one is the witness for the new, then deleted. |
 | The estimates | M7 is the least certain: no file of another program has been through anything yet (as the current plan also says of its phase 10). |
 
-## Questions for the user
+## Decisions
 
-1. **The order.** The model first means the first edit a user sees comes about ten working days
-   later than with the bar converter, and the whole costs six to eight days more through "any
-   score", before counting the 15 to 18 days of `.fmn` work the converter would still need for
-   its locked bars. Is that the trade wanted, with Fermata's phases 1, 3 and 4 filling the wait?
-   The alternative is to build the converter now and throw it away when the model lands.
-2. **Phase 3's seam.** After a reload and before M6, should a reopened review take no answers,
-   or should the working `.fmn` be kept in `PieceState` as a bridge to be removed?
-3. **Sealed XML inside an `.fmn` file.** Is `\xml:"…"` acceptable as part of the language, so a
-   whole imported score can be said in `.fmn` without loss? The other way is that `.fmn` shows
-   only a reference and a score with sealed things has no complete `.fmn` form.
-4. **`**kern`.** Is the slices table enough for the corpus work in mind, or are Humdrum's tools
-   wanted (2 days more)?
-5. **Fermata's reader.** May `fm-musicxml`, a lower-layer crate of Fermata, come to depend on
-   `fm-score`, a private crate pinned by commit? That is what lets `read_events` become a view
-   of the model. If not, the two readers stay apart and are only tested against each other.
-6. **The kept-back sets as texts.** May their readings be compiled for the byte check, never
-   opened, with any difference reproduced on the working set before it is looked at? Without
-   them the check rests on the tests and the 298.
+The six questions this design asked, as the user answered them on 2026-12-01.
+
+1. **The order: the model first.** Nothing is built for the bar converter.
+2. **Phase 3's seam: no bridge.** A reopened review takes no answers until M6. There are no
+   users yet.
+3. **No sealed XML.** No `\xml:"…"` in `.fmn` and no sealed layer in the model. Whatever the
+   model or `.fmn` cannot say is a gap to implement in both, never something carried opaquely;
+   the gap scan's table is the to-do list. Until a gap is closed the reader marks its bar as not
+   editable, with a reason naming the gap. The given hints stay: they are drawing choices for
+   things the model does say.
+4. **No `**kern` and no Humdrum.** The slices table (M8) stays.
+5. **One MusicXML reader, in copyist.** Fermata's player reads through the model; `fm-musicxml`
+   becomes an adapter over `fm-score` or goes (section 2, phase MR). What Fermata's reader
+   handles and the model cannot is a gap, by the rule of 3. Nothing in Fermata changes before
+   the reader exists.
+6. **The kept-back sets may be compiled and read for the byte check and for measurement.**
+   Nothing is tuned on them, and a difference they show is reproduced on the working set before
+   anyone looks at it.
