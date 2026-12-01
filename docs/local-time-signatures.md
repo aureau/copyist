@@ -1,76 +1,70 @@
-# A part in a time of its own: a design question
+# A part in a time of its own
 
-Not built. This note sets out the choice; it needs a decision before any code.
+## Where it stands (1 Dec 2026)
+
+The first version of this note set out four options and recommended A (`time V 2/4 scaled`:
+write the part as its own music and stretch every length to the score's bar, "MuseScore's
+shape"). A was chosen and built. Checking it against the catalogue showed that **its premise was
+wrong**, so it is not on this branch. It is kept, with its tests, on the local branch
+`fmn-gaps-scaled` for a decision.
 
 ## What the scores hold
 
 A voice in 2/4 over a piano in 6/8, and the like: 644 bars in 20 of the catalogue's 1,458
-scores (0.80% of bars, the largest gap left; it frees few whole scores, being confined to those
-twenty).
+scores.
 
-MuseScore keeps one bar length for the whole score and scales the odd part's notes to it. In
-its MusicXML the voice's part says `<time>` 2/4, each note keeps the value printed (`<type>`
-quarter), and its `<duration>` is stretched by the ratio of the two bars (a quarter of the 2/4
-lasts a dotted quarter of the 6/8), with no `<time-modification>`. Every part's measure is the
-same length.
+The scan that found them, and this note's first version, took MuseScore to keep one bar length
+and scale the odd part's notes to it. It does not. In those 644 bars:
 
-`.fmn` already has a part's own time (`time P 6/8` beside `time 2/4`), but writes it the other
-way: each part's bar at its own length (the piano's three quarters under the voice's two), which
-is what MusicXML's `<time>` literally says. `readback` rescales such a part to the first part's
-bar so the notes sound together. MuseScore's importer does not keep it (every part gets the
-longest bar).
+- **Notes keep their written length.** Of 12,816 notes, 12,787 last exactly what their value
+  says. Each part's bar is its own length: the voice's two quarters beside the piano's three.
+  This is what `.fmn`'s own time (`time P 6/8` beside `time 2/4`, no new word) has always
+  compiled to.
+- **Rests are stretched, some of them.** 502 plain rests last 3/2 or 2/3 of their value, and
+  202 whole-bar rests (`<rest measure="yes"/>`) last the other part's bar, not their own. A
+  part's bar that holds such a rest is then neither its own length nor the score's (a quarter
+  rest of 3/2, an eighth rest of 3/2 and an eighth note make 2 3/4 quarters of a 2/4 bar). It
+  is a slip of MuseScore's exporter: it writes notes by their value and rests by the time they
+  take in its stretched bar.
 
-So the music can be said; the lock is that a bar compiled from `.fmn` has another length than
-its neighbours in a MuseScore file, and cannot be spliced in.
+How it was checked: `localtime.py` (every staff's lengths against its values, bar by bar) and
+`lt_roundtrip.py` (the odd part of three scores written as `.fmn` and compiled, each bar's notes
+compared with MuseScore's), both beside the scan's scripts. In the three scores, 197 of the odd
+parts' bars compile to MuseScore's notes exactly (135 as they stand, 62 with a stretched rest
+written as a share of its value, `r/4*3/2`, in a `free` bar); no bar differs in a note; 141
+differ in one thing only, the whole bar's rest that MuseScore stretched. (Only bars of single
+notes and rests in one voice were rebuilt; bars with chords, tuplets or grace notes were left
+out of the comparison.)
 
-## Options
+## What that means
 
-**A. A scaled own time, said in the header: `time V 2/4 scaled`.** The part prints 2/4 and its
-voices are written as 2/4 music (the bar check uses 2/4). The compiler stretches every length of
-that part by (the score's bar / the part's bar) and writes MuseScore's shape: `<time>` 2/4,
-values as printed, durations scaled, measures all one length. `time P 6/8` without the word
-keeps today's meaning.
-- For: the bar is spliced as it stands; the `.fmn` reads as the page does; small (the lengths
-  are the `/8*2/3` share, applied to a whole part; the bar check and the beams already go by the
-  part's own time).
-- Against: two ways to say nearly the same thing; `readback` must not rescale a scaled part a
-  second time; a reading program that trusts `<type>` over `<duration>` will misplace the notes
-  (MuseScore reads its own; Verovio and others would need trying).
+- A bar of such a score **was already expressible** in most cases, and the scan's 644 locked
+  bars were mostly not locked. Counted again with that known: 199 bars in 13 scores are, each
+  for a stretched whole-bar rest.
+- **`scaled` would not match these files.** It writes every part's measure at one length; the
+  files have each part's at its own. A bar compiled with it and spliced in would be the one bar
+  of the score written the other way.
+- What is left is small and of one kind: `R` lasts its own bar, and MuseScore's stretched one
+  lasts another's.
 
-**B. Leave the format alone; convert at the splice.** MusicXML to `.fmn` unscales MuseScore's
-bar into `time V 2/4`; the compiler writes own-length bars as now; the splice rescales the
-durations of the compiled bar to its neighbours'.
-- For: no new syntax; one meaning in the format.
-- Against: the splice must understand times, not just carry bars; a whole score compiled from
-  `.fmn` still comes out in the shape MuseScore's importer does not keep; two conventions live in
-  the pipeline, and a mistake between them is silent (every note the wrong length by 3:2).
+## Options now
 
-**C. One convention: a part's own time always compiles to the scaled shape.** `time P 6/8`
-keeps its syntax and changes what it writes.
-- For: one way, and it is the one the files have; what MuseScore imports and exports.
-- Against: changes documented behaviour and its tests (`features.fmn`, `readback`'s rescaling,
-  `docs/transcribing.md`); own-length bars, the literal MusicXML, can no longer be written; needs
-  a rule for which part's bar is "the score's" (the header's `time`).
+1. **Let `R` take a share: `R*3/2`.** The whole bar's rest with the length the file gives it.
+   Closes the last 199 bars literally. Small, but it writes down an exporter's slip, and a
+   `free` bar's rule (a resting voice lasts what the others do) would need an exception for it.
+2. **Leave it, and let the splice normalise.** A compiled `R` is the part's own bar long, which
+   is what the notes around it say; the stretched length in the file is wrong, not a meaning to
+   keep. The 199 bars then count as editable, the rebuilt bar being more right than the
+   original. Needs only an agreement that a whole-bar rest's `<duration>` is not compared.
+3. **`scaled` as well, for scores written that way.** No file here is. Merge `fmn-gaps-scaled`
+   only if some program's export, or the player, turns out to want one bar length for all parts.
 
-**D. Note by note with `*`.** Now that a length can be a share of its value (`c5/4*3/2`), the
-converter could write the odd part's notes each with its share. It is refused today: the part's
-own time makes its bar two quarters and the scaled notes fill three; without an own time the
-part prints the score's. It would need a time that is printed and not counted (`time V 2/4
-shown`), and then every note of the part carries `*3/2`: A, said the long way.
+Recommended: 2, and leave 3 unmerged until something needs it.
 
-## Recommendation
+## Not yet known
 
-A, with the word chosen to read plainly in the header (`scaled`), because it is the only option
-where a single bar compiled alone has the length of its neighbours and the text still reads as
-the page. C is where A leads if the own-length shape turns out to have no reader that wants it;
-that can be decided later without changing any `.fmn` written under A.
-
-## To settle first
-
-1. Which programs must read the result besides MuseScore (the player's engraver)? Try one
-   scaled bar in each before choosing between A and C.
-2. Is a whole score compiled from `.fmn` meant to match MuseScore's export (then C or A as the
-   converter's default), or only the spliced bar?
-3. The ratio is fixed by the two times in force. Where a bar's times change in one part only,
-   the scale changes with it: confirm that is what the catalogue's twenty scores do (the scan
-   found them by lengths that disagree with values, not by reading each).
+- What the player and the engraver make of MuseScore's stretched rests (a bar of 2 3/4
+  quarters in 2/4). If they misplace the notes after one, the files want repairing on import,
+  whichever option is taken.
+- The 29 notes that are not at their written length (twice or three times it) were not looked
+  at one by one; `*` writes them.
