@@ -87,12 +87,16 @@ pub struct Dotted {
     pub dots: Option<usize>,
     /// The dots it took, each by where it stands.
     pub taken: Vec<(u64, u64)>,
+    /// The dots it took by a black head another chord of the group hangs from too and that
+    /// chord took as well: the dots of one head with two stems, which may be one voice's only.
+    pub shared: Vec<(u64, u64)>,
     pub doubt: Option<&'static str>,
 }
 
 /// A choice of dots for the chords of a group that fits: how far off the dots stand in all,
-/// how many dots each chord has, and each dot with the chord that takes it.
-type Fit = (f64, Vec<usize>, Vec<(usize, (u64, u64))>);
+/// how many dots each chord has, and each dot with the chord that takes it and the head it is
+/// by.
+type Fit = (f64, Vec<usize>, Vec<(usize, (u64, u64), (u64, u64))>);
 
 fn key(g: &Glyph) -> (u64, u64) {
     (g.x0.to_bits(), g.y.to_bits())
@@ -172,14 +176,25 @@ pub fn dots_by_column(out: &[Ev], heads: &[Glyph], inside: &[Glyph], sp: f64) ->
         let mut fits: Vec<Fit> = Vec::new();
         for choice in 1..3usize.pow(n as u32) {
             let many: Vec<usize> = (0..n).map(|k| choice / 3usize.pow(k as u32) % 3).collect();
-            let mut hs: Vec<(usize, f64, f64)> = Vec::new();
+            // a chord all of whose black heads are another dotted chord's (one head, two
+            // stems) is taken first as dotted as that chord is (the head's dots both notes'),
+            // and marked so, for the bar may read only with them one voice's
+            if (0..n).any(|k| many[k] == 0 && heads_dotted_by_another(out, &group, &many, k)) {
+                continue;
+            }
+            let mut hs: Vec<(usize, f64, f64, (u64, u64))> = Vec::new();
             for (k, &i) in group.iter().enumerate() {
                 // (two voices' heads printed one on the other are one place)
                 let mut at: Vec<(u64, u64)> = out[i].heads.iter().map(key).collect();
                 at.sort();
                 at.dedup();
+                // (a head two chords share, dotted alike, has its dots once)
+                at.retain(|p| !shared_before(out, &group, &many, k, p));
                 for _ in 0..many[k] {
-                    hs.extend(at.iter().map(|p| (k, f64::from_bits(p.1), out[i].right())));
+                    hs.extend(
+                        at.iter()
+                            .map(|p| (k, f64::from_bits(p.1), out[i].right(), *p)),
+                    );
                 }
             }
             if hs.len() != dots.len() {
@@ -201,7 +216,11 @@ pub fn dots_by_column(out: &[Ev], heads: &[Glyph], inside: &[Glyph], sp: f64) ->
             });
             let past = past && !twice;
             if past && off.iter().all(|&o| o < 0.65 * sp) {
-                let pairs = hs.iter().zip(&dots).map(|(h, d)| (h.0, key(d))).collect();
+                let pairs = hs
+                    .iter()
+                    .zip(&dots)
+                    .map(|(h, d)| (h.0, key(d), h.3))
+                    .collect();
                 fits.push((off.iter().sum(), many, pairs));
             }
         }
@@ -223,8 +242,45 @@ pub fn dots_by_column(out: &[Ev], heads: &[Glyph], inside: &[Glyph], sp: f64) ->
             said[i].dots = Some(many[k]);
             said[i].taken = pairs.iter().filter(|p| p.0 == k).map(|p| p.1).collect();
         }
+        for &(k, d, p) in pairs {
+            for (o, &j) in group.iter().enumerate() {
+                if o != k && shared_before(out, &group, many, o, &p) {
+                    said[group[k]].shared.push(d);
+                    said[j].shared.push(d);
+                    said[j].taken.push(d);
+                }
+            }
+        }
     }
     said
+}
+
+fn has_head(e: &Ev, p: &(u64, u64)) -> bool {
+    e.heads.iter().any(|h| key(h) == *p)
+}
+
+/// Whether the group's chord `k` has its black head at `p` from a chord before it in the group,
+/// dotted alike: one head two stems hang from, whose dots are counted once.
+fn shared_before(out: &[Ev], group: &[usize], many: &[usize], k: usize, p: &(u64, u64)) -> bool {
+    black(&out[group[k]], p) && (0..k).any(|o| many[o] == many[k] && has_head(&out[group[o]], p))
+}
+
+/// Whether every head of the group's chord `k` is a head of another of its chords that `many`
+/// dots (the same glyph hanging from two stems).
+fn heads_dotted_by_another(out: &[Ev], group: &[usize], many: &[usize], k: usize) -> bool {
+    let e = &out[group[k]];
+    !e.heads.is_empty()
+        && e.heads.iter().all(|h| {
+            smufl::head(h.code) == Some(crate::frac::Q::ONE)
+                && (0..group.len())
+                    .any(|o| o != k && many[o] > 0 && has_head(&out[group[o]], &key(h)))
+        })
+}
+
+/// Whether the chord's head at `p` is a black one. (A half note's hollow head may be shared
+/// with a black note's stem, the dots the half note's alone.)
+fn black(e: &Ev, p: &(u64, u64)) -> bool {
+    (e.heads.iter()).any(|h| key(h) == *p && smufl::head(h.code) == Some(crate::frac::Q::ONE))
 }
 
 /// The bar's dots that nothing took: each is put on the note or rest nearest it as a doubt.
@@ -663,6 +719,27 @@ mod tests {
             &[dot(130.0, 15.0), dot(130.0, 20.0), dot(130.0, 25.0)],
         );
         assert_eq!(s[1].doubt, Some(DOTS_UNFIT));
+    }
+
+    #[test]
+    fn a_black_head_two_stems_share_has_its_dot_for_both_notes() {
+        // a dotted chord stemmed down whose top head another voice's note stemmed up hangs
+        // from too: two dots, one by each head; the shared one is both notes'
+        let down = chord(100.0, &[20.0, 30.0], false);
+        let up = chord(100.0, &[20.0], true);
+        let dots = [dot(116.0, 20.0), dot(116.0, 30.0)];
+        let s = said(&[down.clone(), up.clone()], &dots);
+        assert_eq!((s[0].dots, s[1].dots), (Some(1), Some(1)));
+        assert_eq!((s[0].shared.len(), s[1].shared.len()), (1, 1));
+        assert_eq!(s[0].shared, s[1].shared);
+        // a hollow head shared with a black note's stem: the dots the half note's alone
+        let hollow = |mut e: Ev| {
+            e.heads.iter_mut().for_each(|h| h.code = 0xE0A3);
+            e
+        };
+        let s = said(&[hollow(down), hollow(up)], &dots);
+        assert_eq!((s[0].dots, s[1].dots), (Some(1), Some(0)));
+        assert!(s[0].shared.is_empty());
     }
 
     #[test]

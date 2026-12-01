@@ -58,6 +58,7 @@ mod stems;
 mod ties;
 mod times;
 mod tuplets;
+mod unison;
 mod words;
 mod write;
 
