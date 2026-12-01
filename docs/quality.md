@@ -158,6 +158,48 @@ system's parts cannot be told apart, the reader now says so instead of guessing.
   repeats, the spacing solver's verdict) did not catch wrong bars: the reader is wrong
   consistently where it is wrong.
 
+## Slurs and ties
+
+The marks measure put slurs first among its faults: one slur's end in seven was missing and as
+many again were written where none is printed. A curve had been kept as its bounding box alone;
+it now keeps how high its two ends stand, and most of the rules below read that
+(`docs/pdf-import.md` says them in full). Before and after, in the staves' bars given as read
+(of the key's: right, missing; extra: the reading's alone; the kept-back set scored once, at
+the end):
+
+| | working: slurs | ties | kept back: slurs | ties |
+| --- | --- | --- | --- | --- |
+| before: right | 31,797 of 37,292 (85.3%) | 8,614 of 9,225 (93.4%) | 20,626 of 24,658 (83.6%) | 5,620 of 6,024 (93.3%) |
+| missing / extra / wrong staff | 5,370 / 2,038 / 125 | 611 / 343 | 3,957 / 1,240 / 75 | 404 / 364 |
+| after: right | 36,335 (97.4%) | 8,910 (96.6%) | 23,743 of 24,660 (96.3%) | 5,752 of 6,022 (95.5%) |
+| missing / extra / wrong staff | 905 / 387 / 52 | 315 / 213 | 907 / 296 / 10 | 270 / 263 |
+| notes: wrong bars | 106 to 103 | | 168 to 164 | |
+
+What was wrong, in the order mended (working set, slur ends right after each):
+
+| cause | right |
+| --- | --- |
+| as measured | 31,797 |
+| an end hung on the note inward of its own: it is by the note it stands over, at the heads' middle or the stem | 34,099 |
+| a tie that lands on no note dropped, and the slur it was with it (a figure back to its first note; F sharp to F natural) | 34,934 |
+| a grace note's slur too short to count | 35,400 |
+| a slanting curve between two notes of one pitch read as a tie | 35,581 |
+| a slur from one staff of a piano to the other closed on the staff it left | 35,893 |
+| over a system's end: flat slurs read as ties and long ties as slurs, the curve given to the wrong staff, a slur begun before the system's last bar left out | 36,335 |
+
+(The first two were mended in turn with one another, and the fifth and sixth; each is given
+its own share.) Ties gained most from three smaller rules: the head a tie belongs to is on the
+curve's own side, the note it reaches may be set a head's width aside, and a whole note's tie
+over a system's end is one (8,635 to 8,853 right), and from the curve's staff being chosen by
+the ends that are at notes (to 8,910).
+
+Still wrong on the working set: about 190 slurs between two neighbouring notes of one pitch,
+which the page draws exactly as ties (told apart by nothing the reader has found); about 200
+ties missing and 100 read as slurs, mostly in chords where a tie stands nearer a neighbour's
+head; slurs over a system's end whose two halves the reading does not join (about 100); slurs
+from or to a rest, which the format does not write; and the last hundred or so ends on the
+wrong one of two voices' notes.
+
 ## Other engravings
 
 The fresh set's first 100 songs (17,899 staves' bars) engraved again with a style file each
