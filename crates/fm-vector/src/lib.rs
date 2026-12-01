@@ -45,6 +45,7 @@ mod marks;
 mod mscore;
 #[doc(hidden)]
 pub mod names;
+mod options;
 mod page;
 mod passing;
 mod read;

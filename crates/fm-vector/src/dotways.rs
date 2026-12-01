@@ -52,7 +52,7 @@ fn undotted(e: &Ev) -> Q {
 /// Each way of giving out a staff's shared dots: both notes of a pair dotted, the first alone,
 /// or the second alone; the notes no longer marked as sharing. None where nothing is shared, or
 /// a note shares its dot with no partner found.
-fn ways(events: &[Ev], sp: f64) -> Option<Vec<Vec<Ev>>> {
+pub(crate) fn ways(events: &[Ev], sp: f64) -> Option<Vec<Vec<Ev>>> {
     let pairs = pairs(events, sp);
     let shared = events.iter().filter(|e| e.dots_shared > 0).count();
     if pairs.is_empty() || pairs.len() > PAIRS || shared != 2 * pairs.len() {

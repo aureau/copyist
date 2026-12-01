@@ -2186,6 +2186,66 @@ fn voices_by_search(
     None
 }
 
+/// Every way the time search finds of parting a staff's bar into voices that each fill it with
+/// what is printed (by stems, then by place), fewest voices and crossings first: the readings a
+/// person may choose from where the rules found none or more than one (`options.rs`).
+pub fn ways_by_search(events: &[Ev], sp: f64, bar_len: Q, want: usize) -> Vec<Vec<Vec<Ev>>> {
+    let mut out: Vec<Vec<Vec<Ev>>> = Vec::new();
+    if events.iter().any(|e| e.grace.is_some()) || events.len() > 40 || events.is_empty() {
+        return out;
+    }
+    let mut evs = events.to_vec();
+    evs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    for k in 2..=3 {
+        for by_place in [false, true] {
+            let mut s = TimeSearch {
+                evs: &evs,
+                k,
+                sp,
+                bar_len,
+                short: false,
+                t: vec![Q::ZERO; k],
+                dir: vec![None; k],
+                used: vec![false; k],
+                assign: Vec::new(),
+                found: Vec::new(),
+                nodes: 0,
+                by_place,
+                starts: Vec::new(),
+                found_starts: Vec::new(),
+            };
+            s.walk(0, Q::ZERO, evs[0].x);
+            let mut found = s.found.clone();
+            found.sort_by_key(|a| crossings(&evs, a, k));
+            for a in found {
+                let mut voices: Vec<Vec<Ev>> = vec![Vec::new(); k];
+                for (e, &mask) in evs.iter().zip(&a) {
+                    let mut first = true;
+                    for (v, voice) in voices.iter_mut().enumerate() {
+                        if mask >> v & 1 == 1 {
+                            voice.push(match first {
+                                true => e.clone(),
+                                false => Ev::spacer(e.dur, e.x),
+                            });
+                            first = false;
+                        }
+                    }
+                }
+                let height = |v: &Vec<Ev>| {
+                    let ys: Vec<f64> = v.iter().filter(|e| e.is_note()).map(|e| e.y()).collect();
+                    ys.iter().sum::<f64>() / ys.len().max(1) as f64
+                };
+                voices.sort_by(|a, b| height(a).total_cmp(&height(b)));
+                out.push(voices);
+                if out.len() >= want {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Three or four voices where the stems part only two (a held note, a moving voice and an
 /// inner one that enters late): the notes stemmed one way, with some of the rests, are one
 /// voice that fills the bar with what is printed, and every other note stands at the place of
@@ -5355,5 +5415,22 @@ mod tests {
         let clefs = [(f64::MIN, "treble")];
         let one = read_staff_bar(&pg, &with, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn the_time_search_gives_each_way_of_parting_a_staff_into_voices() {
+        // a whole note over four quarters, all stemmed up and at one height: by stems alone the
+        // rules cannot part them, the search can
+        let mut evs = vec![note(0.0, 10.0, Q::int(4), true)];
+        evs.extend([0.0, 4.0, 8.0, 12.0].map(|x| note(x, 14.0, Q::ONE, false)));
+        let ways = ways_by_search(&evs, 1.0, Q::int(4), 4);
+        assert!(!ways.is_empty());
+        assert!(ways.len() <= 4);
+        for vs in &ways {
+            for v in vs {
+                assert_eq!(v.iter().map(|e| e.takes()).sum::<Q>(), Q::int(4));
+            }
+        }
+        assert!(ways.iter().any(|vs| vs.len() == 2));
     }
 }

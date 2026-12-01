@@ -70,6 +70,15 @@ fn main() {
                 };
                 println!("unread\t{}\t{}\t{}{place}", u.bar, u.staff, u.why);
             }
+            // (FMV_OPTIONS: the unread bars' options, a line of JSON each, by the .fmn's name)
+            if let Ok(dir) = std::env::var("FMV_OPTIONS") {
+                let stem = std::path::Path::new(&a[2]).file_stem().unwrap_or_default();
+                let out = std::path::Path::new(&dir)
+                    .join(stem)
+                    .with_extension("jsonl");
+                let text: String = r.options.iter().map(|l| format!("{l}\n")).collect();
+                std::fs::write(out, text).expect("writing the options");
+            }
             for n in r.notices {
                 println!("notice: {n}");
             }

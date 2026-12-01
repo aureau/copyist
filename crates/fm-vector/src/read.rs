@@ -30,6 +30,11 @@ pub struct Reading {
     /// The staves' bars that could not be read: each is written as a bar's rest, for a person
     /// (or another reader) to fill in.
     pub unread: Vec<Unread>,
+    /// With `FMV_OPTIONS` set, each unread (or flagged) staff's bar's options, a line of JSON
+    /// each (`options.rs`); else none.
+    pub options: Vec<String>,
+    /// (what each staff's bar was seen as, kept for the options)
+    seen: BTreeMap<(i64, String), crate::options::Seen>,
 }
 
 /// A staff's bar that could not be read.
@@ -151,6 +156,8 @@ struct Carry {
     runs: crate::longbars::RunsOn,
     /// Every staff's bar as it stood and was read, for the bars that stand again (`repeats.rs`).
     twins: crate::repeats::Twins,
+    /// With `FMV_OPTIONS` set, what each staff's bar was seen as (`options.rs`).
+    seen: BTreeMap<(i64, String), crate::options::Seen>,
 }
 
 /// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
@@ -285,13 +292,46 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
     let twins = crate::repeats::Twins::default();
     let first = read_pass(pages, max_unread, &twins);
     if !twins.again() {
-        return first;
+        return first.map(with_options);
     }
     match (read_pass(pages, max_unread, &twins), first) {
         (Ok(second), Ok(first)) if second.unread.len() > first.unread.len() => Ok(first),
         (Ok(second), _) => Ok(second),
         (Err(_), first) => first,
     }
+    .map(with_options)
+}
+
+/// The options of the reading's unread and flagged staves' bars (`options.rs`), where asked for.
+fn with_options(mut r: Reading) -> Reading {
+    let seen = std::mem::take(&mut r.seen);
+    if !crate::options::on() {
+        return r;
+    }
+    let none = || crate::options::Options {
+        choices: Vec::new(),
+        spot: None,
+    };
+    for u in &r.unread {
+        let s = seen.get(&(u.bar, u.staff.clone()));
+        let opts = s.map_or_else(none, |s| crate::options::of(s, &u.staff, None));
+        let line = crate::options::json(u.bar, &u.staff, &u.why, u.place.as_ref(), s, &opts);
+        r.options.push(line);
+    }
+    // (a bar flagged as read wrongly: its reading as given is no option)
+    for (bar, staff) in crate::options::flagged() {
+        let s = seen.get(&(bar, staff.clone()));
+        let opts = s.map_or_else(none, |s| {
+            let given =
+                (s.read.as_ref().ok()).and_then(|vs| crate::options::lines_of(vs, &staff, s));
+            let mut opts = crate::options::of(s, &staff, given.as_deref());
+            opts.choices.retain(|c| c.1 != "as read");
+            opts
+        });
+        let line = crate::options::json(bar, &staff, "flagged", None, s, &opts);
+        r.options.push(line);
+    }
+    r
 }
 
 /// One pass of [`read`] over the pages.
@@ -728,6 +768,8 @@ fn read_pass(
         syllables: compiled.syllables,
         notices,
         unread,
+        options: Vec::new(),
+        seen: std::mem::take(&mut carry.seen),
     })
 }
 
@@ -3118,6 +3160,12 @@ fn read_system(
         kept.drain(..over);
     }
     let judged_mid = crate::judge::stamps(&all_voices);
+    // (with `FMV_OPTIONS`: each staff's reading before the columns set it aside)
+    let options_on = crate::options::on();
+    let before_columns = match options_on {
+        true => all_voices.clone(),
+        false => Vec::new(),
+    };
     // a staff's bar whose notes do not stand in the columns its starts say is misread: it is
     // timed again by the other staves' columns, or left unread
     // (and a staff's bar not read that stands again in bars that were is read as they were,
@@ -3202,8 +3250,15 @@ fn read_system(
             }
         }
         let mut judged = Vec::new();
+        let mut first_read: Vec<Result<Vec<Vec<Ev>>, String>> = Vec::new();
         for (i, v) in std::mem::take(&mut all_voices[b]).into_iter().enumerate() {
             let len = len_of(i, b);
+            if options_on {
+                first_read.push(match (&v, &before_columns[b][i]) {
+                    (Err(_), Ok(was)) => Ok(was.clone()),
+                    _ => v.clone(),
+                });
+            }
             let v = crate::key::known(keys.at[i][b], v);
             let v = crate::doubt::sure(&per_bar[b][i], &bar_doubts[i], v);
             // (a piece that goes on with the bar before the system's end)
@@ -3361,6 +3416,37 @@ fn read_system(
                 carry.twins.say(format!(
                     "bar {number}, {name}: read as bar {twin}, where the same notes stand the same way"
                 ));
+            }
+            if options_on {
+                let seen = crate::options::Seen {
+                    events: per_bar[b][i].clone(),
+                    read: first_read[i].clone(),
+                    part: name.split('.').next().unwrap_or(name).to_string(),
+                    others: (0..per_bar[b].len())
+                        .filter(|&j| j != i)
+                        .map(|j| {
+                            let part = names[j].split('.').next().unwrap_or(&names[j]);
+                            let read = readable[j].as_ref().ok().cloned();
+                            (part.to_string(), per_bar[b][j].clone(), read)
+                        })
+                        .collect(),
+                    sp,
+                    len,
+                    right: r,
+                    fifths: keys.at[i][b].unwrap_or(fifths),
+                    beat,
+                    ties_in: (1..=4)
+                        .filter_map(|k| ties.get(&(name.clone(), k)))
+                        .flat_map(|t| t.iter().map(|(&p, &a)| (p, a)))
+                        .collect(),
+                    signs_before: match b {
+                        0 => BTreeMap::new(),
+                        _ => (per_bar[b - 1][i].iter())
+                            .flat_map(|e| e.accs.iter().map(|(&p, &(a, _))| (p, a)))
+                            .collect(),
+                    },
+                };
+                carry.seen.insert((number, name.clone()), seen);
             }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());

@@ -149,6 +149,11 @@ struct Search<'a> {
     reached: usize,
     /// Why the last full choice of starts did not hold.
     failed: Option<&'static str>,
+    /// The search stops at this many readings (2: one is sure, two are not).
+    want: usize,
+    /// Readings the bar's spacing or columns speak against are kept too, with why (`options.rs`).
+    lax: bool,
+    found_why: Vec<Option<&'static str>>,
 }
 
 impl Search<'_> {
@@ -174,6 +179,22 @@ impl Search<'_> {
                 if one_part && it.x - o.x >= ON * sp {
                     out.push(s + o.dur);
                 }
+            }
+        }
+        // (for a person's choices: any start on the bar's finest grid between the columns it
+        // stands between, the spacing then to say how likely it is)
+        if self.lax && near.is_none() && !self.marks.is_empty() {
+            let step = (self.items.iter().map(|o| o.dur))
+                .filter(|d| !d.is_zero())
+                .min()
+                .unwrap_or(Q::ONE);
+            let before = (self.marks.iter().filter(|m| m.x < it.x).map(|m| m.at)).max();
+            let after = (self.marks.iter().filter(|m| m.x > it.x).map(|m| m.at)).min();
+            let (from, to) = (before.unwrap_or(Q::ZERO), after.unwrap_or(self.len));
+            let mut t = from;
+            while t < to && out.len() < 64 {
+                out.push(t);
+                t += step;
             }
         }
         out.sort();
@@ -262,7 +283,7 @@ impl Search<'_> {
     }
 
     fn walk(&mut self, n: usize) {
-        if self.found.len() > 1 || self.budget == 0 {
+        if self.found.len() >= self.want || self.budget == 0 {
             return;
         }
         self.budget -= 1;
@@ -270,7 +291,14 @@ impl Search<'_> {
         if n == self.items.len() {
             if !self.found.contains(&self.starts) {
                 match self.voices(&self.starts) {
-                    Ok(_) => self.found.push(self.starts.clone()),
+                    Ok(_) => {
+                        self.found.push(self.starts.clone());
+                        self.found_why.push(None);
+                    }
+                    Err(why @ (UNEVEN | OFF_COLUMNS)) if self.lax => {
+                        self.found.push(self.starts.clone());
+                        self.found_why.push(Some(why));
+                    }
                     Err(why) => self.failed = Some(why),
                 }
             }
@@ -566,6 +594,9 @@ pub fn solve(staves: &[StaffIn], sp: f64, len: Q, right: f64) -> Result<Solved, 
         budget: BUDGET,
         reached: 0,
         failed: None,
+        want: 2,
+        lax: false,
+        found_why: Vec::new(),
     };
     search.walk(0);
     if search.budget == 0 {
@@ -576,6 +607,109 @@ pub fn solve(staves: &[StaffIn], sp: f64, len: Q, right: f64) -> Result<Solved, 
         [] if search.reached < items.len() => Err(NO_START),
         [] => Err(search.failed.unwrap_or(NO_START)),
         _ => Err(TWO_READINGS),
+    }
+}
+
+/// Every reading of the unread staff `i` of `staves` (the others read, or left out) that the
+/// solver's rules allow, up to `want` of them, for a person to choose from (`options.rs`): those
+/// the bar's spacing or the columns speak against too, with why. Unlike [`solve`] it takes what
+/// was seen as sure (the caller has given out what is not) and, with no read staff to stand by,
+/// times the notes by where the staff's own first one stands.
+pub fn all(
+    staves: &[StaffIn],
+    unread: &[usize],
+    sp: f64,
+    len: Q,
+    right: f64,
+    want: usize,
+) -> Vec<(Vec<Vec<Ev>>, Option<&'static str>)> {
+    let i = unread[0];
+    let st = &staves[i];
+    let mut items: Vec<Item> = Vec::new();
+    for &u in unread {
+        items.extend(
+            (staves[u].events.iter().enumerate())
+                .filter(|(_, e)| e.rest != Rest::Blank && e.grace.is_none())
+                .map(|(k, e)| item(u, k, e)),
+        );
+    }
+    if !items.iter().any(|it| it.note) || items.len() > 40 {
+        return Vec::new();
+    }
+    items.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let marks: Vec<Mark> = (staves.iter().enumerate())
+        .filter(|(j, _)| !unread.contains(j))
+        .filter_map(|(_, s)| s.read)
+        .flat_map(|vs| columns::columns(&columns::marks(vs)))
+        .collect();
+    let x0 = (staves.iter().enumerate())
+        .filter(|(j, _)| !unread.contains(j))
+        .filter_map(|(_, s)| s.read)
+        .flatten()
+        .filter_map(|v| v.iter().find(|e| e.grace.is_none()))
+        .filter(|e| e.is_note() || matches!(e.rest, Rest::Printed(_)))
+        .map(|e| match e.is_note() {
+            true => columns::column_x(e),
+            false => e.x,
+        })
+        .min_by(|a, b| a.total_cmp(b))
+        .filter(|_| !marks.is_empty())
+        .or(items.iter().map(|it| it.x).min_by(|a, b| a.total_cmp(b)));
+    // (the staff alone, the others its columns only)
+    let alone: Vec<StaffIn> = (staves.iter().enumerate())
+        .map(|(j, s)| StaffIn {
+            part: s.part,
+            events: s.events,
+            read: if unread.contains(&j) { None } else { s.read },
+        })
+        .collect();
+    let mut search = Search {
+        staves: &alone,
+        items: &items,
+        marks: &marks,
+        x0,
+        sp,
+        len,
+        right,
+        starts: Vec::new(),
+        found: Vec::new(),
+        budget: BUDGET,
+        reached: 0,
+        failed: None,
+        want,
+        lax: true,
+        found_why: Vec::new(),
+    };
+    search.walk(0);
+    let found = std::mem::take(&mut search.found);
+    let why = std::mem::take(&mut search.found_why);
+    let mut out = Vec::new();
+    for (starts, why) in found.iter().zip(why) {
+        let mine: Vec<(&Ev, Q)> = (items.iter().zip(starts))
+            .filter(|(it, _)| it.staff == i)
+            .map(|(it, &s)| (&st.events[it.k], s))
+            .collect();
+        if let Some(vs) = voices_of(&mine, st.events, len) {
+            out.push((vs, why));
+        }
+    }
+    out
+}
+
+/// How well a staff's reading stands by where its notes are, for ordering a person's choices:
+/// 0 where its columns agree with themselves and the other staves' (`others`) and the bar's
+/// spacing, 1 where only the spacing speaks against it, 2 where the columns do.
+pub fn fit(voices: &[Vec<Ev>], others: &[Mark], sp: f64, len: Q, right: f64) -> u8 {
+    let mine = columns::marks(voices);
+    if columns::contradicts_itself(&mine, sp)
+        || columns::contradict(&columns::columns(&mine), others, sp)
+    {
+        return 2;
+    }
+    let all: Vec<Mark> = mine.iter().chain(others).copied().collect();
+    match evenly_spaced(&all, len, right) {
+        true => 0,
+        false => 1,
     }
 }
 
@@ -796,5 +930,47 @@ mod tests {
         assert!(!sure(&[g.clone(), n.clone()], 1.0));
         g.x = -3.0;
         assert!(sure(&[g, n], 1.0));
+    }
+
+    #[test]
+    fn all_readings_place_a_note_no_column_tells_on_the_beat_grid() {
+        // the eighth halfway between two beats that `solve` leaves: the diagnostic's lax search
+        // starts it on the grid of its own length between the columns either side
+        let read = quarters();
+        let unread = [note(6.0, Q::new(1, 2), true)];
+        let staves = [
+            StaffIn {
+                part: "P1",
+                events: &read[0],
+                read: Some(&read),
+            },
+            StaffIn {
+                part: "P2",
+                events: &unread,
+                read: None,
+            },
+        ];
+        let got = all(&staves, &[1], 1.0, Q::int(4), 16.0, 6);
+        assert!(!got.is_empty());
+        assert!(got.len() <= 6);
+        assert!(got
+            .iter()
+            .any(|(vs, _)| starts(vs) == vec![vec![(Q::new(3, 2), Q::new(1, 2))]]));
+    }
+
+    #[test]
+    fn a_reading_on_the_columns_fits_and_one_off_them_does_not() {
+        let read = quarters();
+        let marks = crate::columns::columns(&crate::columns::marks(&read));
+        assert_eq!(fit(&quarters(), &marks, 1.0, Q::int(4), 16.0), 0);
+        // the same notes read a beat late
+        let mut late = quarters();
+        late[0].insert(0, {
+            let mut r = note(0.0, Q::ONE, true);
+            r.rest = Rest::Blank;
+            r
+        });
+        late[0].pop();
+        assert!(fit(&late, &marks, 1.0, Q::int(4), 16.0) > 0);
     }
 }
