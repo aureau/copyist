@@ -1,0 +1,30 @@
+title: A small fixture
+
+part P "Piano" piano
+
+key 1 major
+time 4/4
+clef P.1 treble
+clef P.2 bass
+
+bar 1
+P.1: g4/4 a4/4 b4/4 c5/4
+P.2: g2/1
+
+bar 2
+P.1: d5/2 b4/4. g4/8
+P.2: d3/2 g2/2
+
+bar 3
+P.1: e5/8 d5/8 c5/8 b4/8 a4/2
+P.1/2: c4/2 d4/2
+P.2: c3/1
+
+bar 4
+P.1: d5/2 c5/2
+P.1/2: s/4 e4/4 s/2
+P.2: R
+
+bar 5
+P.1: g4/1
+P.2: g2/1

@@ -20,7 +20,9 @@ use std::fmt::Write as _;
 use anyhow::{anyhow, bail, Context, Result};
 
 mod checker;
+mod rewrite;
 pub use checker::Checker;
+pub use rewrite::{replace_bars, BarText};
 
 /// A duration or a position in quarter notes, exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

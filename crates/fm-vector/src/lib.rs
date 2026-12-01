@@ -50,12 +50,14 @@ mod page;
 mod passing;
 mod read;
 mod repeats;
+mod review;
 mod shapes;
 mod shown;
 mod smufl;
 mod spacing;
 mod staff;
 mod stems;
+mod svg;
 mod ties;
 mod times;
 mod tuplets;
@@ -64,6 +66,11 @@ mod words;
 mod write;
 
 pub use read::{Place, Reading, Refusal, Unread};
+pub use review::{
+    bar_text_json, read_pdf_review, reading_json, BarPlace, BarText, Choice, NoteMark, Question,
+    Review,
+};
+pub use svg::page_svg;
 
 /// Read a PDF's bytes into a score, or say why it cannot be read. A staff's bar it cannot read
 /// is left as a bar's rest and listed in [`Reading::unread`], while those are no more than an

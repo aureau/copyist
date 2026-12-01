@@ -1,4 +1,6 @@
 /target
 *.pdf
+# (our own fixtures, engraved from our own .fmn: never a library PDF)
+!crates/fm-vector/tests/fixtures/*.pdf
 *.musicxml
 *.mxl

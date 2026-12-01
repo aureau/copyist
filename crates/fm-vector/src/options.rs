@@ -19,9 +19,10 @@ use crate::staff::{Ev, Rest};
 /// Options for one bar, at most.
 pub const MOST: usize = 6;
 
-/// Whether the diagnostic is on.
+/// Whether the diagnostic is on, or a review is being read (`review.rs`): what each staff's bar
+/// was seen as is then kept.
 pub fn on() -> bool {
-    std::env::var_os("FMV_OPTIONS").is_some()
+    crate::review::on() || std::env::var_os("FMV_OPTIONS").is_some()
 }
 
 /// The staves' bars a person flagged (`FMV_FLAGGED`: `bar:staff` pairs, `,` between).
@@ -100,6 +101,41 @@ fn box_of(e: &Ev, sp: f64) -> (f64, f64, f64, f64) {
         }
         _ => (e.x, 0.0, e.x, 0.0),
     }
+}
+
+/// A note as the measure compares readings: its start, staff place, alteration and length.
+type Sound = (Q, i32, i32, Q);
+
+/// A reading's notes as they sound, in order: which voice holds a note and the rests hidden
+/// or shown between them are not heard. An accidental holds at its place to the bar's end.
+fn sound(vs: &[Vec<Ev>], fifths: i32) -> Vec<Sound> {
+    let mut notes: Vec<(Q, &Ev)> = Vec::new();
+    for v in vs {
+        let mut t = Q::ZERO;
+        for e in v {
+            if e.rest == Rest::None && e.grace.is_none() {
+                notes.push((t, e));
+            }
+            t += e.takes();
+        }
+    }
+    notes.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)));
+    let mut force: BTreeMap<i32, i32> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (t, e) in notes {
+        for (&p, &(a, _)) in &e.accs {
+            force.insert(p, a);
+        }
+        for &p in &e.places {
+            let alt = force
+                .get(&p)
+                .copied()
+                .unwrap_or_else(|| crate::write::key_alter(fifths, p));
+            out.push((t, p, alt, e.takes()));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Each note's and rest's start and length in a reading, and its pitches as altered, by place.
@@ -457,6 +493,8 @@ pub fn lines_of(vs: &[Vec<Ev>], name: &str, seen: &Seen) -> Option<Vec<String>> 
 pub struct Options {
     pub choices: Vec<(Vec<String>, &'static str)>,
     pub spot: Option<(f64, f64, f64, f64)>,
+    /// Each choice's reading.
+    pub readings: Vec<Vec<Vec<Ev>>>,
 }
 
 struct Ctx<'a> {
@@ -575,6 +613,12 @@ pub fn of(seen: &Seen, name: &str, not: Option<&[String]>) -> Options {
     });
     let mut choices: Vec<(Vec<String>, &'static str)> = Vec::new();
     let mut kept: Vec<&Cand> = Vec::new();
+    // (readings that sound alike engrave alike: one is kept, and none like the reading a
+    // person said is wrong)
+    let mut sounds: Vec<Vec<Sound>> = Vec::new();
+    if let (Some(_), Ok(vs)) = (not, &seen.read) {
+        sounds.push(sound(vs, seen.fifths));
+    }
     for c in &cands {
         let Some(ls) = lines(&c.voices, name, seen, !c.read) else {
             continue;
@@ -582,6 +626,11 @@ pub fn of(seen: &Seen, name: &str, not: Option<&[String]>) -> Options {
         if choices.iter().any(|(o, _)| *o == ls) || not.is_some_and(|n| n == ls) {
             continue;
         }
+        let heard = sound(&c.voices, seen.fifths);
+        if sounds.contains(&heard) {
+            continue;
+        }
+        sounds.push(heard);
         choices.push((ls, c.from));
         kept.push(c);
         if choices.len() == MOST {
@@ -602,7 +651,132 @@ pub fn of(seen: &Seen, name: &str, not: Option<&[String]>) -> Options {
             });
         }
     }
-    Options { choices, spot }
+    let readings = kept.iter().map(|c| c.voices.clone()).collect();
+    Options {
+        choices,
+        spot,
+        readings,
+    }
+}
+
+impl Options {
+    /// The choices but those from `from` (a flagged bar's reading as given).
+    pub fn without(&mut self, from: &str) {
+        let keep: Vec<bool> = self.choices.iter().map(|c| c.1 != from).collect();
+        let mut k = keep.iter();
+        self.choices.retain(|_| *k.next().unwrap_or(&true));
+        let mut k = keep.iter();
+        self.readings.retain(|_| *k.next().unwrap_or(&true));
+    }
+}
+
+/// A length in plain words: "quarter", "dotted half", "eighth (in a tuplet)".
+pub fn length_words(d: Q) -> String {
+    let plain = [
+        (Q::int(8), "double whole"),
+        (Q::int(4), "whole"),
+        (Q::int(2), "half"),
+        (Q::ONE, "quarter"),
+        (Q::new(1, 2), "eighth"),
+        (Q::new(1, 4), "16th"),
+        (Q::new(1, 8), "32nd"),
+        (Q::new(1, 16), "64th"),
+    ];
+    for (q, w) in plain {
+        if d == q {
+            return w.into();
+        }
+        if d == q * Q::new(3, 2) {
+            return format!("dotted {w}");
+        }
+        if d == q * Q::new(7, 4) {
+            return format!("double-dotted {w}");
+        }
+    }
+    // (a tuplet's note: the plain length it is written as)
+    for (q, w) in plain {
+        if d < q && d * Q::int(2) > q {
+            return format!("{w} (in a tuplet)");
+        }
+    }
+    format!("{} quarters", d.to_f64())
+}
+
+/// A pitch in plain letters: `C5`, `F#4`, `Bb3`.
+pub fn pitch_words(place: i32, alt: i32) -> String {
+    let name = crate::write::pitch_name(place, 0);
+    let (letter, octave) = name.split_at(1);
+    let acc = match alt {
+        -2 => "bb",
+        -1 => "b",
+        1 => "#",
+        2 => "x",
+        _ => "",
+    };
+    format!("{}{acc}{octave}", letter.to_uppercase())
+}
+
+/// A start in a bar as its beat: "beat 2", "beat 2.5".
+fn beat_words(t: Q, beat: Q) -> String {
+    let b = t.to_f64() / beat.to_f64() + 1.0;
+    match (b - b.round()).abs() < 1e-6 {
+        true => format!("beat {}", b.round()),
+        false => format!("beat {}", (b * 100.0).round() / 100.0),
+    }
+}
+
+/// Each choice of `opts` in short plain words: what it does with the notes the choices time
+/// otherwise ("A4 a half on beat 3; C5 a quarter on beat 1"), the first few of them.
+pub fn labels(seen: &Seen, opts: &Options) -> Vec<String> {
+    let timings: Vec<_> = opts.readings.iter().map(|vs| timing(vs)).collect();
+    let mut differ: Vec<&Ev> = (seen.events.iter())
+        .filter(|e| e.rest != Rest::Blank)
+        .filter(|e| {
+            let k = key_of(e);
+            let first = timings.first().and_then(|t| t.get(&k));
+            timings.iter().any(|t| t.get(&k) != first)
+        })
+        .collect();
+    differ.sort_by(|a, b| a.x.total_cmp(&b.x));
+    (opts.choices.iter().zip(&timings).zip(&opts.readings))
+        .map(|((c, t), vs)| {
+            let mut said: Vec<String> = Vec::new();
+            for e in differ.iter().take(3) {
+                let what = match (e.rest != Rest::None, e.places.first()) {
+                    (false, Some(&p)) => {
+                        let alt = (e.accs.get(&p).map(|a| a.0))
+                            .unwrap_or_else(|| crate::write::key_alter(seen.fifths, p));
+                        let top = pitch_words(p, alt);
+                        match e.places.len() {
+                            1 => top,
+                            n => format!("the {n}-note chord on {top}"),
+                        }
+                    }
+                    _ => "the rest".into(),
+                };
+                said.push(match t.get(&key_of(e)) {
+                    Some((start, dur, _)) => {
+                        let len = length_words(*dur);
+                        let a = if len.starts_with('e') { "an" } else { "a" };
+                        format!("{what} {a} {len} on {}", beat_words(*start, seen.beat))
+                    }
+                    None => format!("{what} left out"),
+                });
+            }
+            if differ.len() > 3 {
+                said.push("...".into());
+            }
+            let voices = match vs.len() {
+                0 | 1 => String::new(),
+                n => format!("{n} voices: "),
+            };
+            match (said.is_empty(), c.1) {
+                (true, "as read") => "As read".into(),
+                (true, _) => format!("{}{}", voices, "as the bar's spacing says"),
+                (false, _) => format!("{voices}{}", said.join("; ")),
+            }
+        })
+        .collect()
 }
 
 /// JSON's string escapes.
@@ -716,5 +890,30 @@ mod tests {
         assert!(got.choices.len() <= MOST);
         // (each fills the bar: a lengthened note or a rest the solver puts in)
         assert!(got.choices.iter().all(|(_, from)| *from != "as read"));
+    }
+    #[test]
+    fn readings_that_differ_in_voices_and_hidden_rests_alone_sound_alike() {
+        let blank = |x: f64| {
+            let mut e = note(x, Q::int(2));
+            e.rest = Rest::Blank;
+            e.heads.clear();
+            e.places.clear();
+            e
+        };
+        let mut a = note(0.0, Q::int(2));
+        a.places = vec![30];
+        let mut b = note(8.0, Q::int(2));
+        b.places = vec![32];
+        let one = vec![vec![a.clone(), b.clone()]];
+        let two = vec![vec![a.clone(), blank(8.0)], vec![blank(0.0), b.clone()]];
+        assert_eq!(sound(&one, 0), sound(&two, 0));
+        // a sharp holds to the bar's end
+        a.accs.insert(30, (1, false));
+        let mut c = b.clone();
+        c.places = vec![30];
+        assert_eq!(sound(&[vec![a, c]], 0)[1].2, 1);
+        // the same notes later are not alike
+        let late = vec![vec![blank(0.0), b]];
+        assert_ne!(sound(&one, 0), sound(&late, 0));
     }
 }

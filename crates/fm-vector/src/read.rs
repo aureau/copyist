@@ -34,7 +34,12 @@ pub struct Reading {
     /// each (`options.rs`); else none.
     pub options: Vec<String>,
     /// (what each staff's bar was seen as, kept for the options)
-    seen: BTreeMap<(i64, String), crate::options::Seen>,
+    pub(crate) seen: BTreeMap<(i64, String), crate::options::Seen>,
+    /// (where each staff's bar is, the system each bar is in, and, for a review, every note's
+    /// place: `review.rs`)
+    pub(crate) places: BTreeMap<(i64, String), Place>,
+    pub(crate) bar_systems: BTreeMap<i64, usize>,
+    pub(crate) marks: Vec<crate::review::NoteMark>,
 }
 
 /// A staff's bar that could not be read.
@@ -158,6 +163,12 @@ struct Carry {
     twins: crate::repeats::Twins,
     /// With `FMV_OPTIONS` set, what each staff's bar was seen as (`options.rs`).
     seen: BTreeMap<(i64, String), crate::options::Seen>,
+    /// The system being read (0-based) and its page, the system of each bar, and for a review
+    /// each note read (`review.rs`).
+    system: usize,
+    page: usize,
+    bar_systems: BTreeMap<i64, usize>,
+    marks: Vec<crate::review::NoteMark>,
 }
 
 /// Where a system ends inside a bar: notes or rests stand after its last barline, and the bar
@@ -304,6 +315,10 @@ pub fn read(pages: &[Page], max_unread: f64) -> Result<Reading, Refusal> {
 
 /// The options of the reading's unread and flagged staves' bars (`options.rs`), where asked for.
 fn with_options(mut r: Reading) -> Reading {
+    // (a review makes its questions of what was seen itself: `review.rs`)
+    if crate::review::on() {
+        return r;
+    }
     let seen = std::mem::take(&mut r.seen);
     if !crate::options::on() {
         return r;
@@ -311,6 +326,7 @@ fn with_options(mut r: Reading) -> Reading {
     let none = || crate::options::Options {
         choices: Vec::new(),
         spot: None,
+        readings: Vec::new(),
     };
     for u in &r.unread {
         let s = seen.get(&(u.bar, u.staff.clone()));
@@ -325,7 +341,7 @@ fn with_options(mut r: Reading) -> Reading {
             let given =
                 (s.read.as_ref().ok()).and_then(|vs| crate::options::lines_of(vs, &staff, s));
             let mut opts = crate::options::of(s, &staff, given.as_deref());
-            opts.choices.retain(|c| c.1 != "as read");
+            opts.without("as read");
             opts
         });
         let line = crate::options::json(bar, &staff, "flagged", None, s, &opts);
@@ -469,6 +485,8 @@ fn read_pass(
         let sung: BTreeSet<usize> = (0..names.len())
             .filter(|&i| voice_staves.contains(&names[i]))
             .collect();
+        carry.system = si;
+        carry.page = sys.page;
         let mut read = read_system(
             &pages[sys.page],
             sys,
@@ -770,6 +788,9 @@ fn read_pass(
         unread,
         options: Vec::new(),
         seen: std::mem::take(&mut carry.seen),
+        places: std::mem::take(&mut carry.places),
+        bar_systems: std::mem::take(&mut carry.bar_systems),
+        marks: std::mem::take(&mut carry.marks),
     })
 }
 
@@ -3447,6 +3468,11 @@ fn read_system(
                     },
                 };
                 carry.seen.insert((number, name.clone()), seen);
+                if crate::review::on() {
+                    let fifths = keys.at[i][b].unwrap_or(fifths);
+                    let marks = crate::review::marks_of(&vs, number, name, carry.page, fifths);
+                    carry.marks.extend(marks);
+                }
             }
             let mut lines = Vec::new();
             let tied_in = ties_into(&mut ties, name, vs.len());
@@ -3502,6 +3528,7 @@ fn read_system(
                 seen: seen_in(&per_bar[b][i], edges[b], sp),
             };
             carry.places.insert((number, name.clone()), place);
+            carry.bar_systems.insert(number, carry.system);
         }
         let whole = bar_len(bar_times[b]);
         carry.runs.lens.insert(number, (held * whole, whole));
