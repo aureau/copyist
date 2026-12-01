@@ -1,0 +1,195 @@
+# How well copyist reads, and how it got there
+
+The README gives the summary. This is the detail: how the reader is measured, where it stands,
+and how each round of work moved the numbers, kept-back sets included. Every figure is for the
+reader alone: no model, no picture, no person.
+
+## How it is measured
+
+**Generated answer keys** (`tools/measure`). MuseScore engraves MusicXML songs to PDF and writes
+out what it engraved; the reader reads the PDF; the two are compared one staff's bar at a time.
+A staff's bar is *right* when its notes (start, pitch as spelled, length; grace notes and rests
+apart) are the key's, *unread* when the reader left it as a rest and said so, *wrong* otherwise.
+Where the reading has another number of bars than the key, bars are paired by what they hold, so
+a barline missed costs its bar and not the score; a bar the key keeps as two with no barline
+printed between them counts as the one bar the page shows.
+
+*Of the bars given as read, right* (right / (right + wrong)) is the figure that matters most: an
+unread bar says so and a person can be sent to it; a wrong bar does not.
+
+**The sets.** All are songs for voice and piano, and some choral, from one catalogue, engraved by
+MuseScore 4 at its default settings unless said otherwise.
+
+| set | scores | staves' bars | use |
+| --- | --- | --- | --- |
+| working | 298 | 51,160 | worked on and tuned on |
+| kept back | 197 | 32,267 | scored only to confirm a finished round |
+| fresh | 296 | 57,677 | picked in round 6 from songs neither had; scored three times, counts only |
+| fresh2 | 276 | 49,748 | picked in round 7 from the catalogue's last unused songs; scored twice, counts only |
+| real | 17 | 2,539 | library PDFs with their own MusicXML beside them; scored once |
+
+Nobody looks into the kept-back, fresh, fresh2 or real sets' bars: only their counts are read.
+A fault found there is described, not fixed against them. The catalogue has no unused songs left,
+so a further honest test needs songs from elsewhere.
+
+## Where it stands (copyist main `df0523e`)
+
+| | working | kept back | fresh | fresh2 | real |
+| --- | --- | --- | --- | --- | --- |
+| right | 98.8% | 98.2% | 96.7% | 97.9% | 73.0% |
+| unread, and said so | 1.0% | 1.3% | 2.0% | 1.4% | 1.1% |
+| wrong | 0.2% (106) | 0.5% (168) | 0.5% (268) | 0.4% (215) | 6.4% (162) |
+| in a score refused whole | 0% | 0% | 0% | 0.2% (1 score) | 19.5% (2 scores) |
+| staves or bars counted otherwise | 0 | 9 bars | 0.8% (1 score) | 24 bars | 0 |
+| of the bars given as read, right | **99.79%** | **99.47%** | **99.52%** | **99.56%** | 91.96% |
+| scores whole and right | 153 | 94 | 121 | 110 | 7 |
+
+On the MuseScore sets, about one staff's bar in 200 to 250 that the reader gives as read is wrong.
+The fresh set's extra unread bars are in scores that leave empty staves out of some systems: where
+nothing on the page says which parts a short system shows, its bars are left unread.
+
+The real set (Dorico, capella and web exports) is small, and three scores make most of its
+figure: one capella score reads a bar more than its key, which puts every later bar out of line
+(154 of the 162 wrong), and two PDFs are refused as having no staff lines (a web export that may
+draw its staves as filled rectangles, and a browser's print). Without the first, 8 bars are wrong
+of 1,851 read (99.6%). The eight Dorico PDFs give 1 wrong and 3 unread bars of 832.
+
+Before that set there were six library PDFs with the MusicXML their program exported beside
+them (four songs, two in two keys, 607 staves' bars). The faults they showed when first compared (a key signature's last flat taken for the first note's,
+an accidental not carried to the staff's other voice, a note on one staff's ledger lines given
+to the other, and others) were the first mended, and all 607 were then read right.
+
+## How it got there
+
+Each step is a round of work merged into main; the figures are right / unread / wrong and, in
+bold, of the bars given as read, right. The kept-back set was scored at the end of each round
+only.
+
+| when | step | working | kept back |
+| --- | --- | --- | --- |
+| 29 Nov | first measured | 47.5 / 1.7 / 2.9, **94.3%** (43% of bars in scores refused whole) | |
+| | a bar it cannot read left as a flagged rest instead of refusing the score | 76.4 / 3.8 / 5.0, **93.9%** | 73.3 / 3.8 / 3.1, **96.0%** |
+| | four fixes: a key for each staff, clefs and parts, a timing check, older fonts | 92.5 / 5.2 / 0.7, **99.27%** | |
+| | the measure pairs bars by content | 93.9 / 5.2 / 0.7, **99.26%** | 93.6 / 5.5 / 0.8, **99.18%** |
+| round 3 | empty staves, two voices, tuplets; a staff's own time signature, ties into another voice and other `.fmn` features | 97.4 / 2.1 / 0.4, **99.57%** | 97.0 / 2.2 / 0.8, **99.23%** |
+| round 4 | a voice passing between a part's staves; doubts kept only where they catch more wrong than they cost right; held ties, marks paired across voices | 98.1 / 1.4 / 0.3, **99.70%** | 97.6 / 1.8 / 0.6, **99.41%** |
+| round 5 | tuplets shared between staves, blank time inside a tuplet; ties into close chords; voices told apart by place | 98.5 / 1.1 / 0.2, **99.76%** | 97.9 / 1.6 / 0.5, **99.46%** |
+| round 6 | bars running on over a system's end; LilyPond's and MuseScore 1's fonts; systems that leave staves out; repeats read from the bars that print them again; a spacing solver for bars the rules leave; lines of dashes, arpeggios, cue-size notes | 98.8 / 1.0 / 0.2, **99.77%** | 98.1 / 1.3 / 0.5, **99.47%** |
+| round 7 | a choir's joined staves are voices, not a piano; dots two voices' notes share; a split unison's accidentals; ties past another voice's note | 98.8 / 1.0 / 0.2, **99.79%** | 98.2 / 1.3 / 0.5, **99.47%** |
+| round 8 | the review (below); no reading changed | same | same |
+
+The fresh set, scored before and after the rounds that followed its making:
+
+| | fresh | fresh2 |
+| --- | --- | --- |
+| before round 6 | 96.3 / 1.4 / 1.4, **98.52%** (834 wrong) | |
+| after round 6 | 96.9 / 1.3 / 0.9, **99.04%** (544) | |
+| before round 7 | | 97.9 / 1.5 / 0.4, **99.55%** (219) |
+| after round 7 | 96.7 / 2.0 / 0.5, **99.52%** (268) | 97.9 / 1.4 / 0.4, **99.56%** (215) |
+
+Over rounds 6 and 7 the fresh set's wrong bars fell from 834 to 268, nearly all in the six scores
+that leave empty staves out of some systems; the other scores' wrong bars, about 210, hardly
+moved. In round 7, 276 bars stopped being wrong and 370 more were left unread: where a short
+system's parts cannot be told apart, the reader now says so instead of guessing.
+
+**What the rounds taught.**
+- Rules about what the page shows carry over to songs nobody tuned on; fixes made cause by cause
+  for one set do not. Round 3's wrong-bar gain on the working set did not reach the kept-back
+  set; rounds 4 and 5, made of general rules, did.
+- Two sets drawn the same way can both miss a fault a third meets often: the tail is in whole
+  scores (systems that hide staves), not in bars.
+- After round 5 nothing left on the working set has a pattern bigger than a few bars. About a
+  third of its remaining wrong bars are the key's own (an ornament written out and hidden, a note
+  under another's head) and a sixth are lengths nothing on the page shows.
+- Doubt signals built afterwards (a classifier over the reader's features, a bar read twice in
+  repeats, the spacing solver's verdict) did not catch wrong bars: the reader is wrong
+  consistently where it is wrong.
+
+## Other engravings
+
+The fresh set's first 100 songs (17,899 staves' bars) engraved again with a style file each
+(`measure.py engrave STYLE`, `tools/measure/styles`), as measured in round 6:
+
+| style | right | wrong | unread | of read, right |
+| --- | --- | --- | --- | --- |
+| as first engraved (Leland, 1.75 mm staff space) | 98.0% | 39 | 312 | 99.78% |
+| Bravura | 97.9% | 40 | 330 | 99.77% |
+| Emmentaler | 97.9% | 36 | 335 | 99.80% |
+| Petaluma (handwritten) | 97.8% | 73 | 322 | 99.58% |
+| tight (notes 0.05 space apart, 7 pt words) | 97.2% | 82 | 417 | 99.53% |
+| small (A5, 1.3 mm) | 98.0% | 45 | 310 | 99.74% |
+| large (9 by 12 in, 2.2 mm) | 97.8% | 42 | 354 | 99.76% |
+
+Font, page and staff size hardly matter. The three faults these showed (an accidental set close
+after the clef in Petaluma, a head touching the stem before it when set tight, and a chord's
+sharps after the clef taken for a key signature) were then mended, the first two in part.
+
+## The library
+
+About 2,800 PDFs, 2,100 of them scans. Of the 647 engraved, 102 use SMuFL fonts and 545 older ones
+(about 260 Sibelius's, most through Windows' PDF printer; 64 Doremi; about 50 capella; 30
+Finale). How many give a score:
+
+| when | give a score | of SMuFL | of older fonts |
+| --- | --- | --- | --- |
+| 29 Nov, morning | 85 | | |
+| 29 Nov, evening | 451 | 99 | 352 |
+| after round 5 | 464 | 100 | 364 |
+| after round 6 | 519 | 100 | 419 |
+
+None takes over five minutes (whole opera anthologies take two to four). Of the 128 refused, 83
+are in a music font the reader has no table for (about 50 drawing music as pictures, 25 as bare
+outlines), 28 have too many unread bars to read without a person (the review reads all of them),
+and the rest a staff without a clef, no barlines or a time signature it cannot make out.
+
+The older fonts have no answer keys. The same song printed in two keys is compared instead,
+rhythm to rhythm and pitches a constant interval apart (`tools/measure/pairs.py`); with the
+reader of round 6:
+
+| music font | pairs | staves' bars | agree |
+| --- | --- | --- | --- |
+| Sibelius's through Windows' printer (names taken away) | 55 | 6,056 | 97.1% |
+| Opus (Sibelius) | 21 | 3,010 | 98.1% |
+| unnamed TrueType (one song in three keys) | 9 | 1,418 | 65.9% |
+| SMuFL | 7 | 801 | 97.9% |
+
+A difference is one reading's fault or the two printings' (one song's printings differ in their
+clef changes); agreement is no proof.
+
+## The review: what is left to a person
+
+A bar left unread can be put to a person with the readings the reader could make of it
+(`fm_vector::read_pdf_review`). Measured in round 8:
+
+| | working set | the 135-song diag set |
+| --- | --- | --- |
+| questions a score: mean / median / 90th percentile | 1.6 / 0 / 5 | 2.3 / 0 / 6 |
+| scores with none | 55% | 53% |
+| the right reading among the choices | 34% | 37% |
+| choices a question | about 3 | about 3 |
+
+On the library: SMuFL PDFs mean 1.2 questions (median 0, 90th percentile 2); older-font PDFs mean
+16.9 (median 1, 90th percentile 28; a few large books make the mean). Where the right reading is
+offered, the reader's own first choice is it 84% of the time; a small, fast vision model shown the
+bar and the choices did worse (it answered 29% and was right on 62% of those), so no model is
+used. For the two thirds of questions whose right reading is not offered, and the wrong bars a
+person finds by ear or eye (about one a song; the choices offered for a flagged bar hold the
+right one 11% of the time), the bar is entered by hand.
+
+## Speed
+
+Most PDFs read in under 150 ms natively (median about 80 ms with the review). Large books take
+longer: whole opera anthologies two to four minutes. Round 6
+had doubled the anthologies' time (a second pass for repeats compiling the whole score twice a
+system); round 7 made the check incremental and they went from 323 s to 130 s, every reading the
+same.
+
+## Known and not mended
+
+- A system after a short one that leaves staves out, where two staves are set alike ("Soprano"
+  over "Soprano II"): left unread.
+- One fresh-set score is read with three staves where it has four.
+- Notes passing between a part's staves that the key puts on the other staff, a second voice
+  never parted out, tuplets without a printed number: most of the unread bars, and the questions
+  with no right choice.
+- Music fonts drawn as pictures or bare outlines; PDFs whose staves are not lines.

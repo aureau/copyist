@@ -201,174 +201,19 @@ before, like the note it left) is taken, then the one nearer its height.
 
 ## Measured
 
-**Generated answer keys** (`tools/measure`). MuseScore engraves MusicXML
-scores to PDF and writes out what it engraved; the reader reads the PDF;
-the two are compared one staff's bar at a time. A staff's bar is right when
-its notes (start, pitch as spelled, length; grace notes and rests apart)
-are the key's. Two sets of songs for voice and piano (and some choral):
-one to work on, one kept back and read only to score a finished change.
-
-| | worked on (298 scores, 51,229 staves' bars) | kept back (197, 32,267) |
-| --- | --- | --- |
-| right | 98.8% | 98.2% |
-| unread, and said so | 1.0% | 1.3% |
-| wrong | 0.2% (106 bars) | 0.5% (168 bars) |
-| in a score refused whole | 0% | 0% |
-| a bar of the key the reading has none for | 0 bars | 9 bars |
-| of the bars given as read, right | 99.79% | 99.47% |
-| scores whole and right | 153 | 94 |
-
-A third set of 276 songs (`fresh2`), picked from the catalogue's last
-unused songs, was read once before round 7 and once after: right 97.9%
-both times, wrong 219 then 215 bars, unread 741 then 717, of the bars
-given as read 99.55% then 99.56% right.
-
-(A bar the key keeps as two with no barline printed between them is now
-counted as the one bar the page shows.)
-
-The kept-back set is the honest figure. When this measure was first taken
-the two columns stood at 93.9% and 93.6% right, 0.7% and 0.8% wrong. Work
-that fixed the worked-on set's wrong bars cause by cause did not carry over
-to the kept-back set; rules about what the page shows did (below).
-
-Where the reading has another number of bars than the key, the bars are
-paired by what they hold, so a barline missed costs its bar and not the
-score. Before this measure the same reader scored 73% right and 3.1% wrong
-on the kept-back set (bars paired by number), with 12% in scores refused
-whole: reading 85 of 102 library
-PDFs "whole" had said little about whether they were read right. What the
-measure found, by weight: one key taken for every staff and for the whole
-system; a staff's last bar dropped where its lines end in short pieces;
-voices with hidden rests timed from the bar's start; every C clef read as
-alto; a notehead two voices share read as one voice's.
-
-Unread bars are mostly rhythm that does not add up: a voice with rests the
-program hid beside a line that passes between the staves, a tuplet one of
-whose members is hidden. Of the bars still wrong on the worked-on set, about
-a third are the key's own (an ornament written out and hidden, a note under
-another's head) and a sixth are a length nothing on the page shows (a
-quarter drawn only as a head on another voice's beamed stem). A bar of
-the key with none in the reading is mostly MuseScore's own: a bar it keeps
-as two with no barline printed between them (at a key change or an ending
-inside the bar). Known and not mended: a bar so long that it runs on over a
-system's end is read as a bar to each system (one kept-back score, 72
-staves' bars made of 26 bars' worth).
-
-**A fresh set** (round 6, reader f1e415a). Both sets above have been scored many
-times, so a third was picked from songs neither had (`measure.py pick` with
-`EXCLUDE` naming both and `FMV_NAMES`), engraved the same way and scored once:
-
-| | fresh (296 scores, 57,677 staves' bars) | without the 6 scores that hide staves (290, 54,002) |
-| --- | --- | --- |
-| right | 96.3% | 98.1% |
-| unread, and said so | 1.4% | 1.5% |
-| wrong | 1.4% (829 bars) | 0.4% (201 bars) |
-| staves counted otherwise, or a bar with none in the reading | 0.8% | 0.1% |
-| of the bars given as read, right | 98.53% | 99.62% |
-| scores whole and right | 105 | 105 |
-
-After round 6 (main 2bb4d4e), scored once more: right 96.9%, unread 1.3%,
-wrong 0.9% (544 bars), of the bars given as read 99.04% right, 117 scores
-whole and right. Of the 290 bars the wrong count fell by, nearly all are in
-the scores that hide staves (the fix below); the other scores' wrong bars,
-about 210, did not move.
-
-After round 7 (main 3299313): right 96.7%, unread 2.0%, wrong 0.5% (268
-bars), of the bars given as read 99.52% right, 121 scores whole and right.
-A choir's staves joined by barlines are no longer taken for a piano, and a
-short system whose parts nothing on the page tells apart is left unread:
-276 fewer wrong bars, 370 more unread, 94 fewer right.
-
-Three scores hold 628 of the 829 wrong bars, and a fourth is read with a staff too
-few: all four leave empty staves out of some systems (2 to 6 staves a system), and
-the staves a short system shows are given to the wrong parts, so a staff's notes
-stand on its neighbour (`wrongs.py --counts`: as many bars read empty as bars with
-notes the key has none for). Only 2 of the worked-on set's 298 scores hide staves,
-and both read; a voice left out over a piano is told rightly, one of two voices or
-of two pianos is not. The working set's 34 scores of four staves or more, engraved
-with `styles/hidden.mss`, go from 24 wrong bars to 332 the same way. `unreads.py`
-counts why bars were left unread; neither it nor `wrongs.py --counts` shows a bar,
-so both are safe on a set kept back.
-
-**Other engravings** (`measure.py engrave STYLE`, `styles.py`). The fresh set's
-first 100 scores (17,899 staves' bars), engraved by MuseScore with a style file
-each, against the same scores as first engraved (Leland, 1.75 mm
-staff space):
-
-| style | right | wrong | unread | of read, right | right to wrong | right to unread |
-| --- | --- | --- | --- | --- | --- | --- |
-| as first engraved | 98.0% | 39 | 312 | 99.78% | | |
-| `bravura` (font) | 97.9% | 40 | 330 | 99.77% | 3 | 29 |
-| `emmentaler` (font) | 97.9% | 36 | 335 | 99.80% | 4 | 33 |
-| `petaluma` (handwritten font) | 97.8% | 73 | 322 | 99.58% | 39 | 28 |
-| `tight` (notes 0.05 space apart, 7 pt words) | 97.2% | 82 | 417 | 99.53% | 39 | 132 |
-| `small` (A5, 1.3 mm) | 98.0% | 45 | 310 | 99.74% | 4 | 19 |
-| `large` (9 by 12 in, 2.2 mm) | 97.8% | 42 | 354 | 99.76% | 5 | 67 |
-| `hidden` (empty staves left out) | 98.0% | 39 | 312 | 99.78% | 0 | 0 |
-
-Font, page and staff size do not matter: some thirty bars go unread and a dozen
-come back with any new line breaking. Three faults showed. In Petaluma the
-accidental of a system's first note, set close after the clef, is lost (30 of its
-39 new wrong bars). Set tight, a head that touches the stem of the note before it
-is read on that stem too, as a chord, and again as itself (27 of 39, and
-most of the bars given up). The three sharps of a chord that opens a system,
-stacked after the clef, are taken for a key signature that cannot be made out; the
-score has no signature, so nothing after it makes the key known again and the
-staff stays unread to the score's end (48 bars of one score, in `tight` and
-`large`, where the line breaks put that chord first).
-
-**The library.** Of about 2,800 PDFs, 2,100 are scans. Of the 647 engraved
-ones, 102 use SMuFL fonts and 545 older ones (about 260 Sibelius's, most
-printed through Windows' PDF printer; 64 Doremi; about 50 capella's; 30
-Finale's). 519 give a score: 100 of the SMuFL ones and 419 of the others,
-none taking longer than five minutes (the longest, whole opera anthologies,
-about four). Of the 126 older-font PDFs refused, 83 are in a font the reader
-has no table for (about 50 of them draw their music as pictures, 25 as bare
-outlines). The older fonts have no answer keys; the
-same song printed in two keys (73 pairs, 7,643 staves' bars) is compared
-instead, rhythm to rhythm and pitches a constant interval apart
-(`tools/measure/pairs.py`). With the reader of round 6 (405 of the 545 older-font
-PDFs read in part, 85 pairs):
-
-| music font | pairs | staves' bars | rhythm | octave | step | accidental | agree |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Sibelius's through Windows' printer (names taken away) | 55 | 6,056 | 11 | 81 | 63 | 18 | 97.1% |
-| Opus (Sibelius) | 21 | 3,010 | 36 | 0 | 14 | 6 | 98.1% |
-| unnamed TrueType (one song in three keys) | 9 | 1,418 | 48 | 218 | 147 | 71 | 65.9% |
-| SMuFL (the 102) | 7 | 801 | 13 | 1 | 0 | 3 | 97.9% |
-
-On the 73 pairs first compared, 628 staves' bars differed then and 395 now (rhythm
-134 to 35, accidentals 150 to 45, pitch 344 to 315). What differs sits in a few
-songs: one whose printings do not have the same clef changes (all 81 octaves),
-one whose C minor printing differs from its other two throughout. A difference
-is one reading's fault or the two printings'; agreement is no proof.
-
-**Measured against answers.** Six of the PDFs have the MusicXML their
-program exported beside them (four songs, two in two keys). Compared bar
-by bar and staff by staff (each note's pitch, onset and length; not which
-voice, nor ties, slurs, words or dynamics), all 607 staff-bars are read
-right, and all six PDFs read whole. Before the fixes this measure found, 16
-were written wrong (a key signature's last flat taken for the first note's,
-the first note's own accidental cut off, an accidental not carried to the
-staff's other voice, a flag past the band's halfway line, a note on one
-staff's ledger lines given to the other) and 39 refused (one song's
-triplets in filled brackets, a coda set apart on its line, and the ties
-and slurs between two voices at a system's end). Only 3 of the 607 had
-more than one reading that fills the bar.
+On songs engraved by MuseScore and read back one staff's bar at a time, the
+reader gives 99.5% to 99.8% of the bars it reads right, depending on the set,
+and leaves 1% to 2% unread and says so; on sets nobody tuned on, 96.7% to
+98.2% of all bars are read right. `docs/quality.md` has how it is measured,
+every set's figures, the round-by-round progression, the library's coverage
+and what is known and not mended.
 
 ## In the web app
 
-Opening (or dropping) a `.pdf` starts a worker of its own
-(`pdf/worker.js`, `fermata_pdf.wasm`), built by `cargo xtask pdf` and
-copied by Trunk as the diction worker is. It is fetched only when a PDF is
-opened, so the PDF interpreter and the standard fonts it carries never
-weigh on the page's own wasm, and it is terminated with its answer, so its
-heap goes with it (`docs/workers.md`). Its wasm is 5.1 MB raw and
-1.6 MB gzipped before wasm-opt (hayro's standard fonts are 0.23 MB of
-that, and kept: a PDF that sets its words in Times without embedding it
-needs them); the service worker precaches it with the rest of the shell,
-so a PDF opens offline. The MusicXML it answers with is
-taken in as a MusicXML file of the PDF's name would be, kept in the library
-with the PDF's bytes as its origin (so the same PDF again opens the kept
-piece). A refusal is shown as the open's red note without an error report:
-it is an answer, not a fault. The notices go to the log.
+Fermata runs the reader in a Web Worker of its own, fetched only when a PDF
+is opened, so the PDF interpreter and the fonts it carries never weigh on
+the page and a long read never stops it; its heap goes when the worker
+ends. The review (`fm_vector::read_pdf_review`) crosses to the app once, in
+the types the `serde` feature derives, and the app applies a person's
+answers with `fm_transcribe::replace_bars` and compiles them itself.
+Fermata's own docs say how it is built and shown.

@@ -9,54 +9,72 @@ text. Nothing is guessed from a picture, and a scan is refused as a scan.
 It writes the score as `.fmn` (a text format for scores, `docs/transcribing.md`), and every system
 it reads is compiled bar by bar before it is kept. A staff's bar it cannot read (its rhythm does
 not add up, or its notes do not stand where the other staves' say they start) is left as a bar's
-rest and listed with where and why, for a person or another reader to fill in; past an eighth of
-the staves' bars the PDF is refused. The compiled score comes out as MusicXML. It is Rust with
-no server and no model, and builds to WebAssembly to run in a browser.
+rest and listed with where and why. The plain read refuses a PDF where more than an eighth of
+the staves' bars are left so; the review read never does, and puts each such bar to a person with
+the readings it could make of it. The compiled score comes out as MusicXML. It is Rust with no
+server and no model, and builds to WebAssembly to run in a browser.
 
 ## What it reads
 
 Notes, chords, rests and two voices to a staff; ties, slurs, tuplets, grace and cue notes;
 accidentals, key and time signatures and their changes, clefs; dynamics, hairpins, articulations,
-ornaments, fermatas, fingering, pedal, ottavas, tremolos, glissandos, chord symbols, cross-staff
-notes; repeats, endings, segno, coda, D.S. and D.C.; the words under the voice, verse by verse.
+ornaments, fermatas, fingering, pedal, ottavas, tremolos, glissandos, arpeggios, chord symbols,
+cross-staff notes; repeats, endings, segno, coda, D.S. and D.C.; bars that run on over a system's
+end; systems that leave empty staves out; the words under the voice, verse by verse.
 
 It reads SMuFL music fonts (Bravura, Leland, Petaluma and the like, as MuseScore 4 and Dorico
-set) and the older ones of Sibelius (Opus, Helsinki, Inkpen), Finale (Maestro, Petrucci,
-Engraver), capella and Doremi, also where a PDF printer has taken the font's name away. A PDF whose
-music is drawn as pictures or bare outlines, and LilyPond's and MuseScore 1's fonts, are refused.
+set), LilyPond's and MuseScore 1's, and the older ones of Sibelius (Opus, Helsinki, Inkpen),
+Finale (Maestro, Petrucci, Engraver), capella and Doremi, also where a PDF printer has taken the
+font's name away. A PDF whose music is drawn as pictures or bare outlines is refused.
 
 ## How well
 
-- Measured on generated answer keys (`tools/measure`): songs engraved by MuseScore and read back,
-  one staff's bar at a time (each note's start, spelled pitch and length). On 276 songs never
-  tuned on (49,748 staves' bars): 97.9% read right, 1.4% left unread and said so, 0.4% read
-  wrong; of the bars it gives as read, 99.6% are right. On two more kept-back sets (197 and 296
-  songs): 98.2% and 96.7% right, 0.5% wrong each, 99.5% of read bars right; the second has
-  scores that leave empty staves out of some systems, where more bars are left unread.
-- On 17 real library PDFs that have their own MusicXML beside them (Dorico, capella and web
-  exports): 2 refused whole, and one capella score read a bar over, which puts its later bars
-  out of line; of the rest's read bars, 99.6% are right.
-- On a library of 647 engraved PDFs (102 in SMuFL fonts, 545 in older ones), 519 give a score, some
-  with bars left unread (LilyPond's and MuseScore 1-2's fonts included). The older fonts have no answer keys: what is measured for
-  them is that the same song printed in two keys reads alike.
-- A PDF takes 5 to 150 ms natively.
+Measured by engraving songs with MuseScore, reading the PDFs back and comparing each staff's bar
+with what was engraved (each note's start, spelled pitch and length):
 
-`docs/pdf-import.md` says how it reads and what it refuses.
+| | songs | read right | left unread, and said so | read wrong | of the bars it gives as read, right |
+| --- | --- | --- | --- | --- | --- |
+| never tuned on (fresh2) | 276 | 97.9% | 1.4% | 0.4% | 99.6% |
+| kept back | 197 | 98.2% | 1.3% | 0.5% | 99.5% |
+| kept back, many hiding empty staves (fresh) | 296 | 96.7% | 2.0% | 0.5% | 99.5% |
+| worked on | 298 | 98.8% | 1.0% | 0.2% | 99.8% |
+
+- On 17 real library PDFs with their own MusicXML (Dorico, capella, web exports) it does worse:
+  two are refused and one capella score reads a bar too many, which puts its later bars out of
+  line. Of the other 14, 99.6% of the bars read are right.
+- Of 647 engraved PDFs in a real library, 519 give a score.
+- A typical song read for review raises 0 to 2 questions.
+
+`docs/quality.md` has how this is measured, every set's figures, how each round of work moved
+them, and what is known and not mended. `docs/pdf-import.md` says how it reads and what it
+refuses.
 
 ## Layout
 
-- `crates/fm-vector`: the reader. `fm_vector::read_pdf(bytes)` gives the `.fmn`, the MusicXML and
-  notices, or a refusal. Examples: `read_pdf` (a PDF to `.fmn`), `dump` (everything drawn over
-  one system, for finding why a bar was refused), `survey`.
+- `crates/fm-vector`: the reader.
+  - `read_pdf(bytes)`: the `.fmn`, the MusicXML, the unread bars and notices, or a refusal.
+  - `read_pdf_review(bytes)`: also the questions for a person, with the candidate readings of
+    each bar as bar rewrites that compile, where each bar and note is on the page, and the
+    readings to offer for a bar a person flags.
+  - `page_svg(bytes, page, region)`: a part of a page drawn from the PDF's own outlines, lines
+    and shapes, to show a bar beside its question.
+  - Feature `serde` (off by default): Serialize and Deserialize on the review's types.
+  - Examples: `read_pdf` (a PDF to `.fmn`), `review` (a PDF's questions as JSON, or a page part
+    as SVG), `dump` (everything drawn over one system), `fontdump`, `survey`.
 - `crates/fm-transcribe`: the `.fmn` compiler, which checks a score bar by bar and writes
-  MusicXML.
+  MusicXML; `replace_bars` puts a person's answer in.
+- `tools/measure`: the measure (`measure.py`), its counts of wrong and unread bars, the two-key
+  comparison and the engraving styles. `tools/validate`: the MusicXML checked against the schema
+  and round-tripped through MuseScore.
 
 ```
 cargo test --workspace
 cargo run --release -p fm-vector --example read_pdf -- SCORE.pdf OUT.fmn
+cargo run --release -p fm-vector --example review -- SCORE.pdf --count
 ```
 
-No PDFs or scores are kept here: the ones it is measured on are copyrighted.
+No PDFs or scores are kept here but one small test PDF engraved from the repo's own `.fmn`: the
+ones it is measured on are copyrighted.
 
 ## History
 
@@ -68,4 +86,3 @@ checks ask.
 ## Before this is made public
 
 - Choose a licence (`LICENSE.md`) and take out `publish = false`.
-- Fermata then takes both crates from here instead of its own copies.
