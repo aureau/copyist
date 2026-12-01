@@ -848,6 +848,9 @@ part from there on:
 - **A part's own time** makes its bars its own length in MusicXML (a 6/8
   piano's three quarters under a 2/4 voice's two). `readback` counts such a
   part's notes in the first part's quarters, so they sound together.
+  MuseScore's export of a local time signature is this shape too: each note at its written
+  length, each part's bar its own (`docs/local-time-signatures.md`); a rest it stretched is
+  written as a share of its value (`r/4*3/2`) in a `free` bar.
 
 - **Numbers.** MusicXML tells a part's slurs, hairpins, lines of dashes,
   ottava lines and glissandos apart by number, and a reading program pairs
