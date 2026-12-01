@@ -2480,6 +2480,59 @@ fn read_system(
             .copied()
             .filter(|&t| ev(t).x < b_x + 1.0 * sp)
             .min_by(|&p, &q| dy(p).total_cmp(&dy(q)));
+        // a slur: from the note at its left end to the note at its right. Its end stands over
+        // (or under) the middle of its note's heads or, on the side its stem is, between
+        // that and the stem: the note is the one the end is by across the staff
+        let over = c.over();
+        let beside = |p: (usize, usize), x: f64| {
+            let e = ev(p);
+            let mid = (e.left() + e.right()) / 2.0;
+            let stem = (e.stem.as_ref())
+                .filter(|_| e.up == Some(over))
+                .map_or(mid, |s| s.x);
+            (mid.min(stem) - x).max(x - mid.max(stem)).max(0.0)
+        };
+        // of two voices' notes at one end, the one the end is nearer in height: a slur over its
+        // notes meets a note at its top (its highest head, or its stem's end), one under them at
+        // its foot
+        let outside = |p: (usize, usize), y: f64| {
+            let e = ev(p);
+            let ys = (e.heads.iter().map(|h| h.y)).chain(e.stem.iter().flat_map(|s| [s.y0, s.y1]));
+            let at = match over {
+                true => ys.fold(f64::MAX, f64::min),
+                false => ys.fold(f64::MIN, f64::max),
+            };
+            (y - at).abs()
+        };
+        // (one from the system before: the voice it left, by its note's stem, where that is known)
+        let name = names[si].clone();
+        let incoming = c.x0 < first_event - sp;
+        let from_stem = carry.slur_stems.get(&name).copied().flatten();
+        let unlike_from =
+            |p: (usize, usize)| incoming && from_stem.is_some() && ev(p).up != from_stem;
+        let best_r = (notes.iter().map(|&p| beside(p, c.x1))).fold(f64::MAX, f64::min);
+        let rights = notes
+            .iter()
+            .copied()
+            .filter(|&p| beside(p, c.x1) < best_r + 0.5 * sp)
+            .min_by(|&p, &q| {
+                unlike_from(p)
+                    .cmp(&unlike_from(q))
+                    .then(outside(p, c.yb).total_cmp(&outside(q, c.yb)))
+                    .then(beside(p, c.x1).total_cmp(&beside(q, c.x1)))
+            })
+            .unwrap();
+        let best = (notes.iter().map(|&p| beside(p, c.x0))).fold(f64::MAX, f64::min);
+        let lefts = notes
+            .iter()
+            .copied()
+            .filter(|&p| beside(p, c.x0) < best + 0.5 * sp)
+            .min_by(|&p, &q| {
+                outside(p, c.ya)
+                    .total_cmp(&outside(q, c.ya))
+                    .then(beside(p, c.x0).total_cmp(&beside(q, c.x0)))
+            })
+            .unwrap();
         // a tie that lands on no note (laissez vibrer): the note is left to ring (`-lv`)
         if let Some(a) = a {
             let later = notes.iter().any(|&u| ev(u).x > ev(a).x + 0.5 * sp);
@@ -2614,62 +2667,23 @@ fn read_system(
                 curve_doubts.push((bn.0, si, bn.1, crate::doubt::TIE_ENDS));
             }
         }
+        // a small note's curve to a note of full size is the slur of a grace note to the note
+        // it leads to, never a tie: the note at the curve's right end or, where the curve is too
+        // short to reach one, the next (small notes all through are a part printed small)
+        if ev(lefts).grace.is_some() && !incoming && c.x1 < right - sp {
+            let at = notes.iter().position(|&p| p == lefts).unwrap();
+            let next = (notes.get(at + 1).copied())
+                .filter(|&p| p.0 == lefts.0 && ev(p).left() - c.x1 < 2.0 * sp);
+            let to = Some(rights).filter(|&r| r != lefts).or(next);
+            if let Some(to) = to.filter(|&t| ev(t).grace.is_none()) {
+                per_bar[lefts.0][si][lefts.1].slur_open += 1;
+                per_bar[to.0][si][to.1].slur_close += 1;
+                continue;
+            }
+        }
         if c.x1 - c.x0 < 1.2 * sp {
             continue; // a mark too small to be a slur
         }
-        // a slur: from the note at its left end to the note at its right. Its end stands over
-        // (or under) the middle of its note's heads or, on the side its stem is, between
-        // that and the stem: the note is the one the end is by across the staff
-        let over = c.over();
-        let beside = |p: (usize, usize), x: f64| {
-            let e = ev(p);
-            let mid = (e.left() + e.right()) / 2.0;
-            let stem = (e.stem.as_ref())
-                .filter(|_| e.up == Some(over))
-                .map_or(mid, |s| s.x);
-            (mid.min(stem) - x).max(x - mid.max(stem)).max(0.0)
-        };
-        // of two voices' notes at one end, the one the end is nearer in height: a slur over its
-        // notes meets a note at its top (its highest head, or its stem's end), one under them at
-        // its foot
-        let outside = |p: (usize, usize), y: f64| {
-            let e = ev(p);
-            let ys = (e.heads.iter().map(|h| h.y)).chain(e.stem.iter().flat_map(|s| [s.y0, s.y1]));
-            let at = match over {
-                true => ys.fold(f64::MAX, f64::min),
-                false => ys.fold(f64::MIN, f64::max),
-            };
-            (y - at).abs()
-        };
-        // (one from the system before: the voice it left, by its note's stem, where that is known)
-        let name = names[si].clone();
-        let incoming = c.x0 < first_event - sp;
-        let from_stem = carry.slur_stems.get(&name).copied().flatten();
-        let unlike_from =
-            |p: (usize, usize)| incoming && from_stem.is_some() && ev(p).up != from_stem;
-        let best_r = (notes.iter().map(|&p| beside(p, c.x1))).fold(f64::MAX, f64::min);
-        let rights = notes
-            .iter()
-            .copied()
-            .filter(|&p| beside(p, c.x1) < best_r + 0.5 * sp)
-            .min_by(|&p, &q| {
-                unlike_from(p)
-                    .cmp(&unlike_from(q))
-                    .then(outside(p, c.yb).total_cmp(&outside(q, c.yb)))
-                    .then(beside(p, c.x1).total_cmp(&beside(q, c.x1)))
-            })
-            .unwrap();
-        let best = (notes.iter().map(|&p| beside(p, c.x0))).fold(f64::MAX, f64::min);
-        let lefts = notes
-            .iter()
-            .copied()
-            .filter(|&p| beside(p, c.x0) < best + 0.5 * sp)
-            .min_by(|&p, &q| {
-                outside(p, c.ya)
-                    .total_cmp(&outside(q, c.ya))
-                    .then(beside(p, c.x0).total_cmp(&beside(q, c.x0)))
-            })
-            .unwrap();
         if incoming {
             // it comes from the system before (else it is a tie's second half)
             if let Some(k) = slurs_in.get_mut(&name).filter(|k| **k > 0) {
