@@ -52,3 +52,16 @@ V: c5/00
 P.1: c5/128 d5/256 e5/256 f5/64 g5/32 a5/16 b5/8 c6/4 c6/2 c6/1 c6/0
 P.2: R
 Cl: d5/0-invturn e5/1-delayedturn f5/1-shake
+
+# What a MuseScore export holds that the format once could not say: a fermata on a whole bar's
+# rest, a note with no head, a hollow head, a silent cue note, an accidental in square brackets,
+# a trill's wavy line, slurs that cross (named), a pedal mark left open and taken up again, a
+# note that lasts a share of its written value.
+bar 6
+time 2/4
+time P 2/4
+V: R-fermata
+P.1: g4/8-head:hollow b4??-cue:silent c5/8*2/3 d5-head:none e5
+P.1/2: e4/4-trline f4/8-trstart g4-trstop
+P.2: \ped c3/8( \ped:discontinue e3(2 \ped:resume g3) c4)2 \ped*
+Cl: R-fermatabelow

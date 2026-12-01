@@ -303,7 +303,7 @@ def time_of(t):
     return total
 
 
-def check_part(part, pid, rep, irregular, instruments):
+def check_part(part, pid, rep, irregular, instruments, shares=False):
     errs = []
     bars = mx.bars_of(part, errs, f"part {pid}")
     for e in errs:
@@ -430,7 +430,8 @@ def check_part(part, pid, rep, irregular, instruments):
             wr = mx.written(el)
             if wr is not None and not grace and el.find("rest") is None or wr is not None and rest and not grace:
                 if wr != e.dur and not (rest and el.find("rest").get("measure") == "yes"):
-                    rep.err("length", f"{w}: a note of <duration> {e.dur} quarters written "
+                    # (a note the .fmn says lasts a share of its value, `/8*2/3`, is meant so)
+                    (rep.note if shares else rep.err)("length", f"{w}: a note of <duration> {e.dur} quarters written "
                                       f"{el.findtext('type')}{'.' * len(el.findall('dot'))}"
                                       f"{' in a tuplet' if el.find('time-modification') is not None else ''} "
                                       f"({wr})")
@@ -443,7 +444,8 @@ def check_part(part, pid, rep, irregular, instruments):
             # ties
             ties = {t.get("type") for t in el.findall("tie")}
             tieds = {t.get("type") for n in el.findall("notations") for t in n.findall("tied")} - {"let-ring"}
-            if ties - {"let-ring"} != tieds:
+            # (a cue note does not sound: it has a tie's curve and no <tie>)
+            if ties - {"let-ring"} != tieds and not (el.find("cue") is not None and not ties):
                 rep.err("tie", f"{w}: <tie> {sorted(ties)} with <tied> {sorted(tieds)} on {pit}")
             if "stop" in ties:
                 ties_all.append(("stop", pit, (bi, e.at), e.voice, w, None))
@@ -659,10 +661,14 @@ def check(path, fmn=False):
         return rep
     shape(root, rep)
     irregular = set()
+    shares = False
     if fmn:
         f = os.path.splitext(path)[0] + ".fmn"
         if os.path.exists(f):
             for line in open(f, encoding="utf-8"):
+                # a voice's line with a length that is a share of its value (`c5/8*2/3`)
+                if re.match(r"\S+:\s", line) and re.search(r"/\d+\.*\*\d", line.split("#")[0]):
+                    shares = True
                 m = re.match(r"bar (\S+)\s+(.*)", line)
                 if m and re.search(r"\b(pickup|short|free)\b", m.group(2).split("#")[0]):
                     irregular.add(m.group(1))
@@ -676,7 +682,7 @@ def check(path, fmn=False):
         for mi in sp.findall("midi-instrument"):
             if mi.get("id") not in instruments:
                 rep.err("instrument", f"<midi-instrument id={mi.get('id')!r}> is no score-instrument")
-        bars = check_part(part, part.get("id"), rep, irregular, instruments)
+        bars = check_part(part, part.get("id"), rep, irregular, instruments, shares)
         ns = [b.number for b in bars]
         if numbers is None:
             numbers = ns
