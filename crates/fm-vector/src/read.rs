@@ -437,7 +437,17 @@ fn read_pass(
         )
         .map_err(|u| at(u.0))?;
         // the parts the page does not tell apart here: their bars are left as rests
-        let doubted: Vec<usize> = told.map(|t| t.doubted).unwrap_or_default();
+        // (a short system whose staves fit no choice of the parts at all: which parts it shows
+        // is not known, so none of its bars is told)
+        let fits_none = sys.staves.len() < all_names.len() && told.is_none() && shown[si].is_none();
+        let doubted: Vec<usize> = match fits_none {
+            true => (0..parts.len()).collect(),
+            false => told.map(|t| t.doubted).unwrap_or_default(),
+        };
+        let why = |staff: &str| match fits_none {
+            true => crate::shown::why_unfit(staff),
+            false => crate::shown::why(staff, &doubted, &parts),
+        };
         let clefs_before = carry.clef.clone();
         if !doubted.is_empty() {
             let staves: Vec<String> = (doubted.iter())
@@ -445,7 +455,7 @@ fn read_pass(
                 .collect();
             let bars = read.leave_untold(&staves, &carry.unread);
             if !carry.partial && !bars.is_empty() {
-                return Err(at(crate::shown::why(&staves[0], &doubted, &parts)));
+                return Err(at(why(&staves[0])));
             }
             carry
                 .unread
@@ -454,7 +464,7 @@ fn read_pass(
                 untold.extend(staves.iter().map(|staff| Unread {
                     bar,
                     staff: staff.clone(),
-                    why: format!("bar {bar}, {}", crate::shown::why(staff, &doubted, &parts)),
+                    why: format!("bar {bar}, {}", why(staff)),
                     place: None,
                     beside: Vec::new(),
                 }));

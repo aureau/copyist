@@ -26,6 +26,7 @@
 //! know, is refused.
 
 mod between;
+mod choir;
 mod columns;
 mod cues;
 mod dashes;

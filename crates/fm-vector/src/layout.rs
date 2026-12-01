@@ -100,11 +100,13 @@ pub fn parts(pages: &[Page], systems: &[System]) -> Vec<Part> {
     let n = full.staves.len();
     let pg = &pages[full.page];
     let shapes = shapes_of(pg, &full.staves);
-    // words under a staff anywhere in the score make it a voice
+    // words under a staff in some system make it a voice (a line of them, not the odd "dol."
+    // an instrument's staff has here and there)
     let mut sung = vec![0usize; n];
     for s in systems.iter().filter(|s| s.staves.len() == n) {
         for i in 0..n {
-            sung[i] += words_under(&pages[s.page], &s.staves[i], s.staves.get(i + 1));
+            let here = words_under(&pages[s.page], &s.staves[i], s.staves.get(i + 1));
+            sung[i] = sung[i].max(here);
         }
     }
     let names = printed_names(pg, &full.staves, &shapes);
@@ -159,9 +161,13 @@ fn shapes_of(pg: &Page, staves: &[Staff]) -> Vec<Vec<usize>> {
         }
     }
     // a group of more than two: its last two the piano, the staves above parts of their own
+    // (where a brace is drawn, the two it holds: `choir.rs`)
+    let braced = crate::choir::braced(pg, staves);
     let mut shapes: Vec<Vec<usize>> = Vec::new();
     for g in groups {
-        if g.len() > 2 {
+        if let Some(pairs) = &braced {
+            shapes.extend(crate::choir::split(&g, pairs));
+        } else if g.len() > 2 {
             for &i in &g[..g.len() - 2] {
                 shapes.push(vec![i]);
             }
@@ -419,6 +425,42 @@ mod tests {
         // two staves that are no piano's fit no parts of these
         let two = [staff(10.0), staff(40.0)];
         assert!(parts_shown(&pg, &two, &parts, true).is_empty());
+    }
+
+    #[test]
+    fn a_staff_is_a_voice_by_a_line_of_words_not_by_words_here_and_there() {
+        // two staves, not joined; under the top one `words` words of four letters
+        let page = |words: usize| {
+            let mut letters = Vec::new();
+            for w in 0..words {
+                for k in 0..4 {
+                    letters.push(Letter {
+                        ch: 'a',
+                        x0: 30.0 + 12.0 * w as f64 + k as f64,
+                        x1: 31.0 + 12.0 * w as f64 + k as f64,
+                        base: 17.0,
+                        size: 2.0,
+                        run: w,
+                    });
+                }
+            }
+            Page {
+                width: 120.0,
+                letters,
+                ..Page::default()
+            }
+        };
+        let sys = |page: usize| System {
+            page,
+            staves: vec![staff(10.0), staff(30.0)],
+        };
+        // two words in each of two systems (an instrument's "dol.", "cresc."): no voice
+        let parts2 = parts(&[page(2), page(2)], &[sys(0), sys(1)]);
+        assert_eq!(parts2[0].kind, Kind::Other);
+        // four in one system: a voice
+        let parts4 = parts(&[page(4), page(0)], &[sys(0), sys(1)]);
+        assert_eq!(parts4[0].kind, Kind::Voice);
+        assert_eq!(parts4[1].kind, Kind::Other);
     }
 
     #[test]

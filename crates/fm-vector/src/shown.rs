@@ -340,6 +340,13 @@ pub(crate) fn why(staff: &str, doubted: &[usize], parts: &[Part]) -> String {
     )
 }
 
+/// Why a short system's bars are left unread when its staves fit none of the score's parts.
+pub(crate) fn why_unfit(staff: &str) -> String {
+    format!(
+        "{staff}: its system leaves staves out, and its staves fit no choice of the score's parts"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
