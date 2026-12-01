@@ -95,7 +95,7 @@ pub struct Curve {
 }
 
 impl Curve {
-    fn of(p: &BezPath) -> Curve {
+    pub(crate) fn of(p: &BezPath) -> Curve {
         let b = p.bounding_box();
         let (mut a, mut z) = (Point::new(f64::MAX, 0.0), Point::new(f64::MIN, 0.0));
         for el in p.elements() {
@@ -124,6 +124,13 @@ impl Curve {
     /// Whether it arches upwards (a slur over its notes): its ends stand lower than its middle.
     pub fn over(&self) -> bool {
         (self.ya + self.yb) / 2.0 > (self.y0 + self.y1) / 2.0
+    }
+
+    /// Whether its two ends stand at one height (within a tenth of a staff space), as a tie's
+    /// do: a slur between notes of two pitches slants, and so does the half of a slur that
+    /// runs off a system's end.
+    pub fn level(&self, sp: f64) -> bool {
+        (self.ya - self.yb).abs() < 0.1 * sp
     }
 }
 

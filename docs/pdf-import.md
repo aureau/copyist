@@ -192,12 +192,27 @@ tell the voices apart. A small note that the bar needs, or that leads to
 nothing, is a cue note in either voice. A rest standing out between two
 staves of a part, where its staff's bar does not add up, goes to the staff
 beside if both then do. A barline that only closes a break in the staff
-lines (a coda set apart on the line) ends no bar. A tie whose next note has
-an accidental of its own at its place is a slur; a curve run off a system
-that the next system does not take up as a tie (no note at its place) is
-taken out of the system before. Of two voices' notes at a slur's end, the
-one stemmed like the note at its other end (or, coming from the system
-before, like the note it left) is taken, then the one nearer its height.
+lines (a coda set apart on the line) ends no bar.
+
+A curve keeps how high its two ends stand, and that says most of what it
+is. A slur's end is the note it stands over or under: over the middle of
+the note's heads or, on the side the stem points to, between that and the
+stem. Of two voices' notes there, it is the one whose top (its highest head
+or its stem's end; its foot, for a slur under the notes) the end is nearest;
+for a slur coming from the system before, the one stemmed like the note it
+left. An end by no note of its staff, or a staff space nearer a note of the
+part's other staff, is that staff's note: a slur from one hand to the
+other. A tie's two ends stand at one height, over its head if it arches
+upwards and under it if it hangs: a curve between two notes of one pitch
+that slants is a slur, and so is one whose tie the voices give no note to
+land on (the next note has an accidental of its own, or other notes of the
+voice come between), unless it ends by its heads as a tie's does. Over a
+system's end a level curve is a tie's half and a slanting one a slur's; a
+tie the next system does not take up (no note at its place) is taken out of
+the system before. A small note's curve to a note of full size is a grace
+note's slur, however short. One thing the page does not tell: a slur
+between two neighbouring notes of one pitch is drawn as a tie is, and is
+read as one.
 
 ## Measured
 
