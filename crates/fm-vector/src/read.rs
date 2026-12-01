@@ -1707,7 +1707,13 @@ fn spaced(
             read: voices[i].as_ref().ok().map(|v| &v[..]),
         })
         .collect();
-    let solved = crate::spacing::solve(&staves, sp, len, sides.1);
+    let mut solved = crate::spacing::solve(&staves, sp, len, sides.1);
+    // (a dot two voices' notes share: solved once for each way it may be given out)
+    if matches!(solved, Err(e) if e == crate::spacing::UNSURE) {
+        if let Some(one) = crate::dotways::solve(&staves, sp, len, sides.1) {
+            solved = Ok(one);
+        }
+    }
     let Ok(mut solved) = solved else {
         return none;
     };
