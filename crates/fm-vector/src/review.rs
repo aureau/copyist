@@ -314,12 +314,21 @@ impl Build<'_> {
         let labels = s.map_or_else(Vec::new, |s| options::labels(s, &opts));
         let fmn = &self.r.fmn;
         let mut choices: Vec<Choice> = Vec::new();
-        for ((lines, from), label) in opts.choices.iter().zip(labels) {
-            let rewrite = vec![bar_text(fmn, bar, staff, lines)];
-            // (a reading the score would not compile with is no answer)
-            if !latent && !compiles(fmn, &rewrite) {
+        for (k, ((lines, from), label)) in opts.choices.iter().zip(labels).enumerate() {
+            // (a read bar's slurs go on into the bars beside it: kept where they can be)
+            let slurred = match (latent, s, opts.readings.get(k)) {
+                (true, Some(s), Some(vs)) => options::lines_slurred(vs, staff, s),
+                _ => None,
+            };
+            let ways = slurred.iter().chain(std::iter::once(lines));
+            // (a reading the score would not compile with is no answer, asked or offered for a
+            // flagged bar; readings that would engrave alike are one already: `options::of`)
+            let Some(rewrite) = ways
+                .map(|ls| vec![bar_text(fmn, bar, staff, ls)])
+                .find(|rw| compiles(fmn, rw))
+            else {
                 continue;
-            }
+            };
             let label = match (*from, latent) {
                 ("as read", _) => format!("As read: {label}"),
                 _ => label,
@@ -908,5 +917,38 @@ P.1: R
         assert_eq!(options::length_words(Q::new(3, 2)), "dotted quarter");
         assert_eq!(options::length_words(Q::new(1, 3)), "eighth (in a tuplet)");
         assert_eq!(options::pitch_words(31, 1), "F#4");
+    }
+    #[test]
+    fn a_flagged_bars_choices_are_only_those_that_compile() {
+        let latent_of = |break_it: bool| {
+            let mut reading = read_kept(PDF).unwrap();
+            // bar 4's upper staff read with a doubt settled: its other readings are latent
+            let s = reading.seen.get_mut(&(4, "P.1".to_string())).unwrap();
+            s.events[0].doubts.push("a doubt settled");
+            if break_it {
+                // (a score no rewrite of bar 4 compiles: a voice line bar 5 has no room for)
+                reading.fmn = reading.fmn.replace(
+                    "bar 5
+",
+                    "bar 5
+P.2/2: c3/1 c3/1
+",
+                );
+            }
+            review_of(reading, Vec::new()).latent
+        };
+        let latent = latent_of(false);
+        assert_eq!(latent.len(), 1, "{latent:?}");
+        let q = &latent[0];
+        assert_eq!((q.bar.as_str(), q.staves[0].as_str()), ("4", "P.1"));
+        assert!(!q.choices.is_empty() && q.choices.len() <= options::MOST);
+        let fmn = read_kept(PDF).unwrap().fmn;
+        for c in &q.choices {
+            let text = fm_transcribe::replace_bars(&fmn, &c.rewrite).unwrap();
+            assert!(fm_transcribe::compile(&text).is_ok(), "{c:?}");
+            assert_ne!(text, fmn);
+        }
+        // none compiles: the bar has no choice to offer, and is not offered
+        assert!(latent_of(true).is_empty());
     }
 }

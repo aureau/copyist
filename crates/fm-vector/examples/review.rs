@@ -39,14 +39,16 @@ fn main() {
         }
         let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}={n}")).collect();
         let choices: usize = review.questions.iter().map(|q| q.choices.len()).sum();
+        let latent: usize = review.latent.iter().map(|q| q.choices.len()).sum();
         println!(
-            "questions {}\tunread {}\tlatent {}\tchoices {}\tms {}\t{}",
+            "questions {}\tunread {}\tlatent {}\tchoices {}\tms {}\t{}\tlatent choices {}",
             review.questions.len(),
             review.reading.unread.len(),
             review.latent.len(),
             choices,
             t.elapsed().as_millis(),
-            kinds.join(" ")
+            kinds.join(" "),
+            latent
         );
         return;
     }

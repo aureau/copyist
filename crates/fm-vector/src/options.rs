@@ -458,7 +458,13 @@ fn lengths(events: &[Ev]) -> Vec<(Vec<Ev>, u8, &'static str)> {
 
 /// A reading's lines as the format writes them, its marks and lines across bars left off (the
 /// notes alone are asked about), or None where it cannot be written or does not fill the bar.
-fn lines(vs: &[Vec<Ev>], name: &str, seen: &Seen, check_len: bool) -> Option<Vec<String>> {
+fn lines(
+    vs: &[Vec<Ev>],
+    name: &str,
+    seen: &Seen,
+    check_len: bool,
+    slurs: bool,
+) -> Option<Vec<String>> {
     let plain: Vec<Vec<Ev>> = (vs.iter())
         .map(|v| {
             (v.iter())
@@ -467,8 +473,10 @@ fn lines(vs: &[Vec<Ev>], name: &str, seen: &Seen, check_len: bool) -> Option<Vec
                     e.before.clear();
                     e.after.clear();
                     e.dynamic = None;
-                    e.slur_open = 0;
-                    e.slur_close = 0;
+                    if !slurs {
+                        e.slur_open = 0;
+                        e.slur_close = 0;
+                    }
                     e.tied.clear();
                     e.held.clear();
                     e.tie_close.clear();
@@ -518,7 +526,13 @@ fn lines(vs: &[Vec<Ev>], name: &str, seen: &Seen, check_len: bool) -> Option<Vec
 
 /// A reading's lines as [`of`] writes its options.
 pub fn lines_of(vs: &[Vec<Ev>], name: &str, seen: &Seen) -> Option<Vec<String>> {
-    lines(vs, name, seen, false)
+    lines(vs, name, seen, false, false)
+}
+
+/// [`lines_of`] with the reading's slurs kept: a read bar's slurs run on into the bars beside it,
+/// and a rewrite of it without them would leave theirs open (`review.rs`).
+pub fn lines_slurred(vs: &[Vec<Ev>], name: &str, seen: &Seen) -> Option<Vec<String>> {
+    lines(vs, name, seen, false, true)
 }
 
 /// A bar's options: each reading's lines and where it came from, and the box (page points)
@@ -655,7 +669,7 @@ pub fn of(seen: &Seen, name: &str, not: Option<&[String]>) -> Options {
         sounds.push(sound(vs, seen.fifths));
     }
     for c in &cands {
-        let Some(ls) = lines(&c.voices, name, seen, !c.read) else {
+        let Some(ls) = lines(&c.voices, name, seen, !c.read, false) else {
             continue;
         };
         if choices.iter().any(|(o, _)| *o == ls) || not.is_some_and(|n| n == ls) {
