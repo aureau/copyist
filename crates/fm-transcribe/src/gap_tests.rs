@@ -185,3 +185,46 @@ fn an_accidental_in_square_brackets() {
     assert_eq!(bracketed.count(), 1);
     assert!(err("bar 1\nV: c5???/1\n").contains("square brackets"));
 }
+
+#[test]
+fn a_trill_with_its_wavy_line() {
+    // MuseScore, a trill line over one note:
+    //   <notations><ornaments><trill-mark/><wavy-line type="start" number="1"/>
+    //   <wavy-line type="stop" number="1"/></ornaments></notations>
+    let x = ok("bar 1\nV: c5/1-trline\n");
+    assert!(notes(&x)[0].contains(
+        "<notations><ornaments><trill-mark/><wavy-line type=\"start\" number=\"1\"/><wavy-line type=\"stop\" number=\"1\"/></ornaments></notations>"
+    ));
+    // one that runs on: the start on the trilled note, and on the note it ends over
+    //   <notations><ornaments><wavy-line type="stop" number="1"/></ornaments></notations>
+    let x = ok("bar 1\nV: c5/2-trstart~ c5/4 d5/4-trstop\n");
+    let n = notes(&x);
+    assert!(n[0]
+        .contains("<ornaments><trill-mark/><wavy-line type=\"start\" number=\"1\"/></ornaments>"));
+    assert!(!n[1].contains("wavy-line"));
+    assert!(n[2].contains(
+        "<notations><ornaments><wavy-line type=\"stop\" number=\"1\"/></ornaments></notations>"
+    ));
+    // over a barline; a new trill on the note the last one's line ends over; `-tr` stays bare
+    let x =
+        ok("bar 1\nV: c5/1-trstart~\nbar 2\nV: c5/2 d5/4-trstop-trstart e5/4-trstop-tr\n");
+    let n = notes(&x);
+    assert_eq!(x.matches("<wavy-line type=\"start\"").count(), 2);
+    assert_eq!(x.matches("<wavy-line type=\"stop\"").count(), 2);
+    assert!(n[2].contains(
+        "<ornaments><wavy-line type=\"stop\" number=\"1\"/><trill-mark/><wavy-line type=\"start\" number=\"1\"/></ornaments>"
+    ));
+    assert!(n[3]
+        .contains("<ornaments><wavy-line type=\"stop\" number=\"1\"/><trill-mark/></ornaments>"));
+    // two lines open at once in a part take a number each
+    let x = ok("bar 1\nP.1: c5/2-trstart d5/2-trstop\nP.2: c3/2-trstart d3/2-trstop\n");
+    assert!(x.contains("<wavy-line type=\"start\" number=\"1\"/>"));
+    assert!(x.contains("<wavy-line type=\"start\" number=\"2\"/>"));
+    assert!(x.contains("<wavy-line type=\"stop\" number=\"2\"/>"));
+    // what cannot be: a line never ended, an end with no line, two trills on a note, a rest
+    assert!(err("bar 1\nV: c5/1-trstart\n").contains("never ends"));
+    assert!(err("bar 1\nV: c5/1-trstop\n").contains("never began"));
+    assert!(err("bar 1\nV: c5/2-trstart c5/2-trstart\n").contains("is open"));
+    assert!(err("bar 1\nV: c5/1-tr-trline\n").contains("one trill a note"));
+    assert!(err("bar 1\nV: r/1-trline\n").contains("on a note"));
+}

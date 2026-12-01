@@ -763,6 +763,8 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-fermatabelow` `-shortfermata` `-longfermata` | a fermata under the note; the angled one; the square one |
 | `-caesura` `-spiccato` `-portato` `-stress` `-unstress` `-softaccent` `-scoop` `-plop` `-doit` `-falloff` | more articulations (`-portato`: dots under a slur, MusicXML's detached-legato) |
 | `-invturn` `-delayedturn` `-shake` `-schleifer` `-haydn` | more ornaments |
+| `-trline` | a trill with its wavy line, as long as the note (`c5/1-trline`): MusicXML's `<trill-mark/>` and a `<wavy-line>` that starts and stops on the note, as MuseScore writes a trill line over one note |
+| `-trstart` `-trstop` | a trill whose wavy line runs on over later notes: `-trstart` on the note with the trill sign, `-trstop` on the note the line ends over (`c5/2-trstart~ c5/4 d5/4-trstop`). `-trstop` ends its own voice's open line, else one another voice of its part opened; a line may end in a later bar, and one never ended is refused, as a hairpin is |
 | `-upbow` `-downbow` `-open` `-stopped` `-snap` `-thumb` | a string part's marks: the bowings, an open string (o), stopped (+), a snap pizzicato, thumb position |
 | `-harm` | a natural harmonic (the small circle over the note) |
 | `<d4 g4>/4-aharm` | an artificial harmonic, written as its chord: the stopped note, then the note touched (drawn as a diamond), then the sounding note if it is printed too |

@@ -180,6 +180,13 @@ struct NoteEv {
     head_fill: Option<bool>,
     /// Printed small (a cue note: `<type size="cue">`), the time it takes still its own.
     cue: bool,
+    /// A trill's wavy line: one starts here (after the trill sign), one that started on an
+    /// earlier note ends here, or one is this note's own, from it to its end (`-trline`).
+    wavy_start: bool,
+    wavy_stop: bool,
+    wavy_whole: bool,
+    /// The numbers of the wavy line that starts here and of the one that ends here.
+    wavy_nums: (u8, u8),
     /// A cue note: small and not played (`-cue:silent`, MusicXML's `<cue/>`).
     silent: bool,
     slur_starts: u32,
@@ -1414,6 +1421,11 @@ const ORNAMENTS: &[&str] = &[
     "haydn",
 ];
 
+/// Whether a note has its trill sign already.
+fn has_trill(ev: &NoteEv) -> bool {
+    ev.articulations.iter().any(|a| a == "trill-mark")
+}
+
 fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut base: Option<(u32, u32)> = None;
@@ -1662,6 +1674,10 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
             notehead: None,
             head_fill: None,
             cue: false,
+            wavy_start: false,
+            wavy_stop: false,
+            wavy_whole: false,
+            wavy_nums: (1, 1),
             silent: false,
             slur_starts: 0,
             slur_stops: 0,
@@ -1802,6 +1818,28 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                         cs = r;
                     }
                 }
+            } else if let Some((w, r)) = ["-trline", "-trstart", "-trstop"]
+                .iter()
+                .find_map(|w| Some((*w, cs.strip_prefix(w)?)))
+                .filter(|(_, r)| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
+            {
+                // a trill with its wavy line: over this note alone (`-trline`), or from this
+                // note (`-trstart`) to the end of a later one (`-trstop`)
+                if !matches!(ev.kind, Kind::Pitches(_)) {
+                    bail!("{t}: a trill's line starts and ends on a note");
+                }
+                match w {
+                    "-trline" => ev.wavy_whole = true,
+                    "-trstart" => ev.wavy_start = true,
+                    _ => ev.wavy_stop = true,
+                }
+                if (ev.wavy_whole && ev.wavy_start) || (w != "-trstop" && has_trill(&ev)) {
+                    bail!("{t}: one trill a note (-tr, -trline or -trstart)");
+                }
+                if w != "-trstop" {
+                    ev.articulations.push("trill-mark".to_owned());
+                }
+                cs = r;
             } else if let Some(r) = cs.strip_prefix("-gliss") {
                 ev.gliss_start = true;
                 cs = r;
@@ -1900,6 +1938,9 @@ fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Result<Vec<Ite
                     }
                     _ => bail!("{t}: `-` must be followed by a mark"),
                 };
+                if name == "trill-mark" && has_trill(&ev) {
+                    bail!("{t}: one trill a note (-tr, -trline or -trstart)");
+                }
                 // one turn, however many accidentals it carries
                 if !(name == "turn" && ev.articulations.iter().any(|a| a == "turn")) {
                     ev.articulations.push(name.to_owned());
@@ -2095,6 +2136,9 @@ struct PlaceState {
     verse_langs: BTreeMap<(String, u32), String>,
     lyric_state: LyricState,
     glisses: BTreeMap<VoiceKey, i64>,
+    /// The trills' wavy lines open, per voice: the note each started on, and its bar's number.
+    trills: BTreeMap<VoiceKey, (MarkId, i64)>,
+    trill_pairs: Vec<Span>,
     octaves: BTreeMap<(String, u8), (i8, i64)>,
     voice_octaves: BTreeMap<VoiceKey, (i8, i64)>,
     percussion: BTreeMap<(String, u8), bool>,
@@ -2161,6 +2205,8 @@ impl PlaceState {
             verse_langs,
             lyric_state,
             glisses,
+            trills: BTreeMap::new(),
+            trill_pairs: Vec::new(),
             octaves,
             voice_octaves,
             percussion,
@@ -2199,6 +2245,8 @@ fn place_bars(
         verse_langs,
         lyric_state,
         glisses,
+        trills,
+        trill_pairs,
         octaves,
         voice_octaves,
         percussion,
@@ -2358,6 +2406,10 @@ fn place_bars(
                         notehead: None,
                         head_fill: None,
                         cue: false,
+                        wavy_start: false,
+                        wavy_stop: false,
+                        wavy_whole: false,
+                        wavy_nums: (1, 1),
                         silent: false,
                         slur_starts: 0,
                         slur_stops: 0,
@@ -2401,9 +2453,38 @@ fn place_bars(
             let items = doc.bars[bi].voices[vk].clone();
             // what the voice lasts in the bar: a tie out of its last note ends in the next bar
             let total = lengths.iter().find(|l| l.0 == *vk).map(|l| l.1);
-            for item in &items {
+            for (ii, item) in items.iter().enumerate() {
                 let Item::Note(n) = item else { continue };
                 let ev = &mut doc.notes[*n];
+                // a trill's wavy line ends (its own voice's, else one another voice of its
+                // part opened), and one starts
+                let here: MarkId = (bi, vk.clone(), ii);
+                if ev.wavy_stop {
+                    let other = || trills.keys().find(|k| k.0 == vk.0).cloned();
+                    let from = if trills.contains_key(vk) {
+                        Some(vk.clone())
+                    } else {
+                        other()
+                    };
+                    let Some((from, _)) = from.and_then(|k| trills.remove(&k)) else {
+                        bail!(
+                            "bar {number}, line {}: a trill's line ends (-trstop) that never began (-trstart)",
+                            ev.line
+                        );
+                    };
+                    trill_pairs.push((from, here.clone()));
+                }
+                if ev.wavy_whole {
+                    trill_pairs.push((here.clone(), here.clone()));
+                }
+                if ev.wavy_start {
+                    if let Some((_, b)) = trills.insert(vk.clone(), (here, number)) {
+                        bail!(
+                            "bar {number}, line {}: a trill's line starts (-trstart) while the one from bar {b} is open (-trstop ends it)",
+                            ev.line
+                        );
+                    }
+                }
                 // a glissando lands on the voice's next note
                 if ev.grace.is_none() && ev.kind != Kind::Space {
                     if let Some(from_bar) = glisses.remove(vk) {
@@ -2564,6 +2645,8 @@ fn finish_place(doc: &mut Doc, st: PlaceState, warnings: &mut Vec<String>) -> Re
         dash_pairs,
         dashes,
         glisses,
+        trills,
+        trill_pairs,
         octaves,
         voice_octaves,
         ..
@@ -2629,13 +2712,21 @@ fn finish_place(doc: &mut Doc, st: PlaceState, warnings: &mut Vec<String>) -> Re
             vk.2
         );
     }
+    if let Some((vk, (_, b))) = trills.into_iter().next() {
+        bail!(
+            "a trill's line in {}.{}/{} from bar {b} never ends (-trstop)",
+            vk.0,
+            vk.1,
+            vk.2
+        );
+    }
     if let Some(((p, s), (_, b))) = octaves.into_iter().find(|(_, (o, _))| *o != 0) {
         bail!("an ottava on {p}.{s} from bar {b} is never closed (\\loco)");
     }
     if let Some(((p, s, v), (_, b))) = voice_octaves.into_iter().find(|(_, (o, _))| *o != 0) {
         bail!("an ottava on {p}.{s}/{v} from bar {b} is never closed (\\loco)");
     }
-    number_spans(doc, &slurs.pairs, &wedge_pairs, &dash_pairs)
+    number_spans(doc, &slurs.pairs, &wedge_pairs, &dash_pairs, &trill_pairs)
 }
 
 /// The numbers MusicXML tells apart a part's slurs, hairpins, lines of dashes, ottava lines
@@ -2648,6 +2739,7 @@ fn number_spans(
     slurs: &[(usize, usize)],
     wedges: &[Span],
     dashes: &[Span],
+    trills: &[Span],
 ) -> Result<()> {
     // where each note is written, and the glissandos (each from its note to its voice's next)
     let mut note_at: BTreeMap<usize, MarkId> = BTreeMap::new();
@@ -2686,6 +2778,14 @@ fn number_spans(
         if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
             doc.notes[a].slur_start_nums.push(*k);
             doc.notes[z].slur_stop_nums.push(*k);
+        }
+    }
+    // trills' wavy lines: the number on the note each starts on and on the one it ends on
+    let numbers = numbers_for(doc, trills, "trill lines")?;
+    for ((from, to), k) in trills.iter().zip(&numbers) {
+        if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
+            doc.notes[a].wavy_nums.0 = *k;
+            doc.notes[z].wavy_nums.1 = *k;
         }
     }
     let numbers = numbers_for(doc, &gliss, "glissandos")?;
@@ -5006,15 +5106,30 @@ fn write_note(
                 .tremolo
                 .map(|(k, ty)| format!("<tremolo type=\"{ty}\">{k}</tremolo>"))
                 .unwrap_or_default();
-            if orns.is_empty() && !trem.is_empty() {
-                let _ = write!(no, "<ornaments>{trem}</ornaments>");
+            // a trill's wavy line: the end of one from an earlier note first, then after the
+            // trill sign the start of this note's, and its end where it is this note's alone
+            let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
+            let wavy_end = if ev.wavy_stop {
+                wavy("stop", ev.wavy_nums.1)
+            } else {
+                String::new()
+            };
+            if orns.is_empty() && !(trem.is_empty() && wavy_end.is_empty()) {
+                let _ = write!(no, "<ornaments>{trem}{wavy_end}</ornaments>");
             }
             if !orns.is_empty() {
                 no.push_str("<ornaments>");
                 no.push_str(&trem);
+                no.push_str(&wavy_end);
                 // an accidental-mark belongs to the ornament before it: the turn's go right after the turn
                 for a in orns {
                     let _ = write!(no, "<{a}/>");
+                    if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
+                        no.push_str(&wavy("start", ev.wavy_nums.0));
+                    }
+                    if a == "trill-mark" && ev.wavy_whole {
+                        no.push_str(&wavy("stop", ev.wavy_nums.1));
+                    }
                     if a != "turn" {
                         continue;
                     }
