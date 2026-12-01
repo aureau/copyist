@@ -180,7 +180,7 @@ What was wrong, in the order mended (working set, slur ends right after each):
 | cause | right |
 | --- | --- |
 | as measured | 31,797 |
-| an end hung on the note inward of its own: it is by the note it stands over, at the heads' middle or the stem | 34,099 |
+| an end hung on the note inward of its own: it is by the note it stands over, at the heads' middle or the stem | 33,969 |
 | a tie that lands on no note dropped, and the slur it was with it (a figure back to its first note; F sharp to F natural) | 34,934 |
 | a grace note's slur too short to count | 35,400 |
 | a slanting curve between two notes of one pitch read as a tie | 35,581 |
