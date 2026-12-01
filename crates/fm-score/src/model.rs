@@ -120,58 +120,21 @@ pub struct NoteEv {
 /// What is worked out for a note from what the text says of it and of the notes around it
 /// (`place`): never said, and made anew whenever the notes are placed. `Score::derived[n]` is
 /// `Score::notes[n]`'s.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Derived {
     /// A glissando ends here.
     pub gliss_stop: bool,
-    /// The numbers of the glissando that ends here and of the one that starts here.
-    pub gliss_nums: (u8, u8),
     /// The octaves an ottava line over it moved its pitches by: it is printed that much lower
     /// (or higher) than it sounds.
     pub ottava: i8,
     /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
     /// the pitch written).
     pub unpitched: bool,
-    /// The numbers of the wavy line that starts here and of the one that ends here.
-    pub wavy_nums: (u8, u8),
-    /// The numbers its slurs take, unique among the slurs open at once in
-    /// the part (the reader pairs a part's slurs by number).
-    pub slur_start_nums: Vec<u8>,
-    pub slur_stop_nums: Vec<u8>,
-    /// The note continues a tie from the note before.
-    pub tie_stop: Vec<(char, i8, i8)>,
-    /// Those of `tie_stop` a tie held over other notes (`~~`) lands on: the note is a new one
-    /// in its voice's line, and takes a lyric token.
-    pub held_stop: Vec<(char, i8, i8)>,
-    /// The pitches a grace note's tie lands on here. The note is still a new one (it takes its
-    /// syllable and its accidental as any other): only the tie's end is written on it.
-    pub grace_tie_stop: Vec<(char, i8, i8)>,
     /// The syllables it sings, by verse, each with its place in its word.
     pub lyrics: BTreeMap<u32, Lyric>,
     pub beams: Vec<BeamMark>,
     pub stem: Option<&'static str>,
     pub accidentals: Vec<Option<(i8, bool)>>,
-}
-
-impl Default for Derived {
-    fn default() -> Derived {
-        Derived {
-            gliss_stop: false,
-            gliss_nums: (1, 1),
-            ottava: 0,
-            unpitched: false,
-            wavy_nums: (1, 1),
-            slur_start_nums: Vec::new(),
-            slur_stop_nums: Vec::new(),
-            tie_stop: Vec::new(),
-            held_stop: Vec::new(),
-            grace_tie_stop: Vec::new(),
-            lyrics: BTreeMap::new(),
-            beams: Vec::new(),
-            stem: None,
-            accidentals: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -390,8 +353,132 @@ pub type PitchKey = (char, i8, i8);
 /// A mark or a note where it is written: the bar (its place among the bars), the voice, and
 /// its place in the voice's line.
 pub type MarkId = (usize, VoiceKey, usize);
-/// What starts at one mark or note and ends at another (a slur, a hairpin, a line).
-pub type Span = (MarkId, MarkId);
+/// Two places as written: where something starts and where it ends.
+pub type MarkPair = (MarkId, MarkId);
+
+/// What a span is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanKind {
+    Slur,
+    Tie(TieWay),
+    Hairpin,
+    Dashes,
+    Ottava,
+    TrillLine,
+    Glissando,
+}
+
+/// How a tie reaches the note it lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TieWay {
+    /// Onto the next note (`~`): its voice's, or where the voice does not go on with the
+    /// pitch, another voice's note that starts where the tied note ends.
+    Next,
+    /// Held over the notes that follow (`~~`): onto the part's next note of its pitch. The
+    /// note it lands on is a new one in its voice's line, and takes a lyric token.
+    Held,
+    /// Out of a grace note. The note it lands on is still a new one (it takes its syllable
+    /// and its accidental as any other): only the tie's end is written on it.
+    FromGrace,
+}
+
+/// One end of a span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Anchor {
+    /// A note or chord: its place in [`Score::notes`].
+    Note(usize),
+    /// One pitch of a note (a tie's end).
+    Pitch(usize, PitchKey),
+    /// A mark in a voice's line (a hairpin's, a line of dashes', an ottava's).
+    Mark(MarkId),
+}
+
+impl Anchor {
+    /// The note it is on, if it is on one.
+    pub fn note(&self) -> Option<usize> {
+        match self {
+            Anchor::Note(n) | Anchor::Pitch(n, _) => Some(*n),
+            Anchor::Mark(_) => None,
+        }
+    }
+}
+
+/// What starts at one note or mark and ends at another: a slur, a tie, a hairpin, a line of
+/// dashes, an ottava line, a trill's wavy line, a glissando. The pairing is made as the bars
+/// are placed; the number is MusicXML's, given once every span is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub kind: SpanKind,
+    pub start: Anchor,
+    /// `None`: it ends nowhere. (A compiled score has none such: the compiler refuses them.)
+    pub end: Option<Anchor>,
+    /// The number that tells it from the others of its kind open at once in its part.
+    pub number: u8,
+}
+
+/// Every span of a score, in the order they were paired, with where each starts and ends.
+#[derive(Debug, Clone, Default)]
+pub struct Spans {
+    list: Vec<Span>,
+    /// By note: the spans that start on it, and those that end on it, in the order paired.
+    starts: BTreeMap<usize, Vec<usize>>,
+    ends: BTreeMap<usize, Vec<usize>>,
+    /// By mark: the span it starts or ends.
+    marks: BTreeMap<MarkId, usize>,
+}
+
+impl Spans {
+    pub fn push(&mut self, kind: SpanKind, start: Anchor, end: Anchor) {
+        let i = self.list.len();
+        for (a, by_note) in [(&start, &mut self.starts), (&end, &mut self.ends)] {
+            match a {
+                Anchor::Note(n) | Anchor::Pitch(n, _) => by_note.entry(*n).or_default().push(i),
+                Anchor::Mark(id) => {
+                    self.marks.insert(id.clone(), i);
+                }
+            }
+        }
+        self.list.push(Span {
+            kind,
+            start,
+            end: Some(end),
+            number: 1,
+        });
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Span> {
+        self.list.iter()
+    }
+    /// Give the span at this place in the order paired its number.
+    pub fn set_number(&mut self, i: usize, number: u8) {
+        self.list[i].number = number;
+    }
+    /// The spans of a kind that start on a note, in the order paired.
+    pub fn starting(&self, note: usize, kind: SpanKind) -> impl Iterator<Item = &Span> {
+        let at = self.starts.get(&note).map_or(&[][..], Vec::as_slice);
+        at.iter()
+            .map(|&i| &self.list[i])
+            .filter(move |s| s.kind == kind)
+    }
+    /// The spans of a kind that end on a note, in the order paired.
+    pub fn ending(&self, note: usize, kind: SpanKind) -> impl Iterator<Item = &Span> {
+        let at = self.ends.get(&note).map_or(&[][..], Vec::as_slice);
+        at.iter()
+            .map(|&i| &self.list[i])
+            .filter(move |s| s.kind == kind)
+    }
+    /// Whether a tie that reaches its note one of these `ways` lands on this pitch of the note.
+    pub fn tied_into(&self, note: usize, pitch: PitchKey, ways: &[TieWay]) -> bool {
+        let at = self.ends.get(&note).map_or(&[][..], Vec::as_slice);
+        at.iter().map(|&i| &self.list[i]).any(|s| {
+            matches!(s.kind, SpanKind::Tie(w) if ways.contains(&w))
+                && s.end == Some(Anchor::Pitch(note, pitch))
+        })
+    }
+    /// The span a mark starts or ends.
+    pub fn of_mark(&self, id: &MarkId) -> Option<&Span> {
+        self.marks.get(id).map(|&i| &self.list[i])
+    }
+}
 /// A bar's line of words: its tokens and its line in the text.
 pub type LyricLine = (Vec<String>, usize);
 /// Per verse: the note with the last syllable, and whether it goes on.
@@ -490,8 +577,8 @@ pub struct Score {
     pub notes: Vec<NoteEv>,
     /// What placing worked out for each of `notes` ([`Derived`]), as far as they are placed.
     pub derived: Vec<Derived>,
-    /// The numbers of the ottava lines' marks where not 1 ([`number_spans`]).
-    pub octave_numbers: BTreeMap<MarkId, u8>,
+    /// What starts in one place and ends in another, as far as the bars are placed.
+    pub spans: Spans,
 }
 
 impl Score {

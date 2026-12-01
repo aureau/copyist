@@ -419,12 +419,14 @@ pub(crate) fn write(doc: &Score) -> Result<String> {
                             if d.at != pos {
                                 bail!("internal: a mark out of place");
                             }
-                            let number = doc.octave_numbers.get(&(bi, vk.clone(), ii));
-                            write_dir(&mut x, d, mv, staff, number.copied());
+                            // (the number of the hairpin, the line of dashes or the ottava
+                            // line it starts or ends)
+                            let span = doc.spans.of_mark(&(bi, vk.clone(), ii));
+                            write_dir(&mut x, d, mv, staff, span.map(|s| s.number));
                         }
                         Item::Note(n) => {
                             let ev = &doc.notes[*n];
-                            write_note(&mut x, (ev, &doc.derived[*n]), mv, staff, &dur, p, &drums)?;
+                            write_note(&mut x, (*n, doc), mv, staff, &dur, p, &drums)?;
                             pos = pos.add(ev.dur);
                         }
                     }
@@ -534,7 +536,8 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             );
         }
         DirKind::Wedge(w, k) => {
-            let number = if *k > 1 {
+            let k = number.unwrap_or(*k);
+            let number = if k > 1 {
                 format!(" number=\"{k}\"")
             } else {
                 String::new()
@@ -552,6 +555,7 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             let pl = if *above { "above" } else { "below" };
             let line = dashes
                 .map(|n| {
+                    let n = number.unwrap_or(n);
                     format!(
                         "<direction-type><dashes type=\"start\" number=\"{n}\"/></direction-type>"
                     )
@@ -564,6 +568,7 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             );
         }
         DirKind::DashesStop(n, above) => {
+            let n = number.unwrap_or(*n);
             let pl = if *above { "above" } else { "below" };
             let _ = writeln!(
                 x,
@@ -613,14 +618,14 @@ pub(crate) fn write_dir(x: &mut String, d: &DirEv, mv: u32, staff: Option<u8>, n
             let ty = if *o > 0 { "down" } else { "up" };
             let size = if o.abs() == 2 { 15 } else { 8 };
             let pl = if *o > 0 { "above" } else { "below" };
-            let number = number_attr(number);
+            let number = number_attr(number.filter(|k| *k != 1));
             let _ = writeln!(
                 x,
                 "      <direction placement=\"{pl}\"><direction-type><octave-shift type=\"{ty}\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
             );
         }
         DirKind::OctaveStop(size) => {
-            let number = number_attr(number);
+            let number = number_attr(number.filter(|k| *k != 1));
             let _ = writeln!(
                 x,
                 "      <direction><direction-type><octave-shift type=\"stop\" size=\"{size}\"{number}/></direction-type>{vo}{st}</direction>"
@@ -918,9 +923,15 @@ pub(crate) fn tuplet_marks(ev: &NoteEv) -> String {
     no
 }
 
+/// The number of the last of these spans, or 1 with none: of a note's glissandos or trill lines
+/// only one starts on it and one ends on it, and its marks carry that one's number.
+fn last_number<'a>(spans: impl Iterator<Item = &'a Span>) -> u8 {
+    spans.last().map_or(1, |s| s.number)
+}
+
 pub(crate) fn write_note(
     x: &mut String,
-    (ev, der): (&NoteEv, &Derived),
+    (n, doc): (usize, &Score),
     mv: u32,
     staff: Option<u8>,
     dur: &dyn Fn(Q) -> i64,
@@ -928,6 +939,7 @@ pub(crate) fn write_note(
     // the part's drums by place, the part's own instrument last (empty where it has no drums)
     drums: &[(DrumPlace, String)],
 ) -> Result<()> {
+    let (ev, der, spans) = (&doc.notes[n], &doc.derived[n], &doc.spans);
     let (lang, max_staff) = (part.lang.as_deref(), part.staves);
     if let Some(on) = ev.on_staff {
         match staff {
@@ -1026,7 +1038,7 @@ pub(crate) fn write_note(
         let (tie_start, tie_stop) = match p {
             Some(p) => (
                 p.tie,
-                der.tie_stop.contains(&p.key()) || der.grace_tie_stop.contains(&p.key()),
+                spans.tied_into(n, p.key(), &[TieWay::Next, TieWay::Held, TieWay::FromGrace]),
             ),
             None => (false, false),
         };
@@ -1125,21 +1137,21 @@ pub(crate) fn write_note(
                 let _ = write!(
                     no,
                     "<glissando type=\"stop\" number=\"{}\"/>",
-                    der.gliss_nums.0
+                    last_number(spans.ending(n, SpanKind::Glissando))
                 );
             }
             if ev.gliss_start {
                 let _ = write!(
                     no,
                     "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
-                    der.gliss_nums.1
+                    last_number(spans.starting(n, SpanKind::Glissando))
                 );
             }
-            for n in &der.slur_stop_nums {
-                let _ = write!(no, "<slur type=\"stop\" number=\"{n}\"/>");
+            for s in spans.ending(n, SpanKind::Slur) {
+                let _ = write!(no, "<slur type=\"stop\" number=\"{}\"/>", s.number);
             }
-            for n in &der.slur_start_nums {
-                let _ = write!(no, "<slur type=\"start\" number=\"{n}\"/>");
+            for s in spans.starting(n, SpanKind::Slur) {
+                let _ = write!(no, "<slur type=\"start\" number=\"{}\"/>", s.number);
             }
             let arts: Vec<&str> = ev
                 .articulations
@@ -1168,7 +1180,7 @@ pub(crate) fn write_note(
             // trill sign the start of this note's, and its end where it is this note's alone
             let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
             let wavy_end = if ev.wavy_stop {
-                wavy("stop", der.wavy_nums.1)
+                wavy("stop", last_number(spans.ending(n, SpanKind::TrillLine)))
             } else {
                 String::new()
             };
@@ -1183,10 +1195,16 @@ pub(crate) fn write_note(
                 for a in orns {
                     let _ = write!(no, "<{a}/>");
                     if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
-                        no.push_str(&wavy("start", der.wavy_nums.0));
+                        no.push_str(&wavy(
+                            "start",
+                            last_number(spans.starting(n, SpanKind::TrillLine)),
+                        ));
                     }
                     if a == "trill-mark" && ev.wavy_whole {
-                        no.push_str(&wavy("stop", der.wavy_nums.1));
+                        no.push_str(&wavy(
+                            "stop",
+                            last_number(spans.ending(n, SpanKind::TrillLine)),
+                        ));
                     }
                     if a != "turn" {
                         continue;

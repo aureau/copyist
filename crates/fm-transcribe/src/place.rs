@@ -41,16 +41,18 @@ pub(crate) struct PlaceState {
     pub(crate) loose_grace_ties: Vec<(usize, PitchKey)>,
     pub(crate) slurs: Slurs,
     pub(crate) wedges: Hairpins,
-    pub(crate) wedge_pairs: Vec<Span>,
-    pub(crate) dash_pairs: Vec<Span>,
     pub(crate) dashes: Dashes,
     pub(crate) dash_nums: BTreeMap<String, Vec<u8>>,
     pub(crate) verse_langs: BTreeMap<(String, u32), String>,
     pub(crate) lyric_state: LyricState,
     pub(crate) glisses: BTreeMap<VoiceKey, i64>,
+    /// The note the last glissando of each voice starts on, as the spans pair them.
+    pub(crate) gliss_from: BTreeMap<VoiceKey, usize>,
     /// The trills' wavy lines open, per voice: the note each started on, and its bar's number.
-    pub(crate) trills: BTreeMap<VoiceKey, (MarkId, i64)>,
-    pub(crate) trill_pairs: Vec<Span>,
+    pub(crate) trills: BTreeMap<VoiceKey, (usize, i64)>,
+    /// The ottava lines open as the spans pair them: a voice's own, and a staff's.
+    pub(crate) octave_own: BTreeMap<VoiceKey, MarkId>,
+    pub(crate) octave_staff: BTreeMap<(String, u8), MarkId>,
     pub(crate) octaves: BTreeMap<(String, u8), (i8, i64)>,
     pub(crate) voice_octaves: BTreeMap<VoiceKey, (i8, i64)>,
     pub(crate) percussion: BTreeMap<(String, u8), bool>,
@@ -76,9 +78,6 @@ impl PlaceState {
         // numbers in use
         let slurs = Slurs::default();
         let wedges: Hairpins = BTreeMap::new();
-        // what starts at one mark and ends at another, to be numbered once all is paired
-        let wedge_pairs: Vec<Span> = Vec::new();
-        let dash_pairs: Vec<Span> = Vec::new();
         // the lines of dashes open, per voice: (number, above, from the bar numbered); and per
         // part the numbers in use
         let dashes: Dashes = BTreeMap::new();
@@ -110,15 +109,15 @@ impl PlaceState {
             loose_grace_ties,
             slurs,
             wedges,
-            wedge_pairs,
-            dash_pairs,
             dashes,
             dash_nums,
             verse_langs,
             lyric_state,
             glisses,
+            gliss_from: BTreeMap::new(),
             trills: BTreeMap::new(),
-            trill_pairs: Vec::new(),
+            octave_own: BTreeMap::new(),
+            octave_staff: BTreeMap::new(),
             octaves,
             voice_octaves,
             percussion,
@@ -150,15 +149,15 @@ pub(crate) fn place_bars(
         loose_grace_ties,
         slurs,
         wedges,
-        wedge_pairs,
-        dash_pairs,
         dashes,
         dash_nums,
         verse_langs,
         lyric_state,
         glisses,
+        gliss_from,
         trills,
-        trill_pairs,
+        octave_own,
+        octave_staff,
         octaves,
         voice_octaves,
         percussion,
@@ -360,12 +359,11 @@ pub(crate) fn place_bars(
             let items = doc.bars[bi].voices[vk].clone();
             // what the voice lasts in the bar: a tie out of its last note ends in the next bar
             let total = lengths.iter().find(|l| l.0 == *vk).map(|l| l.1);
-            for (ii, item) in items.iter().enumerate() {
+            for item in items.iter() {
                 let Item::Note(n) = item else { continue };
                 let ev = &mut doc.notes[*n];
                 // a trill's wavy line ends (its own voice's, else one another voice of its
                 // part opened), and one starts
-                let here: MarkId = (bi, vk.clone(), ii);
                 if ev.wavy_stop {
                     let other = || trills.keys().find(|k| k.0 == vk.0).cloned();
                     let from = if trills.contains_key(vk) {
@@ -379,13 +377,15 @@ pub(crate) fn place_bars(
                             ev.line
                         );
                     };
-                    trill_pairs.push((from, here.clone()));
+                    doc.spans
+                        .push(SpanKind::TrillLine, Anchor::Note(from), Anchor::Note(*n));
                 }
                 if ev.wavy_whole {
-                    trill_pairs.push((here.clone(), here.clone()));
+                    doc.spans
+                        .push(SpanKind::TrillLine, Anchor::Note(*n), Anchor::Note(*n));
                 }
                 if ev.wavy_start {
-                    if let Some((_, b)) = trills.insert(vk.clone(), (here, number)) {
+                    if let Some((_, b)) = trills.insert(vk.clone(), (*n, number)) {
                         bail!(
                             "bar {number}, line {}: a trill's line starts (-trstart) while the one from bar {b} is open (-trstop ends it)",
                             ev.line
@@ -416,9 +416,11 @@ pub(crate) fn place_bars(
                         .unwrap_or_default()
                         .into_iter()
                         .partition(|(_, w)| has(w));
-                    doc.derived[*n]
-                        .grace_tie_stop
-                        .extend(landed.iter().map(|(_, w)| *w));
+                    for (g, w) in &landed {
+                        let way = SpanKind::Tie(TieWay::FromGrace);
+                        doc.spans
+                            .push(way, Anchor::Pitch(*g, *w), Anchor::Pitch(*n, *w));
+                    }
                     let grace = ev.grace.is_some();
                     let own: Vec<(usize, PitchKey)> = ps
                         .iter()
@@ -458,8 +460,12 @@ pub(crate) fn place_bars(
                         // with it, on the note of another voice that starts where the tie ends
                         for w in &tied.pitches {
                             if own.as_ref().is_some_and(|ps| ps.contains(w)) {
-                                doc.derived[*n].tie_stop.push(*w);
-                            } else if !tie_into_another_voice(doc, vk, tied.ends, *w) {
+                                doc.spans.push(
+                                    SpanKind::Tie(TieWay::Next),
+                                    Anchor::Pitch(tied.note, *w),
+                                    Anchor::Pitch(*n, *w),
+                                );
+                            } else if !tie_into_another_voice(doc, vk, tied.note, tied.ends, *w) {
                                 let from_bar = tied.from_bar;
                                 match &own {
                                     Some(ps) => bail!(
@@ -503,6 +509,7 @@ pub(crate) fn place_bars(
                         ties.insert(
                             vk.clone(),
                             Tied {
+                                note: *n,
                                 pitches: out,
                                 from_bar: number,
                                 ends,
@@ -513,8 +520,17 @@ pub(crate) fn place_bars(
             }
         }
         pair_slurs(doc, bi, slurs)?;
-        pair_hairpins(doc, bi, wedges, wedge_pairs)?;
-        pair_dashes(doc, bi, dashes, dash_nums, dash_pairs)?;
+        let mut pairs: Vec<MarkPair> = Vec::new();
+        pair_hairpins(doc, bi, wedges, &mut pairs)?;
+        for (from, to) in pairs.drain(..) {
+            doc.spans
+                .push(SpanKind::Hairpin, Anchor::Mark(from), Anchor::Mark(to));
+        }
+        pair_dashes(doc, bi, dashes, dash_nums, &mut pairs)?;
+        for (from, to) in pairs {
+            doc.spans
+                .push(SpanKind::Dashes, Anchor::Mark(from), Anchor::Mark(to));
+        }
         // a tie whose own voice has no note where it ends (the voice stops, or goes blank)
         // lands in another voice of its part
         let waiting: Vec<VoiceKey> = ties
@@ -524,9 +540,9 @@ pub(crate) fn place_bars(
             .collect();
         for vk in waiting {
             let mut tied = ties.remove(&vk).expect("listed");
-            let ends = tied.ends;
+            let (note, ends) = (tied.note, tied.ends);
             tied.pitches
-                .retain(|w| !tie_into_another_voice(doc, &vk, ends, *w));
+                .retain(|w| !tie_into_another_voice(doc, &vk, note, ends, *w));
             if !tied.pitches.is_empty() {
                 ties.insert(vk, tied);
             }
@@ -536,6 +552,7 @@ pub(crate) fn place_bars(
         place_beams(doc, bi, time);
         place_stems(doc, bi);
         place_lyrics(doc, bi, lyric_state, verse_langs)?;
+        link_lines(doc, bi, gliss_from, octave_own, octave_staff);
     }
     Ok(())
 }
@@ -554,12 +571,9 @@ pub(crate) fn finish_place(
         mut loose_grace_ties,
         slurs,
         wedges,
-        wedge_pairs,
-        dash_pairs,
         dashes,
         glisses,
         trills,
-        trill_pairs,
         octaves,
         voice_octaves,
         ..
@@ -642,7 +656,7 @@ pub(crate) fn finish_place(
     if let Some(((p, s, v), (_, b))) = voice_octaves.into_iter().find(|(_, (o, _))| *o != 0) {
         bail!("an ottava on {p}.{s}/{v} from bar {b} is never closed (\\loco)");
     }
-    number_spans(doc, &slurs.pairs, &wedge_pairs, &dash_pairs, &trill_pairs)
+    number_spans(doc)
 }
 
 /// The numbers MusicXML tells apart a part's slurs, hairpins, lines of dashes, ottava lines
@@ -650,151 +664,117 @@ pub(crate) fn finish_place(
 /// they come in the file and some by time, and the two orders differ wherever a part has more
 /// than one voice: a voice's whole bar is written before the next voice's. So two of a kind
 /// take the same number only where both orders agree that one is over before the other starts.
-pub(crate) fn number_spans(
-    doc: &mut Score,
-    slurs: &[(usize, usize)],
-    wedges: &[Span],
-    dashes: &[Span],
-    trills: &[Span],
-) -> Result<()> {
-    // where each note is written, and the glissandos (each from its note to its voice's next)
+pub(crate) fn number_spans(doc: &mut Score) -> Result<()> {
+    // where each note is written
     let mut note_at: BTreeMap<usize, MarkId> = BTreeMap::new();
-    let mut gliss: Vec<Span> = Vec::new();
-    let mut gliss_from: BTreeMap<VoiceKey, MarkId> = BTreeMap::new();
     for (bi, bar) in doc.bars.iter().enumerate() {
         for (vk, items) in &bar.voices {
             for (ii, item) in items.iter().enumerate() {
-                let Item::Note(n) = item else { continue };
-                let id = (bi, vk.clone(), ii);
-                if doc.derived[*n].gliss_stop {
-                    gliss.extend(gliss_from.remove(vk).map(|from| (from, id.clone())));
+                if let Item::Note(n) = item {
+                    note_at.insert(*n, (bi, vk.clone(), ii));
                 }
-                if doc.notes[*n].gliss_start {
-                    gliss_from.insert(vk.clone(), id.clone());
-                }
-                note_at.insert(*n, id);
             }
         }
     }
-    let slur_spans: Vec<Span> = slurs
-        .iter()
-        .filter_map(|(a, z)| Some((note_at.get(a)?.clone(), note_at.get(z)?.clone())))
-        .collect();
-    let note_of = |doc: &Score, id: &MarkId| match doc.bars[id.0].voices[&id.1][id.2] {
-        Item::Note(n) => Some(n),
-        Item::Dir(_) => None,
-    };
-    // slurs: each note's numbers anew
-    let numbers = numbers_for(doc, &slur_spans, "slurs")?;
-    for ev in doc.derived.iter_mut() {
-        ev.slur_start_nums.clear();
-        ev.slur_stop_nums.clear();
-    }
-    for ((from, to), k) in slur_spans.iter().zip(&numbers) {
-        if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
-            doc.derived[a].slur_start_nums.push(*k);
-            doc.derived[z].slur_stop_nums.push(*k);
-        }
-    }
-    // trills' wavy lines: the number on the note each starts on and on the one it ends on
-    let numbers = numbers_for(doc, trills, "trill lines")?;
-    for ((from, to), k) in trills.iter().zip(&numbers) {
-        if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
-            doc.derived[a].wavy_nums.0 = *k;
-            doc.derived[z].wavy_nums.1 = *k;
-        }
-    }
-    let numbers = numbers_for(doc, &gliss, "glissandos")?;
-    for ((from, to), k) in gliss.iter().zip(&numbers) {
-        if let (Some(a), Some(z)) = (note_of(doc, from), note_of(doc, to)) {
-            doc.derived[a].gliss_nums.1 = *k;
-            doc.derived[z].gliss_nums.0 = *k;
-        }
-    }
-    // hairpins and lines of dashes: the number on each mark
-    let dir_at = |doc: &mut Score, id: &MarkId, set: &mut dyn FnMut(&mut DirKind)| {
-        let item = doc.bars[id.0]
-            .voices
-            .get_mut(&id.1)
-            .and_then(|v| v.get_mut(id.2));
-        if let Some(Item::Dir(d)) = item {
-            set(&mut d.kind);
+    let place = |a: &Anchor| -> Option<MarkId> {
+        match a {
+            Anchor::Mark(id) => Some(id.clone()),
+            a => note_at.get(&a.note()?).cloned(),
         }
     };
-    let numbers = numbers_for(doc, wedges, "hairpins")?;
-    for ((from, to), k) in wedges.iter().zip(&numbers) {
-        for id in [from, to] {
-            dir_at(doc, id, &mut |kind| {
-                if let DirKind::Wedge(_, n) = kind {
-                    *n = *k;
-                }
-            });
-        }
-    }
-    let numbers = numbers_for(doc, dashes, "lines of dashes")?;
-    for ((from, to), k) in dashes.iter().zip(&numbers) {
-        for id in [from, to] {
-            dir_at(doc, id, &mut |kind| match kind {
-                DirKind::Words {
-                    dashes: Some(n), ..
-                }
-                | DirKind::DashesStop(n, _) => *n = *k,
-                _ => {}
-            });
-        }
-    }
-    // ottava lines, paired again as `place_octaves` took them: a voice's own by its line, a
-    // staff's by time across its voices' lines
-    let mut lines: Vec<Span> = Vec::new();
-    let mut own: BTreeMap<VoiceKey, MarkId> = BTreeMap::new();
-    let mut staff: BTreeMap<(String, u8), MarkId> = BTreeMap::new();
-    for (bi, bar) in doc.bars.iter().enumerate() {
-        // per staff: (when, the mark, whether it opens a line)
-        type StaffMarks = Vec<(Q, MarkId, bool)>;
-        let mut marks: BTreeMap<(String, u8), StaffMarks> = BTreeMap::new();
-        for (vk, items) in &bar.voices {
-            for (ii, item) in items.iter().enumerate() {
-                let Item::Dir(d) = item else { continue };
-                let id = (bi, vk.clone(), ii);
-                let of_staff = marks.entry((vk.0.clone(), vk.1)).or_default();
-                match d.kind {
-                    DirKind::OctaveVoice(_) => {
-                        own.insert(vk.clone(), id);
-                    }
-                    DirKind::OctaveStop(_) => match own.remove(vk) {
-                        Some(from) => lines.push((from, id)),
-                        None => of_staff.push((d.at, id, false)),
-                    },
-                    DirKind::Octave(_) => of_staff.push((d.at, id, true)),
-                    _ => {}
-                }
-            }
-        }
-        for (st, mut marks) in marks {
-            marks.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
-            for (_, id, starts) in marks {
-                if starts {
-                    staff.insert(st.clone(), id);
-                } else {
-                    lines.extend(staff.remove(&st).map(|from| (from, id)));
-                }
-            }
-        }
-    }
-    let numbers = numbers_for(doc, &lines, "ottava lines")?;
-    for ((from, to), k) in lines.into_iter().zip(numbers) {
-        if k != 1 {
-            doc.octave_numbers.insert(from, k);
-            doc.octave_numbers.insert(to, k);
+    // each kind apart, its spans in the order they were paired
+    for (kind, what) in [
+        (SpanKind::Slur, "slurs"),
+        (SpanKind::TrillLine, "trill lines"),
+        (SpanKind::Glissando, "glissandos"),
+        (SpanKind::Hairpin, "hairpins"),
+        (SpanKind::Dashes, "lines of dashes"),
+        (SpanKind::Ottava, "ottava lines"),
+    ] {
+        let (which, pairs): (Vec<usize>, Vec<MarkPair>) = doc
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == kind)
+            .filter_map(|(i, s)| Some((i, (place(&s.start)?, place(s.end.as_ref()?)?))))
+            .unzip();
+        let numbers = numbers_for(doc, &pairs, what)?;
+        for (i, k) in which.into_iter().zip(numbers) {
+            doc.spans.set_number(i, k);
         }
     }
     Ok(())
 }
 
+/// A bar's glissandos and ottava lines as spans, given those open as it starts. A glissando
+/// runs from its note to the note it lands on. An ottava line is paired as `place_octaves` took
+/// it: a voice's own by its line, a staff's by time across its voices' lines.
+pub(crate) fn link_lines(
+    doc: &mut Score,
+    bi: usize,
+    gliss_from: &mut BTreeMap<VoiceKey, usize>,
+    own: &mut BTreeMap<VoiceKey, MarkId>,
+    staff: &mut BTreeMap<(String, u8), MarkId>,
+) {
+    let mut gliss: Vec<(usize, usize)> = Vec::new();
+    let mut lines: Vec<MarkPair> = Vec::new();
+    let bar = &doc.bars[bi];
+    for (vk, items) in &bar.voices {
+        for item in items {
+            let Item::Note(n) = item else { continue };
+            if doc.derived[*n].gliss_stop {
+                gliss.extend(gliss_from.remove(vk).map(|from| (from, *n)));
+            }
+            if doc.notes[*n].gliss_start {
+                gliss_from.insert(vk.clone(), *n);
+            }
+        }
+    }
+    // per staff: (when, the mark, whether it opens a line)
+    type StaffMarks = Vec<(Q, MarkId, bool)>;
+    let mut marks: BTreeMap<(String, u8), StaffMarks> = BTreeMap::new();
+    for (vk, items) in &bar.voices {
+        for (ii, item) in items.iter().enumerate() {
+            let Item::Dir(d) = item else { continue };
+            let id = (bi, vk.clone(), ii);
+            let of_staff = marks.entry((vk.0.clone(), vk.1)).or_default();
+            match d.kind {
+                DirKind::OctaveVoice(_) => {
+                    own.insert(vk.clone(), id);
+                }
+                DirKind::OctaveStop(_) => match own.remove(vk) {
+                    Some(from) => lines.push((from, id)),
+                    None => of_staff.push((d.at, id, false)),
+                },
+                DirKind::Octave(_) => of_staff.push((d.at, id, true)),
+                _ => {}
+            }
+        }
+    }
+    for (st, mut marks) in marks {
+        marks.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
+        for (_, id, starts) in marks {
+            if starts {
+                staff.insert(st.clone(), id);
+            } else {
+                lines.extend(staff.remove(&st).map(|from| (from, id)));
+            }
+        }
+    }
+    for (from, to) in gliss {
+        doc.spans
+            .push(SpanKind::Glissando, Anchor::Note(from), Anchor::Note(to));
+    }
+    for (from, to) in lines {
+        doc.spans
+            .push(SpanKind::Ottava, Anchor::Mark(from), Anchor::Mark(to));
+    }
+}
+
 /// A number for each of `spans`, all of one kind: the lowest (1 to 16) that no span of its
 /// part has which is not over, both in time and as written, before this one starts or the
 /// other way round.
-pub(crate) fn numbers_for(doc: &Score, spans: &[Span], what: &str) -> Result<Vec<u8>> {
+pub(crate) fn numbers_for(doc: &Score, spans: &[MarkPair], what: &str) -> Result<Vec<u8>> {
     // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
     type Place = ((usize, Q), (usize, usize, usize));
     let place = |id: &MarkId| -> Place {
@@ -901,10 +881,16 @@ pub(crate) fn place_unpitched(
     }
 }
 
+/// The ties that make the note they land on a continuation, not a new note: the plain and the
+/// held, not a grace note's.
+pub(crate) const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
+
 /// A tie out of a voice's note: its pitches, the bar it is from, and where it ends (the bar's
 /// index and the place in it where the tied note stops sounding).
 #[derive(Debug, Clone)]
 pub(crate) struct Tied {
+    /// The note it is out of.
+    pub(crate) note: usize,
     pub(crate) pitches: Vec<PitchKey>,
     pub(crate) from_bar: i64,
     pub(crate) ends: (usize, Q),
@@ -924,7 +910,6 @@ pub(crate) struct Slurs {
     /// The note each slur opened started on, by its turn, and the slurs closed: the notes
     /// they start and end on.
     pub(crate) from: BTreeMap<u64, usize>,
-    pub(crate) pairs: Vec<(usize, usize)>,
     /// The slurs open by name, per part: the note each started on and its bar's number.
     pub(crate) named: BTreeMap<(String, u8), (usize, i64)>,
 }
@@ -964,7 +949,8 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                         doc.notes[n].line
                     );
                 };
-                slurs.pairs.push((start, n));
+                doc.spans
+                    .push(SpanKind::Slur, Anchor::Note(start), Anchor::Note(n));
             }
             for _ in 0..stops {
                 // its own voice's innermost, else the one opened last in another voice of the
@@ -992,7 +978,8 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                     .and_then(|v| v.pop())
                     .expect("has one");
                 if let Some(start) = slurs.from.remove(&turn) {
-                    slurs.pairs.push((start, n));
+                    doc.spans
+                        .push(SpanKind::Slur, Anchor::Note(start), Anchor::Note(n));
                 }
                 slurs.open.entry(from.clone()).or_insert((0, number)).0 -= 1;
                 slurs
@@ -1000,7 +987,6 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                     .entry(vk.0.clone())
                     .or_default()
                     .retain(|&u| u != k);
-                doc.derived[n].slur_stop_nums.push(k);
             }
             let s = slurs.open.entry(vk.clone()).or_insert((0, number));
             if starts > 0 && s.0 == 0 {
@@ -1020,7 +1006,6 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                     .entry(vk.clone())
                     .or_default()
                     .push((k, slurs.opened));
-                doc.derived[n].slur_start_nums.push(k);
             }
             for k in doc.notes[n].named_slur_starts.clone() {
                 if let Some((_, b)) = slurs.named.insert((vk.0.clone(), k), (n, number)) {
@@ -1127,7 +1112,7 @@ pub(crate) fn pair_hairpins(
     doc: &Score,
     bi: usize,
     wedges: &mut Hairpins,
-    pairs: &mut Vec<Span>,
+    pairs: &mut Vec<MarkPair>,
 ) -> Result<()> {
     let mut state = (std::mem::take(wedges), std::mem::take(pairs));
     let done = by_line_or_by_time(&mut state, |order, state| {
@@ -1141,14 +1126,14 @@ pub(crate) fn hairpins_in(
     order: Order,
     doc: &Score,
     bi: usize,
-    state: &mut (Hairpins, Vec<Span>),
+    state: &mut (Hairpins, Vec<MarkPair>),
 ) -> Result<()> {
     let number = doc.bars[bi].number;
     let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
         DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w, (bi, vk.clone(), ii))),
         _ => None,
     });
-    let open = |m: &(String, u8, u8, &str, MarkId), state: &(Hairpins, Vec<Span>)| {
+    let open = |m: &(String, u8, u8, &str, MarkId), state: &(Hairpins, Vec<MarkPair>)| {
         let key = (m.0.clone(), m.1, m.2);
         state.0.get(&key).is_some_and(|e| e.0.is_some())
     };
@@ -1186,7 +1171,7 @@ pub(crate) fn pair_dashes(
     bi: usize,
     dashes: &mut Dashes,
     dash_nums: &mut BTreeMap<String, Vec<u8>>,
-    pairs: &mut Vec<Span>,
+    pairs: &mut Vec<MarkPair>,
 ) -> Result<()> {
     let mut state = (std::mem::take(dashes), std::mem::take(dash_nums));
     let number = doc.bars[bi].number;
@@ -1314,9 +1299,12 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
         }
         match found {
             Some((_, _, n)) => {
-                if !doc.derived[n].tie_stop.contains(&h.pitch) {
-                    doc.derived[n].tie_stop.push(h.pitch);
-                    doc.derived[n].held_stop.push(h.pitch);
+                if !doc.spans.tied_into(n, h.pitch, TIED) {
+                    doc.spans.push(
+                        SpanKind::Tie(TieWay::Held),
+                        Anchor::Pitch(h.note, h.pitch),
+                        Anchor::Pitch(n, h.pitch),
+                    );
                 }
             }
             None if h.from_bi < bi => bail!("{}", h.never_lands()),
@@ -1333,6 +1321,7 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
 pub(crate) fn tie_into_another_voice(
     doc: &mut Score,
     from: &VoiceKey,
+    note: usize,
     ends: (usize, Q),
     w: PitchKey,
 ) -> bool {
@@ -1354,8 +1343,12 @@ pub(crate) fn tie_into_another_voice(
         });
     match found {
         Some(n) => {
-            if !doc.derived[n].tie_stop.contains(&w) {
-                doc.derived[n].tie_stop.push(w);
+            if !doc.spans.tied_into(n, w, TIED) {
+                doc.spans.push(
+                    SpanKind::Tie(TieWay::Next),
+                    Anchor::Pitch(note, w),
+                    Anchor::Pitch(n, w),
+                );
             }
             true
         }
@@ -1637,7 +1630,7 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
                     .get(&line)
                     .copied()
                     .unwrap_or_else(|| key_alter(fifths, p.step));
-                let tied_over = der.tie_stop.contains(&p.key());
+                let tied_over = doc.spans.tied_into(n, p.key(), TIED);
                 let show = if tied_over {
                     p.force.is_some()
                 } else {
@@ -1844,14 +1837,15 @@ pub(crate) fn place_lyrics(
                 }
             })
             .filter(|&n| {
-                let (ev, der) = (&doc.notes[n], &doc.derived[n]);
+                let ev = &doc.notes[n];
                 ev.grace.is_none()
                     && match &ev.kind {
                         // sung unless every pitch only continues a tie
                         // (a note reached by ties alone takes none; one a held tie lands on
                         // does)
                         Kind::Pitches(ps) => ps.iter().any(|p| {
-                            !der.tie_stop.contains(&p.key()) || der.held_stop.contains(&p.key())
+                            !doc.spans.tied_into(n, p.key(), TIED)
+                                || doc.spans.tied_into(n, p.key(), &[TieWay::Held])
                         }),
                         _ => false,
                     }
