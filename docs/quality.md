@@ -17,6 +17,59 @@ printed between them counts as the one bar the page shows.
 *Of the bars given as read, right* (right / (right + wrong)) is the figure that matters most: an
 unread bar says so and a person can be sent to it; a wrong bar does not.
 
+**The marks that are not notes** (`tools/measure/marks.py`). The measure above is of notes alone,
+and a pedal written on both staves of a piano passes it. So `measure.py score` prints a second
+table (and `measure.py marks` that table alone): in the same staves' bars, by the same pairing,
+the key's marks against the reading's MusicXML, by kind: pedal, dynamics, hairpins, slurs, ties,
+articulations, fermatas, ornaments, tremolos, arpeggios, breaths, chord symbols, lyrics (each
+note's syllable, by verse), clefs, ottavas, words, tempo and rehearsal marks, segno and coda,
+fingering, tuplets, glissandos, grace notes, key and time changes, repeats and endings. A mark is
+*right* when the reading has it on the same staff's bar (a mark on a note: at the same note),
+*missing* when only the key has it, *extra* when only the reading has it, on the *wrong staff*
+when it is missing on one staff and extra on another of the same bar; a direction right but at
+another time in its bar is counted as *moved*. The key's marks in bars left unread, and in scores
+not compared, are counted apart. It writes `marks.tsv` (the table), `marks-scores.tsv` (a
+score's kinds) and `marks-wrong.tsv` (every mark missing, extra or on the wrong staff: score, bar,
+staff, kind, which, the mark, and whether that staff's bar's notes were right). Lyrics are
+compared as text and never written out: a syllable is named by its verse, its note and its length.
+Some of what it counts is the key's way of writing and no fault: MuseScore gives a hairpin or a
+`cresc.` between a piano's staves to the upper staff where the reader gives it to the nearer one
+(most of *wrong staff*), and writes one `6` over six notes where the reader writes two triplets.
+
+**The audit, for a PDF with no key** (`fm_vector::audit_pdf`, the `audit` example). Two things can
+be told from a PDF and its reading alone. *What is printed is what is written*: each pedal sign,
+dynamic, fermata, staccato, accent, tenuto, marcato, ornament, breath and ottava sign is a glyph
+of the music font, counted where it stands, a system at a time, against the marks the `.fmn`
+writes in that system's bars (not in a system with a bar left unread; a pedal's end may be a
+hook and an ottava's sign is printed again where its line runs on, so those are told one way
+only). And *readings that cannot be right*: a pedal written on two staves where one is printed,
+or on a voice's staff; a pedal let up that was never down, or down twice; the same dynamic in
+one bar on both staves of a piano where one is printed; a slur or hairpin closed that was never
+opened, or never closed; a pedal, dynamic or hairpin on a staff with no note in the bar. Each
+finding has a weight (1 to 4), and a bar's, a system's and a PDF's suspicion are the sums. On
+the working set, where the keys can check it, 89% of the bars it flags do hold a mark the key
+says is wrong (39% of all bars do), but it flags under a fifth of those: it does not see slurs,
+ties, words or lyrics, nor a mark on the wrong staff of a piano.
+
+**The proof sheet** (`tools/audit/proof.py`): one local HTML page for a batch of audited PDFs,
+its most suspect systems first, each as the PDF draws it (`fm_vector::page_svg`) above the same
+bars engraved back from the reading by MuseScore, the audit's reasons beside it. The pages are
+other people's: the sheet is written where it is told to and is never committed or published.
+
+```sh
+# the marks, with the notes (GENDIR the set, GENOUT where the readings and scores go)
+python tools/measure/measure.py read && python tools/measure/measure.py score
+python tools/measure/measure.py marks                  # the marks' table alone
+
+# the audit: one PDF, or a list of them (a path a line), eight at a time; run again to retry
+cargo build --release -p fm-vector --examples
+target/release/examples/audit SCORE.pdf OUT.json [OUT.musicxml [OUT.fmn]]
+python tools/audit/audit.py LIST.txt OUTDIR            # OUTDIR/index.tsv, ranked.tsv
+
+# the proof sheet of one or more audited batches (MUSESCORE: MuseScore 4's executable)
+python tools/audit/proof.py OUTDIR [OUTDIR2 ...] --out PROOFDIR --top 50 --per-pdf 4
+```
+
 **The sets.** All are songs for voice and piano, and some choral, from one catalogue, engraved by
 MuseScore 4 at its default settings unless said otherwise.
 
