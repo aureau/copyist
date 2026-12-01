@@ -65,6 +65,11 @@ pub struct Ev {
     pub held_in: BTreeSet<i32>,
     /// Those of `tied` whose curve ends by its heads, as a tie's does and a slur's does not.
     pub tie_close: BTreeSet<i32>,
+    /// The curve each of `tied` was read from, by place: a number, which the note the curve
+    /// ends by has among its `curve_ends`. A tie that lands on no note was a slur, from its
+    /// note to that one (`ties::settle`).
+    pub tie_curves: BTreeMap<i32, u32>,
+    pub curve_ends: Vec<u32>,
     pub marks: Vec<&'static str>,
     pub dynamic: Option<String>,
     pub slur_open: u32,
@@ -123,6 +128,8 @@ impl Ev {
             held: BTreeSet::new(),
             held_in: BTreeSet::new(),
             tie_close: BTreeSet::new(),
+            tie_curves: BTreeMap::new(),
+            curve_ends: Vec::new(),
             marks: Vec::new(),
             dynamic: None,
             slur_open: 0,

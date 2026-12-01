@@ -3,7 +3,9 @@
 //! pitch that starts where the tied note ends in another voice of the part (its staff's or the
 //! part's other staff's). Here each tie read from a curve is held against the voices as read:
 //! kept where it has such a note to land on, moved to the note of the other voice that shares
-//! its head where only that one has, and dropped where neither has (the curve was a slur's).
+//! its head where only that one has, and dropped where neither has: the curve was a slur's,
+//! and is written as one, from its note to the note it ends by, unless it ends by its heads as
+//! a tie's does.
 //! The note a tie lands on is marked (`Ev::landed`): it takes no syllable.
 //!
 //! A tie that passes over later notes of its own voice (an arpeggio whose notes are each held
@@ -85,6 +87,7 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
     };
     let mut lands: Vec<(At, i32)> = Vec::new();
     let mut holds: Vec<(At, At, i32)> = Vec::new();
+    let mut slurs: Vec<(At, u32)> = Vec::new();
     for b in 0..all.len() {
         for st in 0..staves {
             let Some(vs) = voices(all, b, st) else {
@@ -171,6 +174,11 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
                         }
                         if moved.is_none() {
                             crate::doubt::tie_dropped(&mut all[hands_over.0][st]);
+                            // (the curve was a slur's, unless it ends by its heads as a
+                            // tie's does: then a tie whose note was not read)
+                            if !e.tie_close.contains(&place) {
+                                slurs.extend(e.tie_curves.get(&place).map(|n| (me, *n)));
+                            }
                         }
                         if let Ok(now) = &mut all[b][st] {
                             now[vi][k].tied.remove(&place);
@@ -187,6 +195,18 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
     for ((b, st, vi, k), place) in lands {
         if let Ok(vs) = &mut all[b][st] {
             vs[vi][k].landed.insert(place);
+        }
+    }
+    // a tie that lands on no note was a slur, to the note its curve ends by
+    for ((b, st, vi, k), n) in slurs {
+        let to = (all.iter_mut().flatten().flatten().flatten().flatten())
+            .find(|e| e.curve_ends.contains(&n));
+        let Some(to) = to else {
+            continue;
+        };
+        to.slur_close += 1;
+        if let Ok(vs) = &mut all[b][st] {
+            vs[vi][k].slur_open += 1;
         }
     }
     for (from, to, place) in holds {
@@ -676,5 +696,81 @@ mod tests {
         let vs = all[0][0].as_ref().unwrap();
         assert!(vs[0][0].tied.is_empty() && vs[1][0].tied.contains(&30));
         assert!(all[1][0].as_ref().unwrap()[1][0].landed.contains(&30));
+    }
+
+    // one bar of three quarter notes at the given places
+    fn three(places: [i32; 3]) -> Vec<BarVoices> {
+        let v = (places.iter().enumerate())
+            .map(|(i, &p)| note(4.0 * i as f64, p, Q::ONE))
+            .collect();
+        vec![vec![Ok(vec![v])]]
+    }
+
+    #[test]
+    fn a_tie_that_lands_on_no_note_is_the_slur_its_curve_was() {
+        let mut all = three([30, 32, 30]);
+        {
+            let vs = all[0][0].as_mut().unwrap();
+            vs[0][0].tied.insert(30);
+            vs[0][0].tie_curves.insert(30, 7);
+            vs[0][2].curve_ends = vec![7];
+        }
+        settle(&mut all, &["V".to_string()]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        // no tie any more, a slur from the tied note to the note the curve ends by
+        assert!(v[0].tied.is_empty());
+        assert_eq!((v[0].slur_open, v[0].slur_close), (1, 0));
+        assert_eq!((v[2].slur_open, v[2].slur_close), (0, 1));
+        // the note between is as it was
+        assert!(v[1].tied.is_empty() && v[1].landed.is_empty());
+        assert_eq!((v[1].slur_open, v[1].slur_close), (0, 0));
+    }
+
+    #[test]
+    fn a_tie_whose_curve_ends_by_its_heads_is_no_slur() {
+        let mut all = three([30, 32, 30]);
+        {
+            let vs = all[0][0].as_mut().unwrap();
+            vs[0][0].tied.insert(30);
+            vs[0][0].tie_close.insert(30);
+            vs[0][0].tie_curves.insert(30, 7);
+            vs[0][2].curve_ends = vec![7];
+        }
+        settle(&mut all, &["V".to_string()]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        assert_eq!((v[0].slur_open, v[0].slur_close), (0, 0));
+        assert_eq!((v[2].slur_open, v[2].slur_close), (0, 0));
+        // (what it became: a tie held over the note between, to the third note at its place)
+        assert!(v[0].held.contains(&30));
+        assert!(v[2].landed.contains(&30) && v[2].held_in.contains(&30));
+    }
+
+    #[test]
+    fn a_tie_that_lands_makes_no_slur() {
+        let mut v = vec![note(0.0, 30, Q::ONE), note(4.0, 30, Q::ONE)];
+        v[0].tied.insert(30);
+        v[0].tie_curves.insert(30, 3);
+        v[1].curve_ends = vec![3];
+        let mut all: Vec<BarVoices> = vec![vec![Ok(vec![v])]];
+        settle(&mut all, &["V".to_string()]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        assert!(v[0].tied.contains(&30));
+        assert!(v[1].landed.contains(&30));
+        assert!(v.iter().all(|e| e.slur_open == 0 && e.slur_close == 0));
+    }
+
+    #[test]
+    fn a_tie_to_a_note_with_its_own_accidental_is_a_slur() {
+        let mut v = vec![note(0.0, 30, Q::ONE), note(4.0, 30, Q::ONE)];
+        v[0].tied.insert(30);
+        v[0].tie_curves.insert(30, 1);
+        v[1].curve_ends = vec![1];
+        v[1].accs.insert(30, (1, false));
+        let mut all: Vec<BarVoices> = vec![vec![Ok(vec![v])]];
+        settle(&mut all, &["V".to_string()]);
+        let v = &all[0][0].as_ref().unwrap()[0];
+        assert!(v[0].tied.is_empty());
+        assert_eq!(v[0].slur_open, 1);
+        assert_eq!(v[1].slur_close, 1);
     }
 }
