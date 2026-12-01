@@ -3,7 +3,9 @@
 //! pitch that starts where the tied note ends in another voice of the part (its staff's or the
 //! part's other staff's). Here each tie read from a curve is held against the voices as read:
 //! kept where it has such a note to land on, moved to the note of the other voice that shares
-//! its head where only that one has, and dropped where neither has (the curve was a slur's).
+//! its head where only that one has, and dropped where neither has: the curve was a slur's,
+//! and is written as one, from its note to the note it ends by, unless it ends by its heads as
+//! a tie's does.
 //! The note a tie lands on is marked (`Ev::landed`): it takes no syllable.
 //!
 //! A tie that passes over later notes of its own voice (an arpeggio whose notes are each held
@@ -85,6 +87,7 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
     };
     let mut lands: Vec<(At, i32)> = Vec::new();
     let mut holds: Vec<(At, At, i32)> = Vec::new();
+    let mut slurs: Vec<(At, u32)> = Vec::new();
     for b in 0..all.len() {
         for st in 0..staves {
             let Some(vs) = voices(all, b, st) else {
@@ -171,6 +174,11 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
                         }
                         if moved.is_none() {
                             crate::doubt::tie_dropped(&mut all[hands_over.0][st]);
+                            // (the curve was a slur's, unless it ends by its heads as a
+                            // tie's does: then a tie whose note was not read)
+                            if !e.tie_close.contains(&place) {
+                                slurs.extend(e.tie_curves.get(&place).map(|n| (me, *n)));
+                            }
                         }
                         if let Ok(now) = &mut all[b][st] {
                             now[vi][k].tied.remove(&place);
@@ -187,6 +195,18 @@ pub fn settle(all: &mut [BarVoices], names: &[String]) {
     for ((b, st, vi, k), place) in lands {
         if let Ok(vs) = &mut all[b][st] {
             vs[vi][k].landed.insert(place);
+        }
+    }
+    // a tie that lands on no note was a slur, to the note its curve ends by
+    for ((b, st, vi, k), n) in slurs {
+        let to = (all.iter_mut().flatten().flatten().flatten().flatten())
+            .find(|e| e.curve_ends.contains(&n));
+        let Some(to) = to else {
+            continue;
+        };
+        to.slur_close += 1;
+        if let Ok(vs) = &mut all[b][st] {
+            vs[vi][k].slur_open += 1;
         }
     }
     for (from, to, place) in holds {

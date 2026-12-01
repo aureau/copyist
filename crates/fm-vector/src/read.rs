@@ -2368,6 +2368,7 @@ fn read_system(
     let mut slur_stems: BTreeMap<String, Option<bool>> = BTreeMap::new();
     let bot_last = mine.last().unwrap().bottom();
     let mut curve_doubts: Vec<(usize, usize, usize, &'static str)> = Vec::new();
+    let mut curve_no = 0u32;
     let mut ties_found: Vec<(String, i32, i32)> = Vec::new();
     #[allow(clippy::type_complexity)]
     let mut ties_failed: Vec<((usize, usize), (usize, usize), usize)> = Vec::new();
@@ -2567,6 +2568,13 @@ fn read_system(
                         per_bar[a.0][si][a.1].tie_close.insert(place);
                     }
                     per_bar[a.0][si][a.1].tied.insert(place);
+                    // (should the tie land on no note, the curve is a slur's to the note it
+                    // ends by)
+                    if let Some(bn) = bnext.filter(|_| c.x1 - c.x0 >= 1.2 * sp) {
+                        curve_no += 1;
+                        (per_bar[a.0][si][a.1].tie_curves).insert(place, curve_no);
+                        per_bar[bn.0][si][bn.1].curve_ends.push(curve_no);
+                    }
                     continue;
                 }
             }
