@@ -29,16 +29,17 @@ pub(crate) fn fifths_of(own: &[(Scope, (i8, String))]) -> Vec<(Scope, i8)> {
     own.iter().map(|(s, k)| (s.clone(), k.0)).collect()
 }
 
-/// What `check_and_place` carries from bar to bar, so that it can stop after a bar and go on
-/// (`Checker`) from a copy of where it stopped.
+/// What a bar inherits from the bars before it, and hands on to the next: the times and keys
+/// in force, and everything open across the bar line (ties waiting for their notes, slurs,
+/// hairpins, lines of dashes, trill lines, glissandos and ottava lines not yet ended, each
+/// verse's last syllable, the staves under a percussion clef).
 #[derive(Clone)]
-pub(crate) struct PlaceState {
+pub(crate) struct Carry {
     pub(crate) time: Held<Time>,
     pub(crate) key: Held<i8>,
     pub(crate) ties: BTreeMap<VoiceKey, Tied>,
     pub(crate) held_ties: Vec<HeldTie>,
     pub(crate) grace_ties: BTreeMap<VoiceKey, Vec<(usize, PitchKey)>>,
-    pub(crate) loose_grace_ties: Vec<(usize, PitchKey)>,
     pub(crate) slurs: Slurs,
     pub(crate) wedges: Hairpins,
     pub(crate) dashes: Dashes,
@@ -56,6 +57,16 @@ pub(crate) struct PlaceState {
     pub(crate) octaves: BTreeMap<(String, u8), (i8, i64)>,
     pub(crate) voice_octaves: BTreeMap<VoiceKey, (i8, i64)>,
     pub(crate) percussion: BTreeMap<(String, u8), bool>,
+}
+
+/// Where the placing of a score's bars stands after some of them: what the next bar inherits,
+/// and what the bars so far have left to be said once all are placed. `check_and_place` goes
+/// bar by bar with it, and can stop after a bar and go on (`Checker`) from a copy.
+#[derive(Clone)]
+pub(crate) struct PlaceState {
+    pub(crate) carry: Carry,
+    /// The ties out of grace notes that found no note to land on: (the grace note, its pitch).
+    pub(crate) loose_grace_ties: Vec<(usize, PitchKey)>,
 }
 
 impl PlaceState {
@@ -100,13 +111,12 @@ impl PlaceState {
         for (p, st, clef) in &doc.clefs {
             percussion.insert((p.clone(), *st), clef.sign == "percussion");
         }
-        Ok(PlaceState {
+        let carry = Carry {
             time,
             key,
             ties,
             held_ties,
             grace_ties,
-            loose_grace_ties,
             slurs,
             wedges,
             dashes,
@@ -121,6 +131,10 @@ impl PlaceState {
             octaves,
             voice_octaves,
             percussion,
+        };
+        Ok(PlaceState {
+            carry,
+            loose_grace_ties,
         })
     }
 }
@@ -141,12 +155,15 @@ pub(crate) fn place_bars(
     last: usize,
 ) -> Result<()> {
     let PlaceState {
+        carry,
+        loose_grace_ties,
+    } = st;
+    let Carry {
         time,
         key,
         ties,
         held_ties,
         grace_ties,
-        loose_grace_ties,
         slurs,
         wedges,
         dashes,
@@ -161,7 +178,7 @@ pub(crate) fn place_bars(
         octaves,
         voice_octaves,
         percussion,
-    } = st;
+    } = carry;
     doc.derived.resize_with(doc.notes.len(), Derived::default);
     for bi in range {
         time.take(doc.bars[bi].time.as_ref(), &doc.bars[bi].own_times);
@@ -328,6 +345,7 @@ pub(crate) fn place_bars(
                         named_slur_starts: Vec::new(),
                         named_slur_stops: Vec::new(),
                         articulations: Vec::new(),
+                        lyrics: BTreeMap::new(),
                         dur: want,
                         onset: Q::ZERO,
                         manual_beam: None,
@@ -565,10 +583,13 @@ pub(crate) fn finish_place(
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let PlaceState {
+        carry,
+        mut loose_grace_ties,
+    } = st;
+    let Carry {
         ties,
         held_ties,
         grace_ties,
-        mut loose_grace_ties,
         slurs,
         wedges,
         dashes,
@@ -577,7 +598,7 @@ pub(crate) fn finish_place(
         octaves,
         voice_octaves,
         ..
-    } = st;
+    } = carry;
     // a grace note's tie that lands on no note is left out (and said): a start with no end is
     // not MusicXML
     loose_grace_ties.extend(grace_ties.into_values().flatten());
@@ -1874,7 +1895,7 @@ pub(crate) fn place_lyrics(
                 "_" => {
                     // the syllable before is held over this note
                     if let Some(prev) = st.0 {
-                        let l = doc.derived[prev].lyrics.get_mut(&verse).unwrap();
+                        let l = doc.notes[prev].lyrics.get_mut(&verse).unwrap();
                         if !st.1 {
                             l.extend = true;
                         }
@@ -1894,11 +1915,12 @@ pub(crate) fn place_lyrics(
                         (true, true) => "middle",
                         (true, false) => "end",
                     };
-                    doc.derived[n].lyrics.insert(
+                    doc.derived[n].syllabic.insert(verse, syllabic);
+                    doc.notes[n].lyrics.insert(
                         verse,
-                        Lyric {
+                        Syllable {
                             text: straight_apostrophes(&text),
-                            syllabic,
+                            continues: cont,
                             extend: false,
                             lang: langs.get(&(part.clone(), verse)).cloned(),
                         },

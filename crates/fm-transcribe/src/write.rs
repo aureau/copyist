@@ -1289,7 +1289,7 @@ pub(crate) fn write_note(
             let _ = write!(s, "<notations>{no}</notations>");
         }
         if k == 0 {
-            for (verse, l) in &der.lyrics {
+            for (verse, l) in &ev.lyrics {
                 // the verse's own language, else its part's: said on each <text> (the schema has
                 // no language on <lyric>)
                 let lang = l
@@ -1304,7 +1304,8 @@ pub(crate) fn write_note(
                     if i > 0 {
                         s.push_str("<elision>\u{203F}</elision>");
                     } else {
-                        let _ = write!(s, "<syllabic>{}</syllabic>", l.syllabic);
+                        let syllabic = der.syllabic.get(verse).copied().unwrap_or("single");
+                        let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
                     }
                     let t = t.replace(LYRIC_UNDERSCORE, "_");
                     let _ = write!(s, "<text{lang}>{}</text>", esc(&t));

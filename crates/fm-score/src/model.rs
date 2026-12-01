@@ -54,10 +54,14 @@ pub enum BeamMark {
     BackwardHook,
 }
 
+/// A syllable on its note, in one verse. Whether it begins, goes on or ends a word is worked
+/// out from the syllable before it in the verse ([`Derived::syllabic`]).
 #[derive(Debug, Clone, Default)]
-pub struct Lyric {
+pub struct Syllable {
     pub text: String,
-    pub syllabic: &'static str,
+    /// A hyphen follows: the word goes on with the verse's next syllable.
+    pub continues: bool,
+    /// Held over the notes that follow (an extender line).
     pub extend: bool,
     /// The verse's own language, where its line said one (`V lyrics2 lang=en:`).
     pub lang: Option<String>,
@@ -111,6 +115,9 @@ pub struct NoteEv {
     pub named_slur_starts: Vec<u8>,
     pub named_slur_stops: Vec<u8>,
     pub articulations: Vec<String>,
+    /// The syllables it sings, by verse: given to it from its bar's lines of words as the bar
+    /// is placed (which notes are sung is known only once the ties are).
+    pub lyrics: BTreeMap<u32, Syllable>,
     pub dur: Q,
     pub onset: Q,
     pub manual_beam: Option<u32>,
@@ -130,8 +137,9 @@ pub struct Derived {
     /// Under a percussion clef: no pitch, a place on the staff (where a treble clef would put
     /// the pitch written).
     pub unpitched: bool,
-    /// The syllables it sings, by verse, each with its place in its word.
-    pub lyrics: BTreeMap<u32, Lyric>,
+    /// Each of its syllables' place in its word, by verse: MusicXML's `single`, `begin`,
+    /// `middle` or `end`.
+    pub syllabic: BTreeMap<u32, &'static str>,
     pub beams: Vec<BeamMark>,
     pub stem: Option<&'static str>,
     pub accidentals: Vec<Option<(i8, bool)>>,

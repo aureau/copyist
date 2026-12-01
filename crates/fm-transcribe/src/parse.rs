@@ -875,6 +875,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, notes: &mut Vec<NoteEv>) -> Res
             named_slur_starts: Vec::new(),
             named_slur_stops: Vec::new(),
             articulations: Vec::new(),
+            lyrics: std::collections::BTreeMap::new(),
             dur: Q::ZERO,
             onset: Q::ZERO,
             manual_beam: in_manual,
