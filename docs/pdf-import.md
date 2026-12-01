@@ -210,13 +210,18 @@ one to work on, one kept back and read only to score a finished change.
 
 | | worked on (298 scores, 51,229 staves' bars) | kept back (197, 32,267) |
 | --- | --- | --- |
-| right | 98.8% | 98.1% |
+| right | 98.8% | 98.2% |
 | unread, and said so | 1.0% | 1.3% |
-| wrong | 0.2% (116 bars) | 0.5% (168 bars) |
+| wrong | 0.2% (106 bars) | 0.5% (168 bars) |
 | in a score refused whole | 0% | 0% |
 | a bar of the key the reading has none for | 0 bars | 9 bars |
-| of the bars given as read, right | 99.77% | 99.47% |
-| scores whole and right | 148 | 90 |
+| of the bars given as read, right | 99.79% | 99.47% |
+| scores whole and right | 153 | 94 |
+
+A third set of 276 songs (`fresh2`), picked from the catalogue's last
+unused songs, was read once before round 7 and once after: right 97.9%
+both times, wrong 219 then 215 bars, unread 741 then 717, of the bars
+given as read 99.55% then 99.56% right.
 
 (A bar the key keeps as two with no barline printed between them is now
 counted as the one bar the page shows.)
@@ -267,6 +272,12 @@ wrong 0.9% (544 bars), of the bars given as read 99.04% right, 117 scores
 whole and right. Of the 290 bars the wrong count fell by, nearly all are in
 the scores that hide staves (the fix below); the other scores' wrong bars,
 about 210, did not move.
+
+After round 7 (main 3299313): right 96.7%, unread 2.0%, wrong 0.5% (268
+bars), of the bars given as read 99.52% right, 121 scores whole and right.
+A choir's staves joined by barlines are no longer taken for a piano, and a
+short system whose parts nothing on the page tells apart is left unread:
+276 fewer wrong bars, 370 more unread, 94 fewer right.
 
 Three scores hold 628 of the 829 wrong bars, and a fourth is read with a staff too
 few: all four leave empty staves out of some systems (2 to 6 staves a system), and
