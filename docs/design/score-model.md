@@ -1016,7 +1016,7 @@ The six questions this design asked, as the user answered them on 2026-12-01.
    Nothing is tuned on them, and a difference they show is reproduced on the working set before
    anyone looks at it.
 
-## Built so far: M0 to M3
+## Built so far: M0 to M6
 
 Branch `score-model`, 2026-12-01. Every step ended with `python tools/same/same.py GOLDEN`
 saying `SAME` and the tests green.
@@ -1027,40 +1027,71 @@ saying `SAME` and the tests green.
 | M1 | `lib.rs` split by moving; what is worked out for a note (`Derived`) apart from what is said of it; the crate `fm-score` with the types public. |
 | M2 | `Score::spans`: every slur, tie, hairpin, line of dashes, trill line, glissando and ottava line is one object with two ends, made as each bar is placed; numbers are the spans'. Syllables are on their notes; begin, middle and end are worked out. `PlaceState` is the `Carry` and the placing's own book-keeping. |
 | M3 | The parser and the placing (`fm_score::fmn`), the derivations (`fm_score::derive`) and the writer (`fm_score::musicxml`, with `write_measure`) are in `fm-score`. `fm-transcribe` is `compile` over `fmn::parse` and `musicxml::write`, the `Checker`, `replace_bars` and the `keep` hook. `fm-vector` is not touched. |
+| The shape | `Score.bars` are `BarFrame`s; each part has its `measures`, a measure its voices by (staff, voice). A note is named by its `EventId` (its slot in the score's arena of notes, never reused), a mark by its `MarkId`: both survive an insert. The words' tokens are the parser's (`fmn::Words`), the text's line numbers a side table (`Score.text`). Placing no longer changes what the text said: a note under an ottava keeps its written pitch, `\loco` stays `\loco`, a line of dashes' number and side and a staff's implied rest are derived (`Derived`, `derived_marks`, `Measure.implied`), a grace note's tie that lands nowhere stays said. `said::dump` is the said layer as one text. Deriving is a pass of its own (`derive_bar`, `derive_all`, `derive_from`) from what a bar inherits, the `Carry`, stored after every bar. Refusals are `Refusal`: a kind, a bar, a voice, a line, a note, and the sentence as it always was; `anyhow` is out of `fm-score`. |
+| M4 | `fmn::print`, `print_bar`, `print_staff`: one normal form, slurs from the spans (named only where the plain rule would pair them otherwise), words from the syllables. `print_check`: every frozen text that compiles (1,249) printed compiles to the same bytes, says the same (`said::dump`), and prints the same again. |
+| M5, round 1 | `musicxml::source` (a file cut into header, parts and measures, each measure's piece one `write_measure` output), `musicxml::xml` (every element the writer emits as typed data; anything not taken is refused with its path), `musicxml::read` (the model, spans linked from the file, then derived; where the file shows an accidental or a beam the rule would not, it was said: `!`, `?`, `[ ]`), `musicxml::splice` (`write`: an untouched measure is its bytes; `write_anew`; `check_measure`). `read_check`: R1, R2 measure by measure and `check_measure` on all 1,249, and every read score is sayable: printed as `.fmn` and compiled it is the same file. |
+| M6 | `ops`: `Score::edit()` gives a draft (`apply`, `fill`, `reaches`, `loses`, `commit`); the 26 operations of section 5, by id; `ReplaceVoices` parses a staff's lines of a bar in its context and reconciles (an exact match keeps its id and its spans). `commit` checks the fill (in words: `fill::VoiceFill`), derives from the changed bars as far as the `Carry` changes, numbers new spans without renumbering the file's, and marks for writing anew exactly the measures whose text differs; one that is its file's bytes again is un-marked. A measure whose lengths need finer divisions than its file opens stating its own and closes stating the file's again, before a trailing `<forward>`; the reader keeps a running value. `edit_check`: on every frozen text, edits made and undone (a step, a tie across a bar line, a syllable, `ReplaceVoices` of a bar as printed, one that needs finer divisions): only the listed measures differ, the file reads back to the draft, the undo gives the original bytes. |
+
+The whole check now also runs the laws: `xml_check`, `derive_check`, `print_check`, `read_check`,
+`edit_check` (beside `same.py`, each over the same frozen texts; a kept-back set is reported by
+counts and file names only).
 
 ### Where the code differs from this design
 
-- **The model's shape is still the compiler's.** One list of notes for the whole score, bars
-  that run across the parts with voices by (part, staff, voice), a note named by its place in
-  the list and a mark by (bar, voice, place in the line). There is no `Part::measures`, no
-  `BarFrame`, no `EventId` yet. None of it was needed to move the compiler without changing a
-  byte; all of it is needed by the reader (M5) and the operations (M6), and it is the larger
-  half of what section 3 called steps 3 and 4.
-- **The writer needs no `Carry`.** `write_measure(score, part, bar, divisions)` reads the score,
-  `Derived` and the spans, and nothing of the measures before. The `Carry` is what *deriving* a
-  measure needs, which is section 5's business. Section 3's `write_measure(part, bar, &Carry)`
-  is one argument too many.
-- **Placing still changes what the text said, in five places** the design did not list. They
-  are the printer's (M4) first work, since `parse(print(m)) == m` cannot hold while they stand:
-  - a note under an ottava has its octave moved to where it sounds (the design keeps written
-    pitches, and derives the sounding one);
-  - `\loco` becomes the stop of a line with that line's size;
-  - a line of dashes' marks are given numbers and the stop its start's side of the staff;
-  - a grace note's tie that lands on no note is taken off the note;
-  - a staff with no line in a bar is given a rest, and every note's place and length in its bar
-    is worked out there (a whole bar's rest lasts what the time in force says).
-- **The parser's own things are still in `Score`**: each bar's lines of words as tokens, and the
-  text's line numbers. They are to move out when the shape changes.
-- **Refusals are still `anyhow`'s sentences.** The crate's own `Refusal` (a kind, a bar, a
-  voice) is not begun: 158 sites, and `fm-vector` reads their words.
-- **Deriving is not a pass of its own.** The driver is one loop, bar by bar, as section 3's
-  caution asks. Of the derivations only the numbering of spans can refuse (more than 16 open
-  at once), and it runs last; accidentals, beams and stems cannot. So a separate `derive` pass
-  would not change which refusal comes first; what holds it back is that the times and keys in
-  force are carried by the same loop.
-- **A glissando out of a grace note** is flagged on the note it lands on by one rule and paired
-  for its number by another. Both are kept as they were; the spans follow the pairing.
-- **The check is a Python tool** over an example of `fm-transcribe`, not `cargo run -p fm-score
-  --example same`. It needs the measure's tools and the sets' folders anyway.
-- **The days.** M0 to M3 as built are the cheap part of the nine days: moving, and the two
-  tables. The shape (above) is what the estimate was mostly for, and it is still owed.
+- **Notes are in an arena, not in their voices.** `Score.notes` holds every note; a voice's line
+  is `Item::Note(EventId)` and `Item::Dir(DirEv)`. The design's `Event` owned by its `Voice` with
+  an `id` field is the same thing seen from the voice; the arena makes an id's note one lookup
+  and let the compiler's passes stay as they were. A deleted note's slot stays, unused.
+- **Keys, times, clefs and tempo are on the `BarFrame`** with their scope (the score's, a
+  part's, a staff's), as `.fmn`'s bar lines say them, not `Change`s in each part's measure.
+- **The `Carry` is stored per bar across all parts** (`Score.carries`), not per part's measure:
+  deriving a bar is cheap, and which measures are written anew is decided by comparing what
+  would be written, part by part.
+- **`.fmn`'s counters stay on the notes beside the spans** (`Pitch.tie`/`held`, the slur counts,
+  `gliss_start`, the trill-line flags). The spans are what is written and printed for slurs; the
+  flags are read for ties, glissandos and trill lines, and they say three things no span does (a
+  grace note's tie that lands nowhere, a second tie into a note, a glissando that never pairs).
+  Every operation keeps the two telling the same story. Removing the counters is still owed.
+- **The text's line numbers are still on the score** (`Score.text`), as the `.fmn` counterpart
+  of the source layer: the writer's one refusal with a line needs them.
+- **Given hints do not exist yet.** Round 1 reads only the compiler's own files, where nothing
+  is drawn other than the rule draws it but what `.fmn` can say (`!`, `?`, `[ ]`). `Given`,
+  `MeasureGiven`, `SpanGiven` and `loses()` for hints are M7's.
+- **A file that is not the compiler's is refused whole** by `read`, not read with its unknown
+  measures closed. `Closed`, `Score::gaps()` and every operation's refusal on a closed measure
+  are built and tested by closing a measure by hand; the reader closing one is M7's.
+- **The check before a measure is first written anew compares bytes**, not facts: right for the
+  compiler's dialect, where R2 holds. M7 compares facts.
+- **A measure has no `stamp`.** "Its content is again what was read" is decided by writing it
+  and comparing with its bytes.
+- **The reader and the splice have their own small error types** (`ReadError`, `SpliceError`,
+  `xml::Unread`), not `Refusal` kinds.
+- **What the file cannot say is read in its plainest form**: no `!` where the rule shows the
+  accidental anyway, the staff's ottava unless two overlap, `R` implied on an empty staff, part
+  ids `P1..Pn`. An edit can therefore leave a `!` said that a fresh reading would not say; both
+  write the same bytes. The same holds for a beam said by hand that an edit made the rule's own
+  (`edit_check` counts both by name: `forced`, `beams`).
+- **Operations not built**: making a held tie (`~~`) or a tie into another voice, editing a
+  grace note after its note, a mark word that brings several marks (`turnsharp`).
+  `ReplaceVoices` pairs slurs inside its bar latest-open-first, not by `pair_slurs`' rule across
+  voices.
+- **A closing `<attributes>` was not shown to an engraver here.** No MuseScore, no Verovio and
+  no schema file on this machine: the law checked is the reader's own (every length the same,
+  the file's divisions in force again after the measure).
+- **A glissando out of a grace note** is still flagged by one rule and paired by another.
+- **The check is Python tools** over examples of `fm-transcribe` and `fm-score`.
+
+### What M7 and MR need next
+
+- **M7.** `read` must stop refusing: each element on one of the four lists, an unknown one
+  closing its measure with its name (`xml::Unread` already says where), spans linked through a
+  closed measure. The given layer (stems, beams, placement, the file's voice and span numbers,
+  a note's `id`) and its rules in an edited bar. The stretched rests. `check_measure` by facts.
+  A file whose divisions change without being restated. `barfacts.py` as the judge (R3, R4),
+  corpus C frozen. The engraver's view of a closing `<attributes>`.
+- **MR.** `fm_score::sound` (sounding pitch from the written one, the part's transposition and
+  `Derived.ottava`; a tie chain's whole length from the tie spans; the playing order from the
+  frames: `readback`'s `expand.rs`), each event's byte range from `xml`'s item ranges, bytes to
+  text (`encoding`, `.mxl` behind a feature), `fm-score` built for `wasm32-unknown-unknown` with
+  only `read`. Then Fermata's two views and the side-by-side test.
+- **`fm-vector`** can move its sites from refusals' words to `Refusal`'s kinds, one at a time.
