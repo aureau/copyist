@@ -941,6 +941,33 @@ fn a_staff_replaced_by_its_own_lines_is_itself() {
 }
 
 #[test]
+fn a_staff_with_hairpins_alone_replaced_by_its_own_lines_is_itself() {
+    // a hairpin never closed (its span ends nowhere) and a close that closes none
+    replaced_by_itself(&format!(
+        "{PIANO}bar 1\nV: \\<:open c5/4 \\< d5 \\!\nP.1: c4/2\nP.2: c3/2\nbar 2\nV: \\>:open e5/2\nP.1: \\!:alone c4/2\nP.2: c3/2\n"
+    ));
+}
+
+#[test]
+fn a_hairpin_alone_said_anew_in_a_bar_ends_nowhere() {
+    let text = format!("{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: e5/4 f5\n");
+    let mut s = compiled(&text);
+    let mut e = s.edit();
+    e.apply(Op::ReplaceVoices {
+        bar: 1,
+        staff: voice(e.score()),
+        fmn: "V: \\<:open e5/4 \\!:alone f5\n".to_owned(),
+    })
+    .unwrap();
+    e.commit().unwrap();
+    let want = compiled(&format!(
+        "{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: \\<:open e5/4 \\!:alone f5\n"
+    ));
+    assert_eq!(said::dump(&s), said::dump(&want));
+    assert_eq!(s.spans.iter().filter(|sp| sp.end.is_none()).count(), 1);
+}
+
+#[test]
 fn a_staff_replaced_keeps_what_it_says_again() {
     let text =
         format!("{HEAD}bar 1\nV: c5/4( d5\nV lyrics: la li\nbar 2\nV: e5/4 f5)\nV lyrics: lo lu\n");
