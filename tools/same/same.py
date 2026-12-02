@@ -180,7 +180,7 @@ def laws(golden, said):
     SAME or DIFFERENT: the MusicXML reader (xml, and read once it is there), deriving as a pass of
     its own (derive), the `.fmn` printer (print)."""
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ["xml", "derive", "print", "read", "edit"]:
+    for name in ["xml", "derive", "print", "read", "edit", "sound"]:
         tool = os.path.join(here, name + "_check.py")
         if not os.path.exists(tool):
             continue
