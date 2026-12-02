@@ -2,7 +2,7 @@
 //! its musical facts (`fm_score::musicxml::facts`, the facts of `fmngaps/barfacts.py`), one
 //! line a fact, prefixed `part<TAB>bar-index<TAB>` (both from 0), in the order the measure's
 //! facts come. A measure whose facts cannot be taken prints one line,
-//! `part<TAB>bar<TAB>ERROR <why>`. With several files, each is headed `== FILE`.
+//! `part<TAB>bar<TAB>ERROR <why>`. A line break or a tab inside a word is written `\n`, `\t`. With several files, each is headed `== FILE`.
 //!
 //! Each part is read as barfacts reads it: the divisions run on from measure to measure (1
 //! until a measure states them), the first measure says no key, time or clef.
@@ -53,6 +53,8 @@ fn facts(path: &str, out: &mut String) -> Result<(), String> {
                 Ok((fs, d)) => {
                     divisions = d;
                     for f in fs {
+                        // (a line a fact: a line break or a tab in a word is written escaped)
+                        let f = f.to_string().replace('\n', "\\n").replace('\t', "\\t");
                         out.push_str(&format!("{pi}\t{bi}\t{f}\n"));
                     }
                 }
