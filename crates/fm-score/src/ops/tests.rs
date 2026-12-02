@@ -28,6 +28,7 @@ fn pitch(step: char, alter: i8, octave: i8) -> Pitch {
         tie: false,
         held: false,
         respelt: false,
+        to_grace: false,
         drawn: PitchDrawn::default(),
     }
 }

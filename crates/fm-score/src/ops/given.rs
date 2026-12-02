@@ -400,6 +400,7 @@ mod tests {
             tie: false,
             held: false,
             respelt: false,
+            to_grace: false,
             drawn: PitchDrawn::default(),
         }
     }

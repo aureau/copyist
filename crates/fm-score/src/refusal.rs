@@ -205,6 +205,9 @@ pub enum Tie {
     },
     /// A tie from bar `from_bar` ends on a rest.
     OnRest { from_bar: i64 },
+    /// A tie `~g` on `pitch` (as it sounds) from bar `from_bar` finds no grace note of the pitch
+    /// next in its voice.
+    NoGrace { pitch: PitchKey, from_bar: i64 },
     /// A tie on `pitch` (as it sounds) from bar `from_bar` lands on no note; `held`: a tie held
     /// over what follows (`~~`).
     NeverLands {
