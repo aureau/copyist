@@ -2110,9 +2110,13 @@ impl<'t> Reader<'t> {
                 && self.score.notes[z.note].grace.is_some()
                 && a.voice == z.voice
                 && self.next_or_grace(a, z.when.bar) == Some(z.note);
+            // (a tie onto a note that sings, whose syllable no other pitch or voice explains, is
+            // held, `~~`, though it lands on its voice's next note: `~` lands on a note that
+            // takes no lyric token, as the general front-end reads it)
+            let sings = !onto_grace && self.sings(z, &stops);
             let way = if a.grace {
                 TieWay::FromGrace
-            } else if onto_grace || self.lands_next(a, z) {
+            } else if onto_grace || (self.lands_next(a, z) && !sings) {
                 TieWay::Next
             } else {
                 TieWay::Held
@@ -2196,6 +2200,33 @@ impl<'t> Reader<'t> {
     /// Whether the parser would land a plain tie (`~`) from `a` on `z`: on its voice's next note
     /// (time with nothing written passed over, and bars where the voice has no line), or on
     /// a note of another voice of the part that starts where it ends.
+    /// Whether the note a tie stops on (`z`) sings a syllable of its own: it has one, every
+    /// pitch of it is tied into, and no other voice has a note of the pitch starting with it.
+    fn sings(&self, z: &TieEnd, stops: &[TieEnd]) -> bool {
+        let ev = &self.score.notes[z.note];
+        let Kind::Pitches(ps) = &ev.kind else {
+            return false;
+        };
+        if ev.lyrics.is_empty() || stops.iter().filter(|s| s.note == z.note).count() < ps.len() {
+            return false;
+        }
+        let score = &self.score;
+        let m = &score.parts[z.part].measures[z.when.bar];
+        !m.voices.values().flatten().any(|i| match i {
+            Item::Note(o) if *o != z.note => {
+                let o_ev = &score.notes[*o];
+                o_ev.onset == z.when.at
+                    && match &o_ev.kind {
+                        Kind::Pitches(ps) => {
+                            ps.iter().any(|p| score.sounding_key(*o, p) == z.sounding)
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        })
+    }
+
     fn lands_next(&self, a: &TieEnd, z: &TieEnd) -> bool {
         let end = self.end_of(a);
         if z.voice != a.voice {
@@ -2573,6 +2604,21 @@ P1: e5/4) f5/8. g5/16\n\
 P1 lyrics: a- men\n\
 P2.1: c4/2\n\
 P2.2: d3/4 \\loco e3\n";
+        let (read, parsed, _) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    /// A held tie (`~~`) onto its voice's next note, which sings a syllable of its own, is read
+    /// held: a plain `~` lands on a note that takes no lyric token.
+    #[test]
+    fn a_held_tie_onto_the_next_note_that_sings_is_read_held() {
+        let body = "bar 1
+P1: b4/4( c5/8)~~ c5/8
+P1 lyrics: bin- _ den
+P2.1: c4/2
+P2.2: c3/2
+";
         let (read, parsed, _) = both(body);
         let (r, p) = (said::dump(&read), said::dump(&parsed));
         assert_eq!(differences(&r, &p), Vec::<String>::new());
