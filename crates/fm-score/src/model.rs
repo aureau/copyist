@@ -929,6 +929,9 @@ pub struct Score {
     pub given_marks: BTreeMap<MarkId, MarkGiven>,
     /// The same for a span, by its id.
     pub given_spans: BTreeMap<SpanId, SpanGiven>,
+    /// What the score's header says that `.fmn` cannot (a part's name with a line break): gaps
+    /// that close no measure ([`Score::header_gaps`]); the printer refuses a score with one.
+    pub header_gaps: Vec<String>,
 }
 
 /// Why a measure may not be written anew.
@@ -1025,6 +1028,10 @@ impl Score {
         if let Some(m) = self.measure_mut(part, bar) {
             m.closed = Some(why);
         }
+    }
+    /// The gaps of the header: what it says that `.fmn` cannot, by name. They close no measure.
+    pub fn header_gaps(&self) -> &[String] {
+        &self.header_gaps
     }
     /// Every closed measure, as (part, bar, why), by part and bar.
     pub fn gaps(&self) -> Vec<(usize, usize, &Closed)> {
@@ -1327,11 +1334,72 @@ pub struct Given {
     /// A grace note drawn at a cue's grace size (`size="grace-cue"`).
     pub grace_cue: bool,
     /// The `<time-modification>` as the file writes it, where that is not the writer's (the
-    /// ratio of its tuplets in lowest terms): MuseScore's sextuplet is `6:4`.
-    pub time_modification: Option<(u32, u32)>,
+    /// ratio of its tuplets in lowest terms): MuseScore's sextuplet is `6:4`; `Some(None)`
+    /// none, where its tuplets' ratios come to 1:1 (a bracket drawn over notes of their own
+    /// length).
+    pub time_modification: Option<Option<(u32, u32)>>,
     /// Each verse's syllable's place in its word as the file has it (`<syllabic>`; none where
     /// the file says none), where the words around it would give another.
     pub syllabic: Vec<(u32, Option<&'static str>)>,
+    /// Each verse's syllable's apostrophes drawn otherwise than the model's `'`: (verse, which
+    /// `'` of its text, from 0, the glyph drawn).
+    pub apostrophes: Vec<(u32, u32, Apostrophe)>,
+    /// Each verse's extender line as the file draws it, where the writer would draw another
+    /// from the syllable's `extend`: `None` none, `Some("")` a bare `<extend/>`, else its
+    /// `type` (`start`, `continue`, `stop`).
+    pub extends: Vec<(u32, Option<&'static str>)>,
+    /// Each pitch's quarter-tone: the cents its `<alter>` lies off the semitone it is read at
+    /// (`<alter>0.5</alter>`: +50 off the unaltered note). `.fmn` says none (a gap).
+    pub cents: Vec<Option<f64>>,
+    /// Each verse's syllable's spaces after its text, which draw nothing (`.fmn` keeps none at
+    /// a line's end).
+    pub blanks: Vec<(u32, Vec<Blank>)>,
+    /// Its marks sound but are not drawn: every `<notations>` of its elements is
+    /// `print-object="no"` (a staccato or an arpeggio for playback only).
+    pub notations_hidden: bool,
+}
+
+/// A space after a syllable's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blank {
+    /// ` ` (U+0020).
+    Space,
+    /// U+00A0, the no-break space.
+    NoBreak,
+}
+
+impl Blank {
+    pub fn of(c: char) -> Option<Blank> {
+        match c {
+            ' ' => Some(Blank::Space),
+            '\u{a0}' => Some(Blank::NoBreak),
+            _ => None,
+        }
+    }
+    pub fn glyph(self) -> char {
+        match self {
+            Blank::Space => ' ',
+            Blank::NoBreak => '\u{a0}',
+        }
+    }
+}
+
+/// The glyph an apostrophe of a syllable is drawn with, where it is not `'`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apostrophe {
+    /// `’` (U+2019, the right single quotation mark).
+    Curly,
+    /// `ʼ` (U+02BC, the modifier letter apostrophe).
+    Modifier,
+}
+
+impl Apostrophe {
+    pub fn glyph(self) -> char {
+        match self {
+            Apostrophe::Curly => '\u{2019}',
+            Apostrophe::Modifier => '\u{02BC}',
+        }
+    }
 }
 
 /// A pedal mark drawn other than the writer draws it: with a line (`line`), and its sign shown
@@ -1378,8 +1446,24 @@ pub enum SoundGiven {
     Tempo(f64),
     /// Loudness in percent of the default.
     Dynamics(f64),
-    /// Swing: the first and second of a pair as a ratio (2:1), or straight (`None`).
-    Swing(Option<(u32, u32)>),
+    /// Swing: the first and second of a pair as a ratio (2:1) and the unit swung, or straight
+    /// (`None`).
+    Swing(Option<Swing>),
+}
+
+/// A swing as `<swing>` gives it: `first`:`second` of each pair of `unit`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swing {
+    pub first: u32,
+    pub second: u32,
+    pub unit: SwingUnit,
+}
+
+/// The note value swung: eighths (the default) or 16ths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwingUnit {
+    Eighth,
+    Sixteenth,
 }
 
 /// A staff hidden, shown again, or drawn at another size from this bar on.

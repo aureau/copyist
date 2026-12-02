@@ -51,6 +51,8 @@ pub struct Source {
     /// Where each note was read from: its `<note>` elements (a chord's, one per pitch), or the
     /// `<forward>` or hidden rest of a space, by the note's id.
     events: std::collections::BTreeMap<usize, Vec<Range<u32>>>,
+    /// Each part's: whether the file states its MIDI program (`<midi-program>`).
+    programs: Vec<bool>,
 }
 
 fn r32(r: Range<usize>) -> Range<u32> {
@@ -176,6 +178,7 @@ impl Source {
             divisions: None,
             into: Vec::new(),
             events: std::collections::BTreeMap::new(),
+            programs: Vec::new(),
         })
     }
 
@@ -208,6 +211,55 @@ impl Source {
     /// of a space; none for a note the reader made (a space filling a voice's time).
     pub fn event_ranges(&self, id: usize) -> &[Range<u32>] {
         self.events.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Each `<note>` element of part `part` (from 0, in file order), in document order: the
+    /// note read from it and which of its pitches (in the order of `Kind::Pitches`; a chord's
+    /// notes are its pitches in the order written), or `None` for a rest (a space's hidden
+    /// rest too) and a `<note>` not read (in a measure the reader closed unread). Empty for a
+    /// part there is not.
+    pub fn note_trace(&self, part: usize) -> Vec<Option<(usize, usize)>> {
+        let mut at: std::collections::HashMap<u32, (usize, usize)> = Default::default();
+        for (&id, ranges) in &self.events {
+            for (k, r) in ranges.iter().enumerate() {
+                at.insert(r.start, (id, k));
+            }
+        }
+        let opt = roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let Ok(doc) = roxmltree::Document::parse_with_options(&self.text, opt) else {
+            return Vec::new();
+        };
+        let Some(p) = doc
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name("part"))
+            .nth(part)
+        else {
+            return Vec::new();
+        };
+        p.descendants()
+            .filter(|n| n.has_tag_name("note"))
+            .map(|n| {
+                if n.children().any(|c| c.has_tag_name("rest")) {
+                    return None;
+                }
+                at.get(&(n.range().start as u32)).copied()
+            })
+            .collect()
+    }
+
+    /// Whether the file states part `part`'s MIDI program (`<midi-program>`), or the part's
+    /// `program` is only the default.
+    pub fn program_stated(&self, part: usize) -> bool {
+        self.programs.get(part).copied().unwrap_or(false)
+    }
+
+    /// What the reader found: each part's program stated or not.
+    pub(crate) fn set_programs_stated(&mut self, programs: Vec<bool>) {
+        self.programs = programs;
     }
 
     /// What the reader found: where each note was read from.

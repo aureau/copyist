@@ -17,9 +17,14 @@ Every `.musicxml` / `.xml` file below CORPUS_DIR goes through the example `read_
 
 OUT_DIR/report.md holds all of it; the headline line is printed:
 
-  files F read R refused X | bars B closed: gap G (g%) misread M unreadable U | R1 fail a | R3 differing part-measures b | R4 differing c, unprintable d, refused e
+  files F read R refused X | bars B closed: gap G (g%) misread M unreadable U | R1 fail a | R3 differing part-measures b | R4 differing c (hint-only h), unprintable d (header gap g), refused e | C candidates k
 
-(a bar is counted under the first of gap, misread, unreadable that closes it). A file's R3 and R4
+(a bar is counted under the first of gap, misread, unreadable that closes it). In a bar whose voices'
+time lengths differ (a stretched rest, a voice short or long), a rest's duration is not compared and a
+rest moves its voice by its written value, as fm-score's `facts::check_measure` does (barfacts itself is
+unchanged). R4's hint-only files differ from the input only where a given hint draws otherwise: the
+file written back without its hints (`bare.musicxml`) has the compiled file's facts. A file whose
+header `.fmn` cannot hold (`Score::header_gaps`) is unprintable for `header gap`. A file's R3 and R4
 differences are judged by `barfacts` strictly; those that differ only in the accidentals shown (which
 the compiler decides for itself) are counted apart in the report.
 
@@ -34,8 +39,9 @@ printed text compiles, the printed `.fmn` (`<name>.fmn`) and the SHA-256 of the 
 (`c.tsv`); `--check-c C_DIR` reads, prints and compiles those files again and says SAME or DIFFERENT with
 the names that differ.
 """
-import argparse, collections, concurrent.futures as cf, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, collections, copy, concurrent.futures as cf, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 import xml.etree.ElementTree as ET
+from fractions import Fraction as F
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO, "tools", "gaps"))
@@ -109,13 +115,117 @@ def read_closed(path):
     return rows
 
 
+VALUES = {"maxima": F(32), "long": F(16), "breve": F(8), "whole": F(4), "half": F(2), "quarter": F(1),
+          "eighth": F(1, 2), "16th": F(1, 4), "32nd": F(1, 8), "64th": F(1, 16), "128th": F(1, 32),
+          "256th": F(1, 64), "512th": F(1, 128), "1024th": F(1, 256)}
+
+
+def local_bars(root):
+    """The bars (0-based) where parts or staves are in times of different lengths at once (the
+    local-time rule of docs/local-time-signatures.md, as `splice::check_measure` applies it)."""
+    per_part = []
+    for part in root.findall("part"):
+        staves, cur, seq = 1, {}, []
+        for m in part.findall("measure"):
+            for a in m.findall("attributes"):
+                if a.findtext("staves"):
+                    staves = int(a.findtext("staves"))
+                for t in a.findall("time"):
+                    try:
+                        length = F(int(t.findtext("beats")), int(t.findtext("beat-type"))) * 4
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        length = None
+                    if t.get("number"):
+                        cur[t.get("number")] = length
+                    else:
+                        cur = {str(k): length for k in range(1, staves + 1)}
+            seq.append(set(cur.values()))
+        per_part.append(seq)
+    bars = max((len(s) for s in per_part), default=0)
+    return {bi for bi in range(bars) if len(set().union(*[s[bi] for s in per_part if bi < len(s)])) > 1}
+
+
+def written(el):
+    v = VALUES.get((el.findtext("type") or "").strip())
+    if v is None:
+        return None
+    add = v
+    for _ in el.findall("dot"):
+        add /= 2
+        v += add
+    tm = el.find("time-modification")
+    if tm is not None:
+        try:
+            a, n = int(tm.findtext("actual-notes")), int(tm.findtext("normal-notes"))
+            if a > 0:
+                v = v * n / a
+        except (TypeError, ValueError):
+            pass
+    return v
+
+
+def localized(root, bars):
+    """A copy of the score where, in `bars`, a plain rest moves its voice by its written value (the
+    next <backup> taking the difference back), as facts.rs reads a bar of local times. None where a
+    written value does not fall on the divisions."""
+    root = copy.deepcopy(root)
+    for part in root.findall("part"):
+        div = 1
+        for bi, m in enumerate(part.findall("measure")):
+            drift = F(0)
+            for el in m:
+                if el.tag == "attributes" and el.findtext("divisions"):
+                    div = int(el.findtext("divisions"))
+                if bi not in bars:
+                    continue
+                if el.tag == "backup" and drift:
+                    d = F(int(el.findtext("duration")), div) + drift
+                    if d.denominator != 1 and (d * div).denominator != 1:
+                        return None
+                    el.find("duration").text = str(int(d * div))
+                    drift = F(0)
+                elif el.tag == "note":
+                    r = el.find("rest")
+                    if r is None or r.get("measure") == "yes" or el.find("grace") is not None or el.find("chord") is not None:
+                        continue
+                    v, d = written(el), el.findtext("duration")
+                    if v is None or not d:
+                        continue
+                    if (v * div).denominator != 1:
+                        return None
+                    drift += v - F(int(d), div)
+                    el.find("duration").text = str(int(v * div))
+    return root
+
+
 def fact_diff(ra, rb, skip):
     """[(part, bar, only_a, only_b, loose_differs)] where the facts differ, strictly; and whether they would
-    with the accidentals shown left out."""
+    with the accidentals shown left out. In a bar of local times a rest's duration is left out and a
+    plain rest moves its voice by its written value, on both sides (as `splice::check_measure`)."""
+    bars = local_bars(ra)
+    if bars:
+        la, lb = localized(ra, bars), localized(rb, bars)
+        if la is not None and lb is not None:
+            ra, rb = la, lb
+    def rest_length(fs, bi):
+        if bi not in bars:
+            return fs
+        return [f[:4] + ("-",) + f[5:] if f[0] == "note" and f[3] in ("rest", "barrest") else f for f in fs]
     out = []
-    loose = {(p, b) for p, b, _, _ in barfacts.compare(ra, rb, skip, True)}
-    for p, b, oa, ob in barfacts.compare(ra, rb, skip, False):
-        out.append((p, b, oa, ob, (p, b) in loose))
+    pa, pb = ra.findall("part"), rb.findall("part")
+    for pi in range(max(len(pa), len(pb))):
+        fa = barfacts.all_facts(pa[pi]) if pi < len(pa) else []
+        fb = barfacts.all_facts(pb[pi]) if pi < len(pb) else []
+        for bi in range(max(len(fa), len(fb))):
+            if (pi, bi) in skip:
+                continue
+            missing = collections.Counter({("missing",): 1})
+            xa = {lo: barfacts.norm(rest_length(fa[bi][1], bi), lo) if bi < len(fa) else missing for lo in (False, True)}
+            xb = {lo: barfacts.norm(rest_length(fb[bi][1], bi), lo) if bi < len(fb) else missing for lo in (False, True)}
+            if xa[False] != xb[False]:
+                oa = sorted((xa[False] - xb[False]).elements(), key=str)
+                ob = sorted((xb[False] - xa[False]).elements(), key=str)
+                out.append((pi, bi, oa, ob, xa[True] != xb[True]))
     return out
 
 
@@ -235,6 +345,13 @@ def work(task):
                         res["r4_refused"] = ["the judge does not read the compiled file"]
                     else:
                         res["r4"] = [(p, bi, few(oa), few(ob), strict) for p, bi, oa, ob, strict in fact_diff(ra, rc, set())]
+                        # (a difference that is a hint's alone: the compiled facts are those of the
+                        # file written anew with every hint dropped)
+                        bare = os.path.join(outdir, "bare.musicxml")
+                        if res["r4"] and os.path.exists(bare):
+                            with open(bare, "rb") as f:
+                                rbare = root_of_bytes(f.read())
+                            res["r4_hint_only"] = rbare is not None and not fact_diff(rbare, rc, set())
                 if c_dir is not None:
                     res["fmn_text"] = read_text(fmn)
     except Exception as e:  # noqa
@@ -331,10 +448,14 @@ def main():
     unprintable = [r for r in rd if r.get("unprintable")]
     r4_refused = [r for r in rd if r.get("r4_refused")]
     r4_compiled = sum(1 for r in rd if r["r4"] is not None)
+    r4_hint_only = sorted(r["name"] for r in rd if r.get("r4_hint_only"))
+    corpus_c = sum(1 for r in rd if r["r4"] == [])
+    header_gap = [r for r in unprintable if (r.get("unprintable_why") or "").startswith("header gap")]
     head = (f"files {len(results)} read {len(rd)} refused {len(refused)} | bars {bars} closed: "
             f"gap {bar_why['gap']} ({pct(bar_why['gap'], bars)}) misread {bar_why['misread']} unreadable {bar_why['unreadable']} | "
             f"R1 fail {len(r1_fail)} | R3 differing part-measures {len(r3_rows)} | "
-            f"R4 differing {len(r4_files)}, unprintable {len(unprintable)}, refused {len(r4_refused)}")
+            f"R4 differing {len(r4_files)} (hint-only {len(r4_hint_only)}), unprintable {len(unprintable)} "
+            f"(header gap {len(header_gap)}), refused {len(r4_refused)} | C candidates {corpus_c}")
 
     # tsv
     with open(os.path.join(a.out, "r3.tsv"), "w", encoding="utf-8", newline="\n") as f:
@@ -390,12 +511,13 @@ def main():
         ["R1 the file written back is the file", f"{len(rd) - len(r1_fail)} of {len(rd)} files hold; failing: {', '.join(r1_fail[:30]) or 'none'}"],
         ["R3 anew facts = the file's, closed measures skipped", f"{len(r3_rows)} differing part-measures in {r3_bars} bars of {len(r3_files)} files "
          f"({len(r3_rows) - r3_strictly} of the part-measures differ only in accidentals shown); the judge could not judge {len(judge_err)} files"],
-        ["R4 printed and compiled facts = the file's", f"{r4_compiled} files compiled and compared, {len(r4_files)} differ ({len(r4_rows)} part-measures); "
-         f"{len(unprintable)} unprintable, {len(r4_refused)} refused by the compiler"],
+        ["R4 printed and compiled facts = the file's", f"{r4_compiled} files compiled and compared, {len(r4_files)} differ ({len(r4_rows)} part-measures), "
+         f"{len(r4_hint_only)} of them only where a hint draws otherwise; "
+         f"{len(unprintable)} unprintable ({len(header_gap)} for a header gap), {len(r4_refused)} refused by the compiler"],
     ]))
     if r1_fail or r3_files or r4_files or judge_err:
         L.append("Files failing: " + "; ".join(filter(None, [
-            f"R3: {', '.join(r3_files[:30])}" if r3_files else "", f"R4: {', '.join(r4_files[:30])}" if r4_files else "",
+            f"R3: {', '.join(r3_files[:30])}" if r3_files else "", f"R4 (more than hints): {', '.join(n for n in r4_files if n not in r4_hint_only)}" if r4_files else "",
             f"judge: {', '.join(n for n, _ in judge_err[:30])}" if judge_err else ""])) + "\n")
     if judge_err and not a.names_only:
         cnt = collections.Counter(e for _, e in judge_err)

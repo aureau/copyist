@@ -183,6 +183,7 @@ fn read_strict(text: &str) -> R<Score> {
     let mut source = source;
     source.set_divisions(r.first_div, r.into);
     source.set_events(r.events);
+    source.set_programs_stated(r.programs);
     score.set_source(source);
     Ok(score)
 }
@@ -325,6 +326,8 @@ struct Reader<'t> {
     seq: usize,
     /// Each note's elements in the text: its `<note>`s, or its `<forward>` ([`Source::event_ranges`]).
     events: BTreeMap<EventId, Vec<std::ops::Range<u32>>>,
+    /// Each part's MIDI program stated or not.
+    programs: Vec<bool>,
 }
 
 /// A voice's line being read: the tuplets open, the note a chord's next note joins, the value a
@@ -699,6 +702,7 @@ impl<'t> Reader<'t> {
             ottava: false,
             seq: 0,
             events: BTreeMap::new(),
+            programs: Vec::new(),
         })
     }
 
@@ -790,6 +794,7 @@ impl<'t> Reader<'t> {
             }
             self.drum_list.push(drums);
             self.channels.push(midi.channel);
+            self.programs.push(midi.program.is_some());
             self.score.parts.push(Part {
                 id,
                 name: sp.name.clone(),

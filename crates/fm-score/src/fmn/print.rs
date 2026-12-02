@@ -51,6 +51,9 @@ use std::fmt::Write as _;
 
 /// The whole score as `.fmn` text, in the printer's normal form (see the module).
 pub fn print(score: &Score) -> Result<String> {
+    if let Some(g) = score.header_gaps().first() {
+        return Err(refuse!(Refused::Print(Print::HeaderGap), "header gap: {g}"));
+    }
     let mut out = header(score)?;
     for bar in bars(score, score.bars.len())? {
         out.push('\n');

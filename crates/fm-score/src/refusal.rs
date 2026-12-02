@@ -353,6 +353,8 @@ pub enum Print {
     VerseLanguage,
     /// A syllable no token gives.
     Syllable,
+    /// The header says what `.fmn` cannot (`Score::header_gaps`).
+    HeaderGap,
 }
 
 impl Refusal {

@@ -428,6 +428,9 @@ pub struct Note {
     pub cue: bool,
     pub chord: bool,
     pub sound: Sounding,
+    /// A `<pitch>`'s `<alter>` that is not a whole number of semitones (a quarter-tone), as
+    /// written; its `alter` is then the nearest semitone.
+    pub alter_micro: Option<f64>,
     pub duration: Option<i64>,
     /// Each `<tie type>`.
     pub ties: Vec<&'static str>,

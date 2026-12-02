@@ -1230,7 +1230,7 @@ fn note(cx: &mut Cx, n: Node) -> Option<What> {
                 empty(cx, k);
                 x.chord = true;
             }
-            "pitch" => sounding = Some(pitch(cx, k)),
+            "pitch" => sounding = Some(pitch(cx, k, &mut x.alter_micro)),
             "unpitched" => sounding = Some(unpitched(cx, k)),
             "rest" => sounding = Some(Some(rest(cx, k))),
             "duration" => {
@@ -1337,7 +1337,7 @@ fn grace(cx: &mut Cx, n: Node) -> Grace {
 }
 
 /// A `<pitch>`: none where it cannot be read (a fatal gap).
-fn pitch(cx: &mut Cx, n: Node) -> Option<Sounding> {
+fn pitch(cx: &mut Cx, n: Node, micro: &mut Option<f64>) -> Option<Sounding> {
     let (mut step, mut alter, mut octave) = (None, None, None);
     let mut bad = false;
     no_attrs(cx, n);
@@ -1351,6 +1351,12 @@ fn pitch(cx: &mut Cx, n: Node) -> Option<Sounding> {
             "alter" => {
                 let t = leaf(cx, k);
                 alter = whole(&t).and_then(|a| i32::try_from(a).ok());
+                if alter.is_none() {
+                    // a quarter-tone: its nearest semitone, the exact value beside it
+                    let f = t.trim().parse::<f64>().ok().filter(|f| f.abs() < 1e6);
+                    *micro = f;
+                    alter = f.map(|f| f.round() as i32);
+                }
                 bad |= alter.is_none();
             }
             "octave" => {

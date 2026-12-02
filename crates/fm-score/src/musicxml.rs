@@ -1540,7 +1540,8 @@ pub(crate) fn write_note(
             let _ = write!(s, "<accidental{par}>{name}</accidental>");
         }
         match given.and_then(|g| g.time_modification) {
-            Some((a, n)) => {
+            Some(None) => {}
+            Some(Some((a, n))) => {
                 let _ = write!(
                     s,
                     "<time-modification><actual-notes>{a}</actual-notes><normal-notes>{n}</normal-notes></time-modification>"
@@ -1779,7 +1780,11 @@ pub(crate) fn write_note(
             no.push_str("<arpeggiate/>");
         }
         if !no.is_empty() {
-            let _ = write!(s, "<notations>{no}</notations>");
+            if given.is_some_and(|g| g.notations_hidden) {
+                let _ = write!(s, "<notations print-object=\"no\">{no}</notations>");
+            } else {
+                let _ = write!(s, "<notations>{no}</notations>");
+            }
         }
         if k == 0 {
             for (verse, l) in &ev.lyrics {
@@ -1796,7 +1801,25 @@ pub(crate) fn write_note(
                 } else {
                     let _ = write!(s, "<lyric number=\"{verse}\">");
                 }
-                let parts: Vec<&str> = l.text.split('_').collect();
+                // (the apostrophes the file draws curly)
+                let mut text = l.text.clone();
+                if let Some(g) = given.filter(|g| g.apostrophes.iter().any(|a| a.0 == *verse)) {
+                    let mut k = 0u32;
+                    text = text
+                        .chars()
+                        .map(|c| {
+                            if c != '\'' {
+                                return c;
+                            }
+                            k += 1;
+                            g.apostrophes
+                                .iter()
+                                .find(|a| a.0 == *verse && a.1 == k - 1)
+                                .map_or(c, |a| a.2.glyph())
+                        })
+                        .collect();
+                }
+                let parts: Vec<&str> = text.split('_').collect();
                 for (i, t) in parts.iter().enumerate() {
                     if i > 0 {
                         s.push_str("<elision>\u{203F}</elision>");
@@ -1813,11 +1836,24 @@ pub(crate) fn write_note(
                             }
                         }
                     }
-                    let t = t.replace(LYRIC_UNDERSCORE, "_");
+                    let mut t = t.replace(LYRIC_UNDERSCORE, "_");
+                    // (the spaces after it the file has)
+                    if i + 1 == parts.len() {
+                        let blanks = given.and_then(|g| g.blanks.iter().find(|x| x.0 == *verse));
+                        if let Some((_, b)) = blanks {
+                            t.extend(b.iter().map(|b| b.glyph()));
+                        }
+                    }
                     let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
                 }
-                if l.extend {
-                    s.push_str("<extend/>");
+                match given.and_then(|g| g.extends.iter().find(|x| x.0 == *verse)) {
+                    Some((_, Some(""))) => s.push_str("<extend/>"),
+                    Some((_, Some(t))) => {
+                        let _ = write!(s, "<extend type=\"{t}\"/>");
+                    }
+                    Some((_, None)) => {}
+                    None if l.extend => s.push_str("<extend/>"),
+                    None => {}
                 }
                 s.push_str("</lyric>");
             }
