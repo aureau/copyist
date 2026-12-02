@@ -1492,7 +1492,9 @@ pub(crate) fn write_note(
             }
             s.push_str(&grace);
         }
-        if ev.silent {
+        // (a cue note's pitch is not played: the note's, or its own in a chord)
+        let silent = written.map_or(ev.silent, |w| w.drawn.silent.unwrap_or(ev.silent));
+        if silent {
             s.push_str("<cue/>");
         }
         if k > 0 {
@@ -1548,10 +1550,10 @@ pub(crate) fn write_note(
         let start_given = tie_given(doc, n, *written, true).filter(|_| tie_start);
         // (a cue note does not sound, so it has the tie's curve and not its sound; nor a tie
         // whose file leaves its sound out)
-        if tie_stop && !ev.silent && !stop_given.is_some_and(|g| g.tie_unsounded.1) {
+        if tie_stop && !silent && !stop_given.is_some_and(|g| g.tie_unsounded.1) {
             s.push_str("<tie type=\"stop\"/>");
         }
-        if tie_start && !ev.silent && !start_given.is_some_and(|g| g.tie_unsounded.0) {
+        if tie_start && !silent && !start_given.is_some_and(|g| g.tie_unsounded.0) {
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's
@@ -1571,9 +1573,11 @@ pub(crate) fn write_note(
                 .unwrap_or(own);
             let _ = write!(s, "<instrument id=\"{}\"/>", drum.1);
         }
+        // (a chord's pitch's head drawn otherwise than its note's)
+        let drawn = written.map(|w| w.drawn).unwrap_or_default();
         let size = if given.is_some_and(|g| g.grace_cue) {
             " size=\"grace-cue\""
-        } else if ev.cue {
+        } else if drawn.cue.unwrap_or(ev.cue) {
             " size=\"cue\""
         } else {
             ""
@@ -1623,14 +1627,21 @@ pub(crate) fn write_note(
             }
         }
         let artificial = ev.articulations.iter().any(|a| a == "harmonic:artificial");
-        let filled = match ev.head_fill {
+        let fill = drawn.fill.or(ev.head_fill);
+        let filled = match fill {
             Some(true) => " filled=\"yes\"",
             Some(false) => " filled=\"no\"",
             None => "",
         };
-        if let (Some(h), Some(_)) = (ev.notehead, p) {
+        let filled = if drawn.parentheses {
+            format!(" parentheses=\"yes\"{filled}")
+        } else {
+            filled.to_owned()
+        };
+        let head = drawn.head.or(ev.notehead).filter(|h| *h != "normal");
+        if let (Some(h), Some(_)) = (head, p) {
             let _ = write!(s, "<notehead{filled}>{h}</notehead>");
-        } else if ev.head_fill.is_some() && p.is_some() {
+        } else if (fill.is_some() || drawn.parentheses || drawn.head.is_some()) && p.is_some() {
             let _ = write!(s, "<notehead{filled}>normal</notehead>");
         } else if artificial && k == 1 {
             // the note touched is printed as a diamond

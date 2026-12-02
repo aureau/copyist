@@ -46,7 +46,8 @@ type LineMark = (Line, bool, u8);
 
 const LOOSE_SYMBOL: &str =
     "loose symbol placed by hand (a SMuFL glyph on a note or as a direction)";
-const CHORD_DIFFERS: &str = "chord whose notes differ (head, size or staff)";
+const CHORD_DIFFERS: &str =
+    "chord whose notes differ otherwise than drawn (on two staves, a fill undone)";
 const NON_ARPEGGIATE: &str = "non-arpeggiate bracket";
 const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const ACCIDENTAL_AFTER_TIED: &str =
@@ -67,7 +68,6 @@ const DASHED_SLUR: &str = "dashed slur or tie";
 const TIE_ONE_END: &str =
     "tie with one end missing (into a second ending, before a repeat, onto another spelling)";
 const TIE_RESPELT: &str = "tie onto another spelling, held or into another voice";
-const HEAD_PARENTHESES: &str = "notehead in parentheses";
 const BRACKET_LINE: &str = "bracket line over the staff (text line, not dashes)";
 const METRONOME_WORDS: &str = "metronome mark without a plain number (ca. 72, note = note)";
 const ORNAMENT_ACCIDENTAL: &str = "accidental on a trill or mordent";
@@ -1174,11 +1174,11 @@ impl Foreign {
             _ => None,
         });
         let size = n.kind.as_ref().and_then(|k| k.size);
-        if let Some(h) = &n.notehead {
-            if h.parentheses == Some(true) {
-                self.gap(pi, bi, HEAD_PARENTHESES);
-            }
-        }
+        // (a head in parentheses: its pitch's, `-head:paren`)
+        let parentheses = n
+            .notehead
+            .as_ref()
+            .is_some_and(|h| h.parentheses == Some(true));
         // the ties on its pitch: its sound (`<tie>`) or its curve (`<tied>`), either alone
         // being the tie (Dorico and Finale write a tie as its curve alone); what the file
         // leaves out of the two, and how it draws the curve, a given
@@ -1260,12 +1260,33 @@ impl Foreign {
             if twice {
                 self.gap(pi, bi, "chord with one pitch twice (a unison)");
             }
+            // (its head drawn otherwise than the chord's first: its own, `<c4 e4-head:x>`)
             let plain = |h: Option<&str>| h.is_none_or(|h| h == "diamond");
-            if (own_head != first_head && !(plain(own_head) && plain(first_head)))
-                || own_fill != first_fill
-                || (size == Some("cue")) != first_cue
-                || n.cue != self.score.notes[head].silent
-            {
+            let mut drawn = PitchDrawn {
+                parentheses,
+                ..PitchDrawn::default()
+            };
+            if own_head != first_head && !(plain(own_head) && plain(first_head)) {
+                drawn.head = Some(own_head.unwrap_or("normal"));
+            }
+            if own_fill != first_fill {
+                drawn.fill = own_fill;
+            }
+            let cue = size == Some("cue");
+            if cue != first_cue {
+                drawn.cue = Some(cue);
+            }
+            let silent = self.score.notes[head].silent;
+            if let Kind::Pitches(ps) = &mut self.score.notes[head].kind {
+                ps[k].drawn = drawn;
+            }
+            if n.cue != silent {
+                drawn.silent = Some(n.cue);
+            }
+            if let Kind::Pitches(ps) = &mut self.score.notes[head].kind {
+                ps[k].drawn.silent = drawn.silent;
+            }
+            if own_fill.is_none() && first_fill.is_some() {
                 self.gap(pi, bi, CHORD_DIFFERS);
             }
             // the chord's note's own marks: its fingering, string, fret, its arpeggio
@@ -1428,6 +1449,9 @@ impl Foreign {
         let (head, fill) = self.head(pi, bi, n.notehead.as_ref());
         ev.notehead = head;
         ev.head_fill = fill;
+        if let Kind::Pitches(ps) = &mut ev.kind {
+            ps[0].drawn.parentheses = parentheses;
+        }
         // the marks
         let mut tuplet_starts: Vec<(Option<u8>, Option<Ratio>)> = Vec::new();
         let mut tuplet_stops: Vec<Option<u8>> = Vec::new();
@@ -4446,5 +4470,67 @@ mod tests {
         let first = &bar[bar.find("<note").unwrap()..];
         let first = &first[..first.find("</note>").unwrap()];
         assert!(first.contains("<tie type=\"stop\"/>"), "{text}\n{xml}");
+    }
+    #[test]
+    fn a_chords_pitches_drawn_apart_and_heads_in_parentheses_are_said() {
+        let chord = |n: String| n.replace("<pitch>", "<chord/><pitch>");
+        let paren = "<notehead parentheses=\"yes\">normal</notehead>";
+        let a = note('C', 4, 4, "half", "");
+        let b = chord(note('E', 4, 4, "half", "<notehead>x</notehead>"));
+        let c = chord(note('G', 4, 4, "half", paren))
+            .replace("<type>half</type>", "<type size=\"cue\">half</type>");
+        let d = note('D', 5, 4, "half", paren);
+        let x = file(&[&format!("{a}{b}{c}{d}")]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(
+            text.contains("<c4 e4-head:x g4-cue-head:paren>/2 d5-head:paren"),
+            "{text}"
+        );
+        let xml = crate::musicxml::write(&again).unwrap();
+        for want in [
+            "<notehead>x</notehead>",
+            "<type size=\"cue\">half</type>",
+            "<notehead parentheses=\"yes\">normal</notehead>",
+        ] {
+            assert!(xml.contains(want), "{want}\n{xml}");
+        }
+        assert_eq!(xml.matches("parentheses=\"yes\"").count(), 2, "{xml}");
+        assert_eq!(xml.matches("size=\"cue\"").count(), 1, "{xml}");
+    }
+    #[test]
+    fn a_chords_cue_pitch_is_said() {
+        let a = note('C', 4, 8, "whole", "");
+        let b = note('E', 4, 8, "whole", "").replace("<pitch>", "<cue/><chord/><pitch>");
+        let x = file(&[&format!("{a}{b}")]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("<c4 e4-cue:silent>"), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert_eq!(xml.matches("<cue/>").count(), 1, "{xml}");
+    }
+    #[test]
+    fn a_played_pitch_under_a_cue_head_sounds_its_tie() {
+        let tied = |t: &str| format!("<notations><tied type=\"{t}\"/></notations>");
+        let cue = |n: String| n.replace("<pitch>", "<cue/><pitch>");
+        let chord = |n: String, t: &str| {
+            n.replace("<pitch>", "<chord/><pitch>")
+                .replace("<voice>", &format!("<tie type=\"{t}\"/><voice>"))
+        };
+        let a = cue(note('C', 4, 4, "half", &tied("start")));
+        let b = chord(note('G', 4, 4, "half", &tied("start")), "start");
+        let c = cue(note('C', 4, 4, "half", &tied("stop")));
+        let d = chord(note('G', 4, 4, "half", &tied("stop")), "stop");
+        let x = file(&[&format!("{a}{b}{c}{d}")]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let xml = crate::musicxml::write(&s).unwrap();
+        assert_eq!(xml.matches("<tie type=").count(), 2, "{xml}");
+        let (_, again) = printed_again(&s);
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert_eq!(xml.matches("<tie type=").count(), 2, "{xml}");
+        assert_eq!(xml.matches("<cue/>").count(), 2, "{xml}");
     }
 }

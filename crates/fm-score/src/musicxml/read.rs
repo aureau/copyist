@@ -398,6 +398,7 @@ fn plain_pitch(step: char, alter: i8, octave: i8) -> Pitch {
         tie: false,
         held: false,
         respelt: false,
+        drawn: PitchDrawn::default(),
     }
 }
 

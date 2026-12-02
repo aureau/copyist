@@ -223,6 +223,7 @@ fn key_name(k: PitchKey) -> String {
         tie: false,
         held: false,
         respelt: false,
+        drawn: PitchDrawn::default(),
     };
     p.name()
 }
@@ -239,6 +240,7 @@ fn pitch(p: &Pitch) -> String {
         tie,
         held,
         respelt,
+        drawn,
     } = *p;
     let mut s = key_name((step, alter, octave));
     s.push_str(match force {
@@ -256,6 +258,9 @@ fn pitch(p: &Pitch) -> String {
     }
     if respelt {
         s.push('=');
+    }
+    if drawn != PitchDrawn::default() {
+        s.push_str(&format!("{drawn:?}"));
     }
     s
 }

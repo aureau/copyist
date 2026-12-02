@@ -933,7 +933,47 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
         tie,
         held,
         respelt,
+        drawn: PitchDrawn::default(),
     })
+}
+
+/// A chord's pitch, and how its head is drawn where not as its note's: `e4-head:x`,
+/// `e4-head:hollow`, `e4-head:normal`, `e4-head:paren`, `e4-cue`, `e4-cue:no`.
+fn chord_pitch(s: &str) -> Result<Pitch> {
+    let Some((pitch, marks)) = s.split_once('-') else {
+        return parse_pitch(s);
+    };
+    let mut p = parse_pitch(pitch)?;
+    for m in marks.split('-') {
+        let d = &mut p.drawn;
+        match m.strip_prefix("head:") {
+            Some("filled") => d.fill = Some(true),
+            Some("hollow") => d.fill = Some(false),
+            Some("normal") => d.head = Some("normal"),
+            Some("paren") => d.parentheses = true,
+            Some(w) => {
+                d.head = Some(head_named(w).ok_or_else(|| {
+                    refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{s:?}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none normal, filled hollow, paren)"
+                    )
+                })?)
+            }
+            None => match m {
+                "cue" => d.cue = Some(true),
+                "cue:no" => d.cue = Some(false),
+                "cue:silent" => d.silent = Some(true),
+                "cue:played" => d.silent = Some(false),
+                _ => {
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{s:?}: a chord's pitch takes -head:... or -cue, not -{m}"
+                    ))
+                }
+            },
+        }
+    }
+    Ok(p)
 }
 
 /// Whether a note has its trill sign already.
@@ -1154,7 +1194,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             let inner = &head[1..head.len() - 1];
             let ps: Vec<Pitch> = inner
                 .split_whitespace()
-                .map(parse_pitch)
+                .map(chord_pitch)
                 .collect::<Result<_>>()?;
             if ps.len() < 2 {
                 return Err(refuse!(
@@ -1432,6 +1472,14 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 match w.as_str() {
                     "filled" => ev.head_fill = Some(true),
                     "hollow" => ev.head_fill = Some(false),
+                    // (every head of it in parentheses)
+                    "paren" => {
+                        if let Kind::Pitches(ps) = &mut ev.kind {
+                            for p in ps {
+                                p.drawn.parentheses = true;
+                            }
+                        }
+                    }
                     _ => {
                         ev.notehead = Some(head_named(&w).ok_or_else(|| {
                             refuse!(Refused::Syntax(Syntax::Mark), "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none, filled hollow)")

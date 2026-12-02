@@ -525,6 +525,13 @@ fn note_token(
             if ps.len() == 1 {
                 s.push_str(&each[0]);
             } else {
+                // (a pitch's head drawn otherwise than its note's: after it)
+                let paren_all = ps.iter().all(|p| p.drawn.parentheses);
+                let each: Vec<String> = each
+                    .into_iter()
+                    .zip(ps)
+                    .map(|(t, p)| t + &drawn_text(p.drawn, !paren_all))
+                    .collect();
                 let _ = write!(s, "<{}>", each.join(" "));
             }
         }
@@ -597,6 +604,11 @@ fn note_token(
         Some(true) => s.push_str("-head:filled"),
         Some(false) => s.push_str("-head:hollow"),
         None => {}
+    }
+    if let Kind::Pitches(ps) = &ev.kind {
+        if ps.iter().all(|p| p.drawn.parentheses) {
+            s.push_str("-head:paren");
+        }
     }
     if ev.cue {
         s.push_str("-cue");
@@ -715,6 +727,33 @@ fn pitch_text(p: &Pitch, tie: bool) -> String {
             (_, true) => "~=",
             _ => "~",
         });
+    }
+    s
+}
+
+/// A chord's pitch's head drawn otherwise than its note's (`-head:x`, `-cue`, `-head:paren`).
+fn drawn_text(d: PitchDrawn, parentheses: bool) -> String {
+    let mut s = String::new();
+    if let Some(h) = d.head {
+        let _ = write!(s, "-head:{}", if h == "normal" { h } else { head_word(h) });
+    }
+    match d.fill {
+        Some(true) => s.push_str("-head:filled"),
+        Some(false) => s.push_str("-head:hollow"),
+        None => {}
+    }
+    match d.cue {
+        Some(true) => s.push_str("-cue"),
+        Some(false) => s.push_str("-cue:no"),
+        None => {}
+    }
+    match d.silent {
+        Some(true) => s.push_str("-cue:silent"),
+        Some(false) => s.push_str("-cue:played"),
+        None => {}
+    }
+    if parentheses && d.parentheses {
+        s.push_str("-head:paren");
     }
     s
 }

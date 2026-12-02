@@ -31,6 +31,27 @@ pub struct Pitch {
     pub held: bool,
     /// Its tie (`~=`) lands on the same sound spelt otherwise (an E flat tied to a D sharp).
     pub respelt: bool,
+    /// Its head drawn otherwise than its note's: in parentheses, or, in a chord, of its own
+    /// shape, fill or size (`<c4 e4-head:x>`, `<c4 e4-cue>`).
+    pub drawn: PitchDrawn,
+}
+
+/// How one pitch's head is drawn where its note's head is drawn otherwise
+/// (`Pitch::drawn`); the note's own (`NoteEv::notehead`, `head_fill`, `cue`) holds where
+/// these are `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PitchDrawn {
+    /// Its shape (`-head:x`), or `normal` where the note's is a shape and its is not.
+    pub head: Option<&'static str>,
+    /// Filled or hollow (`-head:filled`, `-head:hollow`).
+    pub fill: Option<bool>,
+    /// Printed small, or not (`-cue`, `-cue:no`).
+    pub cue: Option<bool>,
+    /// The head in parentheses (`-head:paren`: a note that may be left out, a ghost note).
+    pub parentheses: bool,
+    /// A cue note's pitch, small and not played, or not one (`-cue:silent`, `-cue:played`):
+    /// against its note's `NoteEv::silent`.
+    pub silent: Option<bool>,
 }
 
 impl Pitch {

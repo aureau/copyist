@@ -1228,6 +1228,7 @@ pub(crate) fn pitch_name(k: (char, i8, i8)) -> String {
         tie: false,
         held: false,
         respelt: false,
+        drawn: PitchDrawn::default(),
     }
     .name()
 }
