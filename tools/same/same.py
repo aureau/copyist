@@ -21,7 +21,7 @@ What is compared:
   measure   the working set scored: the same score.tsv, wrong.tsv, miscounted.tsv, marks*.tsv
             and the same printed measure.
   laws      the model's own laws on every frozen text, by the tools beside this one
-            (xml_check.py, derive_check.py, print_check.py, read_check.py, edit_check.py: those
+            (xml_check.py, derive_check.py, print_check.py, read_check.py, edit_check.py, sound_check.py: those
             that exist): the reader passes over nothing, deriving anew gives the same bytes, a
             printed text compiles to the same bytes, a file read and written anew is the same.
 
