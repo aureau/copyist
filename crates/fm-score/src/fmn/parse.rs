@@ -323,7 +323,7 @@ pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()>
     for (i, raw) in text.lines().enumerate() {
         let ln = i + 1;
         let line = strip_comment(raw);
-        let line = line.trim();
+        let line = trim_line(line);
         if line.is_empty() {
             continue;
         }
@@ -355,6 +355,18 @@ pub fn strip_comment(s: &str) -> &str {
         prev = c;
     }
     s
+}
+
+/// A line without the spaces around it, but for a space a backslash takes as it stands at its
+/// end (`V lyrics: der. \ `, a syllable of a no-break space alone).
+fn trim_line(line: &str) -> &str {
+    let line = line.trim_start();
+    let end = line.trim_end();
+    let slashes = end.chars().rev().take_while(|c| *c == '\\').count();
+    match (slashes % 2 == 1, line[end.len()..].chars().next()) {
+        (true, Some(c)) => &line[..end.len() + c.len_utf8()],
+        _ => end,
+    }
 }
 
 /// One line of a `.fmn` text (`ln`: its number) taken into the score: what is said before the
@@ -800,7 +812,7 @@ pub fn parse_line(
                 )
             })?;
             let head = line[..colon].trim();
-            let body = line[colon + 1..].trim();
+            let body = trim_line(&line[colon + 1..]);
             let b = bar.as_mut().ok_or_else(|| {
                 refuse!(
                     Refused::Syntax(Syntax::Misplaced),

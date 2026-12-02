@@ -1299,6 +1299,21 @@ mod tests {
         ));
     }
 
+    /// A syllable of a no-break space alone, at the line's end: `\\\u{a0}` is kept, not trimmed.
+    #[test]
+    fn a_space_alone_as_the_last_syllable_is_kept() {
+        let text = format!("{HEAD}bar 1\nV: g4/4 a4\nV lyrics: der. \\\u{a0}\nP.1: R\nP.2: R\n");
+        let s = parsed(&text);
+        let texts: Vec<&str> = s
+            .notes
+            .iter()
+            .filter_map(|n| n.lyrics.get(&1))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["der.", "\u{a0}"]);
+        laws(&text);
+    }
+
     const HEAD: &str = "title: Lied\ncomposer: Anon.\npart V \"Voice\" voice lang=de\npart P \"Piano\" piano\nkey -2 major\ntime 2/4\nclef P.2 bass\ntempo \"Andante\" 4=72\n";
 
     /// A chord's pitch with a `-` after it that is not its drawing is refused in the words it

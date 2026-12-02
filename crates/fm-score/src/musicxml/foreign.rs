@@ -56,6 +56,8 @@ const ACCIDENTAL_LEFT_OUT: &str = "accidental the rules call for, left out";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
 const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn holds none)";
+const TIE_ANOTHER_VOICE: &str =
+    "tie into another voice than the first of those with its pitch where it ends";
 const HAIRPIN_PAIRS: &str =
     "hairpin .fmn pairs otherwise (one end missing, or its ends on two staves)";
 const DASHES_ONE_END: &str = "line of dashes with one end missing";
@@ -3695,6 +3697,11 @@ impl Foreign {
                 } else {
                     TieWay::Held
                 };
+                // (into another voice: .fmn lands it on the first other voice, by staff and
+                // voice, with a note of the pitch where it ends)
+                if way == TieWay::Next && a.voice != z.voice && !self.first_beside(a, z) {
+                    self.gap(z.part, z.when.bar, TIE_ANOTHER_VOICE);
+                }
                 let from = self.score.written_key(a.note, a.sounding);
                 let to = self.score.written_key(z.note, z.sounding);
                 if a.sounding != z.sounding {
@@ -3795,6 +3802,30 @@ impl Foreign {
         } else {
             (a.when.bar, end)
         }
+    }
+
+    /// Whether `z` is the note the parser lands `a`'s tie on in another voice: the first of
+    /// the part's other voices', by staff and voice, of its pitch that starts where it ends.
+    fn first_beside(&self, a: &TieEnd, z: &TieEnd) -> bool {
+        let end = self.end_of(a);
+        let Some(m) = self.score.parts[a.part].measures.get(end.0) else {
+            return false;
+        };
+        let first = m
+            .voices
+            .iter()
+            .filter(|(vk, _)| **vk != a.voice)
+            .flat_map(|(_, items)| items)
+            .find_map(|it| match it {
+                Item::Note(n) => {
+                    let ev = &self.score.notes[*n];
+                    let has = matches!(&ev.kind, Kind::Pitches(ps)
+                        if ps.iter().any(|p| self.score.sounding_key(*n, p) == a.sounding));
+                    (has && ev.grace.is_none() && ev.onset == end.1).then_some(*n)
+                }
+                Item::Dir(_) => None,
+            });
+        first.is_none_or(|n| n == z.note)
     }
 
     /// Whether the parser would land a plain tie (`~`) from `a` on `z`.
