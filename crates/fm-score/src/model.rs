@@ -1528,6 +1528,12 @@ pub struct MarkGiven {
     /// Written in one `<direction>` with the mark written just before it, as the file has
     /// them (`Andante (` ♩ `= 72)` and words after it; several words in one direction).
     pub joined: bool,
+    /// A dynamic MusicXML has an element for (`<mf/>`) written as words,
+    /// `<other-dynamics>mf</other-dynamics>`.
+    pub dynamic_as_words: bool,
+    /// A tempo mark the file gives no `<sound tempo>` where another part's mark at its place
+    /// does: it is drawn, and the other is played.
+    pub tempo_unsounded: bool,
 }
 
 /// A key, a time or a clef: which of a measure's signs a hint is for.
@@ -1591,6 +1597,9 @@ pub struct MeasureGiven {
     /// repeat closing an ending of several passes): none is written. What it plays is then
     /// left to the player (`sound::unsaid_repeat_times`).
     pub repeat_times_unsaid: bool,
+    /// The bar's tempo (the frame's, written on the first part) written after this many of
+    /// the measure's marks at its start, as the file has it; the writer writes it before them.
+    pub tempo_after_marks: u8,
     /// An ending's printed text, where it is not the writer's ("1.").
     pub ending_text: Option<String>,
     /// The ending's bracket not printed.

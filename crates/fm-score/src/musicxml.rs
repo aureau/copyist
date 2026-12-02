@@ -586,10 +586,17 @@ pub fn write_measure(
     } else {
         bar.tempo.clone()
     };
+    // (after the marks at the bar's start the file wrote before it, where it did)
+    let mut tempo_after = mg.map_or(0, |g| g.tempo_after_marks);
+    let mut tempo_held = None;
     if pi == 0 {
         if let Some((words, bpm)) = tempo {
             let staff = if p.staves > 1 { "<staff>1</staff>" } else { "" };
-            x.push_str(&tempo_xml(&words, bpm, staff));
+            let t = tempo_xml(&words, bpm, staff);
+            match tempo_after {
+                0 => x.push_str(&t),
+                _ => tempo_held = Some(t),
+            }
         }
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
@@ -666,6 +673,12 @@ pub fn write_measure(
                             }
                         }
                     }
+                    if tempo_held.is_some() && vi == 0 && d.at == Q::ZERO {
+                        tempo_after -= 1;
+                        if tempo_after == 0 {
+                            x.push_str(&tempo_held.take().expect("a tempo"));
+                        }
+                    }
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
@@ -674,6 +687,9 @@ pub fn write_measure(
                     pos = pos.add(ev.dur);
                 }
             }
+        }
+        if let Some(t) = tempo_held.take() {
+            x.push_str(&t);
         }
         if close_at == Some(items.len()) {
             x.push_str(&closing);
@@ -795,6 +811,28 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
     }
     if g.niente {
         set_attr(&mut s, "wedge", "niente", "yes");
+    }
+    if g.tempo_unsounded {
+        if let Some(a) = s.find("<sound tempo=\"") {
+            if let Some(len) = s[a..].find("/>") {
+                s.replace_range(a..a + len + 2, "");
+            }
+        }
+    }
+    if g.dynamic_as_words {
+        // (`<dynamics><mf/></dynamics>` as `<other-dynamics>mf</other-dynamics>`)
+        if let Some(a) = s.find("<dynamics><") {
+            let from = a + "<dynamics><".len();
+            if let Some(len) = s[from..].find("/></dynamics>") {
+                let name = s[from..from + len].to_owned();
+                if !name.starts_with("other-dynamics") {
+                    s.replace_range(
+                        a..from + len + "/></dynamics>".len(),
+                        &format!("<dynamics><other-dynamics>{name}</other-dynamics></dynamics>"),
+                    );
+                }
+            }
+        }
     }
     for (name, v) in [("dynamics", g.sound_dynamics), ("tempo", g.sound_tempo)] {
         let Some(v) = v else { continue };
