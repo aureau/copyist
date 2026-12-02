@@ -1,5 +1,6 @@
-//! `.fmn` text into a `Score`: its lines parsed, then its bars placed one after another (each
-//! voice fills its bar, ties, slurs, hairpins and lines paired, words given to their notes).
+//! `.fmn` text into a `Score`: its lines parsed, then its bars placed one after another: each
+//! checked (its voices fill it), paired (its ties, slurs, hairpins and lines made spans, its
+//! words given to their notes) and derived ([`crate::derive::derive_bar`]).
 
 pub(crate) mod parse;
 pub(crate) mod place;
@@ -13,8 +14,8 @@ use crate::model::Score;
 /// `compile` has always said it. With the score come the warnings: what was left out and said.
 ///
 /// The bars are placed one after another, each wholly before the next is looked at (its fill
-/// checked, its ties, slurs and lines paired, its accidentals, beams and stems worked out, its
-/// words given to their notes), so the first refusal is the first bar's.
+/// checked, its ties, slurs and lines paired, its words given to their notes, then its
+/// accidentals, beams and stems derived), so the first refusal is the first bar's.
 pub fn parse(text: &str) -> anyhow::Result<(Score, Vec<String>)> {
     let mut score = Score::new();
     let mut words = Words::default();
