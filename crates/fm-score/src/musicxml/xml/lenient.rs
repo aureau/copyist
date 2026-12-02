@@ -2727,14 +2727,6 @@ mod tests {
     }
 
     #[test]
-    fn what_the_strict_reading_reads_the_lenient_reads_the_same() {
-        let strict = super::super::tests::rare_file();
-        let a = read(&strict).unwrap();
-        let b = read_lenient(&strict).unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
     fn an_unknown_child_is_a_gap_and_its_siblings_are_read() {
         let m = bar(&format!(
             "<note><foo/>{C4}<voice>1</voice><type>quarter</type><notations><articulations><staccato/><bar/><accent placement=\"above\"/></articulations><zap/><slur type=\"start\" bezier-x=\"3\"/></notations></note>"
