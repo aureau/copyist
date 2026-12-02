@@ -1464,6 +1464,10 @@ pub struct Given {
     /// A rest not printed (`print-object="no"`) that carries a mark: a slur's end, a fermata
     /// (time with nothing written, `s`, carries none).
     pub rest_hidden: bool,
+    /// What the file's `<duration>` writes it to last, where it lasts its value and the file
+    /// writes another: MuseScore, under a part's own time, writes a duplet's 32nds at twice
+    /// their value while its bar's other notes keep theirs. Written so; heard at its value.
+    pub duration: Option<Q>,
 }
 
 /// A space after a syllable's text.

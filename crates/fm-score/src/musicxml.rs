@@ -301,14 +301,24 @@ pub fn measure_divisions(doc: &Score, pi: usize, bi: usize, divisions: i64) -> i
         return own;
     }
     // the lengths the given layer states in divisions: a direction's offset, a grace note's
-    // time of its own
+    // time of its own, a duration written at another than the note's value
     doc.parts[pi]
         .voices_placed(bi)
         .flat_map(|(_, items)| items)
-        .filter_map(|i| match i {
-            Item::Note(n) => doc.given.get(n)?.grace?.make_time,
-            Item::Dir(d) => doc.given_marks.get(&d.id)?.offset.map(|o| o.0),
+        .flat_map(|i| match i {
+            Item::Note(n) => doc
+                .given
+                .get(n)
+                .map(|g| [g.grace.and_then(|g| g.make_time), g.duration])
+                .unwrap_or_default(),
+            Item::Dir(d) => [
+                doc.given_marks
+                    .get(&d.id)
+                    .and_then(|g| g.offset.map(|o| o.0)),
+                None,
+            ],
         })
+        .flatten()
         .fold(own, |a, q| lcm(a, q.d()))
 }
 
@@ -1637,7 +1647,11 @@ pub(crate) fn write_note(
             }
         }
         if ev.grace.is_none() {
-            let _ = write!(s, "<duration>{}</duration>", dur(ev.dur));
+            let _ = write!(
+                s,
+                "<duration>{}</duration>",
+                dur(given.and_then(|g| g.duration).unwrap_or(ev.dur))
+            );
         }
         let (tie_start, tie_stop) = match written {
             Some(p) => (

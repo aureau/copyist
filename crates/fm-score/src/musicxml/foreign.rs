@@ -255,6 +255,9 @@ struct Foreign {
     /// The measure's `<forward>`s read so far: their voices and staves (time with nothing drawn
     /// stands on its voice's own staff).
     forwards: Vec<(String, u8)>,
+    /// The measure is read in its part's own time though some of its notes' durations are not
+    /// their values: each such note lasts its value, its duration given.
+    by_values: bool,
     notes_at: BTreeMap<EventId, Place>,
     ranges: BTreeMap<EventId, Vec<Range<u32>>>,
     /// Each part's MIDI program stated or not.
@@ -330,6 +333,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         ties: Vec::new(),
         file_voices: BTreeMap::new(),
         forwards: Vec::new(),
+        by_values: false,
         notes_at: BTreeMap::new(),
         ranges: BTreeMap::new(),
         programs: Vec::new(),
@@ -570,6 +574,16 @@ impl Foreign {
                 }
                 _ => true,
             })
+        });
+        // (or one whose every voice's values, its rests' and its notes', fill its own bar
+        // exactly, where some tuplets' notes are written at their values times the tuplet's
+        // actual notes, as MuseScore writes them there: each lasts its value, its duration
+        // given)
+        self.by_values = false;
+        let scaled = scaled.or_else(|| {
+            let (own, score) = self.scaled_in(pi, bi)?;
+            self.by_values = values_fill(xm, own, score, self.div);
+            self.by_values.then_some((own, score))
         });
         let mut t = Q::ZERO;
         // (the file's cursor: where its durations put it. A rest stretched in a bar of local
@@ -2022,6 +2036,10 @@ impl Foreign {
             // (a plain rest in a bar of local times: its written value, whatever its duration,
             // `local-time-signatures.md`, "Decided")
             let stretched = matches!(kind, Kind::Rest | Kind::Space) && n.kind.is_some();
+            if self.by_values && want != dur && want != Q::ZERO && (pitch.is_some() || stretched) {
+                given.duration = Some(dur);
+                dur = want;
+            }
             if stretched && self.local.get(bi) == Some(&true) && want != Q::ZERO {
                 dur = want;
             }
@@ -4471,6 +4489,71 @@ impl Foreign {
 /// stretched), where the staves are in times of different lengths: MuseScore writes a part in
 /// a time of its own with its notes at their values and the rest by the score's bar. Where
 /// nothing says, the commonest.
+/// Whether every voice of measure `xm`, in a part whose own bar is `own` where the score's is
+/// `score`, fills its own bar exactly by its values (its notes', its rests', a whole bar's rest
+/// the bar, a `<forward>` by the score's bar scaled to its own), where some notes' durations are
+/// not their values and each such is MuseScore's slip under a local time: a tuplet's note
+/// written at its value times the tuplet's actual notes (a duplet's 32nd at twice it, a
+/// triplet's eighth at three times). `div` is the divisions in force at its start.
+fn values_fill(xm: &xml::XMeasure, own: Q, score: Q, mut div: i64) -> bool {
+    let mut sums: BTreeMap<Option<String>, Q> = BTreeMap::new();
+    let mut other = false;
+    for it in &xm.items {
+        match &it.what {
+            What::Attributes(a) => {
+                if let Some(d) = a.divisions.filter(|d| *d > 0) {
+                    div = d;
+                }
+            }
+            What::Forward(fw) => {
+                let d = Q::new(fw.duration, div.max(1))
+                    .mul(own)
+                    .mul(Q::new(score.d(), score.n()));
+                let sum = sums.entry(fw.voice.clone()).or_insert(Q::ZERO);
+                *sum = sum.add(d);
+            }
+            What::Note(n) if !n.chord && n.grace.is_none() => {
+                let rest = matches!(n.sound, xml::Sounding::Rest { .. });
+                let whole = matches!(
+                    n.sound,
+                    xml::Sounding::Rest {
+                        measure: Some(true),
+                        ..
+                    }
+                );
+                let want = match &n.kind {
+                    _ if whole => own,
+                    Some(k) if base_of(k.value) != 0 => {
+                        let mut w = written(base_of(k.value), n.dots);
+                        if let Some(tm) = &n.time_modification {
+                            w = w.mul(Q::new(tm.normal.max(1) as i64, tm.actual.max(1) as i64));
+                        }
+                        w
+                    }
+                    _ => return false,
+                };
+                // (each such note at its value times its tuplet's actual notes: the ratio's
+                // division left out)
+                let d = n.duration.map(|d| Q::new(d, div.max(1)));
+                if !rest && d != Some(want) {
+                    let actual = n
+                        .time_modification
+                        .as_ref()
+                        .map_or(1, |tm| tm.actual.max(1));
+                    if actual == 1 || d != Some(want.mul(Q::new(actual as i64, 1))) {
+                        return false;
+                    }
+                    other = true;
+                }
+                let sum = sums.entry(n.voice.clone()).or_insert(Q::ZERO);
+                *sum = sum.add(want);
+            }
+            _ => {}
+        }
+    }
+    other && !sums.is_empty() && sums.values().all(|s| *s == own)
+}
+
 fn scoped_time(stated: &Stated<Time>, said: &[Q]) -> (Option<Time>, Vec<(Scope, Time)>) {
     let (score, own) = scoped(stated);
     let Some(score) = score else {
@@ -4926,6 +5009,72 @@ mod tests {
             (Kind::BarRest, Q::new(3, 1))
         );
         assert!(!s.bars[1].free && !s.bars[1].short);
+    }
+
+    #[test]
+    fn a_tuplets_notes_written_at_their_value_times_its_actual_notes_under_a_local_time() {
+        // P2 in 6/8 under P1's 2/4; in bar 2 MuseScore writes P2's triplet eighths at a
+        // quarter each (their value times 3) while its half keeps its value, and P1 rests the
+        // bar: P2 is read in its own time, the triplet at its values, the file's durations
+        // given, and P1's rest lasts the score's bar
+        let two = "<attributes><time><beats>2</beats><beat-type>4</beat-type></time></attributes>";
+        let six = "<attributes><time><beats>6</beats><beat-type>8</beat-type></time></attributes>";
+        let tm = "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>";
+        let rest = "<note><rest measure=\"yes\"/><duration>4</duration><voice>1</voice></note>";
+        let bar2 = format!(
+            "{}{}{}{}",
+            note('C', 5, 2, "eighth", tm),
+            note('D', 5, 2, "eighth", tm),
+            note('E', 5, 2, "eighth", tm),
+            note('F', 5, 4, "half", "")
+        );
+        let x = file_parts(&[
+            &[&format!("{two}{}", note('C', 5, 4, "half", "")), rest],
+            &[
+                &format!("{six}{}", note('E', 4, 6, "half", "<dot/>")),
+                &bar2,
+            ],
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert!(!s.bars[1].free && !s.bars[1].short);
+        assert_eq!(crate::sound::bar_length(&s, 1), Q::new(2, 1));
+        let line = |s: &Score, pi: usize| -> Vec<EventId> {
+            s.parts[pi].measures[1].voices[&(1, 1)]
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Note(n) => Some(*n),
+                    Item::Dir(_) => None,
+                })
+                .collect()
+        };
+        let r = line(&s, 0)[0];
+        assert_eq!(
+            (s.notes[r].kind.clone(), s.notes[r].dur),
+            (Kind::BarRest, Q::new(2, 1))
+        );
+        let ns = line(&s, 1);
+        let lasts: Vec<(Q, Option<Q>)> = ns
+            .iter()
+            .map(|n| (s.notes[*n].dur, s.given.get(n).and_then(|g| g.duration)))
+            .collect();
+        let third = Q::new(1, 3);
+        assert_eq!(
+            lasts,
+            [
+                (third, Some(Q::new(1, 1))),
+                (third, Some(Q::new(1, 1))),
+                (third, Some(Q::new(1, 1))),
+                (Q::new(2, 1), None)
+            ]
+        );
+        // written anew, the triplet's notes are written as the file has them
+        s.set_anew(1, 1);
+        let y = splice::write(&s).expect("written");
+        assert!(
+            y.contains("<duration>6</duration><voice>1</voice><type>eighth</type>"),
+            "{y}"
+        );
     }
 
     #[test]
