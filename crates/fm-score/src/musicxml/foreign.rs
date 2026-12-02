@@ -52,6 +52,13 @@ const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const ACCIDENTAL_AFTER_TIED: &str =
     "accidental left out after a courtesy one on a tied-over note (counted for the bar)";
 const ACCIDENTAL_LEFT_OUT: &str = "accidental the rules call for, left out";
+const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn strings hold neither)";
+const HAIRPIN_PAIRS: &str =
+    "hairpin .fmn pairs otherwise (one end missing, or its ends on two staves)";
+const DASHES_ONE_END: &str = "line of dashes with one end missing";
+const CURLY_APOSTROPHE: &str = "syllable with a curly apostrophe (.fmn makes it straight)";
+const EXTENDER: &str =
+    "extender line .fmn cannot say (after a hyphen, onto a syllable, over tied notes only)";
 const INVISIBLE_BARLINE: &str = "invisible barline (bar-style none)";
 const BARLINE_FERMATA: &str = "fermata over a barline";
 const DASHED_SLUR: &str = "dashed slur or tie";
@@ -299,9 +306,11 @@ pub(super) fn read(text: &str) -> R<Score> {
     f.frames();
     f.bar_rests();
     f.langs();
+    f.texts();
     f.link_lines();
     f.written_pitches()?;
     f.link_ties();
+    f.extenders();
     f.differences()?;
     let first = f.first_div.unwrap_or(1);
     source.set_divisions(first, std::mem::take(&mut f.into));
@@ -762,7 +771,9 @@ impl Foreign {
                         seq: p.seq,
                     },
                 },
-                voice: String::new(),
+                // (a mark's end pairs first with a start on its staff: MuseScore numbers
+                // the hairpins of each staff apart)
+                voice: format!("staff {staff}"),
             });
         }
         // a line of the staff with a note's boundary there: before the note that starts
@@ -1297,7 +1308,8 @@ impl Foreign {
                 self.gap(pi, bi, "grace rest");
             }
         }
-        ev.silent = n.cue;
+        // (a hidden rest is time passing: nothing of it is small or silent)
+        ev.silent = n.cue && kind != Kind::Space;
         let st = states.entry(vtext.clone()).or_default();
         match &n.kind {
             Some(k) => {
@@ -1305,7 +1317,7 @@ impl Foreign {
                 ev.dots = n.dots;
                 match k.size {
                     None => {}
-                    Some("cue") => ev.cue = true,
+                    Some("cue") => ev.cue = kind != Kind::Space,
                     Some("grace-cue") => given.grace_cue = true,
                     Some(_) => self.gap(pi, bi, "note size fmn cannot write"),
                 }
@@ -2408,7 +2420,9 @@ impl Foreign {
             };
             let mut frame = BarFrame {
                 number,
-                pickup: f0.implicit,
+                // (a measure the file numbers as no bar later on is a short bar, its number
+                // the file's: .fmn's only pickup is the first bar)
+                pickup: f0.implicit && bi == 0,
                 new_system: f0.new_system && !f0.new_page,
                 new_page: f0.new_page,
                 left: f0.left,
@@ -2697,6 +2711,114 @@ impl Foreign {
         }
     }
 
+    /// The measures with a text `.fmn` cannot hold: a line break anywhere, a double quote
+    /// where the text is quoted. (A part's name, the metadata and the first bar's tempo are
+    /// the header's: no measure is closed for them, and the printed text does not compile.)
+    fn texts(&mut self) {
+        let breaks = |t: &str| t.contains(['\n', '\r']);
+        let quoted = |t: &str| breaks(t) || t.contains('"');
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        let mut apostrophes: Vec<(usize, usize)> = Vec::new();
+        for (pi, part) in self.score.parts.iter().enumerate() {
+            for (bi, m) in part.measures.iter().enumerate() {
+                let bad = m.voices.values().flatten().any(|i| match i {
+                    Item::Dir(d) => match &d.kind {
+                        DirKind::Words { text, .. }
+                        | DirKind::Tempo(text, _)
+                        | DirKind::Harmony(text)
+                        | DirKind::Rehearsal(text) => quoted(text),
+                        DirKind::Figures(fs) => fs.iter().any(|t| quoted(t)),
+                        _ => false,
+                    },
+                    Item::Note(n) => self.score.notes[*n]
+                        .lyrics
+                        .values()
+                        .any(|l| breaks(&l.text)),
+                });
+                if bad {
+                    found.push((pi, bi));
+                }
+                let curly = m.voices.values().flatten().any(|i| match i {
+                    Item::Note(n) => self.score.notes[*n]
+                        .lyrics
+                        .values()
+                        .any(|l| l.text.contains(['\u{2019}', '\u{02BC}'])),
+                    Item::Dir(_) => false,
+                });
+                if curly {
+                    apostrophes.push((pi, bi));
+                }
+            }
+        }
+        for (bi, frame) in self.score.bars.iter().enumerate().skip(1) {
+            if frame.tempo.as_ref().is_some_and(|t| quoted(&t.0)) {
+                found.push((0, bi));
+            }
+        }
+        for (pi, bi) in found {
+            self.gap(pi, bi, TEXT_UNSAYABLE);
+        }
+        for (pi, bi) in apostrophes {
+            self.gap(pi, bi, CURLY_APOSTROPHE);
+        }
+    }
+
+    /// The measures with a syllable whose extender line `.fmn` cannot say: `.fmn` draws one
+    /// where the voice's next sung note of the verse has no syllable (`_`), after a syllable
+    /// that does not go on with a hyphen.
+    fn extenders(&mut self) {
+        const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
+        let score = &self.score;
+        let sung = |n: EventId| {
+            let ev = &score.notes[n];
+            ev.grace.is_none()
+                && match &ev.kind {
+                    Kind::Pitches(ps) => ps.iter().any(|p| {
+                        !score.spans.tied_into(n, p.key(), TIED)
+                            || score.spans.tied_into(n, p.key(), &[TieWay::Held])
+                    }),
+                    _ => false,
+                }
+        };
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for (pi, part) in score.parts.iter().enumerate() {
+            // (each voice's sung notes in order, with their bars)
+            let mut lines: BTreeMap<(u8, u8), Vec<(usize, EventId)>> = BTreeMap::new();
+            for (bi, m) in part.measures.iter().enumerate() {
+                for (vk, items) in &m.voices {
+                    for i in items {
+                        if let Item::Note(n) = i {
+                            if sung(*n) {
+                                lines.entry(*vk).or_default().push((bi, *n));
+                            } else if !score.notes[*n].lyrics.is_empty() {
+                                // (a syllable on a note no lyric token reaches)
+                                found.push((pi, bi));
+                            }
+                        }
+                    }
+                }
+            }
+            for notes in lines.values() {
+                for (j, &(bi, n)) in notes.iter().enumerate() {
+                    for (verse, syl) in &score.notes[n].lyrics {
+                        if !syl.extend {
+                            continue;
+                        }
+                        let next_free = notes
+                            .get(j + 1)
+                            .is_some_and(|&(_, m)| !score.notes[m].lyrics.contains_key(verse));
+                        if syl.continues || !next_free {
+                            found.push((pi, bi));
+                        }
+                    }
+                }
+            }
+        }
+        for (pi, bi) in found {
+            self.gap(pi, bi, EXTENDER);
+        }
+    }
+
     /// A part's language, where every syllable of the part has the same one.
     fn langs(&mut self) {
         for pi in 0..self.score.parts.len() {
@@ -2776,8 +2898,9 @@ impl Foreign {
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
                     // (a hairpin's or a line of dashes' end, from nowhere: said as the file
-                    // has it)
-                    Line::Hairpin | Line::Dashes => {}
+                    // has it; .fmn closes only what it opened)
+                    Line::Hairpin => self.gap(pi, bi, HAIRPIN_PAIRS),
+                    Line::Dashes => self.gap(pi, bi, DASHES_ONE_END),
                 }
                 continue;
             };
@@ -2800,6 +2923,13 @@ impl Foreign {
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
                     Line::Ottava => self.gap(pi, bi, "ottava line with one end missing"),
                     Line::Hairpin | Line::Dashes => {
+                        // (.fmn closes every hairpin and line of dashes it opens)
+                        let what = if line == Line::Hairpin {
+                            HAIRPIN_PAIRS
+                        } else {
+                            DASHES_ONE_END
+                        };
+                        self.gap(pi, bi, what);
                         let given = self.span_given_of(&s, &s);
                         spans.push((s.end.when, line.kind(), s.end.anchor, None, given))
                     }
@@ -2810,6 +2940,95 @@ impl Foreign {
             self.remove_mark(id);
         }
         self.push_spans(spans);
+        self.hairpins_by_staff();
+    }
+
+    /// The hairpins numbered as `.fmn` pairs them: each staff's in time order, a start taking
+    /// the lowest number free on its staff (`\<2` where one is open), its stop the same one.
+    /// Where `.fmn` cannot pair as the file does (a stop on another staff than its start's,
+    /// with none open, or with no start), the measure is closed.
+    fn hairpins_by_staff(&mut self) {
+        // (each hairpin's start mark by its stop mark, as the file pairs them)
+        let mut start_of: BTreeMap<MarkId, MarkId> = BTreeMap::new();
+        for sp in self.score.spans.iter() {
+            if let (SpanKind::Hairpin, Anchor::Mark(a), Some(Anchor::Mark(b))) =
+                (sp.kind, &sp.start, &sp.end)
+            {
+                start_of.insert(*b, *a);
+            }
+        }
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        let mut numbers: BTreeMap<MarkId, u8> = BTreeMap::new();
+        for (pi, part) in self.score.parts.iter().enumerate() {
+            // (each staff's open hairpins: number, start mark, bar)
+            let mut open: BTreeMap<(u8, u8), (MarkId, usize)> = BTreeMap::new();
+            for (bi, m) in part.measures.iter().enumerate() {
+                let mut marks: Vec<(Q, bool, u8, MarkId)> = Vec::new();
+                for ((staff, _), items) in &m.voices {
+                    for i in items {
+                        if let Item::Dir(d) = i {
+                            if let DirKind::Wedge(w, _) = d.kind {
+                                marks.push((d.at, w != "stop", *staff, d.id));
+                            }
+                        }
+                    }
+                }
+                // (at one moment, a stop first)
+                marks.sort_by(|a, b| {
+                    let t = (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d()));
+                    t.then(a.1.cmp(&b.1))
+                });
+                for (_, starts, staff, id) in marks {
+                    if starts {
+                        let free = (1..=16u8).find(|k| !open.contains_key(&(staff, *k)));
+                        match free {
+                            Some(k) => {
+                                open.insert((staff, k), (id, bi));
+                                numbers.insert(id, k);
+                            }
+                            None => found.push((pi, bi)),
+                        }
+                        continue;
+                    }
+                    let from = start_of.get(&id);
+                    let at = open
+                        .iter()
+                        .find(|(_, (s, _))| Some(s) == from)
+                        .map(|(key, _)| *key);
+                    match at {
+                        Some((st, k)) if st == staff => {
+                            open.remove(&(st, k));
+                            numbers.insert(id, k);
+                        }
+                        Some(key) => {
+                            let (_, b) = open.remove(&key).expect("found");
+                            found.push((pi, b));
+                            found.push((pi, bi));
+                        }
+                        None => found.push((pi, bi)),
+                    }
+                }
+            }
+            found.extend(open.into_values().map(|(_, bi)| (pi, bi)));
+        }
+        for part in &mut self.score.parts {
+            for m in &mut part.measures {
+                for items in m.voices.values_mut() {
+                    for i in items {
+                        if let Item::Dir(d) = i {
+                            if let (DirKind::Wedge(_, k), Some(n)) =
+                                (&mut d.kind, numbers.get(&d.id))
+                            {
+                                *k = *n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (pi, bi) in found {
+            self.gap(pi, bi, HAIRPIN_PAIRS);
+        }
     }
 
     /// The ties, paired from the file's starts and stops: each stop takes the latest start of
@@ -3166,5 +3385,228 @@ impl Foreign {
                 && g.syllabic.is_empty())
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Why;
+    use crate::musicxml::splice;
+
+    /// A one-part file of 4/4 bars, each measure's body as given (MuseScore's way: divisions 2).
+    fn file(measures: &[&str]) -> String {
+        file_parts(&[measures])
+    }
+
+    fn file_parts(parts: &[&[&str]]) -> String {
+        let mut x = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"4.0\">\n<part-list>\n",
+        );
+        for pi in 0..parts.len() {
+            x.push_str(&format!(
+                "<score-part id=\"P{}\"><part-name>Part {}</part-name></score-part>\n",
+                pi + 1,
+                pi + 1
+            ));
+        }
+        x.push_str("</part-list>\n");
+        for (pi, ms) in parts.iter().enumerate() {
+            x.push_str(&format!("<part id=\"P{}\">\n", pi + 1));
+            for (bi, m) in ms.iter().enumerate() {
+                x.push_str(&format!("<measure number=\"{}\">\n", bi + 1));
+                if bi == 0 {
+                    x.push_str("<attributes><divisions>2</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>\n");
+                }
+                x.push_str(m);
+                x.push_str("\n</measure>\n");
+            }
+            x.push_str("</part>\n");
+        }
+        x.push_str("</score-partwise>\n");
+        x
+    }
+
+    fn note(step: char, octave: i8, dur: u32, kind: &str, more: &str) -> String {
+        format!("<note><pitch><step>{step}</step><octave>{octave}</octave></pitch><duration>{dur}</duration><voice>1</voice><type>{kind}</type>{more}</note>")
+    }
+
+    fn sharp(n: String) -> String {
+        n.replace("<octave>", "<alter>1</alter><octave>")
+    }
+
+    fn whole(step: char) -> String {
+        note(step, 4, 8, "whole", "")
+    }
+
+    /// Read, every measure checked as the judge does: the score and why each measure is closed.
+    fn read_checked(x: &str) -> (Score, Vec<(usize, usize, Why, String)>) {
+        let mut s = read(x).expect("read");
+        for pi in 0..s.parts.len() {
+            for bi in 0..s.bars.len() {
+                let _ = splice::check_measure(&mut s, pi, bi);
+            }
+        }
+        let c = s
+            .gaps()
+            .into_iter()
+            .map(|(p, b, c)| (p, b, c.why, c.what.clone()))
+            .collect();
+        (s, c)
+    }
+
+    #[test]
+    fn a_plain_foreign_file_is_read_open_and_written_back_byte_for_byte() {
+        let x = file(&[&whole('C'), &whole('D')]);
+        assert!(super::super::read_strict(&x).is_err());
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+    }
+
+    #[test]
+    fn text_that_is_not_partwise_or_parts_of_different_lengths_fail() {
+        assert!(read("<score-timewise/>").is_err());
+        let x = file_parts(&[&[&whole('C'), &whole('D')], &[&whole('E')]]);
+        let Err(e) = read(&x) else { panic!("read") };
+        assert_eq!(e.part, Some(1), "{e}");
+    }
+
+    #[test]
+    fn a_gap_closes_its_measure_by_name_and_keeps_its_bytes() {
+        let bar = format!(
+            "{}<barline location=\"right\"><bar-style>none</bar-style></barline>",
+            whole('C')
+        );
+        let x = file(&[&bar, &whole('D')]);
+        let (s, c) = read_checked(&x);
+        assert_eq!(c, vec![(0, 0, Why::Gap, INVISIBLE_BARLINE.to_owned())]);
+        assert_eq!(splice::write(&s).unwrap(), x);
+    }
+
+    #[test]
+    fn words_in_a_dynamic_are_a_gap() {
+        let d = "<direction placement=\"below\"><direction-type><dynamics><other-dynamics>più </other-dynamics><f/></dynamics></direction-type></direction>";
+        let x = file(&[&format!("{d}{}", whole('C'))]);
+        let (_, c) = read_checked(&x);
+        assert_eq!(c[0].3, "dynamic fmn cannot write (words as a dynamic)");
+    }
+
+    #[test]
+    fn a_curly_apostrophe_in_a_syllable_is_a_gap() {
+        let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>e\u{2019}er</text></lyric>";
+        let x = file(&[&note('C', 4, 8, "whole", ly)]);
+        let (_, c) = read_checked(&x);
+        assert_eq!(c[0].3, CURLY_APOSTROPHE);
+    }
+
+    #[test]
+    fn an_extender_over_tied_notes_only_is_a_gap() {
+        let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>Ah</text><extend/></lyric>";
+        let tie = format!("<tie type=\"start\"/>{ly}<notations><tied type=\"start\"/></notations>");
+        let a = note('C', 4, 8, "whole", &tie);
+        let stop = "<tie type=\"stop\"/><notations><tied type=\"stop\"/></notations>";
+        let so = "<lyric number=\"1\"><syllabic>single</syllabic><text>so</text></lyric>";
+        let b = format!(
+            "{}{}",
+            note('C', 4, 4, "half", stop),
+            note('D', 4, 4, "half", so)
+        );
+        let (_, c) = read_checked(&file(&[&a, &b]));
+        assert!(c.iter().any(|r| r.3 == EXTENDER), "{c:?}");
+    }
+
+    #[test]
+    fn a_chord_with_one_pitch_twice_is_a_gap() {
+        let again = whole('C').replace("<note>", "<note><chord/>");
+        let (_, c) = read_checked(&file(&[&format!("{}{again}", whole('C'))]));
+        assert_eq!(c[0].3, "chord with one pitch twice (a unison)");
+    }
+
+    #[test]
+    fn an_ending_left_open_at_the_end_is_not_drawn_closed() {
+        let start = format!(
+            "<barline location=\"left\"><ending number=\"2\" type=\"start\">2.</ending></barline>{}",
+            whole('D')
+        );
+        let (s, c) = read_checked(&file(&[&whole('C'), &start, &whole('E')]));
+        assert!(c.is_empty(), "{c:?}");
+        assert!(s.parts[0].measures[2].given.as_ref().unwrap().ending_none);
+        // (opened and left open in one bar: a gap)
+        let (_, c) = read_checked(&file(&[&whole('C'), &start]));
+        assert_eq!(c[0].3, ENDING_OPEN);
+    }
+
+    #[test]
+    fn musescore_voices_five_to_eight_are_the_second_staffs() {
+        let mut bar = String::from("<attributes><staves>2</staves><clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>");
+        bar.push_str(&note('C', 5, 8, "whole", "<staff>1</staff>"));
+        bar.push_str("<backup><duration>8</duration></backup>");
+        let low = note('C', 3, 8, "whole", "<staff>2</staff>");
+        bar.push_str(&low.replace("<voice>1</voice>", "<voice>5</voice>"));
+        let (s, c) = read_checked(&file(&[&bar]));
+        assert!(c.is_empty(), "{c:?}");
+        let keys: Vec<(u8, u8)> = s.parts[0].measures[0].voices.keys().copied().collect();
+        assert_eq!(keys, vec![(1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn a_hairpin_never_closed_is_a_gap() {
+        let d = "<direction placement=\"below\"><direction-type><wedge type=\"crescendo\" number=\"1\"/></direction-type></direction>";
+        let x = file(&[&format!("{d}{}", whole('C')), &whole('D')]);
+        let (_, c) = read_checked(&x);
+        assert!(c.iter().any(|r| r.3 == HAIRPIN_PAIRS), "{c:?}");
+    }
+
+    #[test]
+    fn a_text_with_a_line_break_is_a_gap() {
+        let d = "<direction placement=\"above\"><direction-type><words>a\nb</words></direction-type></direction>";
+        let (_, c) = read_checked(&file(&[&format!("{d}{}", whole('C'))]));
+        assert_eq!(c[0].3, TEXT_UNSAYABLE);
+    }
+
+    #[test]
+    fn a_courtesy_accidental_on_a_tied_over_note_counted_for_the_bar_is_a_gap() {
+        // an F# tied into a bar that shows its sharp again, then an F# the file leaves bare
+        let start = "<tie type=\"start\"/><accidental>sharp</accidental><notations><tied type=\"start\"/></notations>";
+        let a = format!(
+            "{}{}",
+            note('C', 4, 4, "half", ""),
+            sharp(note('F', 4, 4, "half", start))
+        );
+        let stop = "<tie type=\"stop\"/><accidental cautionary=\"yes\">sharp</accidental><notations><tied type=\"stop\"/></notations>";
+        let b = format!(
+            "{}{}",
+            sharp(note('F', 4, 4, "half", stop)),
+            sharp(note('F', 4, 4, "half", ""))
+        );
+        let (_, c) = read_checked(&file(&[&a, &b]));
+        assert!(c.iter().any(|r| r.3 == ACCIDENTAL_AFTER_TIED), "{c:?}");
+        assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+    }
+
+    #[test]
+    fn a_hidden_rest_is_time_passing() {
+        let bar = format!(
+            "{}<note print-object=\"no\"><rest/><duration>4</duration><voice>1</voice><type>half</type></note>",
+            note('C', 4, 4, "half", "")
+        );
+        let (s, c) = read_checked(&file(&[&bar]));
+        assert!(c.is_empty(), "{c:?}");
+        let line = &s.parts[0].measures[0].voices[&(1, 1)];
+        let Item::Note(n) = line[1] else {
+            panic!("a note")
+        };
+        assert_eq!(s.notes[n].kind, Kind::Space);
+    }
+
+    #[test]
+    fn each_note_knows_its_elements_in_the_text() {
+        let chord = whole('E').replace("<note>", "<note><chord/>");
+        let x = file(&[&format!("{}{chord}", whole('C'))]);
+        let s = read(&x).unwrap();
+        let r = s.source().unwrap().event_ranges(0);
+        assert_eq!(r.len(), 2);
+        assert!(x[r[1].start as usize..r[1].end as usize].contains("<chord/>"));
     }
 }

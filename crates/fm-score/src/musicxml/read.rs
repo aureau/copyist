@@ -182,6 +182,7 @@ fn read_strict(text: &str) -> R<Score> {
     let mut score = r.score;
     let mut source = source;
     source.set_divisions(r.first_div, r.into);
+    source.set_events(r.events);
     score.set_source(source);
     Ok(score)
 }
@@ -322,6 +323,8 @@ struct Reader<'t> {
     /// An ottava line is in the file.
     ottava: bool,
     seq: usize,
+    /// Each note's elements in the text: its `<note>`s, or its `<forward>` ([`Source::event_ranges`]).
+    events: BTreeMap<EventId, Vec<std::ops::Range<u32>>>,
 }
 
 /// A voice's line being read: the tuplets open, the note a chord's next note joins, the value a
@@ -695,6 +698,7 @@ impl<'t> Reader<'t> {
             drum_list: Vec::new(),
             ottava: false,
             seq: 0,
+            events: BTreeMap::new(),
         })
     }
 
@@ -1023,9 +1027,14 @@ impl<'t> Reader<'t> {
                         return fail(pi, bi, format!("a note of another voice in voice {mv}"));
                     }
                     let at = (pi, bi, key, line.len());
+                    let range = it.range.start..it.range.end;
                     if let Some(id) = self.note(at, n, pos, &mut state)? {
+                        self.events.entry(id).or_default().push(range);
                         line.push(Item::Note(id));
                         pos = pos.add(self.score.notes[id].dur);
+                    } else if let Some(head) = state.last {
+                        // (a chord's next note: its head's)
+                        self.events.entry(head).or_default().push(range);
                     }
                 }
                 What::Forward(f) => {
@@ -1041,6 +1050,8 @@ impl<'t> Reader<'t> {
                     ev.dur = d;
                     ev.onset = pos;
                     let id = self.push_note(ev, (pi, bi, key, line.len()));
+                    let range = it.range.start..it.range.end;
+                    self.events.entry(id).or_default().push(range);
                     state.last = None;
                     line.push(Item::Note(id));
                     pos = pos.add(d);
