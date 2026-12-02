@@ -1314,7 +1314,10 @@ fn note(cx: &mut Cx, n: Node) -> Option<What> {
         return None;
     };
     x.sound = sounding;
-    if x.duration.is_none() && (x.grace.is_none() || duration_seen) {
+    // (a note written with its value and no duration lasts its value: the reader times it)
+    if x.duration.is_none() && x.grace.is_none() && !duration_seen && x.kind.is_some() {
+        x.duration_unwritten = true;
+    } else if x.duration.is_none() && (x.grace.is_none() || duration_seen) {
         cx.fatal(n, "no usable <duration>".into());
     }
     Some(What::Note(Box::new(x)))
@@ -2225,10 +2228,11 @@ fn dir_mark(cx: &mut Cx, n: Node) -> Option<Option<DirMark>> {
         "segno" => Some(DirMark::Segno(sign(cx, n))),
         "coda" => Some(DirMark::Coda(sign(cx, n))),
         "other-direction" => {
-            let mut smufl = None;
-            attrs(cx, n, |_, a, v| {
+            let (mut smufl, mut print_object) = (None, None);
+            attrs(cx, n, |cx, a, v| {
                 match a {
                     "smufl" => smufl = Some(v.to_owned()),
+                    "print-object" => print_object = yes(cx, n, a, v),
                     _ => return false,
                 }
                 true
@@ -2236,6 +2240,7 @@ fn dir_mark(cx: &mut Cx, n: Node) -> Option<Option<DirMark>> {
             Some(DirMark::OtherDirection {
                 text: text_of(cx, n),
                 smufl,
+                print_object,
             })
         }
         "symbol" => Some(DirMark::Symbol(leaf(cx, n).trim().to_owned())),
@@ -2566,7 +2571,8 @@ fn harmony(cx: &mut Cx, n: Node) -> Option<What> {
                 h.bass = step.map(|s| (s, alter));
             }
             "degree" => h.degrees.extend(degree(cx, k)),
-            "offset" => h.offset = offset(cx, k).0,
+            "offset" => (h.offset, h.offset_sound) = offset(cx, k),
+            "frame" if h.frame.is_none() => h.frame = frame(cx, k),
             "staff" => h.staff = int_leaf(cx, k),
             _ => return false,
         }
@@ -2617,6 +2623,98 @@ fn harmony_root(cx: &mut Cx, n: Node) -> Option<Root> {
         step_text,
         alter,
     })
+}
+
+/// A chord symbol's fretboard diagram: its strings, frets, first fret and the strings played.
+fn frame(cx: &mut Cx, n: Node) -> Option<crate::model::Fretboard> {
+    use crate::model::{FirstFret, FretNote, Fretboard};
+    let mut f = Fretboard::default();
+    attrs(cx, n, |_, a, v| {
+        match a {
+            "unplayed" => f.unplayed = Some(v.to_owned()),
+            _ => return false,
+        }
+        true
+    });
+    let (mut strings, mut frets) = (None, None);
+    kids(cx, n, |cx, k| {
+        match k.tag_name().name() {
+            "frame-strings" => strings = int_leaf(cx, k),
+            "frame-frets" => frets = int_leaf(cx, k),
+            "first-fret" if f.first_fret.is_none() => {
+                let mut ff = FirstFret::default();
+                attrs(cx, k, |cx, a, v| {
+                    match a {
+                        "text" => ff.text = Some(v.to_owned()),
+                        "location" => {
+                            ff.right = word(cx, k, a, v, &["left", "right"]).map(|w| w == "right")
+                        }
+                        _ => return false,
+                    }
+                    true
+                });
+                let t = text_of(cx, k);
+                if let Some(fret) = int(cx, k, "first-fret", &t) {
+                    ff.fret = fret;
+                    f.first_fret = Some(ff);
+                }
+            }
+            "frame-note" => {
+                no_attrs(cx, k);
+                let mut note = FretNote::default();
+                let (mut string, mut fret) = (None, None);
+                kids(cx, k, |cx, e| {
+                    match e.tag_name().name() {
+                        "string" => string = int_leaf(cx, e),
+                        "fret" => fret = int_leaf(cx, e),
+                        "fingering" => note.fingering = Some(leaf(cx, e)),
+                        "barre" => {
+                            attrs(cx, e, |cx, a, v| {
+                                match a {
+                                    "type" => {
+                                        note.barre = word(cx, e, a, v, &["start", "stop"])
+                                            .map(|w| w == "start")
+                                    }
+                                    _ => return false,
+                                }
+                                true
+                            });
+                            empty(cx, e);
+                            if note.barre.is_none() {
+                                cx.missing_attr(e, "type");
+                            }
+                        }
+                        _ => return false,
+                    }
+                    true
+                });
+                match (string, fret) {
+                    (Some(s), Some(t)) => {
+                        (note.string, note.fret) = (s, t);
+                        f.notes.push(note);
+                    }
+                    (None, _) => cx.missing(k, "string"),
+                    _ => cx.missing(k, "fret"),
+                }
+            }
+            _ => return false,
+        }
+        true
+    });
+    match (strings, frets) {
+        (Some(s), Some(t)) => {
+            (f.strings, f.frets) = (s, t);
+            Some(f)
+        }
+        (None, _) => {
+            cx.missing(n, "frame-strings");
+            None
+        }
+        _ => {
+            cx.missing(n, "frame-frets");
+            None
+        }
+    }
 }
 
 fn degree(cx: &mut Cx, n: Node) -> Option<Degree> {

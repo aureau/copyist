@@ -3,7 +3,8 @@
 //!
 //! [`super::read`] tries the strict reader first (the compiler's own files); where it refuses,
 //! this one reads the file over [`xml::read_lenient`]. It fails only where the text is not a
-//! partwise score (or its parts have measures of different counts): every measure the model
+//! partwise score (a part with fewer measures than the others has its missing ones read empty
+//! and closed): every measure the model
 //! cannot say is read as far as it can be and closed ([`Closed`]), with what it holds that
 //! the model has no word for (a gap, named as the scan of the catalogue names it), or why its
 //! timeline cannot be trusted. The text is the score's source, so a measure never touched is
@@ -82,6 +83,7 @@ const BRACKET_LINE: &str = "bracket line over the staff (text line, not dashes)"
 const METRONOME_WORDS: &str = "metronome mark without a plain number (ca. 72, note = note)";
 const ORNAMENT_ACCIDENTAL: &str = "accidental on a trill or mordent";
 const MIDDLE_BARLINE: &str = "barline inside a bar";
+const PART_SHORTER: &str = "part with fewer measures than the score";
 const INSTRUMENT_CHANGE: &str = "instrument change inside the piece";
 const LYRIC_ON_REST: &str = "lyric on a rest or a grace note";
 const VARIANT_SIGN: &str = "second segno or coda (variant sign)";
@@ -220,14 +222,17 @@ struct PFrame {
     /// (number, with a hook, hidden)
     ending_stop: Option<(String, bool, bool)>,
     repeat_times: Option<u32>,
+    /// A forward and a backward repeat drawn in a style of their own (`None` inside: no
+    /// `<bar-style>`).
+    left_style: Option<Option<&'static str>>,
+    right_style: Option<Option<&'static str>>,
     keys: Vec<Option<(i8, String)>>,
     times: Vec<Option<Time>>,
     clefs: Vec<Option<Clef>>,
     tempo: Option<Tempo>,
-    /// (jump, its time, its staff)
-    /// The jumps: what is played, where, on which staff, and the words drawn where they are
-    /// not the writer's.
-    jumps: Vec<(Jump, Q, u8, Option<String>)>,
+    /// The jumps: what is played, where, on which staff, the words drawn where they are not
+    /// the writer's, and whether the file leaves its sound out (a sign with no `<sound>`).
+    jumps: Vec<(Jump, Q, u8, Option<String>, bool)>,
     /// Where its lines end (none before they are made).
     end: Option<Q>,
     hidden: Vec<(Sign, Option<u8>)>,
@@ -243,6 +248,10 @@ struct PFrame {
 struct VState {
     tuplets: Vec<Ratio>,
     value: Option<(u32, u32)>,
+    /// The grace notes since the voice's last note, and the syllables drawn on them (by
+    /// which of them, from 0), which the note they lead to sings.
+    graces: u8,
+    grace_lyrics: Vec<(u8, xml::Lyric)>,
 }
 
 struct Foreign {
@@ -299,7 +308,7 @@ struct Foreign {
 
 /// The score of a MusicXML text the strict reader refused.
 pub(super) fn read(text: &str) -> R<Score> {
-    let x = xml::read_lenient(text)?;
+    let mut x = xml::read_lenient(text)?;
     let mut source = Source::scan(text).map_err(|e| ReadError {
         part: None,
         bar: None,
@@ -311,24 +320,37 @@ pub(super) fn read(text: &str) -> R<Score> {
     if x.parts.is_empty() {
         return fail_score("no parts");
     }
-    let bars = x.parts[0].measures.len();
     for (pi, p) in x.parts.iter().enumerate() {
-        if p.measures.len() != bars {
-            return Err(ReadError {
-                part: Some(pi),
-                bar: None,
-                what: format!(
-                    "its parts have measures of different counts: this one {}, the first {bars}",
-                    p.measures.len()
-                ),
-            });
-        }
-        if source.parts()[pi].measures.len() != bars {
+        if source.parts()[pi].measures.len() != p.measures.len() {
             return fail_score("the measures read are not the measures scanned");
         }
     }
+    // (a part with fewer measures than the score: its measures past its end are empty, and
+    // closed, numbered as the longest part's; the file has no bytes for them)
+    let bars = x.parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
     if bars == 0 {
         return fail_score("no measures");
+    }
+    let longest = x
+        .parts
+        .iter()
+        .position(|p| p.measures.len() == bars)
+        .unwrap_or(0);
+    let numbers: Vec<(String, Option<bool>)> = x.parts[longest]
+        .measures
+        .iter()
+        .map(|m| (m.number.clone(), m.implicit))
+        .collect();
+    let mut missing: Vec<(usize, usize)> = Vec::new();
+    for (pi, p) in x.parts.iter_mut().enumerate() {
+        for (bi, (number, implicit)) in numbers.iter().enumerate().skip(p.measures.len()) {
+            missing.push((pi, bi));
+            p.measures.push(xml::XMeasure {
+                number: number.clone(),
+                implicit: *implicit,
+                ..xml::XMeasure::default()
+            });
+        }
     }
     let mut f = Foreign {
         score: Score::new(),
@@ -358,7 +380,39 @@ pub(super) fn read(text: &str) -> R<Score> {
         local: Vec::new(),
         scaled: Vec::new(),
     };
+    for &(pi, bi) in &missing {
+        f.gap(pi, bi, PART_SHORTER);
+    }
     f.header(&x);
+    // (a note written with no duration lasts its value, in the divisions in force)
+    for (pi, p) in x.parts.iter_mut().enumerate() {
+        let mut div = f.first_div.unwrap_or(1).max(1);
+        for (bi, m) in p.measures.iter_mut().enumerate() {
+            for it in &mut m.items {
+                match &mut it.what {
+                    What::Attributes(a) => {
+                        if let Some(d) = a.divisions.filter(|d| *d > 0) {
+                            div = d;
+                        }
+                    }
+                    What::Note(n) if n.duration_unwritten => {
+                        let base = n.kind.as_ref().map_or(0, |k| base_of(k.value));
+                        let mut v = written(base, n.dots);
+                        if let Some(tm) = &n.time_modification {
+                            v = v.mul(Q::new(tm.normal.max(1) as i64, tm.actual.max(1) as i64));
+                        }
+                        let d = v.mul(Q::new(div, 1));
+                        if base != 0 && d.d() == 1 {
+                            n.duration = Some(d.n());
+                        } else {
+                            f.unreadable(pi, bi, "no usable <duration>");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     f.bar_lengths(&x);
     for (pi, p) in x.parts.iter().enumerate() {
         f.frames.push(Vec::new());
@@ -707,6 +761,10 @@ impl Foreign {
                 What::Unknown(_) => {}
             }
             reach = max_q(reach, t);
+        }
+        // (a syllable on a grace note no note follows in the measure)
+        if states.values().any(|s| !s.grace_lyrics.is_empty()) {
+            self.gap(pi, bi, LYRIC_ON_REST);
         }
         // the lines: each file voice homed on a staff, numbered, in time order
         self.lines(pi, bi, heads, reach, &mut f, pend);
@@ -1124,8 +1182,12 @@ impl Foreign {
         match b.location.unwrap_or("right") {
             "left" => {
                 match (b.style, &b.repeat) {
-                    (Some("heavy-light"), Some(r)) if r.direction == "forward" => {
-                        f.left = Some("repeat-start")
+                    // (a repeat whatever its style: the style drawn is given)
+                    (style, Some(r)) if r.direction == "forward" => {
+                        f.left = Some("repeat-start");
+                        if style != Some("heavy-light") {
+                            f.left_style = Some(style);
+                        }
                     }
                     (None, None) => {}
                     (Some(s), None) => style_gap(self, s),
@@ -1145,9 +1207,12 @@ impl Foreign {
             }
             "right" => {
                 match (b.style, &b.repeat) {
-                    (Some("light-heavy"), Some(r)) if r.direction == "backward" => {
+                    (style, Some(r)) if r.direction == "backward" => {
                         f.right = Some("repeat-end");
                         f.repeat_times = r.times;
+                        if style != Some("light-heavy") {
+                            f.right_style = Some(style);
+                        }
                     }
                     (Some("light-heavy"), None) => f.right = Some("final"),
                     (Some("light-light"), None) => f.right = Some("double"),
@@ -1539,6 +1604,47 @@ impl Foreign {
                                 self.chord_technical(pi, bi, head, k, tc);
                             }
                         }
+                        // (a slur drawn from or to the chord's other note: the chord's slur, drawn
+                        // there as given)
+                        Notation::Slur {
+                            kind: kind @ ("start" | "stop"),
+                            number,
+                            line_type,
+                            placement,
+                            orientation,
+                        } if k <= u8::MAX as usize => {
+                            let start = *kind == "start";
+                            let number = number.unwrap_or(1);
+                            let h = &heads[hi];
+                            let when = When {
+                                bar: bi,
+                                at: h.at,
+                                seq: h.seq,
+                            };
+                            self.ends.push(FEnd {
+                                end: End {
+                                    line: Line::Slur,
+                                    start,
+                                    number,
+                                    anchor: Anchor::Note(head),
+                                    part: pi,
+                                    when,
+                                },
+                                voice: h.voice.clone(),
+                            });
+                            let mut sg = SpanGiven {
+                                side: side_of(*placement),
+                                orientation: orientation_of(*orientation),
+                                line_type: line_type.filter(|l| *l != "solid"),
+                                ..SpanGiven::default()
+                            };
+                            if start {
+                                sg.pitch.0 = k as u8;
+                            } else {
+                                sg.pitch.1 = k as u8;
+                            }
+                            self.span_given.push((when.seq, start, sg));
+                        }
                         _ => self.gap(pi, bi, "mark on a chord's other note"),
                     }
                 }
@@ -1613,7 +1719,10 @@ impl Foreign {
         let vtext = n.voice.clone().unwrap_or_else(|| "1".into());
         let mut ev = blank_note(kind.clone());
         ev.grace = n.grace.as_ref().map(|g| g.slash == Some(true));
-        let mut given = Given::default();
+        let mut given = Given {
+            duration_unwritten: n.duration_unwritten,
+            ..Given::default()
+        };
         if let Some(g) = &n.grace {
             if let Some(s) = &g.steal_time_previous {
                 match s.parse::<f64>() {
@@ -2122,22 +2231,60 @@ impl Foreign {
                 _ => None,
             },
         };
-        for l in &n.lyrics {
-            if pitch.is_none() || grace {
+        // (a syllable drawn on a grace note before its note, Sibelius's: the note's, given)
+        let before = n
+            .grace
+            .as_ref()
+            .is_some_and(|g| g.steal_time_previous.is_none());
+        if grace && before && pitch.is_some() && !n.chord {
+            for l in &n.lyrics {
+                st.grace_lyrics.push((st.graces, l.clone()));
+            }
+        }
+        let on_graces = if !grace && pitch.is_some() && !n.chord {
+            std::mem::take(&mut st.grace_lyrics)
+        } else {
+            Vec::new()
+        };
+        let lyrics = n
+            .lyrics
+            .iter()
+            .map(|l| (None, l))
+            .chain(on_graces.iter().map(|(g, l)| (Some(*g), l)));
+        for (on_grace, l) in lyrics {
+            if pitch.is_none() || (grace && !(before && !n.chord)) {
                 self.gap(pi, bi, LYRIC_ON_REST);
+            }
+            if grace {
+                // (sung by the note it leads to)
+                continue;
             }
             if l.humming || l.laughing {
                 self.gap(pi, bi, "lyric humming or laughing");
                 continue;
             }
-            let Some(verse) = l
-                .number
-                .as_deref()
-                .unwrap_or("1")
-                .parse::<u32>()
-                .ok()
-                .filter(|v| *v >= 1)
-            else {
+            // (a verse's number as a name, Sibelius's `part1verse2`: the number it ends in, else
+            // verse 1; the name written, given)
+            let number = l.number.as_deref().unwrap_or("1");
+            let verse = match number.parse::<u32>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    let digits =
+                        number.len() - number.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+                    let v = if digits == 0 {
+                        Some(1)
+                    } else {
+                        number[number.len() - digits..].parse::<u32>().ok()
+                    };
+                    if v.is_some() {
+                        given
+                            .lyric_numbers
+                            .push((v.unwrap_or(1), number.to_owned()));
+                    }
+                    v
+                }
+            };
+            let Some(verse) = verse.filter(|v| *v >= 1) else {
                 self.gap(pi, bi, "lyric of a verse with no number");
                 continue;
             };
@@ -2147,6 +2294,9 @@ impl Foreign {
             };
             if ev.lyrics.contains_key(&verse) {
                 self.gap(pi, bi, "two syllables of one verse on a note");
+            }
+            if let Some(g) = on_grace {
+                given.lyrics_on_grace.push((verse, g));
             }
             if l.print_object == Some(false) {
                 given.hidden_lyrics.push(verse);
@@ -2199,6 +2349,11 @@ impl Foreign {
         }
         if !grace && kind != Kind::Space {
             st.value = Some((ev.base, ev.dots));
+        }
+        if grace && before && !n.chord {
+            st.graces = st.graces.saturating_add(1);
+        } else if !grace && !n.chord {
+            st.graces = 0;
         }
         // what the file draws that the writer draws otherwise
         if let xml::Sounding::Rest {
@@ -2403,8 +2558,31 @@ impl Foreign {
                 || s.dalsegno.is_some()
                 || s.dacapo.is_some()
         });
-        if jumps {
-            self.jump(pi, bi, d, t, staff, f);
+        // (a segno or a coda sign with no sound is the sign all the same, words beside it are
+        // words: the sound left out is given)
+        let is_sign = |m: &DirMark| matches!(m, DirMark::Segno(_) | DirMark::Coda(_));
+        let sign_alone = !jumps
+            && marks.iter().filter(|m| is_sign(m)).count() == 1
+            && marks
+                .iter()
+                .all(|m| is_sign(m) || matches!(m, DirMark::Words { .. }));
+        if jumps || sign_alone {
+            // (what else its sound plays, with nothing printed for it: a tempo, a loudness)
+            for (v, g) in [
+                (
+                    sound.and_then(|s| s.tempo.as_ref()),
+                    SoundGiven::Tempo as fn(f64) -> _,
+                ),
+                (
+                    sound.and_then(|s| s.dynamics.as_ref()),
+                    SoundGiven::Dynamics,
+                ),
+            ] {
+                if let Some(v) = v.and_then(|v| v.parse::<f64>().ok()) {
+                    f.sounds.push((t, g(v)));
+                }
+            }
+            self.jump(pi, bi, d, t, staff, f, pend);
             return;
         }
         let mut given = MarkGiven::default();
@@ -2481,6 +2659,8 @@ impl Foreign {
         let mut out: Vec<(DirKind, Option<LineMark>)> = Vec::new();
         // (the dynamics written as words though they have an element: by their place in `out`)
         let mut as_words: Vec<usize> = Vec::new();
+        // (words written as `<other-direction>`, and whether not printed: by their place)
+        let mut others: Vec<(usize, bool)> = Vec::new();
         let types: Vec<&Vec<DirMark>> = d.types.iter().collect();
         let mut ti = 0;
         while ti < types.len() {
@@ -2620,8 +2800,25 @@ impl Foreign {
                     DirMark::OtherDirection {
                         text,
                         smufl: Some(g),
+                        print_object: None | Some(true),
                     } if text.is_empty() && glyph(g) => {
                         out.push((DirKind::Symbol(g.clone()), None))
+                    }
+                    // (words of its own kind, printed or not: words, drawn so as given)
+                    DirMark::OtherDirection {
+                        text,
+                        smufl: None,
+                        print_object,
+                    } if !text.trim().is_empty() => {
+                        others.push((out.len(), *print_object == Some(false)));
+                        out.push((
+                            DirKind::Words {
+                                text: text.clone(),
+                                above: d.placement == Some("above"),
+                                dashes: false,
+                            },
+                            None,
+                        ))
                     }
                     DirMark::OtherDirection { .. } | DirMark::Symbol(_) => {
                         self.gap(pi, bi, LOOSE_SYMBOL)
@@ -2674,6 +2871,9 @@ impl Foreign {
                 g.sound_dynamics = sound_dynamics;
             }
             g.dynamic_as_words = as_words.contains(&i);
+            if let Some((_, hidden)) = others.iter().find(|o| o.0 == i) {
+                g.other_direction = Some(*hidden);
+            }
             let seq = self.next_seq();
             pend.push(Pending {
                 kind,
@@ -2789,13 +2989,53 @@ impl Foreign {
 
     /// A jump: the bar's frame's. What is played is its `<sound>`'s (a D.S. or D.C. al Coda or
     /// al Fine by its words' meaning); words the writer does not draw for it are given.
-    fn jump(&mut self, pi: usize, bi: usize, d: &xml::Direction, t: Q, staff: u8, f: &mut PFrame) {
-        let marks: Vec<&DirMark> = d.types.iter().flatten().collect();
+    #[allow(clippy::too_many_arguments)]
+    fn jump(
+        &mut self,
+        pi: usize,
+        bi: usize,
+        d: &xml::Direction,
+        t: Q,
+        staff: u8,
+        f: &mut PFrame,
+        pend: &mut Vec<Pending>,
+    ) {
+        let mut marks: Vec<&DirMark> = d.types.iter().flatten().collect();
+        // (a sign beside words: the sign is the jump's, the words are words of their own)
+        let is_sign = |m: &DirMark| matches!(m, DirMark::Segno(_) | DirMark::Coda(_));
+        let mut beside: Vec<String> = Vec::new();
+        if marks.len() > 1
+            && marks.iter().filter(|m| is_sign(m)).count() == 1
+            && marks
+                .iter()
+                .all(|m| is_sign(m) || matches!(m, DirMark::Words { .. }))
+        {
+            for m in &marks {
+                if let DirMark::Words { text, .. } = m {
+                    beside.push(text.clone());
+                }
+            }
+            marks.retain(|m| is_sign(m));
+        }
         let words = match marks.as_slice() {
             [DirMark::Words { text, .. }] => Some(text.as_str()),
             _ => None,
         };
-        let Some(j) = d.sound.as_ref().and_then(|s| jump_meant(s, words)) else {
+        let sounded = d.sound.as_ref().is_some_and(|s| {
+            s.segno.is_some()
+                || s.coda.is_some()
+                || s.tocoda.is_some()
+                || s.fine.is_some()
+                || s.dalsegno.is_some()
+                || s.dacapo.is_some()
+        });
+        let meant = match (sounded, marks.as_slice()) {
+            (true, _) => d.sound.as_ref().and_then(|s| jump_meant(s, words)),
+            (false, [DirMark::Segno(_)]) => Some(Jump::Segno),
+            (false, [DirMark::Coda(_)]) => Some(Jump::Coda),
+            _ => None,
+        };
+        let Some(j) = meant else {
             self.gap(pi, bi, "jump mark fmn cannot write");
             return;
         };
@@ -2834,7 +3074,25 @@ impl Foreign {
             self.gap(pi, bi, "jump mark on a part but the first");
             return;
         }
-        f.jumps.push((j, t, staff, words));
+        f.jumps.push((j, t, staff, words, !sounded));
+        for text in beside {
+            let seq = self.next_seq();
+            pend.push(Pending {
+                kind: DirKind::Words {
+                    text,
+                    above: d.placement == Some("above"),
+                    dashes: false,
+                },
+                given: MarkGiven {
+                    offset: d.offset.map(|o| (self.q(o), d.offset_sound == Some(true))),
+                    ..MarkGiven::default()
+                },
+                line: None,
+                at: t,
+                staff,
+                seq,
+            });
+        }
     }
 
     /// A chord symbol, where the writer writes its root and kind as the file has them: a kind
@@ -2884,10 +3142,16 @@ impl Foreign {
         if h.print_object == Some(false) {
             self.gap(pi, bi, "chord symbol not printed");
         }
+        // (its offset from where it stands, and its fretboard diagram: as drawn)
+        let given = MarkGiven {
+            offset: h.offset.map(|o| (self.q(o), h.offset_sound == Some(true))),
+            frame: h.frame.clone(),
+            ..MarkGiven::default()
+        };
         let seq = self.next_seq();
         pend.push(Pending {
             kind: DirKind::Harmony(sym),
-            given: MarkGiven::default(),
+            given,
             line: None,
             at: t,
             staff: h.staff.unwrap_or(1).clamp(1, self.score.parts[pi].staves),
@@ -2943,7 +3207,7 @@ impl Foreign {
             // sign at the start and words at the end, and where the file drew one at the
             // other, or with words of its own, that is given
             let mut jumps_drawn: Vec<JumpDrawn> = Vec::new();
-            for (j, at, staff, words) in &f0.jumps {
+            for (j, at, staff, words, unsounded) in &f0.jumps {
                 let end = f0.end.unwrap_or(Q::ZERO);
                 let at_start = if *at == Q::ZERO && *at == end {
                     None
@@ -2960,11 +3224,12 @@ impl Foreign {
                     continue;
                 }
                 frame.jumps.push(*j);
-                if words.is_some() || at_start.is_some() {
+                if words.is_some() || at_start.is_some() || *unsounded {
                     jumps_drawn.push(JumpDrawn {
                         jump: *j,
                         words: words.clone(),
                         at_start,
+                        unsounded: *unsounded,
                     });
                 }
             }
@@ -3105,6 +3370,8 @@ impl Foreign {
                     g.repeat_times_unsaid = f.repeat_times.is_none() && default.is_some();
                 }
                 g.fermata_once = f.fermata_once && frame.fermata.is_some();
+                g.repeat_start_style = f.left_style;
+                g.repeat_end_style = f.right_style;
                 g.sounds = f.sounds.clone();
                 g.staves = f.staves.clone();
                 if pi == 0 {
@@ -4285,12 +4552,22 @@ impl Foreign {
 
     /// What the file drew for a slur, by its start's and its stop's notes.
     fn span_given_of(&self, s: &FEnd, e: &FEnd) -> Option<SpanGiven> {
-        let found = self
+        let mut found = self
             .span_given
             .iter()
             .filter(|g| (g.0 == s.end.when.seq && g.1) || (g.0 == e.end.when.seq && !g.1))
             .map(|g| g.2)
             .next()?;
+        // (the chord's note each end is drawn on: the start's and the stop's own)
+        let on = |seq: usize, start: bool| {
+            self.span_given
+                .iter()
+                .filter(|g| g.0 == seq && g.1 == start)
+                .map(|g| if start { g.2.pitch.0 } else { g.2.pitch.1 })
+                .max()
+                .unwrap_or(0)
+        };
+        found.pitch = (on(s.end.when.seq, true), on(e.end.when.seq, false));
         Some(found)
     }
 
@@ -4599,6 +4876,8 @@ impl Foreign {
                 && g.end_dynamics.is_none()
                 && g.naturals.iter().all(Option::is_none)
                 && g.hidden_lyrics.is_empty()
+                && g.lyric_numbers.is_empty()
+                && g.lyrics_on_grace.is_empty()
                 && g.grace.is_none()
                 && !g.grace_cue
                 && !g.type_unwritten
@@ -4610,7 +4889,9 @@ impl Foreign {
                 && g.cents.iter().all(Option::is_none)
                 && g.blanks.is_empty()
                 && !g.notations_hidden
-                && !g.rest_hidden)
+                && !g.rest_hidden
+                && g.duration.is_none()
+                && !g.duration_unwritten)
         });
         Ok(())
     }
@@ -4860,11 +5141,29 @@ mod tests {
     }
 
     #[test]
-    fn text_that_is_not_partwise_or_parts_of_different_lengths_fail() {
+    fn text_that_is_not_partwise_fails() {
         assert!(read("<score-timewise/>").is_err());
+    }
+
+    #[test]
+    fn a_part_with_fewer_measures_is_read_its_missing_ones_closed() {
         let x = file_parts(&[&[&whole('C'), &whole('D')], &[&whole('E')]]);
-        let Err(e) = read(&x) else { panic!("read") };
-        assert_eq!(e.part, Some(1), "{e}");
+        let (mut s, closed) = read_checked(&x);
+        assert_eq!(s.bars.len(), 2);
+        assert_eq!(
+            closed,
+            vec![(1, 1, Why::Gap, PART_SHORTER.to_owned())],
+            "{closed:?}"
+        );
+        assert_eq!(splice::write(&s).unwrap(), x);
+        s.set_anew(0, 1);
+        s.set_anew(1, 0);
+        assert!(splice::write(&s).is_ok());
+        // (the other way round: the first part the shorter)
+        let y = file_parts(&[&[&whole('E')], &[&whole('C'), &whole('D')]]);
+        let (s, closed) = read_checked(&y);
+        assert_eq!(closed, vec![(0, 1, Why::Gap, PART_SHORTER.to_owned())]);
+        assert_eq!(splice::write(&s).unwrap(), y);
     }
 
     #[test]
@@ -6499,7 +6798,8 @@ mod tests {
             vec![JumpDrawn {
                 jump: Jump::DaCapo(" al Fine"),
                 words: Some("<b>Da Capo al Fine.</b>".into()),
-                at_start: None
+                at_start: None,
+                unsounded: false,
             }]
         );
         assert_eq!(given(2)[0].at_start, Some(true));
@@ -6746,5 +7046,204 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
             let (a, b) = heard_both(t);
             assert_eq!(a, b, "{t}");
         }
+    }
+
+    #[test]
+    fn a_chord_symbols_offset_and_fretboard_diagram_are_drawn_as_given() {
+        // (a chord at beat 3 under a whole note, with its diagram)
+        let framed = "<harmony><root><root-step>G</root-step></root><kind>dominant</kind><frame unplayed=\"\" height=\"60\"><frame-strings>6</frame-strings><frame-frets>4</frame-frets><first-fret location=\"right\">3</first-fret><frame-note><string>6</string><fret>3</fret><fingering>2</fingering><barre type=\"start\"/></frame-note><frame-note><string>1</string><fret>1</fret><barre type=\"stop\"/></frame-note></frame><offset>4</offset><staff>1</staff></harmony>";
+        let x = file(&[&format!("{framed}{}", whole('C'))]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let g = s.given_marks.values().next().expect("a hint");
+        assert_eq!(g.offset, Some((Q::new(2, 1), false)));
+        let f = g.frame.as_ref().expect("a diagram");
+        assert_eq!((f.strings, f.frets, f.notes.len()), (6, 4, 2));
+        assert_eq!(f.unplayed.as_deref(), Some(""));
+        assert_eq!(
+            f.first_fret.as_ref().map(|f| (f.fret, f.right)),
+            Some((3, Some(true)))
+        );
+        assert_eq!(f.notes[0].fingering.as_deref(), Some("2"));
+        assert_eq!(
+            (f.notes[0].barre, f.notes[1].barre),
+            (Some(true), Some(false))
+        );
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        assert!(
+            anew.contains("<frame unplayed=\"\"><frame-strings>6</frame-strings><frame-frets>4</frame-frets><first-fret location=\"right\">3</first-fret><frame-note><string>6</string><fret>3</fret><fingering>2</fingering><barre type=\"start\"/></frame-note><frame-note><string>1</string><fret>1</fret><barre type=\"stop\"/></frame-note></frame><offset>4</offset></harmony>"),
+            "{anew}"
+        );
+    }
+
+    #[test]
+    fn a_jumps_tempo_and_loudness_are_played() {
+        let ds = "<direction placement=\"above\"><direction-type><words>D.S. al Coda</words></direction-type><sound dalsegno=\"s1\" tempo=\"90\" dynamics=\"70\"/></direction>";
+        let segno = "<direction placement=\"above\"><direction-type><segno/></direction-type><sound segno=\"s1\"/></direction>";
+        let x = file(&[
+            &format!("{segno}{}", whole('C')),
+            &format!("{}{ds}", whole('D')),
+        ]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.bars[1].jumps, vec![Jump::DalSegno(" al Coda")]);
+        let sounds = &s.parts[0].measures[1].given.as_ref().unwrap().sounds;
+        assert_eq!(
+            sounds,
+            &vec![
+                (Q::new(4, 1), SoundGiven::Tempo(90.0)),
+                (Q::new(4, 1), SoundGiven::Dynamics(70.0))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repeat_is_a_repeat_whatever_its_barlines_style() {
+        let back = "<barline location=\"right\"><repeat direction=\"backward\"/></barline>";
+        let fwd = "<barline location=\"left\"><bar-style>light-light</bar-style><repeat direction=\"forward\"/></barline>";
+        let x = file(&[
+            &format!("{fwd}{}", whole('C')),
+            &format!("{}{back}", whole('D')),
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.bars[0].left, Some("repeat-start"));
+        assert_eq!(s.bars[1].right, Some("repeat-end"));
+        let g = |s: &Score, bi: usize| s.parts[0].measures[bi].given.clone().unwrap();
+        assert_eq!(g(&s, 0).repeat_start_style, Some(Some("light-light")));
+        assert_eq!(g(&s, 1).repeat_end_style, Some(None));
+        s.set_anew(0, 0);
+        s.set_anew(0, 1);
+        let anew = splice::write(&s).unwrap();
+        assert!(anew.contains("<barline location=\"left\"><bar-style>light-light</bar-style><repeat direction=\"forward\"/></barline>"), "{anew}");
+        assert!(
+            anew.contains("<barline location=\"right\"><repeat direction=\"backward\"/></barline>"),
+            "{anew}"
+        );
+    }
+
+    #[test]
+    fn a_sign_with_no_sound_or_beside_words_is_the_sign() {
+        let segno =
+            "<direction placement=\"above\"><direction-type><segno/></direction-type></direction>";
+        let coda = "<direction placement=\"above\"><direction-type><coda/></direction-type><direction-type><words>dolce</words></direction-type><sound coda=\"c1\"/></direction>";
+        let x = file(&[
+            &format!("{segno}{}", whole('C')),
+            &format!("{coda}{}", whole('D')),
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.bars[0].jumps, vec![Jump::Segno]);
+        assert_eq!(s.bars[1].jumps, vec![Jump::Coda]);
+        let drawn = &s.parts[0].measures[0].given.as_ref().unwrap().jumps;
+        assert!(drawn[0].unsounded && drawn[0].words.is_none(), "{drawn:?}");
+        assert!(s.parts[0].measures[1].given.is_none());
+        let words = s.parts[0].voices_placed(1).flat_map(|(_, i)| i).any(|i| {
+            matches!(i, Item::Dir(d) if matches!(&d.kind, DirKind::Words { text, .. } if text == "dolce"))
+        });
+        assert!(words);
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        assert!(
+            anew.contains("<direction-type><segno/></direction-type></direction>"),
+            "{anew}"
+        );
+        let (text, _) = printed_again(&s);
+        assert!(
+            text.contains("jump segno") && text.contains("jump coda"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_note_written_with_no_duration_lasts_its_value() {
+        let n = note('C', 4, 0, "half", "").replace("<duration>0</duration>", "");
+        let x = file(&[&format!("{n}{n}")]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let durs: Vec<Q> = s.notes.iter().map(|e| e.dur).collect();
+        assert_eq!(durs, vec![Q::new(2, 1), Q::new(2, 1)]);
+        assert!(s.given.values().all(|g| g.duration_unwritten));
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        assert!(!anew.contains("<duration>"), "{anew}");
+    }
+
+    #[test]
+    fn a_verse_named_its_words_hidden_and_a_slur_from_a_chords_other_note_are_said() {
+        // (Sibelius: a verse named `part1verse1`, words as an other-direction not printed, a
+        // slur from a chord's upper note)
+        let sung = note(
+            'C',
+            4,
+            4,
+            "half",
+            "<lyric number=\"part1verse1\"><syllabic>single</syllabic><text>la</text></lyric>",
+        );
+        let hidden = "<direction><direction-type><other-direction print-object=\"no\">Akzent dar&#252;ber</other-direction></direction-type></direction>";
+        let upper = note(
+            'E',
+            4,
+            4,
+            "half",
+            "<notations><slur type=\"start\" number=\"1\" orientation=\"under\"/></notations>",
+        )
+        .replace("<note>", "<note><chord/>");
+        let end = note(
+            'D',
+            4,
+            4,
+            "half",
+            "<notations><slur type=\"stop\" number=\"1\"/></notations>",
+        );
+        let x = file(&[&format!("{hidden}{sung}{upper}{end}")]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(
+            s.notes[0].lyrics.keys().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
+        let g = s.given.get(&0).unwrap();
+        assert_eq!(g.lyric_numbers, vec![(1, "part1verse1".to_owned())]);
+        let mg = s.given_marks.values().next().unwrap();
+        assert_eq!(mg.other_direction, Some(true));
+        let sg = s.given_spans.values().next().unwrap();
+        assert_eq!(sg.pitch, (1, 0));
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        assert!(anew.contains("<lyric number=\"part1verse1\">"), "{anew}");
+        assert!(
+            anew.contains("<other-direction print-object=\"no\">Akzent darüber</other-direction>"),
+            "{anew}"
+        );
+        let upper_at = anew.find("<step>E</step>").unwrap();
+        assert!(
+            anew[upper_at..].find("<slur type=\"start\"").unwrap()
+                < anew[upper_at..].find("</note>").unwrap(),
+            "{anew}"
+        );
+    }
+
+    #[test]
+    fn a_syllable_drawn_on_a_grace_note_is_its_notes() {
+        let grace = "<note><grace/><pitch><step>F</step><octave>4</octave></pitch><voice>1</voice><type>eighth</type><lyric number=\"1\"><syllabic>begin</syllabic><text>Ste</text></lyric></note>";
+        let main = note('G', 4, 8, "whole", "");
+        let x = file(&[&format!("{grace}{main}")]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let sung = s.notes.iter().position(|e| e.grace.is_none()).unwrap();
+        assert_eq!(s.notes[sung].lyrics[&1].text, "Ste");
+        assert_eq!(s.given[&sung].lyrics_on_grace, vec![(1, 0)]);
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        let g = anew.find("<grace/>").unwrap();
+        let ly = anew.find("<lyric").unwrap();
+        assert!(
+            g < ly && ly < anew.find("<step>G</step>").unwrap(),
+            "{anew}"
+        );
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("lyrics: Ste"), "{text}");
     }
 }

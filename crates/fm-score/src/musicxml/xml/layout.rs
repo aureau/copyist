@@ -52,6 +52,9 @@ pub const LAYOUT_ATTRIBUTES: &[(&str, &str)] = &[
     ("measure", "width"),
     ("direction", "system"),
     ("harmony", "system"),
+    // a fretboard diagram's size
+    ("frame", "height"),
+    ("frame", "width"),
     // sizes (a cue-sized accidental or clef)
     ("accidental", "size"),
     ("clef", "size"),
