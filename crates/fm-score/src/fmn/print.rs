@@ -685,6 +685,7 @@ pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
             "mordent" => "mordent".into(),
             "inverted-mordent" => "prall".into(),
             "arpeggiate" => "arp".into(),
+            "non-arpeggiate" => "nonarp".into(),
             "breath-mark" => "breath".into(),
             "accidental-mark:below:sharp" => "turnsharp".into(),
             "accidental-mark:below:flat" => "turnflat".into(),

@@ -1494,6 +1494,24 @@ fn last_number<'a>(doc: &Score, spans: impl Iterator<Item = (SpanId, &'a Span)>)
     })
 }
 
+/// A chord's lowest note on the staff and its highest (the first of the lowest, the last of
+/// the highest): where a non-arpeggiate bracket's `bottom` and `top` are written.
+pub(crate) fn chord_ends(ps: &[Pitch]) -> (usize, usize) {
+    let place =
+        |p: &Pitch| i32::from(p.octave) * 7 + "CDEFGAB".find(p.step).map_or(0, |i| i as i32);
+    let mut low = 0;
+    let mut high = 0;
+    for (k, p) in ps.iter().enumerate() {
+        if place(p) < place(&ps[low]) {
+            low = k;
+        }
+        if place(p) >= place(&ps[high]) {
+            high = k;
+        }
+    }
+    (low, high)
+}
+
 pub(crate) fn write_note(
     x: &mut String,
     (n, doc): (usize, &Score),
@@ -1974,6 +1992,18 @@ pub(crate) fn write_note(
         }
         if ev.articulations.iter().any(|a| a == "arpeggiate") && p.is_some() {
             no.push_str("<arpeggiate/>");
+        }
+        if ev.articulations.iter().any(|a| a == "non-arpeggiate") {
+            if let Kind::Pitches(ps) = &ev.kind {
+                let (low, high) = chord_ends(ps);
+                // (on one note, its top alone, as MuseScore writes it)
+                if k == low && ps.len() > 1 {
+                    no.push_str("<non-arpeggiate type=\"bottom\"/>");
+                }
+                if k == high {
+                    no.push_str("<non-arpeggiate type=\"top\"/>");
+                }
+            }
         }
         if !no.is_empty() {
             if given.is_some_and(|g| g.notations_hidden) {

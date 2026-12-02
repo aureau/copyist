@@ -775,6 +775,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `(2` `)2` | a slur with a name (1 to 9), for the slurs that rule would pair otherwise: `)2` ends the slur `(2` began, whichever voice or staff of the part it began in and whatever other slurs are open (two that cross: `c5/4( d5(2 e5) f5)2`; one that leaves its voice past another's: `P.1/2: e4/4(2 f4`, `P.1: c5/4( d5)2 e5)`). A name is free again once its slur has ended; plain `(` and `)` pair among themselves as before |
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
+| `-nonarp` | a non-arpeggiate bracket: the chord's notes struck together, not spread (`<c4 e4 g4>/2-nonarp`); a chord's from its lowest note to its highest, or a note's (a bracket beside one note); never a rest's. MusicXML's `<non-arpeggiate type="bottom"/>` on the lowest and `type="top"` on the highest, on one note its `top` alone (as MuseScore writes it) |
 | `-fermatabelow` `-shortfermata` `-longfermata` | a fermata under the note; the angled one; the square one |
 | `-caesura` `-spiccato` `-portato` `-stress` `-unstress` `-softaccent` `-scoop` `-plop` `-doit` `-falloff` | more articulations (`-portato`: dots under a slur, MusicXML's detached-legato) |
 | `-invturn` `-delayedturn` `-shake` `-schleifer` `-haydn` | more ornaments |

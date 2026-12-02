@@ -1739,6 +1739,14 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             Kind::Pitches(ps) => ps.len(),
                             _ => 0,
                         };
+                        // a bracket that says a chord is not spread: a note's or a chord's, from
+                        // its lowest note to its highest
+                        if w == "nonarp" && pitches == 0 {
+                            return Err(refuse!(
+                                Refused::Syntax(Syntax::Mark),
+                                "{t}: a non-arpeggiate bracket is a note's or a chord's, not a rest's"
+                            ));
+                        }
                         if w == "harm" && pitches == 0 {
                             return Err(refuse!(
                                 Refused::Syntax(Syntax::Mark),
@@ -1765,6 +1773,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             "mordent" => "mordent",
                             "prall" => "inverted-mordent",
                             "arp" => "arpeggiate",
+                            "nonarp" => "non-arpeggiate",
                             "breath" => "breath-mark",
                             _ => match MARKS.iter().find(|m| m.0 == w) {
                                 Some(m) => m.1,

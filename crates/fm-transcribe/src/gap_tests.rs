@@ -76,6 +76,9 @@ fn a_mark_that_cannot_be_written_is_refused_not_dropped() {
         assert!(err(&format!("bar 1\nV: {rest}-upbow\n")).contains("a rest has no up-bow"));
         assert!(err(&format!("bar 1\nV: {rest}-arp\n")).contains("a rest has no arpeggiate"));
     }
+    // a non-arpeggiate bracket is a note's or a chord's
+    let e = err("bar 1\nV: r/1-nonarp\n");
+    assert!(e.contains("not a rest's"), "{e}");
 }
 
 #[test]

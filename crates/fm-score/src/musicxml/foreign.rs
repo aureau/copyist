@@ -41,6 +41,8 @@ use std::ops::Range;
 
 /// A span as it is linked: where it starts, its kind, its two ends and its given.
 type SpanAt = (When, SpanKind, Anchor, Option<Anchor>, Option<SpanGiven>);
+/// A chord's non-arpeggiate bracket ends: its part, its bar, (its note, `top` or `bottom`).
+type NonArps = (usize, usize, Vec<(usize, &'static str)>);
 /// The line a mark starts or ends: its kind, whether it starts it, its number.
 type LineMark = (Line, bool, u8);
 
@@ -247,6 +249,9 @@ struct Foreign {
     frames: Vec<Vec<PFrame>>,
     closed: BTreeMap<(usize, usize), Closed>,
     files: BTreeMap<EventId, FileNote>,
+    /// Each chord's non-arpeggiate bracket ends as the file has them: (its note, `top` or
+    /// `bottom`), and where it is.
+    nonarps: BTreeMap<EventId, NonArps>,
     ends: Vec<FEnd>,
     ties: Vec<TieEnd>,
     /// Each note's `<voice>` as the file has it (a tie pairs along it across bars, whichever
@@ -329,6 +334,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         frames: Vec::new(),
         closed: BTreeMap::new(),
         files: BTreeMap::new(),
+        nonarps: BTreeMap::new(),
         ends: Vec::new(),
         ties: Vec::new(),
         file_voices: BTreeMap::new(),
@@ -368,6 +374,7 @@ pub(super) fn read(text: &str) -> R<Score> {
     f.drums(&x);
     f.texts();
     f.link_lines();
+    f.non_arpeggiates();
     f.written_pitches()?;
     f.link_ties();
     f.extenders();
@@ -1501,7 +1508,10 @@ impl Foreign {
                                 self.gap(pi, bi, ARPEGGIO_ARROW);
                             }
                         }
-                        Notation::NonArpeggiate { .. } => self.gap(pi, bi, NON_ARPEGGIATE),
+                        Notation::NonArpeggiate { kind, .. } => {
+                            let e = self.nonarps.entry(head).or_insert((pi, bi, Vec::new()));
+                            e.2.push((k, kind));
+                        }
                         Notation::Technical(ts) => {
                             for tc in ts {
                                 self.chord_technical(pi, bi, head, k, tc);
@@ -1661,6 +1671,7 @@ impl Foreign {
         let mut shown_tuplets: Vec<(Option<bool>, Option<&'static str>, bool)> = Vec::new();
         let mut lines: Vec<(Line, bool, u8)> = Vec::new();
         let mut arts: Vec<String> = Vec::new();
+        let mut nonarp: Option<&'static str> = None;
         let mut span_given: Vec<(Line, bool, u8, SpanGiven)> = Vec::new();
         // (marks for playback only: every notations hidden, no tuplet among them)
         let hidden_all = n.notations.iter().all(|no| no.print_object == Some(false))
@@ -1886,7 +1897,7 @@ impl Foreign {
                         }
                         arts.push("arpeggiate".into());
                     }
-                    Notation::NonArpeggiate { .. } => self.gap(pi, bi, NON_ARPEGGIATE),
+                    Notation::NonArpeggiate { kind, .. } => nonarp = Some(kind),
                     Notation::AccidentalMark(_) => self.gap(pi, bi, "accidental mark over a note"),
                     Notation::OtherNotation { .. } => self.gap(pi, bi, LOOSE_SYMBOL),
                 }
@@ -2189,6 +2200,9 @@ impl Foreign {
             self.score.given.insert(id, given);
         }
         self.files.insert(id, file);
+        if let Some(kind) = nonarp {
+            self.nonarps.insert(id, (pi, bi, vec![(0, kind)]));
+        }
         for (line, start, number) in lines {
             let given = span_given
                 .iter()
@@ -3629,6 +3643,34 @@ impl Foreign {
         None
     }
 
+    /// The chords' non-arpeggiate brackets: one from the chord's lowest note on the staff
+    /// (`bottom`) to its highest (`top`) is the chord's (`-nonarp`), and a note's its `top` alone
+    /// (MuseScore's on one note); any other (its ends on two chords or staves, a third end) is
+    /// a gap.
+    fn non_arpeggiates(&mut self) {
+        for (n, (pi, bi, ends)) in std::mem::take(&mut self.nonarps) {
+            let said = match &self.score.notes[n].kind {
+                Kind::Pitches(ps) if ps.len() > 1 => {
+                    let (low, high) = crate::musicxml::chord_ends(ps);
+                    let mut ends = ends.clone();
+                    let mut want = vec![(low, "bottom"), (high, "top")];
+                    ends.sort();
+                    want.sort();
+                    ends == want
+                }
+                Kind::Pitches(ps) if ps.len() == 1 => ends == [(0, "top")],
+                _ => false,
+            };
+            if said {
+                self.score.notes[n]
+                    .articulations
+                    .push("non-arpeggiate".into());
+            } else {
+                self.gap(pi, bi, NON_ARPEGGIATE);
+            }
+        }
+    }
+
     /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:alone`).
     fn wedge_alone(&mut self, id: MarkId) {
         if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
@@ -5006,6 +5048,33 @@ mod tests {
             .filter(|sp| sp.kind == SpanKind::Hairpin && sp.end.is_none())
             .count();
         assert_eq!(open, 2);
+    }
+
+    #[test]
+    fn a_non_arpeggiate_bracket_from_a_chords_lowest_note_to_its_highest_is_said() {
+        let bracket = |t: &str| format!("<notations><non-arpeggiate type=\"{t}\"/></notations>");
+        let other = |n: String| n.replace("<note>", "<note><chord/>");
+        // written high to low: the top on the first, the bottom on the last
+        let x = file(&[&format!(
+            "{}{}{}",
+            note('G', 4, 8, "whole", &bracket("top")),
+            other(note('E', 4, 8, "whole", "")),
+            other(note('C', 4, 8, "whole", &bracket("bottom")))
+        )]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("<g4 e4 c4>/1-nonarp"), "{text}");
+        let xml = crate::musicxml::write(&back).unwrap();
+        assert_eq!(xml.matches("<non-arpeggiate").count(), 2, "{xml}");
+        // its top alone, on a note: a gap
+        let x = file(&[&format!(
+            "{}{}",
+            note('G', 4, 8, "whole", &bracket("top")),
+            other(note('C', 4, 8, "whole", ""))
+        )]);
+        let (_, c) = read_checked(&x);
+        assert_eq!(c[0].3, NON_ARPEGGIATE);
     }
 
     #[test]
