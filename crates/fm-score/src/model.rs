@@ -791,7 +791,39 @@ pub struct Score {
     /// Where in the `.fmn` text each bar and each note was said, for what is said of them.
     pub text: TextMap,
     /// How many mark ids are given: the next is this one.
-    next_mark: u32,
+    pub(crate) next_mark: u32,
+    /// The measures that may not be written anew, by (part, bar), each with why
+    /// ([`Score::gaps`]). (The design has this on [`Measure`]; it is kept here until the
+    /// `.fmn` parser builds its measures with `..Measure::default()`.)
+    pub(crate) closed: BTreeMap<(usize, usize), Closed>,
+    /// The file the score was read from, when it was read from one: each measure's bytes
+    /// ([`crate::musicxml::splice`]). A score parsed from `.fmn` has none.
+    #[cfg(feature = "read")]
+    pub(crate) source: Option<Box<crate::musicxml::source::Source>>,
+    /// The measures, by (part, bar), that are no longer their bytes in [`Score::source`]: an
+    /// edit reached them, and they are written anew. None when read.
+    pub(crate) anew: std::collections::BTreeSet<(usize, usize)>,
+}
+
+/// Why a measure may not be written anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It holds something the model and `.fmn` have no word for yet.
+    Gap,
+    /// Written anew unedited, it is not what the file says: the reader misread it.
+    Misread,
+    /// It could not be read at all.
+    Unreadable,
+}
+
+/// A measure that may not be written anew (`docs/design/score-model.md`, "Gaps"): why, what
+/// (said to the person, and counted), and where in the measure, when it has a place (onset,
+/// staff). Its bytes are still the file's, so the file is written back whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub why: Why,
+    pub what: String,
+    pub at: Option<(Q, u8)>,
 }
 
 impl Score {
@@ -850,6 +882,38 @@ impl Score {
     pub fn new_mark_id(&mut self) -> MarkId {
         self.next_mark += 1;
         MarkId(self.next_mark - 1)
+    }
+    /// Why part `part`'s measure of bar `bar` may not be written anew, if it may not.
+    pub fn closed(&self, part: usize, bar: usize) -> Option<&Closed> {
+        self.closed.get(&(part, bar))
+    }
+    /// Part `part`'s measure of bar `bar` closed: it may not be written anew.
+    pub fn close(&mut self, part: usize, bar: usize, why: Closed) {
+        self.closed.insert((part, bar), why);
+    }
+    /// Every closed measure, as (part, bar, why), by part and bar.
+    pub fn gaps(&self) -> Vec<(usize, usize, &Closed)> {
+        self.closed.iter().map(|(&(p, b), c)| (p, b, c)).collect()
+    }
+    /// Whether part `part`'s measure of bar `bar` is no longer its bytes in the file read (an
+    /// edit reached it). Every measure of a score that was not read from a file is written
+    /// anew, whatever this says.
+    pub fn is_anew(&self, part: usize, bar: usize) -> bool {
+        self.anew.contains(&(part, bar))
+    }
+    /// Part `part`'s measure of bar `bar` to be written anew: an edit reached it.
+    pub fn set_anew(&mut self, part: usize, bar: usize) {
+        self.anew.insert((part, bar));
+    }
+    /// The file the score was read from, if it was read from one.
+    #[cfg(feature = "read")]
+    pub fn source(&self) -> Option<&crate::musicxml::source::Source> {
+        self.source.as_deref()
+    }
+    #[cfg(feature = "read")]
+    pub(crate) fn set_source(&mut self, source: crate::musicxml::source::Source) {
+        self.source = Some(Box::new(source));
+        self.anew.clear();
     }
 }
 
