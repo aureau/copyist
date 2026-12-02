@@ -1324,7 +1324,12 @@ pub(crate) fn place_lyrics(
                 }
                 "*" => {}
                 _ => {
-                    let (text, cont) = lyric_text(tok);
+                    let (mut text, cont) = lyric_text(tok);
+                    // (`ser,_`: its extender drawn over the notes after it that take no token)
+                    let extend = text.len() > 1 && text.ends_with('_');
+                    if extend {
+                        text.pop();
+                    }
                     if text.is_empty() {
                         let kind = Refused::Lyrics(Lyrics::NoLetters { token: tok.clone() });
                         let said = refuse!(
@@ -1338,7 +1343,7 @@ pub(crate) fn place_lyrics(
                         Syllable {
                             text: straight_apostrophes(&text),
                             continues: cont,
-                            extend: false,
+                            extend,
                             lang: langs.get(&(part.clone(), verse)).cloned(),
                         },
                     );

@@ -586,10 +586,17 @@ pub fn write_measure(
     } else {
         bar.tempo.clone()
     };
+    // (after the marks at the bar's start the file wrote before it, where it did)
+    let mut tempo_after = mg.map_or(0, |g| g.tempo_after_marks);
+    let mut tempo_held = None;
     if pi == 0 {
         if let Some((words, bpm)) = tempo {
             let staff = if p.staves > 1 { "<staff>1</staff>" } else { "" };
-            x.push_str(&tempo_xml(&words, bpm, staff));
+            let t = tempo_xml(&words, bpm, staff);
+            match tempo_after {
+                0 => x.push_str(&t),
+                _ => tempo_held = Some(t),
+            }
         }
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
@@ -666,6 +673,12 @@ pub fn write_measure(
                             }
                         }
                     }
+                    if tempo_held.is_some() && vi == 0 && d.at == Q::ZERO {
+                        tempo_after -= 1;
+                        if tempo_after == 0 {
+                            x.push_str(&tempo_held.take().expect("a tempo"));
+                        }
+                    }
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
@@ -674,6 +687,9 @@ pub fn write_measure(
                     pos = pos.add(ev.dur);
                 }
             }
+        }
+        if let Some(t) = tempo_held.take() {
+            x.push_str(&t);
         }
         if close_at == Some(items.len()) {
             x.push_str(&closing);
@@ -701,14 +717,17 @@ pub fn write_measure(
     };
     // a repeat closing an ending of several passes ("1, 2") is taken
     // that many times, and the music goes on to the next ending after
+    let unsaid = mg.is_some_and(|g| g.repeat_times_unsaid);
     let times = mg
         .and_then(|g| g.repeat_times)
+        .filter(|_| !unsaid)
         .or(bar
             .ending
             .as_deref()
             .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
             .filter(|&last| last >= 2)
-            .map(|last| last + 1))
+            .map(|last| last + 1)
+            .filter(|_| !unsaid))
         .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
     if let Some(r) = bar.right {
@@ -792,6 +811,28 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
     }
     if g.niente {
         set_attr(&mut s, "wedge", "niente", "yes");
+    }
+    if g.tempo_unsounded {
+        if let Some(a) = s.find("<sound tempo=\"") {
+            if let Some(len) = s[a..].find("/>") {
+                s.replace_range(a..a + len + 2, "");
+            }
+        }
+    }
+    if g.dynamic_as_words {
+        // (`<dynamics><mf/></dynamics>` as `<other-dynamics>mf</other-dynamics>`)
+        if let Some(a) = s.find("<dynamics><") {
+            let from = a + "<dynamics><".len();
+            if let Some(len) = s[from..].find("/></dynamics>") {
+                let name = s[from..from + len].to_owned();
+                if !name.starts_with("other-dynamics") {
+                    s.replace_range(
+                        a..from + len + "/></dynamics>".len(),
+                        &format!("<dynamics><other-dynamics>{name}</other-dynamics></dynamics>"),
+                    );
+                }
+            }
+        }
     }
     for (name, v) in [("dynamics", g.sound_dynamics), ("tempo", g.sound_tempo)] {
         let Some(v) = v else { continue };
@@ -1482,7 +1523,7 @@ pub(crate) fn write_note(
         // time with nothing written inside a tuplet: a rest that is not printed, which has
         // the tuplet's ratio and may be an end of its bracket (a <forward> has neither, and a
         // tuplet short of its members is read as another rhythm)
-        Kind::Space if !ev.tuplets.is_empty() => {
+        Kind::Space if !ev.tuplets.is_empty() && !given.is_some_and(|g| g.forward) => {
             let marks = tuplet_marks(ev);
             let notations = if marks.is_empty() {
                 String::new()
@@ -1643,7 +1684,7 @@ pub(crate) fn write_note(
             ""
         };
         let _ = write!(s, "<voice>{voice}</voice>");
-        if !bar_rest {
+        if !bar_rest && !given.is_some_and(|g| g.type_unwritten) {
             let _ = write!(s, "<type{size}>{}</type>", type_name(ev.base));
             for _ in 0..ev.dots {
                 s.push_str("<dot/>");

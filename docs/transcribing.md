@@ -832,6 +832,8 @@ part from there on:
 | `pe` | a syllable that ends its word (or a word alone) |
 | `sa_è` | two syllables on one note (an elision, ‿) |
 | `_` | the syllable before is held over this note (a melisma: the line after the word, or the hyphens inside one) |
+| `der. \ ` | a syllable of a space alone (a no-break space, a verse's note left blank): a backslash and the space, at a line's end too |
+| `ser,_` `fri_-` | an `_` at a syllable's end: its extender is drawn, where no `_` token after it says so (the notes it is held over are reached by ties and take no token, or its word goes on: `fri_- ce` draws the line under `fri` and the hyphen) |
 | `*` | nothing on this note |
 | `to\ the` `a\_b` `\*` `\#1` `x\-` `\\` | a backslash takes the character after it as it stands: a space inside a syllable (two words under one note), and the marks read otherwise: an underscore, an asterisk, a sharp after a space (else a comment's start), a hyphen at a syllable's end that is its own, a backslash |
 

@@ -79,8 +79,14 @@ pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
     // (a mark of another form: in parentheses, two dots, a note or nothing after the `=`)
     let n = n.trim_end_matches('!');
     if s.starts_with('(') || unit.ends_with("..") || n == "_" || n.starts_with('/') {
-        return other_bpm(s);
+        // (what is not a mark of those forms is refused, or read, as before there were any)
+        return other_bpm(s).or_else(|_| plain_bpm(s, unit, n));
     }
+    plain_bpm(s, unit, n)
+}
+
+/// `4=72`, `4.=60!`: a mark of the plain form (`n` without its `!`).
+fn plain_bpm(s: &str, unit: &str, n: &str) -> Result<Bpm> {
     let dotted = unit.ends_with('.');
     let base: u32 = unit.trim_end_matches('.').parse()?;
     let shown = s.ends_with('!');
@@ -195,7 +201,10 @@ fn mark_and_played(text: &str, sep: fn(char) -> bool) -> Result<Bpm> {
     if let Some((mark, played)) = text.split_once(sep) {
         let played = played.trim();
         if let (Ok(b), true) = (parse_bpm(mark), played.contains('=')) {
-            return played_beside(b, played);
+            // (what is not a mark and its tempo is refused as a plain mark is)
+            if let Ok(b) = played_beside(b, played) {
+                return Ok(b);
+            }
         }
     }
     parse_bpm(text)
@@ -314,7 +323,7 @@ pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()>
     for (i, raw) in text.lines().enumerate() {
         let ln = i + 1;
         let line = strip_comment(raw);
-        let line = line.trim();
+        let line = trim_line(line);
         if line.is_empty() {
             continue;
         }
@@ -346,6 +355,18 @@ pub fn strip_comment(s: &str) -> &str {
         prev = c;
     }
     s
+}
+
+/// A line without the spaces around it, but for a space a backslash takes as it stands at its
+/// end (`V lyrics: der. \ `, a syllable of a no-break space alone).
+fn trim_line(line: &str) -> &str {
+    let line = line.trim_start();
+    let end = line.trim_end();
+    let slashes = end.chars().rev().take_while(|c| *c == '\\').count();
+    match (slashes % 2 == 1, line[end.len()..].chars().next()) {
+        (true, Some(c)) => &line[..end.len() + c.len_utf8()],
+        _ => end,
+    }
 }
 
 /// One line of a `.fmn` text (`ln`: its number) taken into the score: what is said before the
@@ -791,7 +812,7 @@ pub fn parse_line(
                 )
             })?;
             let head = line[..colon].trim();
-            let body = line[colon + 1..].trim();
+            let body = trim_line(&line[colon + 1..]);
             let b = bar.as_mut().ok_or_else(|| {
                 refuse!(
                     Refused::Syntax(Syntax::Misplaced),
@@ -992,7 +1013,16 @@ fn chord_pitch(s: &str) -> Result<Pitch> {
     let Some((pitch, marks)) = s.split_once('-') else {
         return parse_pitch(s);
     };
-    let mut p = parse_pitch(pitch)?;
+    // (what is not a pitch and its drawing is refused as before there was any: in the words of
+    // a pitch with a `-` after it, so every text written before compiles as it did)
+    let refused = || {
+        parse_pitch(s)
+            .err()
+            .unwrap_or_else(|| refuse!(Refused::Syntax(Syntax::Pitch), "{s:?}"))
+    };
+    let Ok(mut p) = parse_pitch(pitch) else {
+        return Err(refused());
+    };
     for m in marks.split('-') {
         let d = &mut p.drawn;
         match m.strip_prefix("head:") {
@@ -1000,25 +1030,16 @@ fn chord_pitch(s: &str) -> Result<Pitch> {
             Some("hollow") => d.fill = Some(false),
             Some("normal") => d.head = Some("normal"),
             Some("paren") => d.parentheses = true,
-            Some(w) => {
-                d.head = Some(head_named(w).ok_or_else(|| {
-                    refuse!(
-                        Refused::Syntax(Syntax::Mark),
-                        "{s:?}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none normal, filled hollow, paren)"
-                    )
-                })?)
-            }
+            Some(w) => match head_named(w) {
+                Some(h) => d.head = Some(h),
+                None => return Err(refused()),
+            },
             None => match m {
                 "cue" => d.cue = Some(true),
                 "cue:no" => d.cue = Some(false),
                 "cue:silent" => d.silent = Some(true),
                 "cue:played" => d.silent = Some(false),
-                _ => {
-                    return Err(refuse!(
-                        Refused::Syntax(Syntax::Mark),
-                        "{s:?}: a chord's pitch takes -head:... or -cue, not -{m}"
-                    ))
-                }
+                _ => return Err(refused()),
             },
         }
     }
@@ -1120,6 +1141,11 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 "15mb:voice" => DirKind::OctaveVoice(-2),
                 _ if is_dynamic(d) => DirKind::Dynamic(d.to_owned()),
                 _ => {
+                    let unknown = || {
+                        refuse!(Refused::Syntax(Syntax::Mark), "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
+                             \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped* \\ped:discontinue \\ped:resume, \
+                             \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)")
+                    };
                     if let Some(c) = d.strip_prefix("clef:") {
                         DirKind::Clef(clef_named(c)?)
                     } else if let Some(k) = d.strip_prefix("key:") {
@@ -1143,22 +1169,20 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         }
                         DirKind::Key(fifths, mode.to_owned())
                     } else if let Some(c) = d.strip_prefix("chordtext:") {
-                        // a chord symbol of text alone: `\chordtext:4`, `\chordtext:"V7"`
-                        let c = text_of(c)?;
-                        if is_chord_symbol(&c) {
-                            return Err(refuse!(
-                                Refused::Write(crate::refusal::Write::ChordSymbol),
-                                "{t}: a chord symbol with a root and a kind is \\chord:{c}"
-                            ));
+                        // a chord symbol of text alone: `\chordtext:4`, `\chordtext:"V7"` (one
+                        // with a root and a kind is `\chord:`; what is neither is refused as it
+                        // was before there was any)
+                        match text_of(c) {
+                            Ok(c) if !is_chord_symbol(&c) => DirKind::Harmony(c),
+                            _ => return Err(unknown()),
                         }
-                        DirKind::Harmony(c)
                     } else if let Some(c) = d.strip_prefix("chord:") {
                         let c = text_of(c)?;
                         harmony_xml(&c, None)?;
                         DirKind::Harmony(c)
                     } else if let Some(m) = d.strip_prefix("dyn:") {
                         // words as a dynamic: `\dyn:"più f"`, `\dyn:dolce`
-                        DirKind::Dynamic(text_of(m)?)
+                        DirKind::Dynamic(text_of(m).map_err(|_| unknown())?)
                     } else if let Some(m) = d.strip_prefix("mark:") {
                         DirKind::Rehearsal(text_of(m)?)
                     } else if let Some(m) = d.strip_prefix("tempo:") {
@@ -1183,9 +1207,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         }
                         DirKind::Figures(figs)
                     } else {
-                        return Err(refuse!(Refused::Syntax(Syntax::Mark), "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
-                             \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped* \\ped:discontinue \\ped:resume, \
-                             \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)"));
+                        return Err(unknown());
                     }
                 }
             };
