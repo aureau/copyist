@@ -13,6 +13,12 @@ pub fn gcd(a: i64, b: i64) -> i64 {
     }
 }
 
+impl Default for Q {
+    fn default() -> Q {
+        Q::ZERO
+    }
+}
+
 impl Q {
     pub const ZERO: Q = Q { n: 0, d: 1 };
     /// The numerator, in lowest terms (the sign is here).

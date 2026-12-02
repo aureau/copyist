@@ -1742,6 +1742,15 @@ pub struct MeasureGiven {
     /// The ending's bracket drawn anew in this bar, the bar before in the same ending (its
     /// own bracket closed there): one ending drawn a bracket a bar.
     pub ending_again: bool,
+    /// The file writes the measure in the divisions in force though they do not divide its
+    /// lengths, those that are not whole numbers of them as decimals (`<duration>7.5</duration>`
+    /// in 6 to the quarter: MusicXML's divisions are decimals); the writer writes them so, where
+    /// it can, not in divisions of the measure's own.
+    pub decimal_lengths: bool,
+    /// The divisions the file's measure leaves in force, where it states others than those it
+    /// found (a change of divisions for the measures after it): written anew, it closes by
+    /// stating these.
+    pub divisions_after: Option<i64>,
 }
 
 /// How a file drew one of a bar's jumps (`MeasureGiven::jumps`): what it plays is the jump's.
@@ -1757,6 +1766,9 @@ pub struct JumpDrawn {
     /// The sign drawn with no `<sound>` saying it (a segno or a coda the player finds by its
     /// sign alone): none is written.
     pub unsounded: bool,
+    /// Nothing drawn for it, the player's alone: a `<sound>` of its own, outside a direction
+    /// (`<sound fine="yes"/>` as a measure's child); that is all that is written.
+    pub undrawn: bool,
 }
 
 /// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).

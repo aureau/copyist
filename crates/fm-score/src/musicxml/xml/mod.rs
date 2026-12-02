@@ -7,11 +7,12 @@
 //! (`musicxml::read::whole`) refuses a file with any. Comments and processing instructions are
 //! not music and are passed over.
 //!
-//! Lengths stay whole numbers in the file's divisions; texts stay as written (unescaped);
+//! Lengths stay in the file's divisions (a decimal duration read exactly, as a fraction); texts stay as written (unescaped);
 //! values of a closed set (a tie's type, a stem) are checked against the set and kept as the
 //! set's words.
 
 use crate::tables::DYNAMICS;
+use crate::Q;
 use std::fmt;
 use std::ops::Range;
 
@@ -61,6 +62,13 @@ pub struct Gap {
     /// with no duration): the measure's timeline cannot be trusted.
     pub fatal: bool,
 }
+
+/// The gap of a note with neither `<duration>` nor `<type>`, with the length it is heard at.
+/// MusicXML gives it no length and no default; the player hears a quarter, the beat of 4/4,
+/// the time a file is taken to be in where it states none, so that each note sounds after the
+/// one before it rather than all at once.
+pub const LENGTH_UNSTATED: &str =
+    "note with neither duration nor type (no length stated: heard as a quarter, 4/4's beat)";
 
 /// A byte range in the text read.
 pub type Span = Range<u32>;
@@ -237,8 +245,8 @@ pub enum What {
     Barline(Barline),
     Attributes(Box<Attributes>),
     Note(Box<Note>),
-    /// `<backup><duration>`.
-    Backup(i64),
+    /// `<backup><duration>`, in divisions (a decimal read exactly).
+    Backup(Q),
     Forward(Forward),
     Direction(Box<Direction>),
     Harmony(Box<Harmony>),
@@ -411,7 +419,8 @@ pub struct Transpose {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Forward {
-    pub duration: i64,
+    /// In divisions (a decimal read exactly).
+    pub duration: Q,
     pub voice: Option<String>,
     pub staff: Option<u8>,
 }
@@ -427,10 +436,15 @@ pub struct Note {
     /// A `<pitch>`'s `<alter>` that is not a whole number of semitones (a quarter-tone), as
     /// written; its `alter` is then the nearest semitone.
     pub alter_micro: Option<f64>,
-    pub duration: Option<i64>,
+    /// In divisions: MusicXML's `positive-divisions` is a decimal (`7.5` in 6 to the quarter is
+    /// a quarter and a quarter of one), read exactly.
+    pub duration: Option<Q>,
     /// No `<duration>` written, the note having a `<type>` (not a grace note's): it lasts its
     /// value, which the reader puts in `duration`.
     pub duration_unwritten: bool,
+    /// Neither `<duration>` nor `<type>` written (not a grace note): no length is stated, and
+    /// the note is a gap ([`LENGTH_UNSTATED`]); the reader times it as a quarter.
+    pub length_unstated: bool,
     /// Each `<tie type>`.
     pub ties: Vec<&'static str>,
     /// `<instrument id>`.
@@ -1134,7 +1148,7 @@ mod tests {
                 octave: 4
             }
         );
-        assert_eq!(n.duration, Some(4));
+        assert_eq!(n.duration, Some(Q::new(4, 1)));
         assert_eq!(
             n.notations[0].items,
             vec![Notation::Articulations(vec![Mark::named("staccato")])]

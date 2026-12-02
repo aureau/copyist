@@ -747,8 +747,9 @@ impl<'t> Reader<'t> {
         self.seq
     }
 
-    fn q(&self, d: i64) -> Q {
-        Q::new(d, self.div)
+    /// A length in divisions (`<duration>`), in quarters.
+    fn q(&self, d: Q) -> Q {
+        d.mul(Q::new(1, self.div))
     }
 
     /// The metadata and the parts, from the header.
