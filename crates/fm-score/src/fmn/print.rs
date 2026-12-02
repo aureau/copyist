@@ -152,7 +152,7 @@ fn header(score: &Score) -> Result<String> {
         if let Some(h) = head {
             let _ = write!(x, ":{}", head_word(h));
         }
-        let _ = writeln!(x, " {midi} \"{name}\"");
+        let _ = writeln!(x, " {midi} {}", quote(name));
     }
     if let Some(t) = &score.tempo {
         let _ = writeln!(x, "tempo {}", tempo_line(t));
@@ -162,7 +162,7 @@ fn header(score: &Score) -> Result<String> {
 
 /// `part P "Piano" piano`: the shortest options that give the part what it has.
 fn part_line(p: &Part) -> Result<String> {
-    let mut s = format!("part {} \"{}\"", p.id, p.name);
+    let mut s = format!("part {} {}", p.id, quote(&p.name));
     // what the options said so far give it
     let (mut staves, mut program, mut sound) = (1u8, 1u8, "keyboard.piano");
     if p.drums {
@@ -248,8 +248,8 @@ fn head_word(h: &str) -> &str {
 /// `"Andante" 4=72`, as a `tempo` line says it.
 fn tempo_line((words, bpm): &Tempo) -> String {
     match bpm {
-        Some(b) => format!("\"{words}\" {}{}", bpm_text(b), played_text(b, ' ')),
-        None => format!("\"{words}\""),
+        Some(b) => format!("{} {}{}", quote(words), bpm_text(b), played_text(b, ' ')),
+        None => quote(words),
     }
 }
 
@@ -794,8 +794,9 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
             above,
             dashes,
         } => format!(
-            "{}\"{text}\"{}",
+            "{}{}{}",
             if *above { "^" } else { "_" },
+            quote(text),
             if *dashes { "--" } else { "" }
         ),
         DirKind::DashesStop => "\\--".into(),
@@ -807,12 +808,17 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         }
         DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
         DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
-        DirKind::Tempo(w, None) => format!("\\tempo:\"{w}\""),
+        DirKind::Tempo(w, None) => format!("\\tempo:{}", quote(w)),
         DirKind::Tempo(w, Some(b)) if w.is_empty() => {
             format!("\\tempo:{}{}", bpm_text(b), played_text(b, ':'))
         }
         DirKind::Tempo(w, Some(b)) => {
-            format!("\\tempo:\"{w}\":{}{}", bpm_text(b), played_text(b, ':'))
+            format!(
+                "\\tempo:{}:{}{}",
+                quote(w),
+                bpm_text(b),
+                played_text(b, ':')
+            )
         }
         DirKind::Pedal(p) => match *p {
             "start" => "\\ped".into(),
@@ -840,10 +846,15 @@ fn octave_word(o: i8) -> &'static str {
 fn bare_or_quoted(t: &str) -> String {
     let reads_otherwise = |c: char| c.is_whitespace() || "<>\"{".contains(c);
     if t.is_empty() || t.chars().any(reads_otherwise) {
-        format!("\"{t}\"")
+        quote(t)
     } else {
         t.to_owned()
     }
+}
+
+/// A text in quotes, a double quote in it `\"` and a line break `\n`.
+pub(crate) fn quote(t: &str) -> String {
+    format!("\"{}\"", t.replace('"', "\\\"").replace('\n', "\\n"))
 }
 
 // ---------------------------------------------------------------------------------------------

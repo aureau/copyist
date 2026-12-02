@@ -2971,12 +2971,16 @@ impl Foreign {
         }
     }
 
-    /// The measures with a text `.fmn` cannot hold: a line break anywhere, a double quote
-    /// where the text is quoted. (A part's name, the metadata and the first bar's tempo are
-    /// the header's: no measure is closed for them, and the printed text does not compile.)
+    /// The measures with a text `.fmn` cannot hold: a line break where the text is not quoted
+    /// (a syllable, the metadata), and in a quoted one a carriage return or what reads as an
+    /// escape (`\"` and `\n` are a double quote and a line break) or a backslash at its end.
+    /// (A part's name, the metadata and the first bar's tempo are the header's: no measure is
+    /// closed for them, and the printed text does not compile.)
     fn texts(&mut self) {
         let breaks = |t: &str| t.contains(['\n', '\r']);
-        let quoted = |t: &str| breaks(t) || t.contains('"');
+        let quoted = |t: &str| {
+            t.contains('\r') || t.contains("\\\"") || t.contains("\\n") || t.ends_with('\\')
+        };
         let mut found: Vec<(usize, usize)> = Vec::new();
         for (pi, part) in self.score.parts.iter().enumerate() {
             for (bi, m) in part.measures.iter().enumerate() {
@@ -3984,8 +3988,20 @@ mod tests {
     }
 
     #[test]
-    fn a_text_with_a_line_break_is_a_gap() {
-        let d = "<direction placement=\"above\"><direction-type><words>a\nb</words></direction-type></direction>";
+    fn a_text_with_a_line_break_or_a_double_quote_is_said() {
+        let d = "<direction placement=\"above\"><direction-type><words>a\nsay \"b\" # c</words></direction-type></direction>";
+        let x = file(&[&format!("{d}{}", whole('C'))]).replace("Part 1", "The \"Big\" Band");
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert!(s.header_gaps.is_empty(), "{:?}", s.header_gaps);
+        let (text, again) = printed_again(&s);
+        assert!(text.contains(r#"part P1 "The \"Big\" Band""#), "{text}");
+        assert!(text.contains(r#"^"a\nsay \"b\" # c""#), "{text}");
+        assert_eq!(again.parts[0].name, "The \"Big\" Band");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(xml.contains(">a\nsay &quot;b&quot; # c</words>"), "{xml}");
+        // (what would read as an escape is still a gap)
+        let d = d.replace("a\nsay", "a\\nsay");
         let (_, c) = read_checked(&file(&[&format!("{d}{}", whole('C'))]));
         assert_eq!(c[0].3, TEXT_UNSAYABLE);
     }
@@ -4106,8 +4122,9 @@ mod tests {
     }
 
     #[test]
-    fn a_part_name_with_a_line_break_is_a_header_gap_the_printer_refuses() {
-        let x = file(&[&whole('C')]).replace("Part 1</part-name>", "Part&#10;1</part-name>");
+    fn a_part_name_with_a_carriage_return_is_a_header_gap_the_printer_refuses() {
+        // (a line break is said, `\n`; a carriage return is not)
+        let x = file(&[&whole('C')]).replace("Part 1</part-name>", "Part&#13;1</part-name>");
         let s = read(&x).unwrap();
         assert_eq!(s.header_gaps().len(), 1);
         assert!(s.header_gaps()[0].starts_with("part P1's name"));
@@ -4809,5 +4826,20 @@ mod tests {
         // (text that is a chord symbol is one: `\chordtext:` refuses it)
         let t = text.replace("\\chordtext:IV", "\\chordtext:C7");
         assert!(crate::fmn::parse(&t).is_err());
+    }
+    #[test]
+    fn a_keys_mode_other_than_major_or_minor_is_said() {
+        let x = file(&[&whole('C')]).replace(
+            "<key><fifths>0</fifths></key>",
+            "<key><fifths>0</fifths><mode>none</mode></key>",
+        );
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("\nkey 0 none\n"), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(xml.contains("<mode>none</mode>"), "{xml}");
+        let t = text.replace("key 0 none", "key 0 dorian");
+        assert_eq!(crate::fmn::parse(&t).unwrap().0.key.1, "dorian");
     }
 }

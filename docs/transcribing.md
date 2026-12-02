@@ -638,7 +638,8 @@ part P "Piano" piano                  # two staves, program 1
 #   drums (unpitched percussion: channel 10, a percussion clef)
 #   in=bf3 (a transposing part: the note that sounds where c4 is written)
 
-key -2 major                   # fifths, flats negative; major or minor
+key -2 major                   # fifths, flats negative; major or minor (or
+                               # dorian ... locrian, or none: MusicXML's modes)
                                # (`key none`: no key stated at the start, as a
                                # file with no `<key>`: in C, none written)
 time 2/4                       # or `time common`, `time cut` (the signs C and cut
@@ -802,7 +803,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\dyn:dolce` `\dyn:"più f"` `\dyn:"sub."` | words printed as a dynamic (MusicXML's `<other-dynamics>`): its text, bare or in quotes; beside a dynamic in one mark, each is said (`\dyn:"più " \f`) |
 | `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
-| `^"dolce"` `_"cresc."` | words above, below |
+| `^"dolce"` `_"cresc."` | words above, below. In any quoted text (words, a part's name, a tempo's, a mark's) `\"` is a double quote and `\n` a line break: `^"Solo\n\"cantabile\""` |
 | `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |

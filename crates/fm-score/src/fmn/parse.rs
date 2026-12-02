@@ -26,11 +26,34 @@ pub(crate) fn quoted(s: &str) -> Result<(String, &str)> {
             "expected a quoted name, found {s:?}"
         )
     })?;
-    let end = rest
-        .find('"')
-        .ok_or_else(|| refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"))?;
-    Ok((rest[..end].to_owned(), &rest[end + 1..]))
+    // (`\"` is a double quote in it, `\n` a line break)
+    let mut text = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Ok((text, &rest[i + 1..])),
+            '\\' if rest[i + 1..].starts_with(['"', 'n']) => {
+                let (_, e) = chars.next().expect("an escaped character");
+                text.push(if e == 'n' { '\n' } else { '"' });
+            }
+            c => text.push(c),
+        }
+    }
+    Err(refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"))
 }
+
+/// The modes a key may name beside major and minor (MusicXML's `<mode>`: `key 0 dorian`, and
+/// `none`, a key of no mode).
+const OTHER_MODES: &[&str] = &[
+    "dorian",
+    "phrygian",
+    "lydian",
+    "mixolydian",
+    "aeolian",
+    "ionian",
+    "locrian",
+    "none",
+];
 
 /// `4=72` or `4.=60`: the beat's note and its count a minute; `4=72!` where the score prints
 /// the number.
@@ -302,6 +325,8 @@ pub fn strip_comment(s: &str) -> &str {
     let mut prev = ' ';
     for (i, c) in s.char_indices() {
         match c {
+            // (`\"` inside quotes is a quote of the text)
+            '"' if quoted && prev == '\\' => {}
             '"' => quoted = !quoted,
             '#' if !quoted && prev.is_whitespace() => return &s[..i],
             _ => {}
@@ -490,7 +515,7 @@ pub fn parse_line(
                 ));
             }
             let mode = w.next().unwrap_or("major").to_owned();
-            if mode != "major" && mode != "minor" {
+            if mode != "major" && mode != "minor" && !OTHER_MODES.contains(&mode.as_str()) {
                 return Err(refuse!(
                     Refused::Syntax(Syntax::Key),
                     "mode is major or minor"
@@ -845,7 +870,9 @@ pub(crate) fn lex(body: &str) -> Result<Vec<String>> {
         let mut quoted = false;
         while i < chars.len() {
             let c = chars[i];
-            if c == '"' {
+            if c == '"' && quoted && chars[i - 1] == '\\' {
+                // (`\"` inside quotes is a quote of the text)
+            } else if c == '"' {
                 quoted = !quoted;
             } else if !quoted && c == '<' && (i == start || chars[i - 1] == ':') {
                 depth += 1;
@@ -1092,7 +1119,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                                     "{t}: a key is its fifths, -7 to 7 (\\key:-3)"
                                 )
                             })?;
-                        if !matches!(mode, "" | "major" | "minor") {
+                        if !matches!(mode, "" | "major" | "minor") && !OTHER_MODES.contains(&mode) {
                             return Err(refuse!(
                                 Refused::Syntax(Syntax::Key),
                                 "{t}: mode is major or minor (\\key:-3:minor)"
