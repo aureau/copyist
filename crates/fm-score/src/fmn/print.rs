@@ -44,7 +44,7 @@
 
 use crate::model::*;
 use crate::refusal::{refuse, Kind as Refused, Print, Result};
-use crate::tables::{BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
+use crate::tables::{is_dynamic, BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
 use crate::Q;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -119,7 +119,11 @@ fn header(score: &Score) -> Result<String> {
         x.push('\n');
     }
     let (fifths, mode) = &score.key;
-    let _ = writeln!(x, "key {fifths} {mode}");
+    if score.key_unstated {
+        x.push_str("key none\n");
+    } else {
+        let _ = writeln!(x, "key {fifths} {mode}");
+    }
     for (s, (f, m)) in &score.own_keys {
         let _ = writeln!(x, "key {} {f} {m}", scope(s));
     }
@@ -148,7 +152,7 @@ fn header(score: &Score) -> Result<String> {
         if let Some(h) = head {
             let _ = write!(x, ":{}", head_word(h));
         }
-        let _ = writeln!(x, " {midi} \"{name}\"");
+        let _ = writeln!(x, " {midi} {}", quote(name));
     }
     if let Some(t) = &score.tempo {
         let _ = writeln!(x, "tempo {}", tempo_line(t));
@@ -158,7 +162,7 @@ fn header(score: &Score) -> Result<String> {
 
 /// `part P "Piano" piano`: the shortest options that give the part what it has.
 fn part_line(p: &Part) -> Result<String> {
-    let mut s = format!("part {} \"{}\"", p.id, p.name);
+    let mut s = format!("part {} {}", p.id, quote(&p.name));
     // what the options said so far give it
     let (mut staves, mut program, mut sound) = (1u8, 1u8, "keyboard.piano");
     if p.drums {
@@ -244,19 +248,41 @@ fn head_word(h: &str) -> &str {
 /// `"Andante" 4=72`, as a `tempo` line says it.
 fn tempo_line((words, bpm): &Tempo) -> String {
     match bpm {
-        Some(b) => format!("\"{words}\" {}", bpm_text(b)),
-        None => format!("\"{words}\""),
+        Some(b) => format!("{} {}{}", quote(words), bpm_text(b), played_text(b, ' ')),
+        None => quote(words),
     }
 }
 
 fn bpm_text(b: &Bpm) -> String {
-    format!(
-        "{}{}={}{}",
-        b.base,
-        if b.dotted { "." } else { "" },
-        b.per,
-        if b.shown { "!" } else { "" }
-    )
+    let m = b.mark;
+    let dots = if m.double_dot {
+        ".."
+    } else if b.dotted {
+        "."
+    } else {
+        ""
+    };
+    let equals = match m.equals {
+        BeatEquals::Number => b.per.to_string(),
+        BeatEquals::Note(base, dots) => format!("/{base}{}", ".".repeat(dots as usize)),
+        BeatEquals::Nothing => "_".to_owned(),
+    };
+    let mark = format!("{}{dots}={equals}", b.base);
+    let mark = if m.parentheses {
+        format!("({mark})")
+    } else {
+        mark
+    };
+    format!("{mark}{}", if b.shown { "!" } else { "" })
+}
+
+/// The tempo played beside a mark without a number, after `sep` (`4=_! 4=72`).
+fn played_text(b: &Bpm, sep: char) -> String {
+    if b.played_apart() {
+        format!("{sep}4={}", b.quarters)
+    } else {
+        String::new()
+    }
 }
 
 /// The name a voice's line goes by: `P` for a part of one staff's first voice, else `P.2` or
@@ -490,15 +516,26 @@ fn note_token(
     let mut ties = "";
     match &ev.kind {
         Kind::Pitches(ps) => {
-            let first = (ps[0].tie, ps[0].held);
-            let alike = ps.iter().all(|p| (p.tie, p.held) == first);
+            let first = (ps[0].tie, ps[0].held, ps[0].respelt);
+            let alike = ps.iter().all(|p| (p.tie, p.held, p.respelt) == first);
             if alike && first.0 {
-                ties = if first.1 { "~~" } else { "~" };
+                ties = match first {
+                    (_, true, _) => "~~",
+                    (_, _, true) => "~=",
+                    _ => "~",
+                };
             }
             let each: Vec<String> = ps.iter().map(|p| pitch_text(p, !alike)).collect();
             if ps.len() == 1 {
                 s.push_str(&each[0]);
             } else {
+                // (a pitch's head drawn otherwise than its note's: after it)
+                let paren_all = ps.iter().all(|p| p.drawn.parentheses);
+                let each: Vec<String> = each
+                    .into_iter()
+                    .zip(ps)
+                    .map(|(t, p)| t + &drawn_text(p.drawn, !paren_all))
+                    .collect();
                 let _ = write!(s, "<{}>", each.join(" "));
             }
         }
@@ -511,7 +548,9 @@ fn note_token(
     let say = match (ev.grace, &ev.kind) {
         (Some(_), _) => true,
         // (a whole bar's rest takes the running value, or a whole note, and no share)
-        (None, Kind::BarRest) => (ev.base, ev.dots) != run.map_or((1, 0), |r| (r.0, r.1)),
+        (None, Kind::BarRest) => {
+            (ev.base, ev.dots) != run.map_or((1, 0), |r| (r.0, r.1)) || ev.scale.is_some()
+        }
         (None, _) => Some(own) != *run,
     };
     if say {
@@ -571,6 +610,11 @@ fn note_token(
         Some(true) => s.push_str("-head:filled"),
         Some(false) => s.push_str("-head:hollow"),
         None => {}
+    }
+    if let Kind::Pitches(ps) = &ev.kind {
+        if ps.iter().all(|p| p.drawn.parentheses) {
+            s.push_str("-head:paren");
+        }
     }
     if ev.cue {
         s.push_str("-cue");
@@ -684,7 +728,38 @@ fn pitch_text(p: &Pitch, tie: bool) -> String {
         (None, _) => "",
     });
     if tie && p.tie {
-        s.push_str(if p.held { "~~" } else { "~" });
+        s.push_str(match (p.held, p.respelt) {
+            (true, _) => "~~",
+            (_, true) => "~=",
+            _ => "~",
+        });
+    }
+    s
+}
+
+/// A chord's pitch's head drawn otherwise than its note's (`-head:x`, `-cue`, `-head:paren`).
+fn drawn_text(d: PitchDrawn, parentheses: bool) -> String {
+    let mut s = String::new();
+    if let Some(h) = d.head {
+        let _ = write!(s, "-head:{}", if h == "normal" { h } else { head_word(h) });
+    }
+    match d.fill {
+        Some(true) => s.push_str("-head:filled"),
+        Some(false) => s.push_str("-head:hollow"),
+        None => {}
+    }
+    match d.cue {
+        Some(true) => s.push_str("-cue"),
+        Some(false) => s.push_str("-cue:no"),
+        None => {}
+    }
+    match d.silent {
+        Some(true) => s.push_str("-cue:silent"),
+        Some(false) => s.push_str("-cue:played"),
+        None => {}
+    }
+    if parentheses && d.parentheses {
+        s.push_str("-head:paren");
     }
     s
 }
@@ -699,7 +774,9 @@ fn alter_text(alter: i32) -> String {
 
 pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
     Ok(match &d.kind {
-        DirKind::Dynamic(t) => format!("\\{t}"),
+        DirKind::Dynamic(t) if is_dynamic(t) => format!("\\{t}"),
+        // words as a dynamic (`più f`, `dolce`)
+        DirKind::Dynamic(t) => format!("\\dyn:{}", bare_or_quoted(t)),
         DirKind::Wedge(w, k) => {
             let sign = match *w {
                 "crescendo" => "<",
@@ -717,19 +794,32 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
             above,
             dashes,
         } => format!(
-            "{}\"{text}\"{}",
+            "{}{}{}",
             if *above { "^" } else { "_" },
+            quote(text),
             if *dashes { "--" } else { "" }
         ),
         DirKind::DashesStop => "\\--".into(),
         DirKind::Clef(c) => format!("\\clef:{}", clef_name(c)?),
         DirKind::Key(f, m) if m.is_empty() => format!("\\key:{f}"),
         DirKind::Key(f, m) => format!("\\key:{f}:{m}"),
+        DirKind::Harmony(t) if !crate::musicxml::is_chord_symbol(t) => {
+            format!("\\chordtext:{}", bare_or_quoted(t))
+        }
         DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
         DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
-        DirKind::Tempo(w, None) => format!("\\tempo:\"{w}\""),
-        DirKind::Tempo(w, Some(b)) if w.is_empty() => format!("\\tempo:{}", bpm_text(b)),
-        DirKind::Tempo(w, Some(b)) => format!("\\tempo:\"{w}\":{}", bpm_text(b)),
+        DirKind::Tempo(w, None) => format!("\\tempo:{}", quote(w)),
+        DirKind::Tempo(w, Some(b)) if w.is_empty() => {
+            format!("\\tempo:{}{}", bpm_text(b), played_text(b, ':'))
+        }
+        DirKind::Tempo(w, Some(b)) => {
+            format!(
+                "\\tempo:{}:{}{}",
+                quote(w),
+                bpm_text(b),
+                played_text(b, ':')
+            )
+        }
         DirKind::Pedal(p) => match *p {
             "start" => "\\ped".into(),
             "change" => "\\ped^".into(),
@@ -756,10 +846,15 @@ fn octave_word(o: i8) -> &'static str {
 fn bare_or_quoted(t: &str) -> String {
     let reads_otherwise = |c: char| c.is_whitespace() || "<>\"{".contains(c);
     if t.is_empty() || t.chars().any(reads_otherwise) {
-        format!("\"{t}\"")
+        quote(t)
     } else {
         t.to_owned()
     }
+}
+
+/// A text in quotes, a double quote in it `\"` and a line break `\n`.
+pub(crate) fn quote(t: &str) -> String {
+    format!("\"{}\"", t.replace('"', "\\\"").replace('\n', "\\n"))
 }
 
 // ---------------------------------------------------------------------------------------------

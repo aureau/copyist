@@ -1150,6 +1150,11 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
         });
         let mut state: BTreeMap<(char, i8), i8> = BTreeMap::new();
         for n in ns {
+            // (a tie onto another spelling, `~=`, lands on a note that shows its own)
+            let respelt: Vec<bool> = match &doc.notes[n].kind {
+                Kind::Pitches(ps) => ps.iter().map(|p| respelt_into(doc, n, p.key())).collect(),
+                _ => Vec::new(),
+            };
             let ev = &mut doc.notes[n];
             while let Some((_, f)) = changes.next_if(|c| c.0.le(ev.onset)) {
                 fifths = f;
@@ -1164,7 +1169,7 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
             }
             let mut accs = Vec::new();
             let mut sets = Vec::new();
-            for p in ps {
+            for (k, p) in ps.iter().enumerate() {
                 // the line or space it is printed on: as written (under an ottava line, not
                 // where it sounds)
                 let line = (p.step, p.octave);
@@ -1172,7 +1177,7 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
                     .get(&line)
                     .copied()
                     .unwrap_or_else(|| key_alter(fifths, p.step));
-                let tied_over = doc.spans.tied_into(n, p.key(), TIED);
+                let tied_over = doc.spans.tied_into(n, p.key(), TIED) && !respelt[k];
                 let show = if tied_over {
                     p.force.is_some()
                 } else {
@@ -1190,6 +1195,20 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
         }
     }
     Ok(())
+}
+
+/// Whether a tie from another spelling of the pitch (`~=`) lands on this pitch of note `n`.
+pub(crate) fn respelt_into(doc: &Score, n: usize, key: PitchKey) -> bool {
+    doc.spans
+        .ending(n, SpanKind::Tie(TieWay::Next))
+        .filter(|s| s.end == Some(Anchor::Pitch(n, key)))
+        .any(|s| match s.start {
+            Anchor::Pitch(a, k) => match &doc.notes[a].kind {
+                Kind::Pitches(ps) => ps.iter().any(|p| p.respelt && p.key() == k) && k.0 != key.0,
+                _ => false,
+            },
+            _ => false,
+        })
 }
 
 pub(crate) fn beams_of(base: u32) -> usize {

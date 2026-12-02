@@ -346,9 +346,29 @@ fn pair_bar(
                     // each pitch lands on this note, or where the voice does not go on
                     // with it, on the note of another voice that starts where the tie ends
                     for w in &tied.pitches {
+                        // (`~=`: onto the same sound spelt otherwise)
+                        let respelt = || {
+                            let Kind::Pitches(ps) = &doc.notes[tied.note].kind else {
+                                return None;
+                            };
+                            let respelt = ps
+                                .iter()
+                                .any(|p| p.respelt && doc.sounding_key(tied.note, p) == *w);
+                            let own = own.as_ref()?;
+                            let to = own.iter().find(|k| Pitch::midi(**k) == Pitch::midi(*w));
+                            to.copied().filter(|_| respelt)
+                        };
                         if own.as_ref().is_some_and(|ps| ps.contains(w)) {
                             let (from, to) =
                                 (doc.written_key(tied.note, *w), doc.written_key(*n, *w));
+                            doc.spans.push(
+                                SpanKind::Tie(TieWay::Next),
+                                Anchor::Pitch(tied.note, from),
+                                Anchor::Pitch(*n, to),
+                            );
+                        } else if let Some(k) = respelt() {
+                            let (from, to) =
+                                (doc.written_key(tied.note, *w), doc.written_key(*n, k));
                             doc.spans.push(
                                 SpanKind::Tie(TieWay::Next),
                                 Anchor::Pitch(tied.note, from),
@@ -1155,21 +1175,36 @@ pub(crate) fn tie_into_another_voice(
     if ends.0 >= doc.bars.len() {
         return false;
     }
-    let found = voices_placed(&doc.parts, ends.0)
-        .filter(|(vk, _)| vk.0 == from.0 && vk != from)
-        .flat_map(|(_, items)| items)
-        .find_map(|it| match it {
-            Item::Note(n) => {
-                let ev = &doc.notes[*n];
-                let has = matches!(&ev.kind, Kind::Pitches(ps)
-                    if ps.iter().any(|p| doc.sounding_key(*n, p) == w));
-                (has && ev.grace.is_none() && ev.onset == ends.1).then_some(*n)
-            }
-            Item::Dir(_) => None,
-        });
+    // (`~=`: onto the same sound spelt otherwise, where none of its spelling is there)
+    let respelt = matches!(&doc.notes[note].kind, Kind::Pitches(ps)
+        if ps.iter().any(|p| p.respelt && doc.sounding_key(note, p) == w));
+    let find = |alike: &dyn Fn(PitchKey) -> bool| {
+        voices_placed(&doc.parts, ends.0)
+            .filter(|(vk, _)| vk.0 == from.0 && vk != from)
+            .flat_map(|(_, items)| items)
+            .find_map(|it| match it {
+                Item::Note(n) => {
+                    let ev = &doc.notes[*n];
+                    let Kind::Pitches(ps) = &ev.kind else {
+                        return None;
+                    };
+                    let k = ps
+                        .iter()
+                        .map(|p| doc.sounding_key(*n, p))
+                        .find(|k| alike(*k))?;
+                    (ev.grace.is_none() && ev.onset == ends.1).then_some((*n, k))
+                }
+                Item::Dir(_) => None,
+            })
+    };
+    let found = find(&|k| k == w).or_else(|| {
+        respelt
+            .then(|| find(&|k| Pitch::midi(k) == Pitch::midi(w)))
+            .flatten()
+    });
     match found {
-        Some(n) => {
-            let (from, to) = (doc.written_key(note, w), doc.written_key(n, w));
+        Some((n, k)) => {
+            let (from, to) = (doc.written_key(note, w), doc.written_key(n, k));
             if !doc.spans.tied_into(n, to, TIED) {
                 doc.spans.push(
                     SpanKind::Tie(TieWay::Next),
@@ -1192,6 +1227,8 @@ pub(crate) fn pitch_name(k: (char, i8, i8)) -> String {
         bracket: false,
         tie: false,
         held: false,
+        respelt: false,
+        drawn: PitchDrawn::default(),
     }
     .name()
 }

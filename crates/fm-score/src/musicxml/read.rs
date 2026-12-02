@@ -397,6 +397,8 @@ fn plain_pitch(step: char, alter: i8, octave: i8) -> Pitch {
         bracket: false,
         tie: false,
         held: false,
+        respelt: false,
+        drawn: PitchDrawn::default(),
     }
 }
 
@@ -569,6 +571,7 @@ fn tempo_of(d: &xml::Direction) -> Option<Tempo> {
             per,
             quarters,
             shown: true,
+            mark: Default::default(),
         }),
         (None, Some(quarters)) => Some(Bpm {
             base: 4,
@@ -576,6 +579,7 @@ fn tempo_of(d: &xml::Direction) -> Option<Tempo> {
             per: quarters,
             quarters,
             shown: false,
+            mark: Default::default(),
         }),
         (None, None) => None,
         (Some(_), None) => return None,

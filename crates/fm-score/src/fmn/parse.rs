@@ -26,11 +26,46 @@ pub(crate) fn quoted(s: &str) -> Result<(String, &str)> {
             "expected a quoted name, found {s:?}"
         )
     })?;
-    let end = rest
-        .find('"')
-        .ok_or_else(|| refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"))?;
-    Ok((rest[..end].to_owned(), &rest[end + 1..]))
+    // (`\"` is a double quote in it, `\n` a line break)
+    let mut text = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Ok((text, &rest[i + 1..])),
+            '\\' if rest[i + 1..].starts_with(['"', 'n']) => {
+                let (_, e) = chars.next().expect("an escaped character");
+                text.push(if e == 'n' { '\n' } else { '"' });
+            }
+            c => text.push(c),
+        }
+    }
+    Err(refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"))
 }
+
+/// The styles a bar's end may be drawn in beside final, double and a repeat's (MusicXML's
+/// `<bar-style>`): `barline none`, an invisible one.
+pub(crate) const BAR_STYLES: &[&str] = &[
+    "none",
+    "dashed",
+    "dotted",
+    "heavy",
+    "heavy-heavy",
+    "tick",
+    "short",
+];
+
+/// The modes a key may name beside major and minor (MusicXML's `<mode>`: `key 0 dorian`, and
+/// `none`, a key of no mode).
+const OTHER_MODES: &[&str] = &[
+    "dorian",
+    "phrygian",
+    "lydian",
+    "mixolydian",
+    "aeolian",
+    "ionian",
+    "locrian",
+    "none",
+];
 
 /// `4=72` or `4.=60`: the beat's note and its count a minute; `4=72!` where the score prints
 /// the number.
@@ -41,10 +76,15 @@ pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
             "tempo {s:?} is not like 4=72"
         )
     })?;
+    // (a mark of another form: in parentheses, two dots, a note or nothing after the `=`)
+    let n = n.trim_end_matches('!');
+    if s.starts_with('(') || unit.ends_with("..") || n == "_" || n.starts_with('/') {
+        return other_bpm(s);
+    }
     let dotted = unit.ends_with('.');
     let base: u32 = unit.trim_end_matches('.').parse()?;
-    let shown = n.ends_with('!');
-    let per: f64 = n.trim_end_matches('!').parse()?;
+    let shown = s.ends_with('!');
+    let per: f64 = n.parse()?;
     if shown && ![1, 2, 4, 8, 16, 32, 64].contains(&base) {
         return Err(refuse!(
             Refused::Syntax(Syntax::Tempo),
@@ -59,7 +99,106 @@ pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
         per,
         quarters: per * quarters,
         shown,
+        mark: MetronomeMark::default(),
     })
+}
+
+/// A printed metronome mark of another form: `(4=72)!`, `4..=132!`, `4=/4.!`, `4=_!`.
+fn other_bpm(s: &str) -> Result<Bpm> {
+    let bad = || {
+        refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?} is not like 4=72, 4.=60!, 4..=132!, (4=72)!, 4=/4.! or 4=_!"
+        )
+    };
+    let shown = s.ends_with('!');
+    let body = s.strip_suffix('!').unwrap_or(s);
+    let (parentheses, body) = match body.strip_prefix('(') {
+        Some(b) => (true, b.strip_suffix(')').ok_or_else(bad)?),
+        None => (false, body),
+    };
+    let (unit, n) = body.split_once('=').ok_or_else(bad)?;
+    let (base, dots) = beat_unit(unit).ok_or_else(bad)?;
+    let equals = if n == "_" {
+        BeatEquals::Nothing
+    } else if let Some(u) = n.strip_prefix('/') {
+        let (b, d) = beat_unit(u).ok_or_else(bad)?;
+        BeatEquals::Note(b, d)
+    } else {
+        BeatEquals::Number
+    };
+    let per: f64 = match equals {
+        BeatEquals::Number => n.parse()?,
+        _ => 0.0,
+    };
+    let notes = [1, 2, 4, 8, 16, 32, 64];
+    let printed_only = parentheses || dots == 2 || equals != BeatEquals::Number;
+    if (shown || printed_only)
+        && (!notes.contains(&base)
+            || matches!(equals, BeatEquals::Note(b, _) if !notes.contains(&b)))
+    {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?}: a printed beat is a note, 1 2 4 8 16 32 or 64"
+        ));
+    }
+    if printed_only && !shown {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?}: a mark of this form is printed (end it with !)"
+        ));
+    }
+    // the count in quarter notes a minute, for <sound tempo>
+    let quarters = 4.0 / base as f64 * [1.0, 1.5, 1.75][dots as usize];
+    Ok(Bpm {
+        base,
+        dotted: dots == 1,
+        per,
+        quarters: per * quarters,
+        shown,
+        mark: MetronomeMark {
+            double_dot: dots == 2,
+            equals,
+            parentheses,
+            // (a tempo played beside a mark without a number follows it: `4=_! 4=72`)
+            unplayed: equals != BeatEquals::Number,
+        },
+    })
+}
+
+/// `4`, `4.`, `4..`: a beat's note and its dots.
+fn beat_unit(u: &str) -> Option<(u32, u8)> {
+    let base = u.trim_end_matches('.');
+    let dots = (u.len() - base.len()) as u8;
+    let base: u32 = base.parse().ok()?;
+    (dots <= 2).then_some((base, dots))
+}
+
+/// A printed mark and the tempo played beside it where it is not the mark's number (`4=66! 4=72`)
+/// or the mark has none (`4=_! 4=72`).
+pub(crate) fn played_beside(mut b: Bpm, played: &str) -> Result<Bpm> {
+    let p = parse_bpm(played)?;
+    if !b.shown || p.shown || p.mark != MetronomeMark::default() {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {played:?}: a tempo played beside a mark follows a printed mark (4=66! 4=72, 4=_! 4=72)"
+        ));
+    }
+    b.quarters = p.quarters;
+    b.mark.unplayed = false;
+    Ok(b)
+}
+
+/// A mark, and after `sep` the tempo played beside it (`4=_! 4=72`); a text that is not of
+/// that form is refused as a plain mark (`4=72`) is.
+fn mark_and_played(text: &str, sep: fn(char) -> bool) -> Result<Bpm> {
+    if let Some((mark, played)) = text.split_once(sep) {
+        let played = played.trim();
+        if let (Ok(b), true) = (parse_bpm(mark), played.contains('=')) {
+            return played_beside(b, played);
+        }
+    }
+    parse_bpm(text)
 }
 
 pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
@@ -68,7 +207,8 @@ pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
     let bpm = if after.is_empty() {
         None
     } else {
-        Some(parse_bpm(after)?)
+        // `4=_! 4=72`: a mark, and the tempo played beside it
+        Some(mark_and_played(after, char::is_whitespace)?)
     };
     Ok((words, bpm))
 }
@@ -197,6 +337,8 @@ pub fn strip_comment(s: &str) -> &str {
     let mut prev = ' ';
     for (i, c) in s.char_indices() {
         match c {
+            // (`\"` inside quotes is a quote of the text)
+            '"' if quoted && prev == '\\' => {}
             '"' => quoted = !quoted,
             '#' if !quoted && prev.is_whitespace() => return &s[..i],
             _ => {}
@@ -361,6 +503,12 @@ pub fn parse_line(
         "key" => {
             // `key P -3 major`, `key P.2 0 major`: a part's own, a staff's own
             let (scope, rest) = own_scope(rest, doc)?;
+            if scope.is_none() && bar.is_none() && rest.trim() == "none" {
+                // (`key none`: no key stated at the start, as in a file with no `<key>`)
+                doc.key = (0, String::new());
+                doc.key_unstated = true;
+                return Ok(());
+            }
             let mut w = rest.split_whitespace();
             let fifths: i8 = w
                 .next()
@@ -379,7 +527,7 @@ pub fn parse_line(
                 ));
             }
             let mode = w.next().unwrap_or("major").to_owned();
-            if mode != "major" && mode != "minor" {
+            if mode != "major" && mode != "minor" && !OTHER_MODES.contains(&mode.as_str()) {
                 return Err(refuse!(
                     Refused::Syntax(Syntax::Key),
                     "mode is major or minor"
@@ -621,6 +769,10 @@ pub fn parse_line(
                     "double" => b.frame.right = Some("double"),
                     "repeat-end" => b.frame.right = Some("repeat-end"),
                     "repeat-start" => b.frame.left = Some("repeat-start"),
+                    // (the bar's end drawn in another of MusicXML's styles: `none` invisible)
+                    w if BAR_STYLES.contains(&w) => {
+                        b.frame.right = BAR_STYLES.iter().find(|s| **s == w).copied()
+                    }
                     _ => {
                         return Err(refuse!(
                             Refused::Syntax(Syntax::Barline),
@@ -734,7 +886,9 @@ pub(crate) fn lex(body: &str) -> Result<Vec<String>> {
         let mut quoted = false;
         while i < chars.len() {
             let c = chars[i];
-            if c == '"' {
+            if c == '"' && quoted && chars[i - 1] == '\\' {
+                // (`\"` inside quotes is a quote of the text)
+            } else if c == '"' {
                 quoted = !quoted;
             } else if !quoted && c == '<' && (i == start || chars[i - 1] == ':') {
                 depth += 1;
@@ -793,8 +947,11 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
     let mut bracket = false;
     let mut tie = false;
     let mut held = false;
+    let mut respelt = false;
     for c in cs {
         match c {
+            // (`~=`: the tie lands on the same sound spelt otherwise)
+            '=' if tie && !held && !respelt => respelt = true,
             '!' => force = Some(false),
             // (`??`: in square brackets)
             '?' if force == Some(true) && !bracket => bracket = true,
@@ -806,7 +963,7 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
             }
             '?' => force = Some(true),
             // (`~~`: the tie is held over the notes that follow)
-            '~' if tie => held = true,
+            '~' if tie && !respelt => held = true,
             '~' => tie = true,
             _ => {
                 return Err(refuse!(
@@ -824,7 +981,48 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
         bracket,
         tie,
         held,
+        respelt,
+        drawn: PitchDrawn::default(),
     })
+}
+
+/// A chord's pitch, and how its head is drawn where not as its note's: `e4-head:x`,
+/// `e4-head:hollow`, `e4-head:normal`, `e4-head:paren`, `e4-cue`, `e4-cue:no`.
+fn chord_pitch(s: &str) -> Result<Pitch> {
+    let Some((pitch, marks)) = s.split_once('-') else {
+        return parse_pitch(s);
+    };
+    let mut p = parse_pitch(pitch)?;
+    for m in marks.split('-') {
+        let d = &mut p.drawn;
+        match m.strip_prefix("head:") {
+            Some("filled") => d.fill = Some(true),
+            Some("hollow") => d.fill = Some(false),
+            Some("normal") => d.head = Some("normal"),
+            Some("paren") => d.parentheses = true,
+            Some(w) => {
+                d.head = Some(head_named(w).ok_or_else(|| {
+                    refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{s:?}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none normal, filled hollow, paren)"
+                    )
+                })?)
+            }
+            None => match m {
+                "cue" => d.cue = Some(true),
+                "cue:no" => d.cue = Some(false),
+                "cue:silent" => d.silent = Some(true),
+                "cue:played" => d.silent = Some(false),
+                _ => {
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{s:?}: a chord's pitch takes -head:... or -cue, not -{m}"
+                    ))
+                }
+            },
+        }
+    }
+    Ok(p)
 }
 
 /// Whether a note has its trill sign already.
@@ -937,17 +1135,30 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                                     "{t}: a key is its fifths, -7 to 7 (\\key:-3)"
                                 )
                             })?;
-                        if !matches!(mode, "" | "major" | "minor") {
+                        if !matches!(mode, "" | "major" | "minor") && !OTHER_MODES.contains(&mode) {
                             return Err(refuse!(
                                 Refused::Syntax(Syntax::Key),
                                 "{t}: mode is major or minor (\\key:-3:minor)"
                             ));
                         }
                         DirKind::Key(fifths, mode.to_owned())
+                    } else if let Some(c) = d.strip_prefix("chordtext:") {
+                        // a chord symbol of text alone: `\chordtext:4`, `\chordtext:"V7"`
+                        let c = text_of(c)?;
+                        if is_chord_symbol(&c) {
+                            return Err(refuse!(
+                                Refused::Write(crate::refusal::Write::ChordSymbol),
+                                "{t}: a chord symbol with a root and a kind is \\chord:{c}"
+                            ));
+                        }
+                        DirKind::Harmony(c)
                     } else if let Some(c) = d.strip_prefix("chord:") {
                         let c = text_of(c)?;
                         harmony_xml(&c, None)?;
                         DirKind::Harmony(c)
+                    } else if let Some(m) = d.strip_prefix("dyn:") {
+                        // words as a dynamic: `\dyn:"più f"`, `\dyn:dolce`
+                        DirKind::Dynamic(text_of(m)?)
                     } else if let Some(m) = d.strip_prefix("mark:") {
                         DirKind::Rehearsal(text_of(m)?)
                     } else if let Some(m) = d.strip_prefix("tempo:") {
@@ -959,7 +1170,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             (String::new(), Some(m))
                         };
                         match bpm {
-                            Some(b) => DirKind::Tempo(words, Some(parse_bpm(b)?)),
+                            // `\tempo:"Bewegt (":4=_!:4=72`: the tempo played beside a mark
+                            Some(b) => {
+                                DirKind::Tempo(words, Some(mark_and_played(b, |c| c == ':')?))
+                            }
                             None => DirKind::Tempo(words, None),
                         }
                     } else if let Some(f) = d.strip_prefix("fig:") {
@@ -1039,7 +1253,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             let inner = &head[1..head.len() - 1];
             let ps: Vec<Pitch> = inner
                 .split_whitespace()
-                .map(parse_pitch)
+                .map(chord_pitch)
                 .collect::<Result<_>>()?;
             if ps.len() < 2 {
                 return Err(refuse!(
@@ -1093,7 +1307,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let Some((n, d)) = share.filter(|&(n, d)| n > 0 && d > 0 && n != d) else {
                     return Err(refuse!(Refused::Syntax(Syntax::Duration), "{t}: after `*` comes the share of its value the note lasts, like /8*2/3 or /4*3/2"));
                 };
-                if grace.is_some() || kind == Kind::BarRest {
+                // (a whole bar's rest lasts its share of the bar: `R/1*1/4`, a pickup's of a
+                // quarter under 4/4)
+                if grace.is_some() {
                     return Err(refuse!(
                         Refused::Syntax(Syntax::Duration),
                         "{t}: only what takes its written time can last a share of it"
@@ -1118,7 +1334,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         // a grace note's value is its own and leaves the line's running one
         if grace.is_none() && own.is_some() {
             base = own;
-            base_scale = own_scale;
+            base_scale = own_scale.filter(|_| kind != Kind::BarRest);
         }
         // (the share goes with the value: it carries on with it, and a new value ends it)
         let scale = match (own, grace) {
@@ -1161,12 +1377,15 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         let mut ends_manual = false;
         while !cs.is_empty() {
             if let Some(r) = cs.strip_prefix('~') {
-                // (`~~`: held over the notes that follow, to the part's next note of the pitch)
+                // (`~~`: held over the notes that follow, to the part's next note of the pitch;
+                // `~=`: onto its voice's next note, the same sound spelt otherwise)
                 let held = r.starts_with('~');
+                let respelt = r.starts_with('=');
                 if let Kind::Pitches(ps) = &mut ev.kind {
                     for p in ps {
                         p.tie = true;
                         p.held |= held;
+                        p.respelt |= respelt;
                     }
                 } else {
                     return Err(refuse!(
@@ -1174,7 +1393,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         "{t}: a rest cannot be tied"
                     ));
                 }
-                cs = r.strip_prefix('~').unwrap_or(r);
+                cs = r
+                    .strip_prefix('~')
+                    .or_else(|| r.strip_prefix('='))
+                    .unwrap_or(r);
             } else if let Some(r) = cs.strip_prefix('(') {
                 // (`(2`: a slur with a name, ended by `)2`)
                 match r.chars().next().and_then(|c| c.to_digit(10)) {
@@ -1311,6 +1533,14 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 match w.as_str() {
                     "filled" => ev.head_fill = Some(true),
                     "hollow" => ev.head_fill = Some(false),
+                    // (every head of it in parentheses)
+                    "paren" => {
+                        if let Kind::Pitches(ps) = &mut ev.kind {
+                            for p in ps {
+                                p.drawn.parentheses = true;
+                            }
+                        }
+                    }
                     _ => {
                         ev.notehead = Some(head_named(&w).ok_or_else(|| {
                             refuse!(Refused::Syntax(Syntax::Mark), "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none, filled hollow)")

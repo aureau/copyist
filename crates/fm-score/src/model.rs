@@ -29,6 +29,29 @@ pub struct Pitch {
     /// The tie is held over the notes that follow (`~~`): it lands on the part's next note of
     /// its pitch, not on its voice's next note.
     pub held: bool,
+    /// Its tie (`~=`) lands on the same sound spelt otherwise (an E flat tied to a D sharp).
+    pub respelt: bool,
+    /// Its head drawn otherwise than its note's: in parentheses, or, in a chord, of its own
+    /// shape, fill or size (`<c4 e4-head:x>`, `<c4 e4-cue>`).
+    pub drawn: PitchDrawn,
+}
+
+/// How one pitch's head is drawn where its note's head is drawn otherwise
+/// (`Pitch::drawn`); the note's own (`NoteEv::notehead`, `head_fill`, `cue`) holds where
+/// these are `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PitchDrawn {
+    /// Its shape (`-head:x`), or `normal` where the note's is a shape and its is not.
+    pub head: Option<&'static str>,
+    /// Filled or hollow (`-head:filled`, `-head:hollow`).
+    pub fill: Option<bool>,
+    /// Printed small, or not (`-cue`, `-cue:no`).
+    pub cue: Option<bool>,
+    /// The head in parentheses (`-head:paren`: a note that may be left out, a ghost note).
+    pub parentheses: bool,
+    /// A cue note's pitch, small and not played, or not one (`-cue:silent`, `-cue:played`):
+    /// against its note's `NoteEv::silent`.
+    pub silent: Option<bool>,
 }
 
 impl Pitch {
@@ -42,6 +65,19 @@ impl Pitch {
             octave: self.octave + octaves,
             ..*self
         }
+    }
+    /// The pitch as a MIDI note number (C4 is 60): what a tie onto another spelling matches.
+    pub fn midi(key: PitchKey) -> i32 {
+        let step = match key.0.to_ascii_uppercase() {
+            'C' => 0,
+            'D' => 2,
+            'E' => 4,
+            'F' => 5,
+            'G' => 7,
+            'A' => 9,
+            _ => 11,
+        };
+        12 * (key.2 as i32 + 1) + step + key.1 as i32
     }
     pub fn name(&self) -> String {
         let acc = match self.alter {
@@ -191,7 +227,8 @@ pub enum DirKind {
     /// A key change inside the bar, on the staff it is written on: fifths and the mode ("" when
     /// not said).
     Key(i8, String),
-    /// A chord symbol as printed (`Cm7`, `F#7b9`, `D/F#`, `N.C.`).
+    /// A chord symbol as printed (`Cm7`, `F#7b9`, `D/F#`, `N.C.`); text that is no chord
+    /// symbol (`\chordtext:4`, a numeral) is a chord symbol of text alone.
     Harmony(String),
     /// A rehearsal mark (`A`, `12`, `Verse`).
     Rehearsal(String),
@@ -883,6 +920,9 @@ pub struct Score {
     pub meta: Vec<(String, String)>,
     pub parts: Vec<Part>,
     pub key: (i8, String),
+    /// No key stated at the start (`key none`): a file whose first bar has no `<key>`, in C
+    /// until one is; the parts' own keys (`own_keys`) are still stated.
+    pub key_unstated: bool,
     pub time: Option<Time>,
     pub own_keys: Vec<(Scope, (i8, String))>,
     pub own_times: Vec<(Scope, Time)>,
@@ -1107,6 +1147,59 @@ pub struct Bpm {
     pub per: f64,
     pub quarters: f64,
     pub shown: bool,
+    /// How a printed mark reads where it is more than `base[.]=per`.
+    pub mark: MetronomeMark,
+}
+
+/// A printed metronome mark beyond a note and a number: a second dot on the beat, a note in
+/// the number's place (one note equals another: `4=/4.!`), no number at all (`4=_!`, the
+/// number being in words beside it), parentheses (`(4=72)!`). Where no number is printed,
+/// `Bpm::per` is 0 and `Bpm::quarters` the tempo played beside it, if any (`unplayed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetronomeMark {
+    /// The beat's second dot (`4..=132!`).
+    pub double_dot: bool,
+    /// What the beat equals.
+    pub equals: BeatEquals,
+    /// In parentheses.
+    pub parentheses: bool,
+    /// No tempo is played beside a mark without a number.
+    pub unplayed: bool,
+}
+
+/// What a printed beat equals: a number a minute, another note, or nothing printed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BeatEquals {
+    #[default]
+    Number,
+    /// One note equals another: the other note's value and dots (`4=/8.!`).
+    Note(u32, u8),
+    /// Nothing after the `=`: the number is in words beside it (`4=_!`).
+    Nothing,
+}
+
+impl Bpm {
+    /// The quarters a minute its printed number says, where it prints one.
+    pub fn number_quarters(&self) -> Option<f64> {
+        let dots = if self.mark.double_dot {
+            1.75
+        } else if self.dotted {
+            1.5
+        } else {
+            1.0
+        };
+        (self.mark.equals == BeatEquals::Number).then(|| self.per * (4.0 / self.base as f64 * dots))
+    }
+
+    /// The tempo played is not the printed number's, or there is a tempo played beside a mark
+    /// without a number: what `.fmn` says after the mark (`4=66! 4=72`, `4=_! 4=72`).
+    pub fn played_apart(&self) -> bool {
+        self.shown
+            && match self.number_quarters() {
+                Some(q) => (q - self.quarters).abs() > 1e-9 * q.abs().max(1.0),
+                None => !self.mark.unplayed,
+            }
+    }
 }
 
 /// A tempo mark: its words as printed, and its number.
@@ -1357,6 +1450,9 @@ pub struct Given {
     /// Its marks sound but are not drawn: every `<notations>` of its elements is
     /// `print-object="no"` (a staccato or an arpeggio for playback only).
     pub notations_hidden: bool,
+    /// A rest not printed (`print-object="no"`) that carries a mark: a slur's end, a fermata
+    /// (time with nothing written, `s`, carries none).
+    pub rest_hidden: bool,
 }
 
 /// A space after a syllable's text.
@@ -1429,6 +1525,9 @@ pub struct MarkGiven {
     pub sound_tempo: Option<f64>,
     /// The file's `<voice>` text, where it is not the writer's.
     pub voice: Option<String>,
+    /// Written in one `<direction>` with the mark written just before it, as the file has
+    /// them (`Andante (` ♩ `= 72)` and words after it; several words in one direction).
+    pub joined: bool,
 }
 
 /// A key, a time or a clef: which of a measure's signs a hint is for.
@@ -1502,6 +1601,23 @@ pub struct MeasureGiven {
     /// No ending's bracket drawn over the part, though the bar is in one (MuseScore draws an
     /// ending over the top part alone).
     pub ending_none: bool,
+    /// The bar's jumps drawn otherwise than the writer draws them (the first part's).
+    pub jumps: Vec<JumpDrawn>,
+    /// The ending's bracket drawn anew in this bar, the bar before in the same ending (its
+    /// own bracket closed there): one ending drawn a bracket a bar.
+    pub ending_again: bool,
+}
+
+/// How a file drew one of a bar's jumps (`MeasureGiven::jumps`): what it plays is the jump's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JumpDrawn {
+    pub jump: Jump,
+    /// The words drawn for it (`To Vers 4.` for a To Coda, `Da Capo al Fine.`), where they are
+    /// not the writer's; for a segno or a coda, words in place of the sign.
+    pub words: Option<String>,
+    /// At the bar's start (`Some(true)`) or its end (`Some(false)`), where the writer draws
+    /// it at the other.
+    pub at_start: Option<bool>,
 }
 
 /// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).
@@ -1513,4 +1629,13 @@ pub struct SpanGiven {
     pub side: Option<Side>,
     /// Its curve's orientation (over or under).
     pub orientation: Option<Side>,
+    /// A tie whose sound the file leaves out at this end (`<tied>` with no `<tie>`, as Dorico
+    /// and Finale write a tie): (at its start, at its stop).
+    pub tie_unsounded: (bool, bool),
+    /// A tie whose curve the file leaves out at this end (`<tie>` with no `<tied>`): (at its
+    /// start, at its stop).
+    pub tie_undrawn: (bool, bool),
+    /// Its curve drawn otherwise than solid (`dashed`, `dotted`, `wavy`): MusicXML's
+    /// `line-type`.
+    pub line_type: Option<&'static str>,
 }

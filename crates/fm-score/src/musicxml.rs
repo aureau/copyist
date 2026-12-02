@@ -74,6 +74,22 @@ pub(crate) fn jump_xml(jump: Jump) -> String {
         )
 }
 
+/// A jump mark as MusicXML, drawn as the file drew it: its own words where it has them.
+fn jump_drawn_xml(jump: Jump, drawn: Option<&JumpDrawn>) -> String {
+    let x = jump_xml(jump);
+    let Some(w) = drawn.and_then(|d| d.words.as_deref()) else {
+        return x;
+    };
+    let (head, rest) = x.split_once("<direction-type>").expect("a direction-type");
+    let (_, tail) = rest
+        .split_once("</direction-type>")
+        .expect("a direction-type");
+    format!(
+        "{head}<direction-type><words>{}</words></direction-type>{tail}",
+        esc(w)
+    )
+}
+
 /// A tempo mark as MusicXML: its words, the metronome mark where the number is printed, then
 /// `tail` (the voice and staff it is on) and the tempo to play at.
 pub(crate) fn tempo_xml(words: &str, bpm: Option<Bpm>, tail: &str) -> String {
@@ -87,15 +103,27 @@ pub(crate) fn tempo_xml(words: &str, bpm: Option<Bpm>, tail: &str) -> String {
         );
     }
     if let Some(b) = shown {
+        let m = b.mark;
+        let dots = if m.double_dot { 2 } else { b.dotted as usize };
+        let equals = match m.equals {
+            BeatEquals::Number => format!("<per-minute>{}</per-minute>", trim_float(b.per)),
+            BeatEquals::Note(base, dots) => format!(
+                "<beat-unit>{}</beat-unit>{}",
+                type_name(base),
+                "<beat-unit-dot/>".repeat(dots as usize)
+            ),
+            BeatEquals::Nothing => "<per-minute></per-minute>".to_owned(),
+        };
         let _ = write!(
             marks,
-            "<direction-type><metronome><beat-unit>{}</beat-unit>{}<per-minute>{}</per-minute></metronome></direction-type>",
+            "<direction-type><metronome{}><beat-unit>{}</beat-unit>{}{equals}</metronome></direction-type>",
+            if m.parentheses { " parentheses=\"yes\"" } else { "" },
             type_name(b.base),
-            if b.dotted { "<beat-unit-dot/>" } else { "" },
-            trim_float(b.per)
+            "<beat-unit-dot/>".repeat(dots),
         );
     }
     let sound = bpm
+        .filter(|b| !b.mark.unplayed)
         .map(|b| format!("<sound tempo=\"{}\"/>", trim_float(b.quarters)))
         .unwrap_or_default();
     format!("      <direction placement=\"above\">{marks}{tail}{sound}</direction>\n")
@@ -377,9 +405,17 @@ pub fn write_measure(
     }
     // an ending starts where the bar before is in no ending or another,
     // and ends where the bar after is
-    let ending_starts = bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending);
-    let ending_ends =
-        bar.ending.is_some() && doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending);
+    // (or where the file drew its bracket anew, the bar before in the same ending)
+    let again = |b: usize| {
+        p.measures
+            .get(b)
+            .and_then(|m| m.given.as_deref())
+            .is_some_and(|g| g.ending_again)
+    };
+    let ending_starts =
+        bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending || again(bi));
+    let ending_ends = bar.ending.is_some()
+        && (doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending) || again(bi + 1));
     let ending_hidden = if mg.is_some_and(|g| g.ending_hidden) {
         " print-object=\"no\""
     } else {
@@ -408,12 +444,19 @@ pub fn write_measure(
     }
     // the key and the time: the part's, or each staff's where they have their own
     let first = bi == 0;
-    let keys = stated(
-        first.then_some(&header_keys),
-        bar.key.as_ref(),
-        &bar.own_keys,
-        p,
-    );
+    // (no key stated at the start: only the parts' and staves' own, `key none`)
+    let unstated_own: Vec<(Scope, (i8, String))>;
+    let keys = if first && doc.key_unstated {
+        unstated_own = doc.own_keys.iter().chain(&bar.own_keys).cloned().collect();
+        stated(None, bar.key.as_ref(), &unstated_own, p)
+    } else {
+        stated(
+            first.then_some(&header_keys),
+            bar.key.as_ref(),
+            &bar.own_keys,
+            p,
+        )
+    };
     attrs.push_str(&per_staff(&keys, |(f, m), n| {
         hidden_sign(key_xml(*f, m, n), mg, Sign::Key, n)
     }));
@@ -525,9 +568,16 @@ pub fn write_measure(
         let _ = writeln!(x, "      <attributes>{attrs}</attributes>");
     }
     // the signs on the first part (the score's structure is the first part's)
+    // (each jump where the file drew it, at the bar's start or end)
+    let jump_drawn = |j: &Jump| mg.and_then(|g| g.jumps.iter().find(|d| d.jump == *j));
+    let jump_starts = |j: &Jump| {
+        jump_drawn(j)
+            .and_then(|d| d.at_start)
+            .unwrap_or(j.at_start())
+    };
     if pi == 0 {
-        for j in bar.jumps.iter().filter(|j| j.at_start()) {
-            x.push_str(&jump_xml(*j));
+        for j in bar.jumps.iter().filter(|j| jump_starts(j)) {
+            x.push_str(&jump_drawn_xml(*j, jump_drawn(j)));
         }
     }
     // tempo on the first part's first staff
@@ -610,7 +660,10 @@ pub fn write_measure(
                         Some(g) => {
                             let mut one = String::new();
                             write_dir(&mut one, d, derived, mv, staff, number);
-                            x.push_str(&given_dir(one, g, mv, &dur));
+                            let one = given_dir(one, g, mv, &dur);
+                            if !(g.joined && join_direction(x, &one)) {
+                                x.push_str(&one);
+                            }
                         }
                     }
                 }
@@ -631,8 +684,8 @@ pub fn write_measure(
         }
     }
     if pi == 0 {
-        for j in bar.jumps.iter().filter(|j| !j.at_start()) {
-            x.push_str(&jump_xml(*j));
+        for j in bar.jumps.iter().filter(|j| !jump_starts(j)) {
+            x.push_str(&jump_drawn_xml(*j, jump_drawn(j)));
         }
     }
     // an ending closed with a hook where it repeats, open where it does not
@@ -662,9 +715,11 @@ pub fn write_measure(
         let inner = match r {
                 "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
                 "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
-                _ => format!(
+                "repeat-end" => format!(
                     "<bar-style>light-heavy</bar-style>{end_mark}<repeat direction=\"backward\"{times}/>"
                 ),
+                // (`barline none`, `barline dashed`: its own style)
+                other => format!("<bar-style>{other}</bar-style>{end_mark}"),
             };
         let _ = writeln!(x, "      <barline location=\"right\">{inner}</barline>");
     } else if !end_mark.is_empty() {
@@ -749,6 +804,48 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
     s
 }
 
+/// `one` (a direction) written into the direction `x` ends with, after its marks: its
+/// `<direction-type>`s, and its `<sound>` where that has none. False where `x` does not end
+/// with a direction or both have a sound: `one` is then written apart.
+fn join_direction(x: &mut String, one: &str) -> bool {
+    let Some(body) = x.strip_suffix("</direction>\n") else {
+        return false;
+    };
+    let start = body
+        .match_indices("<direction")
+        .map(|(i, _)| i)
+        .filter(|i| matches!(body.as_bytes().get(i + 10), Some(b' ' | b'>')))
+        .last();
+    let (Some(start), Some(first), Some(last)) = (
+        start,
+        one.find("<direction-type>"),
+        one.rfind("</direction-type>"),
+    ) else {
+        return false;
+    };
+    if one.matches("</direction>").count() != 1 || !one.trim_start().starts_with("<direction") {
+        return false;
+    }
+    let types = &one[first..last + "</direction-type>".len()];
+    let sound = one
+        .find("<sound")
+        .and_then(|s| one[s..].find("/>").map(|e| one[s..s + e + 2].to_owned()));
+    let target = &body[start..];
+    if sound.is_some() && target.contains("<sound") {
+        return false;
+    }
+    let Some(at) = target.rfind("</direction-type>") else {
+        return false;
+    };
+    let at = start + at + "</direction-type>".len();
+    let end = body.len();
+    if let Some(sound) = sound {
+        x.insert_str(end, &sound);
+    }
+    x.insert_str(at, types);
+    true
+}
+
 pub(crate) fn trim_float(v: f64) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -803,7 +900,7 @@ pub(crate) fn write_dir(
             let mark = if DYNAMICS.contains(&dy.as_str()) {
                 format!("<{dy}/>")
             } else {
-                format!("<other-dynamics>{dy}</other-dynamics>")
+                format!("<other-dynamics>{}</other-dynamics>", esc(dy))
             };
             let _ = writeln!(
                 x,
@@ -859,10 +956,9 @@ pub(crate) fn write_dir(
             );
         }
         DirKind::Harmony(h) => {
-            // checked when read
-            if let Ok(h) = harmony_xml(h, staff) {
-                let _ = writeln!(x, "      {h}");
-            }
+            // checked when read: a chord symbol, or else text alone
+            let h = harmony_xml(h, staff).unwrap_or_else(|_| harmony_text_xml(h, staff));
+            let _ = writeln!(x, "      {h}");
         }
         DirKind::Tempo(words, bpm) => x.push_str(&tempo_xml(words, *bpm, &format!("{vo}{st}"))),
         DirKind::Rehearsal(m) => {
@@ -972,6 +1068,78 @@ pub fn is_chord_symbol(text: &str) -> bool {
     harmony_xml(text, None).is_ok()
 }
 
+/// The chord symbols' kinds: what follows the root, and MusicXML's `<kind>` for it (the
+/// first of a kind its plainest).
+pub(crate) const HARMONY_KINDS: &[(&str, &str)] = &[
+    ("", "major"),
+    ("M", "major"),
+    ("maj", "major"),
+    ("m", "minor"),
+    ("min", "minor"),
+    ("-", "minor"),
+    ("aug", "augmented"),
+    ("+", "augmented"),
+    ("dim", "diminished"),
+    ("o", "diminished"),
+    ("7", "dominant"),
+    ("maj7", "major-seventh"),
+    ("M7", "major-seventh"),
+    ("ma7", "major-seventh"),
+    ("m7", "minor-seventh"),
+    ("min7", "minor-seventh"),
+    ("-7", "minor-seventh"),
+    ("dim7", "diminished-seventh"),
+    ("o7", "diminished-seventh"),
+    ("m7b5", "half-diminished"),
+    ("-7b5", "half-diminished"),
+    ("min7b5", "half-diminished"),
+    ("m7(b5)", "half-diminished"),
+    ("aug7", "augmented-seventh"),
+    ("+7", "augmented-seventh"),
+    ("7#5", "augmented-seventh"),
+    ("7+5", "augmented-seventh"),
+    ("mmaj7", "major-minor"),
+    ("mM7", "major-minor"),
+    ("m(maj7)", "major-minor"),
+    ("-maj7", "major-minor"),
+    ("minmaj7", "major-minor"),
+    ("6", "major-sixth"),
+    ("maj6", "major-sixth"),
+    ("m6", "minor-sixth"),
+    ("-6", "minor-sixth"),
+    ("min6", "minor-sixth"),
+    ("9", "dominant-ninth"),
+    ("maj9", "major-ninth"),
+    ("M9", "major-ninth"),
+    ("m9", "minor-ninth"),
+    ("-9", "minor-ninth"),
+    ("min9", "minor-ninth"),
+    ("11", "dominant-11th"),
+    ("maj11", "major-11th"),
+    ("m11", "minor-11th"),
+    ("-11", "minor-11th"),
+    ("13", "dominant-13th"),
+    ("maj13", "major-13th"),
+    ("m13", "minor-13th"),
+    ("-13", "minor-13th"),
+    ("sus2", "suspended-second"),
+    ("sus", "suspended-fourth"),
+    ("sus4", "suspended-fourth"),
+    ("5", "power"),
+];
+
+/// A chord symbol of text alone (`\chordtext:4`, a numeral, a function): MusicXML's kind
+/// `none` with its text, on a root not printed, as MuseScore writes one.
+pub(crate) fn harmony_text_xml(text: &str, staff: Option<u8>) -> String {
+    let st = staff
+        .map(|s| format!("<staff>{s}</staff>"))
+        .unwrap_or_default();
+    format!(
+        "<harmony placement=\"above\"><root><root-step text=\"\">C</root-step></root><kind text=\"{}\">none</kind>{st}</harmony>",
+        esc(text)
+    )
+}
+
 /// A chord symbol as MusicXML's `<harmony>`: its root, its kind (with the
 /// printed text kept), any added or altered degrees, and its bass.
 pub(crate) fn harmony_xml(sym: &str, staff: Option<u8>) -> Result<String> {
@@ -1015,64 +1183,7 @@ pub(crate) fn harmony_xml(sym: &str, staff: Option<u8>) -> Result<String> {
         }
         _ => (rest, None),
     };
-    const KINDS: &[(&str, &str)] = &[
-        ("", "major"),
-        ("M", "major"),
-        ("maj", "major"),
-        ("m", "minor"),
-        ("min", "minor"),
-        ("-", "minor"),
-        ("aug", "augmented"),
-        ("+", "augmented"),
-        ("dim", "diminished"),
-        ("o", "diminished"),
-        ("7", "dominant"),
-        ("maj7", "major-seventh"),
-        ("M7", "major-seventh"),
-        ("ma7", "major-seventh"),
-        ("m7", "minor-seventh"),
-        ("min7", "minor-seventh"),
-        ("-7", "minor-seventh"),
-        ("dim7", "diminished-seventh"),
-        ("o7", "diminished-seventh"),
-        ("m7b5", "half-diminished"),
-        ("-7b5", "half-diminished"),
-        ("min7b5", "half-diminished"),
-        ("m7(b5)", "half-diminished"),
-        ("aug7", "augmented-seventh"),
-        ("+7", "augmented-seventh"),
-        ("7#5", "augmented-seventh"),
-        ("7+5", "augmented-seventh"),
-        ("mmaj7", "major-minor"),
-        ("mM7", "major-minor"),
-        ("m(maj7)", "major-minor"),
-        ("-maj7", "major-minor"),
-        ("minmaj7", "major-minor"),
-        ("6", "major-sixth"),
-        ("maj6", "major-sixth"),
-        ("m6", "minor-sixth"),
-        ("-6", "minor-sixth"),
-        ("min6", "minor-sixth"),
-        ("9", "dominant-ninth"),
-        ("maj9", "major-ninth"),
-        ("M9", "major-ninth"),
-        ("m9", "minor-ninth"),
-        ("-9", "minor-ninth"),
-        ("min9", "minor-ninth"),
-        ("11", "dominant-11th"),
-        ("maj11", "major-11th"),
-        ("m11", "minor-11th"),
-        ("-11", "minor-11th"),
-        ("13", "dominant-13th"),
-        ("maj13", "major-13th"),
-        ("m13", "minor-13th"),
-        ("-13", "minor-13th"),
-        ("sus2", "suspended-second"),
-        ("sus", "suspended-fourth"),
-        ("sus4", "suspended-fourth"),
-        ("5", "power"),
-    ];
-    let kind_of = |s: &str| KINDS.iter().find(|k| k.0 == s).map(|k| k.1);
+    let kind_of = |s: &str| HARMONY_KINDS.iter().find(|k| k.0 == s).map(|k| k.1);
     // whole, or a known kind followed by its added and altered degrees
     let mut degrees: Vec<(u32, i8, &str)> = Vec::new();
     let kind = match kind_of(suffix) {
@@ -1244,6 +1355,9 @@ pub(crate) fn tuplet_marks_shown(ev: &NoteEv, shown: &[TupletShown]) -> String {
 /// A tie's end on a note (`<tied>`), its curve drawn as the file drew it (`given`).
 fn tied(ty: &str, given: Option<&SpanGiven>) -> String {
     let mut t = format!("<tied type=\"{ty}\"/>");
+    if let Some(l) = given.and_then(|g| g.line_type) {
+        set_attr(&mut t, "tied", "line-type", l);
+    }
     if let Some(o) = given.and_then(|g| g.orientation) {
         set_attr(&mut t, "tied", "orientation", o.orientation());
     }
@@ -1285,6 +1399,9 @@ fn tie_given<'a>(
 fn slur(ty: &str, sp: &Span, given: Option<&SpanGiven>) -> String {
     let number = given.and_then(|g| g.number).unwrap_or(sp.number);
     let mut t = format!("<slur type=\"{ty}\" number=\"{number}\"/>");
+    if let Some(l) = given.and_then(|g| g.line_type) {
+        set_attr(&mut t, "slur", "line-type", l);
+    }
     if let Some(o) = given.and_then(|g| g.side) {
         set_attr(&mut t, "slur", "placement", o.placement());
     }
@@ -1404,6 +1521,9 @@ pub(crate) fn write_note(
         let p = sounding.as_ref();
         let mut s = String::from("      <note>");
         if let Some(g) = given {
+            if g.rest_hidden {
+                set_attr(&mut s, "note", "print-object", "no");
+            }
             if let Some(Some(id)) = g.ids.get(k) {
                 set_attr(&mut s, "note", "id", &esc(id));
             }
@@ -1432,7 +1552,9 @@ pub(crate) fn write_note(
             }
             s.push_str(&grace);
         }
-        if ev.silent {
+        // (a cue note's pitch is not played: the note's, or its own in a chord)
+        let silent = written.map_or(ev.silent, |w| w.drawn.silent.unwrap_or(ev.silent));
+        if silent {
             s.push_str("<cue/>");
         }
         if k > 0 {
@@ -1483,11 +1605,15 @@ pub(crate) fn write_note(
             ),
             None => (false, false),
         };
-        // (a cue note does not sound, so it has the tie's curve and not its sound)
-        if tie_stop && !ev.silent {
+        // how the file drew the ties' ends, where it drew them otherwise
+        let stop_given = tie_given(doc, n, *written, false).filter(|_| tie_stop);
+        let start_given = tie_given(doc, n, *written, true).filter(|_| tie_start);
+        // (a cue note does not sound, so it has the tie's curve and not its sound; nor a tie
+        // whose file leaves its sound out)
+        if tie_stop && !silent && !stop_given.is_some_and(|g| g.tie_unsounded.1) {
             s.push_str("<tie type=\"stop\"/>");
         }
-        if tie_start && !ev.silent {
+        if tie_start && !silent && !start_given.is_some_and(|g| g.tie_unsounded.0) {
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's
@@ -1507,9 +1633,11 @@ pub(crate) fn write_note(
                 .unwrap_or(own);
             let _ = write!(s, "<instrument id=\"{}\"/>", drum.1);
         }
+        // (a chord's pitch's head drawn otherwise than its note's)
+        let drawn = written.map(|w| w.drawn).unwrap_or_default();
         let size = if given.is_some_and(|g| g.grace_cue) {
             " size=\"grace-cue\""
-        } else if ev.cue {
+        } else if drawn.cue.unwrap_or(ev.cue) {
             " size=\"cue\""
         } else {
             ""
@@ -1559,14 +1687,21 @@ pub(crate) fn write_note(
             }
         }
         let artificial = ev.articulations.iter().any(|a| a == "harmonic:artificial");
-        let filled = match ev.head_fill {
+        let fill = drawn.fill.or(ev.head_fill);
+        let filled = match fill {
             Some(true) => " filled=\"yes\"",
             Some(false) => " filled=\"no\"",
             None => "",
         };
-        if let (Some(h), Some(_)) = (ev.notehead, p) {
+        let filled = if drawn.parentheses {
+            format!(" parentheses=\"yes\"{filled}")
+        } else {
+            filled.to_owned()
+        };
+        let head = drawn.head.or(ev.notehead).filter(|h| *h != "normal");
+        if let (Some(h), Some(_)) = (head, p) {
             let _ = write!(s, "<notehead{filled}>{h}</notehead>");
-        } else if ev.head_fill.is_some() && p.is_some() {
+        } else if (fill.is_some() || drawn.parentheses || drawn.head.is_some()) && p.is_some() {
             let _ = write!(s, "<notehead{filled}>normal</notehead>");
         } else if artificial && k == 1 {
             // the note touched is printed as a diamond
@@ -1588,11 +1723,11 @@ pub(crate) fn write_note(
         }
         // notations
         let mut no = String::new();
-        if tie_stop {
-            no.push_str(&tied("stop", tie_given(doc, n, *written, false)));
+        if tie_stop && !stop_given.is_some_and(|g| g.tie_undrawn.1) {
+            no.push_str(&tied("stop", stop_given));
         }
-        if tie_start {
-            no.push_str(&tied("start", tie_given(doc, n, *written, true)));
+        if tie_start && !start_given.is_some_and(|g| g.tie_undrawn.0) {
+            no.push_str(&tied("start", start_given));
         }
         // (left to ring: a tie's curve from each of its notes, landing on none)
         if p.is_some() && ev.articulations.iter().any(|a| a == "let-ring") {
@@ -2012,6 +2147,7 @@ mod given_tests {
                     per: 120.0,
                     quarters: 120.0,
                     shown: true,
+                    mark: Default::default(),
                 }),
             ),
         ];
