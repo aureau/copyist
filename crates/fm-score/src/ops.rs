@@ -394,15 +394,8 @@ impl Edit<'_> {
                 listed.insert(b);
                 continue;
             }
-            if !fits(&d, p, b, settled.divisions) {
-                let number = d.bars[b].number;
-                let said = format!(
-                    "bar {number} would need finer divisions than its file's {}",
-                    settled.divisions
-                );
-                return Err(refused(Refused::Divisions, said).bar(number));
-            }
-            let text = measure_text(&d, p, b, settled.divisions)?;
+            let k = divisions_into(&d, p, b).unwrap_or(settled.whole);
+            let text = measure_text(&d, p, b, k)?;
             if source_bytes(score, p, b).as_deref() == Some(text.as_str()) {
                 d.clear_anew(p, b);
                 continue;
@@ -564,7 +557,17 @@ fn names(s: &Score, bar: usize, vk: &VoiceKey) -> Names {
 struct Settled {
     score: Score,
     measures: Vec<(usize, usize)>,
-    divisions: i64,
+    /// The divisions of a score with no file: one value for every measure.
+    whole: i64,
+}
+
+impl Settled {
+    /// The divisions part `p`'s measure of bar `b` is written into: for a score read from a
+    /// file, those in force there in the file (a measure whose lengths need finer ones is
+    /// written in its own, and closes stating these again); else the whole score's.
+    fn divisions(&self, s: &Score, p: usize, b: usize) -> i64 {
+        divisions_into(s, p, b).unwrap_or(self.whole)
+    }
 }
 
 fn settle(before: &Score, draft: &Score, rec: &Record) -> Result<Settled> {
@@ -599,26 +602,27 @@ fn settle(before: &Score, draft: &Score, rec: &Record) -> Result<Settled> {
             }
         }
     }
-    let divisions = match source_divisions(&d) {
-        Some(k) => k,
-        None => crate::lcm(
-            crate::musicxml::divisions(before),
-            crate::musicxml::divisions(&d),
-        ),
+    let whole = crate::lcm(
+        crate::musicxml::divisions(before),
+        crate::musicxml::divisions(&d),
+    );
+    let mut settled = Settled {
+        score: d,
+        measures: Vec::new(),
+        whole,
     };
+    let d = &settled.score;
     let mut measures = Vec::new();
     for &b in candidates.iter().filter(|&&b| b < d.bars.len()) {
         for p in 0..d.parts.len() {
-            if measure_text(before, p, b, divisions)? != measure_text(&d, p, b, divisions)? {
+            let k = settled.divisions(d, p, b);
+            if measure_text(before, p, b, k)? != measure_text(d, p, b, k)? {
                 measures.push((p, b));
             }
         }
     }
-    Ok(Settled {
-        score: d,
-        measures,
-        divisions,
-    })
+    settled.measures = measures;
+    Ok(settled)
 }
 
 /// Part `p`'s measure of bar `b` as the writer gives it, in `divisions`.
@@ -626,20 +630,6 @@ fn measure_text(s: &Score, p: usize, b: usize, divisions: i64) -> Result<String>
     let mut x = String::new();
     crate::musicxml::write_measure(&mut x, s, p, b, divisions)?;
     Ok(x)
-}
-
-/// Whether every note of part `p`'s measure of bar `b` starts and lasts a whole number of
-/// `divisions`.
-fn fits(s: &Score, p: usize, b: usize, divisions: i64) -> bool {
-    s.parts[p].voices_placed(b).all(|(_, items)| {
-        items.iter().all(|it| match it {
-            Item::Note(n) => {
-                let ev = &s.notes[*n];
-                divisions % ev.onset.d() == 0 && divisions % ev.dur.d() == 0
-            }
-            Item::Dir(_) => true,
-        })
-    })
 }
 
 #[cfg(feature = "read")]
@@ -650,12 +640,15 @@ fn has_source(s: &Score) -> bool {
 fn has_source(_: &Score) -> bool {
     false
 }
+/// The divisions in force where part `p`'s measure of bar `b` stands in the file read (what
+/// `splice` writes it into, and `check_measure` checks it in).
 #[cfg(feature = "read")]
-fn source_divisions(s: &Score) -> Option<i64> {
-    s.source().and_then(|x| x.divisions())
+fn divisions_into(s: &Score, p: usize, b: usize) -> Option<i64> {
+    let src = s.source()?;
+    Some(src.divisions_into(p, b).unwrap_or(1))
 }
 #[cfg(not(feature = "read"))]
-fn source_divisions(_: &Score) -> Option<i64> {
+fn divisions_into(_: &Score, _: usize, _: usize) -> Option<i64> {
     None
 }
 #[cfg(feature = "read")]
