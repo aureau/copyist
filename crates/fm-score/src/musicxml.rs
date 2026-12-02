@@ -1523,7 +1523,7 @@ pub(crate) fn write_note(
         // time with nothing written inside a tuplet: a rest that is not printed, which has
         // the tuplet's ratio and may be an end of its bracket (a <forward> has neither, and a
         // tuplet short of its members is read as another rhythm)
-        Kind::Space if !ev.tuplets.is_empty() => {
+        Kind::Space if !ev.tuplets.is_empty() && !given.is_some_and(|g| g.forward) => {
             let marks = tuplet_marks(ev);
             let notations = if marks.is_empty() {
                 String::new()
@@ -1684,7 +1684,7 @@ pub(crate) fn write_note(
             ""
         };
         let _ = write!(s, "<voice>{voice}</voice>");
-        if !bar_rest {
+        if !bar_rest && !given.is_some_and(|g| g.type_unwritten) {
             let _ = write!(s, "<type{size}>{}</type>", type_name(ev.base));
             for _ in 0..ev.dots {
                 s.push_str("<dot/>");

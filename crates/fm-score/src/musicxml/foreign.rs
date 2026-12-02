@@ -248,6 +248,9 @@ struct Foreign {
     ranges: BTreeMap<EventId, Vec<Range<u32>>>,
     /// Each part's MIDI program stated or not.
     programs: Vec<bool>,
+    /// Each part played as percussion by its instruments: MIDI channel 10, or a
+    /// `<midi-unpitched>` (whatever its clef).
+    percussion: Vec<bool>,
     totals: BTreeMap<(usize, usize, (u8, u8)), Q>,
     /// What the file drew for a slur: (the seq of the note of its end, a start, the drawing).
     span_given: Vec<(usize, bool, SpanGiven)>,
@@ -311,6 +314,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         notes_at: BTreeMap::new(),
         ranges: BTreeMap::new(),
         programs: Vec::new(),
+        percussion: Vec::new(),
         totals: BTreeMap::new(),
         span_given: Vec::new(),
         tie_drawn: BTreeMap::new(),
@@ -475,6 +479,11 @@ impl Foreign {
             }
             self.programs
                 .push(midi.is_some_and(|m| m.program.is_some()));
+            self.percussion.push(sp.is_some_and(|s| {
+                s.midi
+                    .iter()
+                    .any(|m| m.channel == Some(10) || m.unpitched.is_some())
+            }));
             self.score.parts.push(Part {
                 id: format!("P{}", pi + 1),
                 name: sp.map(|s| s.name.clone()).unwrap_or_default(),
@@ -681,13 +690,18 @@ impl Foreign {
                 };
                 let mut line = Vec::new();
                 let mut pos = Q::ZERO;
+                let mut prev: Option<EventId> = None;
                 for i in seq {
                     let h = &heads[i];
                     if pos.lt(h.at) {
                         let id = self.space(sub(h.at, pos));
+                        if let Some(p) = prev {
+                            self.space_in_tuplets(id, p, h.id);
+                        }
                         line.push(Item::Note(id));
                     }
                     line.push(Item::Note(h.id));
+                    prev = Some(h.id);
                     pos = h.at.add(h.dur);
                 }
                 lines.insert((home, slot), (vtext.clone(), line, pos));
@@ -781,6 +795,32 @@ impl Foreign {
         let id = self.score.notes.len();
         self.score.notes.push(ev);
         id
+    }
+
+    /// A space between two notes of a tuplet (a `<forward>` inside its bracket) is in it: the
+    /// tuplets the note before leaves open and the note after goes on in, its value the one
+    /// it lasts in them.
+    fn space_in_tuplets(&mut self, space: EventId, before: EventId, after: EventId) {
+        let open = self.score.notes[before].tuplets.iter().take_while(|t| !t.3);
+        let going = self.score.notes[after].tuplets.iter().take_while(|t| !t.2);
+        let shared: Vec<(u32, u32, bool, bool)> = open
+            .zip(going)
+            .take_while(|(a, b)| (a.0, a.1) == (b.0, b.1))
+            .map(|(a, _)| (a.0, a.1, false, false))
+            .collect();
+        if shared.is_empty() {
+            return;
+        }
+        let ev = &self.score.notes[space];
+        let value = shared
+            .iter()
+            .fold(ev.dur, |d, t| d.mul(Q::new(t.0 as i64, t.1 as i64)));
+        if let Some((b, dots)) = spell(value) {
+            let ev = &mut self.score.notes[space];
+            (ev.base, ev.dots, ev.scale) = (b, dots, None);
+            ev.tuplets = shared;
+            self.score.given.entry(space).or_default().forward = true;
+        }
     }
 
     /// A mark put in a line of its staff at its time.
@@ -1468,11 +1508,15 @@ impl Foreign {
             None if kind == Kind::BarRest => {
                 (ev.base, ev.dots) = st.value.unwrap_or((1, 0));
             }
-            None => {
-                if kind != Kind::Space {
+            // (the value its duration lasts, out of a tuplet: drawn so, written with no type)
+            None if kind != Kind::Space => {
+                if n.time_modification.is_none() && crate::derive::spell(dur).is_some() {
+                    given.type_unwritten = true;
+                } else {
                     self.gap(pi, bi, "note with no type");
                 }
             }
+            None => {}
         }
         if ev.base == 0 || (n.kind.is_none() && kind != Kind::BarRest) {
             match spell(dur) {
@@ -2762,8 +2806,24 @@ impl Foreign {
                 for (pi, id) in ids.iter().enumerate() {
                     let staves = self.score.parts[pi].staves;
                     let first = self.frames[pi][0].clefs.first().copied().flatten();
-                    let drums = first.is_some_and(|c| c.sign == "percussion");
+                    let clef_drums = first.is_some_and(|c| c.sign == "percussion");
+                    // (played as drums by its instruments, under another clef: the clefs the
+                    // file implies are said, not the percussion clef `drums` implies)
+                    let drums = clef_drums || self.percussion[pi];
                     self.score.parts[pi].drums = drums;
+                    if drums && !clef_drums {
+                        for st in 1..=staves {
+                            if self.frames[pi][0].clefs[st as usize - 1].is_none() {
+                                let implied = if staves > 1 && st == 2 {
+                                    "bass"
+                                } else {
+                                    "treble"
+                                };
+                                let c = crate::tables::clef_named(implied).expect("a clef");
+                                self.score.clefs.push((id.clone(), st, c));
+                            }
+                        }
+                    }
                     for st in 1..=staves {
                         let default = if drums {
                             "percussion"
@@ -3984,6 +4044,8 @@ impl Foreign {
                 && g.hidden_lyrics.is_empty()
                 && g.grace.is_none()
                 && !g.grace_cue
+                && !g.type_unwritten
+                && !g.forward
                 && g.time_modification.is_none()
                 && g.syllabic.is_empty()
                 && g.apostrophes.is_empty()
@@ -4466,6 +4528,75 @@ mod tests {
         fn p2_alone() -> String {
             "<note><rest/><duration>4</duration><voice>1</voice><type>half</type></note><direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>100</per-minute></metronome></direction-type></direction><note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>".to_owned()
         }
+    }
+
+    /// A part on MIDI channel 10 under a treble clef is drums, its notes pitched: played on
+    /// the drums' channel by their pitches, written back as they are.
+    #[test]
+    fn a_part_on_the_drums_channel_is_drums_under_its_own_clef() {
+        let x = file(&[&whole('C')]).replace(
+            "<part-name>Part 1</part-name>",
+            "<part-name>Part 1</part-name><midi-instrument id=\"P1-I1\"><midi-channel>10</midi-channel><midi-program>1</midi-program></midi-instrument>",
+        );
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert!(s.parts[0].drums);
+        assert!(s.clefs.iter().any(|c| c.2.sign == "G"), "{:?}", s.clefs);
+        s.parts[0].measures[0].anew = true;
+        let w = splice::write(&s).expect("written");
+        assert!(
+            w.contains("<pitch><step>C</step><octave>4</octave></pitch>"),
+            "{w}"
+        );
+        // (no clef stated: the treble the file implies, not the percussion clef)
+        let x = x.replace("<clef><sign>G</sign><line>2</line></clef>", "");
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert!(s.parts[0].drums && s.clefs.iter().any(|c| c.2.sign == "G"));
+    }
+
+    /// A note with no `<type>` is the value its duration lasts, and is written with none.
+    #[test]
+    fn a_note_with_no_type_is_the_value_it_lasts() {
+        let x = file(&[&format!(
+            "{}{}",
+            note('C', 4, 6, "half", "<dot/>").replace("<type>half</type><dot/>", ""),
+            note('D', 4, 2, "quarter", "")
+        )]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.given.values().filter(|g| g.type_unwritten).count(), 1);
+        s.parts[0].measures[0].anew = true;
+        let w = splice::write(&s).expect("written");
+        assert_eq!(w.matches("<type>").count(), 1, "{w}");
+        assert!(w.contains("<duration>6</duration>"), "{w}");
+    }
+
+    /// A `<forward>` between two notes of a tuplet is a space in it: one tuplet, as the file's.
+    #[test]
+    fn a_forward_inside_a_tuplet_is_a_space_in_it() {
+        let tm = "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>";
+        let start = format!("{tm}<notations><tuplet type=\"start\" bracket=\"yes\"/></notations>");
+        let stop = format!("{tm}<notations><tuplet type=\"stop\"/></notations>");
+        // (divisions 6: a triplet eighth lasts 2)
+        let x = file(&[&format!(
+            "{}<forward><duration>2</duration></forward>{}{}",
+            note('F', 4, 2, "eighth", &start),
+            note('F', 4, 2, "eighth", &stop),
+            note('C', 4, 18, "half", "<dot/>"),
+        )])
+        .replace("<divisions>2</divisions>", "<divisions>6</divisions>");
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("3:2{ f4/8 s f4 }"), "{text}");
+        s.parts[0].measures[0].anew = true;
+        let w = splice::write(&s).expect("written");
+        assert_eq!(w.matches("<tuplet type=\"start\"").count(), 1, "{w}");
+        assert!(
+            w.contains("<forward><duration>2</duration><voice>1</voice></forward>"),
+            "{w}"
+        );
     }
 
     #[test]

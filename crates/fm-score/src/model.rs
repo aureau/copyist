@@ -1426,6 +1426,12 @@ pub struct Given {
     pub grace: Option<GraceGiven>,
     /// A grace note drawn at a cue's grace size (`size="grace-cue"`).
     pub grace_cue: bool,
+    /// A note the file writes with no `<type>`: its value is the one its duration lasts, and
+    /// the writer writes none.
+    pub type_unwritten: bool,
+    /// A space in a tuplet the file writes as a `<forward>` (no ratio, no end of a bracket),
+    /// not as the rest not printed the writer writes.
+    pub forward: bool,
     /// The `<time-modification>` as the file writes it, where that is not the writer's (the
     /// ratio of its tuplets in lowest terms): MuseScore's sextuplet is `6:4`; `Some(None)`
     /// none, where its tuplets' ratios come to 1:1 (a bracket drawn over notes of their own
