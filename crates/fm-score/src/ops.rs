@@ -16,6 +16,7 @@
 //! before. A measure that is its file's bytes again (an edit undone) is its bytes again.
 
 mod find;
+mod given;
 mod joins;
 mod notes;
 mod replace;
@@ -276,6 +277,22 @@ pub enum Lost {
         verse: u32,
         text: String,
     },
+    /// A given hint (what the file read drew where the writer would draw otherwise) the edit
+    /// drops (`docs/design/score-model.md`, section 5, "Given hints in an edited bar"): the bar
+    /// it was in, what it was on, and which hint.
+    Hint {
+        bar: usize,
+        of: HintOf,
+        what: &'static str,
+    },
+}
+
+/// What a given hint is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintOf {
+    Event(EventId),
+    Mark(MarkId),
+    Span(SpanId),
 }
 
 /// A draft of a score's edit ([`Score::edit`]).
@@ -352,17 +369,22 @@ impl Edit<'_> {
     }
 
     /// What the draft drops that was there: spans whose end went away, syllables whose note
-    /// did.
+    /// did, and the given hints the edit drops (the hints of a note deleted among them).
     pub fn loses(&self) -> Vec<Lost> {
-        self.rec
+        let mut lost: Vec<Lost> = self
+            .rec
             .lost
             .iter()
             .filter(|l| match l {
                 Lost::Span { span, .. } => self.draft.spans.get(*span).is_none(),
-                Lost::Syllable { .. } => true,
+                Lost::Syllable { .. } | Lost::Hint { .. } => true,
             })
             .cloned()
-            .collect()
+            .collect();
+        if let Ok(s) = settle(self.score, &self.draft, &self.rec) {
+            lost.extend(s.lost);
+        }
+        lost
     }
 
     /// The draft put in place: derived, its spans numbered, the measures it reached marked to
@@ -559,6 +581,8 @@ struct Settled {
     measures: Vec<(usize, usize)>,
     /// The divisions of a score with no file: one value for every measure.
     whole: i64,
+    /// The given hints the draft drops.
+    lost: Vec<Lost>,
 }
 
 impl Settled {
@@ -589,6 +613,8 @@ fn settle(before: &Score, draft: &Score, rec: &Record) -> Result<Settled> {
     } else {
         derive::number_spans(&mut d)?;
     }
+    // the given hints an edit drops, by the rules of section 5
+    let lost = given::settle(before, &mut d);
     // a span whose number changed is written anew at both ends
     let numbers: BTreeMap<SpanId, u8> = before
         .spans
@@ -610,6 +636,7 @@ fn settle(before: &Score, draft: &Score, rec: &Record) -> Result<Settled> {
         score: d,
         measures: Vec::new(),
         whole,
+        lost,
     };
     let d = &settled.score;
     let mut measures = Vec::new();

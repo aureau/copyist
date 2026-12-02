@@ -308,6 +308,9 @@ pub struct Measure {
     /// No longer its bytes in [`Score::source`]: an edit reached it, and it is written anew.
     /// False when read.
     pub anew: bool,
+    /// What the file read drew for the measure where the writer would draw otherwise
+    /// ([`MeasureGiven`]). None for a score from `.fmn`.
+    pub given: Option<Box<MeasureGiven>>,
 }
 
 impl Measure {
@@ -746,6 +749,24 @@ impl Spans {
     pub fn on_mark(&self, id: MarkId) -> Option<SpanId> {
         self.marks.get(&id).map(|&i| self.ids[i])
     }
+    /// The spans of a kind that start on a note, with their names, in the order paired.
+    pub fn starting_ids(
+        &self,
+        note: usize,
+        kind: SpanKind,
+    ) -> impl Iterator<Item = (SpanId, &Span)> {
+        let at = self.starts.get(&note).map_or(&[][..], Vec::as_slice);
+        at.iter()
+            .map(|&i| (self.ids[i], &self.list[i]))
+            .filter(move |s| s.1.kind == kind)
+    }
+    /// The spans of a kind that end on a note, with their names, in the order paired.
+    pub fn ending_ids(&self, note: usize, kind: SpanKind) -> impl Iterator<Item = (SpanId, &Span)> {
+        let at = self.ends.get(&note).map_or(&[][..], Vec::as_slice);
+        at.iter()
+            .map(|&i| (self.ids[i], &self.list[i]))
+            .filter(move |s| s.1.kind == kind)
+    }
     /// The spans of a kind that start on a note, in the order paired.
     pub fn starting(&self, note: usize, kind: SpanKind) -> impl Iterator<Item = &Span> {
         let at = self.starts.get(&note).map_or(&[][..], Vec::as_slice);
@@ -899,6 +920,15 @@ pub struct Score {
     /// ([`crate::musicxml::splice`]). A score parsed from `.fmn` has none.
     #[cfg(feature = "read")]
     pub(crate) source: Option<Box<crate::musicxml::source::Source>>,
+    /// The given layer (`docs/design/score-model.md`, section 1, "The layers"): what a file
+    /// read drew for a note, a rest or a chord where the derivation would draw otherwise, by
+    /// its id. Sparse: an event the file drew as the rule does has none. Empty for a score
+    /// from `.fmn`.
+    pub given: BTreeMap<EventId, Given>,
+    /// The same for a direction (a mark in a voice's line), by its id.
+    pub given_marks: BTreeMap<MarkId, MarkGiven>,
+    /// The same for a span, by its id.
+    pub given_spans: BTreeMap<SpanId, SpanGiven>,
 }
 
 /// Why a measure may not be written anew.
@@ -1074,3 +1104,320 @@ pub struct Bpm {
 
 /// A tempo mark: its words as printed, and its number.
 pub type Tempo = (String, Option<Bpm>);
+
+// ---- the given layer ----
+//
+// What an imported file drew where the derivation would draw otherwise, or a playback choice
+// beside something the model says (`docs/design/score-model.md`, section 1, "The layers" and
+// the four lists; section 5, "Given hints in an edited bar"). Typed, never text of XML: each
+// hint is a drawing choice for something the model says, so it has a field. The writer writes
+// a hint where there is one and the derived thing where there is none; an edit drops a hint by
+// the rules of section 5 (`ops`), and `ops::Edit::loses` says which.
+
+/// A stem as a file draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stem {
+    Up,
+    Down,
+    /// No stem (`<stem>none</stem>`).
+    None,
+    /// Up and down (`<stem>double</stem>`).
+    Double,
+}
+
+impl Stem {
+    /// As MusicXML's `<stem>` says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stem::Up => "up",
+            Stem::Down => "down",
+            Stem::None => "none",
+            Stem::Double => "double",
+        }
+    }
+}
+
+/// Above or below (MusicXML's `placement`; for a slur's or a tie's curve, its `orientation`,
+/// over or under).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Above,
+    Below,
+}
+
+impl Side {
+    pub fn placement(self) -> &'static str {
+        match self {
+            Side::Above => "above",
+            Side::Below => "below",
+        }
+    }
+    pub fn orientation(self) -> &'static str {
+        match self {
+            Side::Above => "over",
+            Side::Below => "under",
+        }
+    }
+}
+
+/// What a tuplet's number shows (MusicXML's `show-number`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowNumber {
+    Actual,
+    Both,
+    None,
+}
+
+impl ShowNumber {
+    pub fn name(self) -> &'static str {
+        match self {
+            ShowNumber::Actual => "actual",
+            ShowNumber::Both => "both",
+            ShowNumber::None => "none",
+        }
+    }
+}
+
+/// How a file draws a tuplet an event starts, where that is not what the writer draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TupletShown {
+    /// Which of the event's tuplets (`NoteEv::tuplets`, outermost first).
+    pub level: u8,
+    /// The number shown; `None` leaves the writer's.
+    pub number: Option<ShowNumber>,
+    /// The bracket drawn (`Some(true)`) or not (`Some(false)`); `None` leaves the writer's.
+    pub bracket: Option<bool>,
+}
+
+/// A fermata's shape (MusicXML's fermata text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FermataShape {
+    Normal,
+    Angled,
+    Square,
+    DoubleAngled,
+    DoubleSquare,
+    DoubleDot,
+    HalfCurve,
+    Curlew,
+}
+
+impl FermataShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            FermataShape::Normal => "normal",
+            FermataShape::Angled => "angled",
+            FermataShape::Square => "square",
+            FermataShape::DoubleAngled => "double-angled",
+            FermataShape::DoubleSquare => "double-square",
+            FermataShape::DoubleDot => "double-dot",
+            FermataShape::HalfCurve => "half-curve",
+            FermataShape::Curlew => "curlew",
+        }
+    }
+}
+
+/// A fermata as a file draws it, beyond what `.fmn` says: inverted (under the note) or not,
+/// and its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FermataGiven {
+    pub inverted: bool,
+    pub shape: Option<FermataShape>,
+}
+
+/// A breath mark's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreathShape {
+    Comma,
+    Tick,
+    Upbow,
+    Salzedo,
+}
+
+impl BreathShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            BreathShape::Comma => "comma",
+            BreathShape::Tick => "tick",
+            BreathShape::Upbow => "upbow",
+            BreathShape::Salzedo => "salzedo",
+        }
+    }
+}
+
+/// A caesura's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaesuraShape {
+    Normal,
+    Thick,
+    Short,
+    Curved,
+    Single,
+}
+
+impl CaesuraShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            CaesuraShape::Normal => "normal",
+            CaesuraShape::Thick => "thick",
+            CaesuraShape::Short => "short",
+            CaesuraShape::Curved => "curved",
+            CaesuraShape::Single => "single",
+        }
+    }
+}
+
+/// An accidental drawn as a natural with a sharp or a flat after it (`natural-sharp`,
+/// `natural-flat`), where the writer draws the sharp or the flat alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NaturalWith {
+    Sharp,
+    Flat,
+}
+
+/// A grace note's timing as a file states it, where the model does not say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GraceGiven {
+    /// The share of the next note's time it takes, in percent (`steal-time-following`).
+    pub steal_following: Option<u32>,
+    /// The time it takes when played, where it takes time of its own (`make-time`), in
+    /// quarters.
+    pub make_time: Option<Q>,
+}
+
+/// What a file drew for a note, a chord or a rest where the derivation draws otherwise, or a
+/// playback choice beside what the model says of it (`Score::given`, by the event's id).
+/// Every field is `None` (or empty, or false) where the file draws as the writer does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Given {
+    /// The stem as the file has it, where the rule gives another.
+    pub stem: Option<Stem>,
+    /// The beams as the file has them, by level (empty: no beam, where the rule beams), where
+    /// the rule groups otherwise and that is not a hand's `[ ]` (`NoteEv::manual_beam`).
+    pub beams: Option<Vec<BeamMark>>,
+    /// Each pitch's `<note id>` (one for a rest), in the order of `Kind::Pitches`.
+    pub ids: Vec<Option<String>>,
+    /// The file's `<voice>` text, where it is not the writer's `(staff-1)*4+voice`.
+    pub voice: Option<String>,
+    /// A rest's height on the staff (`display-step`, `display-octave`).
+    pub rest_at: Option<(char, i8)>,
+    /// How the tuplets it starts are drawn.
+    pub tuplets: Vec<TupletShown>,
+    /// The side of an articulation, an ornament or a technical mark (`fingering` too), by its
+    /// element's name, where the file states one the writer would not.
+    pub sides: Vec<(String, Side)>,
+    /// A fermata's inversion and shape beyond what `.fmn` says.
+    pub fermata: Option<FermataGiven>,
+    /// A breath mark's shape.
+    pub breath: Option<BreathShape>,
+    /// A caesura's shape.
+    pub caesura: Option<CaesuraShape>,
+    /// Each pitch's `<instrument id>`, where the file names one the writer would not.
+    pub instruments: Vec<Option<String>>,
+    /// The note's own loudness and that at its end, in percent of the default (`dynamics`,
+    /// `end-dynamics`).
+    pub dynamics: Option<f64>,
+    pub end_dynamics: Option<f64>,
+    /// Each pitch's accidental drawn as a natural with a sharp or flat after it.
+    pub naturals: Vec<Option<NaturalWith>>,
+    /// The verses whose syllable on it is not printed (`print-object="no"`).
+    pub hidden_lyrics: Vec<u32>,
+    /// A grace note's timing the model does not say.
+    pub grace: Option<GraceGiven>,
+    /// A grace note drawn at a cue's grace size (`size="grace-cue"`).
+    pub grace_cue: bool,
+}
+
+/// A pedal mark drawn other than the writer draws it: with a line (`line`), and its sign shown
+/// or not (`sign`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PedalDrawn {
+    pub line: bool,
+    pub sign: Option<bool>,
+}
+
+/// What a file drew for a direction (a mark in a voice's line) where the writer draws
+/// otherwise, or a playback choice beside it (`Score::given_marks`, by the mark's id).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MarkGiven {
+    /// Above or below the staff, where the writer places it otherwise.
+    pub side: Option<Side>,
+    /// The direction's `<offset>` from where it stands, in quarters, and whether it moves the
+    /// sound too (`sound="yes"`).
+    pub offset: Option<(Q, bool)>,
+    /// `<sound dynamics>` beside a dynamic: its loudness in percent.
+    pub sound_dynamics: Option<f64>,
+    /// A pedal drawn with a line, or its sign shown or hidden.
+    pub pedal: Option<PedalDrawn>,
+    /// A hairpin from or to nothing (`niente`).
+    pub niente: bool,
+    /// `<sound tempo>` beside a tempo whose printed number differs: quarters a minute.
+    pub sound_tempo: Option<f64>,
+    /// The file's `<voice>` text, where it is not the writer's.
+    pub voice: Option<String>,
+}
+
+/// A key, a time or a clef: which of a measure's signs a hint is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sign {
+    Key,
+    Time,
+    Clef,
+}
+
+/// A sound with nothing printed, at a place in a measure: what the player reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SoundGiven {
+    /// Quarters a minute.
+    Tempo(f64),
+    /// Loudness in percent of the default.
+    Dynamics(f64),
+    /// Swing: the first and second of a pair as a ratio (2:1), or straight (`None`).
+    Swing(Option<(u32, u32)>),
+}
+
+/// A staff hidden, shown again, or drawn at another size from this bar on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StaffDrawn {
+    Hidden,
+    Shown,
+    /// Its size in percent of the usual.
+    Size(f64),
+}
+
+/// What a file drew for a part's measure where the writer draws otherwise
+/// (`Measure::given`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeasureGiven {
+    /// The file's own measure `number` text, where it is not the frame's.
+    pub number: Option<String>,
+    /// `implicit` as the file says it, where the model derives otherwise.
+    pub implicit: Option<bool>,
+    /// The key, time and clef signs not printed (`print-object="no"`), by staff (`None`: the
+    /// part's, unnumbered).
+    pub hidden: Vec<(Sign, Option<u8>)>,
+    /// A backward repeat's `times`, where the writer says another.
+    pub repeat_times: Option<u32>,
+    /// An ending's printed text, where it is not the writer's ("1.").
+    pub ending_text: Option<String>,
+    /// The ending's bracket not printed.
+    pub ending_hidden: bool,
+    /// The ending closed with a hook (`stop`, `Some(true)`) or left open (`discontinue`,
+    /// `Some(false)`), where the writer draws the other.
+    pub ending_hook: Option<bool>,
+    /// Sounds with nothing printed, at their onsets in the measure.
+    pub sounds: Vec<(Q, SoundGiven)>,
+    /// A staff hidden or drawn at another size from this bar on.
+    pub staves: Vec<(u8, StaffDrawn)>,
+}
+
+/// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpanGiven {
+    /// The file's own number for it.
+    pub number: Option<u8>,
+    /// Its placement (above or below the notes).
+    pub side: Option<Side>,
+    /// Its curve's orientation (over or under).
+    pub orientation: Option<Side>,
+}
