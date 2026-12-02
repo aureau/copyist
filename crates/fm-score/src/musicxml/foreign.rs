@@ -744,6 +744,18 @@ impl Foreign {
                         break;
                     }
                 }
+                // (but the staff its number names, MuseScore's and the writer's 1 to 4 on the
+                // first, 5 to 8 on the second: a voice drawn mostly or wholly on the other
+                // staff is still its own staff's)
+                let named = v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| *v >= 1)
+                    .map(|v| (v - 1) / 4 + 1)
+                    .filter(|s| *s <= staves);
+                if let Some(s) = named {
+                    home = s;
+                }
                 (home.clamp(1, staves), v, hs)
             })
             .collect();
@@ -3953,6 +3965,12 @@ impl Foreign {
                     if !reaches(a) {
                         continue;
                     }
+                    // (a grace note's tie is its voice's, onto its next note of the pitch:
+                    // taken before any other start)
+                    if self.grace_lands(a, z) {
+                        best = Some((i, end));
+                        break;
+                    }
                     let better = match &best {
                         None => true,
                         Some((b, eb)) => {
@@ -4203,6 +4221,40 @@ impl Foreign {
             }
         }
         None
+    }
+
+    /// Whether `a` is a grace note's tie that the parser lands on `z`: its voice's next note of
+    /// its pitch (one not a grace note) is `z`.
+    fn grace_lands(&self, a: &TieEnd, z: &TieEnd) -> bool {
+        if !a.grace || a.voice != z.voice {
+            return false;
+        }
+        let Some(&(_, bi, vk, ii)) = self.notes_at.get(&a.note) else {
+            return false;
+        };
+        for bar in bi..=z.when.bar.min(self.score.bars.len().saturating_sub(1)) {
+            let from = if bar == bi { ii + 1 } else { 0 };
+            let Some(line) = self.score.parts[a.part].measures[bar].voices.get(&vk) else {
+                continue;
+            };
+            for it in &line[from.min(line.len())..] {
+                let Item::Note(n) = it else { continue };
+                let ev = &self.score.notes[*n];
+                if ev.grace.is_some() {
+                    continue;
+                }
+                let has = match &ev.kind {
+                    Kind::Pitches(ps) => ps
+                        .iter()
+                        .any(|p| self.score.sounding_key(*n, p) == a.sounding),
+                    _ => false,
+                };
+                if has {
+                    return *n == z.note;
+                }
+            }
+        }
+        false
     }
 
     /// The next note of `a`'s voice after it that is not a grace note nor time with nothing
@@ -6437,6 +6489,24 @@ bar 1
 P.1: c5/2
 P.1/3: s/4 a3/8@2 g3/8@2
              P.2: c3/2
+",
+            // a voice drawn wholly on the other staff, going nowhere forward: its number's
+            // staff is its home
+            "part P \"Piano\" piano
+time 2/4
+bar 1
+P.1: c4/4@2 d4/4@2
+P.2: c3/2
+",
+            // a grace note's tie after its note onto its voice's next note of the pitch, beside
+            // a tie held into another voice's earlier one
+            "part P \"Piano\" piano
+time 2/4
+bar 1
+P.2: c3/4 b2/8. df3/16~~ ga:df3/16~
+bar 2
+P.2: s/4 df3/4
+P.2/2: gf2/16 df3/16 gf3/8 c3/4
 ",
         ];
         for t in texts {
