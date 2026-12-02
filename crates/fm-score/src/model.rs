@@ -1122,6 +1122,59 @@ pub struct Bpm {
     pub per: f64,
     pub quarters: f64,
     pub shown: bool,
+    /// How a printed mark reads where it is more than `base[.]=per`.
+    pub mark: MetronomeMark,
+}
+
+/// A printed metronome mark beyond a note and a number: a second dot on the beat, a note in
+/// the number's place (one note equals another: `4=/4.!`), no number at all (`4=_!`, the
+/// number being in words beside it), parentheses (`(4=72)!`). Where no number is printed,
+/// `Bpm::per` is 0 and `Bpm::quarters` the tempo played beside it, if any (`unplayed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetronomeMark {
+    /// The beat's second dot (`4..=132!`).
+    pub double_dot: bool,
+    /// What the beat equals.
+    pub equals: BeatEquals,
+    /// In parentheses.
+    pub parentheses: bool,
+    /// No tempo is played beside a mark without a number.
+    pub unplayed: bool,
+}
+
+/// What a printed beat equals: a number a minute, another note, or nothing printed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BeatEquals {
+    #[default]
+    Number,
+    /// One note equals another: the other note's value and dots (`4=/8.!`).
+    Note(u32, u8),
+    /// Nothing after the `=`: the number is in words beside it (`4=_!`).
+    Nothing,
+}
+
+impl Bpm {
+    /// The quarters a minute its printed number says, where it prints one.
+    pub fn number_quarters(&self) -> Option<f64> {
+        let dots = if self.mark.double_dot {
+            1.75
+        } else if self.dotted {
+            1.5
+        } else {
+            1.0
+        };
+        (self.mark.equals == BeatEquals::Number).then(|| self.per * (4.0 / self.base as f64 * dots))
+    }
+
+    /// The tempo played is not the printed number's, or there is a tempo played beside a mark
+    /// without a number: what `.fmn` says after the mark (`4=66! 4=72`, `4=_! 4=72`).
+    pub fn played_apart(&self) -> bool {
+        self.shown
+            && match self.number_quarters() {
+                Some(q) => (q - self.quarters).abs() > 1e-9 * q.abs().max(1.0),
+                None => !self.mark.unplayed,
+            }
+    }
 }
 
 /// A tempo mark: its words as printed, and its number.

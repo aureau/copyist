@@ -2352,7 +2352,7 @@ impl Foreign {
     fn tempo(&self, d: &xml::Direction) -> Result<(Tempo, Vec<String>), &'static str> {
         let mut words: Option<String> = None;
         let mut more: Vec<String> = Vec::new();
-        let mut shown: Option<(u32, bool, f64)> = None;
+        let mut shown: Option<(u32, u32, f64, MetronomeMark)> = None;
         for m in d.types.iter().flatten() {
             match m {
                 DirMark::Words { text, .. } => {
@@ -2367,26 +2367,43 @@ impl Foreign {
                     dots,
                     per_minute,
                     second,
+                    parentheses,
                     print_object,
-                    ..
                 } => {
-                    if second.is_some() || shown.is_some() {
+                    if shown.is_some() {
                         return Err(METRONOME_WORDS);
                     }
                     if *print_object == Some(false) {
                         return Err("metronome mark not printed");
                     }
-                    let per = per_minute
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|p| *p > 0.0 && trim_float(*p) == per_minute.trim())
-                        .ok_or(METRONOME_WORDS)?;
-                    let base = base_of(beat_unit);
-                    if base == 0 || base > 256 || *dots > 1 {
-                        return Err(METRONOME_WORDS);
-                    }
-                    shown = Some((base, *dots == 1, per));
+                    let note = |unit: &str, dots: u32| {
+                        let base = base_of(unit);
+                        (base != 0 && base <= 64 && dots <= 2).then_some(base)
+                    };
+                    let base = note(beat_unit, *dots).ok_or(METRONOME_WORDS)?;
+                    let per_minute = per_minute.trim();
+                    let (equals, per) = match second {
+                        Some((u, d)) => (
+                            BeatEquals::Note(note(u, *d).ok_or(METRONOME_WORDS)?, *d as u8),
+                            0.0,
+                        ),
+                        None if per_minute.is_empty() => (BeatEquals::Nothing, 0.0),
+                        None => (
+                            BeatEquals::Number,
+                            per_minute
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|p| *p > 0.0 && trim_float(*p) == per_minute)
+                                .ok_or(METRONOME_WORDS)?,
+                        ),
+                    };
+                    let mark = MetronomeMark {
+                        double_dot: *dots == 2,
+                        equals,
+                        parentheses: *parentheses == Some(true),
+                        unplayed: false,
+                    };
+                    shown = Some((base, *dots, per, mark));
                 }
                 _ => return Err("tempo mark with other marks"),
             }
@@ -2397,15 +2414,23 @@ impl Foreign {
             .and_then(|s| s.tempo.as_ref())
             .and_then(|t| t.parse::<f64>().ok());
         let bpm = match (shown, quarters) {
-            (Some((base, dotted, per)), q) => Some(Bpm {
+            (Some((base, dots, per, mut mark)), q) => Some(Bpm {
                 base,
-                dotted,
+                dotted: dots == 1,
                 per,
-                quarters: q.unwrap_or_else(|| {
-                    let beat = written(base, dotted as u32);
-                    per * beat.n() as f64 / beat.d() as f64
-                }),
+                quarters: match (q, mark.equals) {
+                    (Some(q), _) => q,
+                    (None, BeatEquals::Number) => {
+                        let beat = written(base, dots);
+                        per * beat.n() as f64 / beat.d() as f64
+                    }
+                    (None, _) => {
+                        mark.unplayed = true;
+                        0.0
+                    }
+                },
                 shown: true,
+                mark,
             }),
             (None, Some(q)) => Some(Bpm {
                 base: 4,
@@ -2413,6 +2438,7 @@ impl Foreign {
                 per: q,
                 quarters: q,
                 shown: false,
+                mark: MetronomeMark::default(),
             }),
             (None, None) => None,
         };
@@ -4044,13 +4070,7 @@ mod tests {
         assert_eq!(tie.end, Some(Anchor::Pitch(1, ('D', 1, 4))));
         let (text, again) = printed_again(&s);
         assert!(
-            text.contains(
-                "P1: ef4/1~=
-"
-            ) && text.contains(
-                "P1: ds4/1
-"
-            ),
+            text.contains("P1: ef4/1~=\n") && text.contains("P1: ds4/1\n"),
             "{text}"
         );
         let tie = again
@@ -4063,5 +4083,112 @@ mod tests {
         assert!(xml.contains("<accidental>sharp</accidental>"), "{xml}");
         // (written plainly, `~` onto another spelling is refused as ever)
         assert!(crate::fmn::parse(&text.replace("~=", "~")).is_err());
+    }
+    #[test]
+    fn a_metronome_mark_without_a_plain_number_is_said() {
+        let dir = |types: &str, sound: &str| {
+            format!("<direction placement=\"above\">{types}{sound}<staff>1</staff></direction>")
+        };
+        let mt = |inner: &str, parens: &str| {
+            format!("<direction-type><metronome parentheses=\"{parens}\">{inner}</metronome></direction-type>")
+        };
+        let words = |w: &str| format!("<direction-type><words>{w}</words></direction-type>");
+        // (the direction, the bar's fmn, the metronome written, the sound written)
+        let forms = [
+            (
+                dir(
+                    &format!(
+                        "{}{}{}",
+                        words("Bewegt ("),
+                        mt("<beat-unit>quarter</beat-unit><per-minute></per-minute>", "no"),
+                        words("ca 72)")
+                    ),
+                    "<sound tempo=\"72\"/>",
+                ),
+                "\\tempo:\"Bewegt (\":4=_!:4=72",
+                "<metronome><beat-unit>quarter</beat-unit><per-minute></per-minute></metronome>",
+                "<sound tempo=\"72\"/>",
+            ),
+            (
+                dir(
+                    &mt(
+                        "<beat-unit>quarter</beat-unit><beat-unit>quarter</beat-unit><beat-unit-dot/>",
+                        "yes",
+                    ),
+                    "<sound tempo=\"100\"/>",
+                ),
+                "\\tempo:(4=/4.)!:4=100",
+                "<metronome parentheses=\"yes\"><beat-unit>quarter</beat-unit><beat-unit>quarter</beat-unit><beat-unit-dot/></metronome>",
+                "<sound tempo=\"100\"/>",
+            ),
+            (
+                dir(
+                    &mt(
+                        "<beat-unit>quarter</beat-unit><beat-unit-dot/><beat-unit-dot/><per-minute>132</per-minute>",
+                        "yes",
+                    ),
+                    "",
+                ),
+                "\\tempo:(4..=132)!",
+                "<metronome parentheses=\"yes\"><beat-unit>quarter</beat-unit><beat-unit-dot/><beat-unit-dot/><per-minute>132</per-minute></metronome>",
+                "<sound tempo=\"231\"/>",
+            ),
+            (
+                dir(
+                    &mt(
+                        "<beat-unit>half</beat-unit><beat-unit>quarter</beat-unit>",
+                        "no",
+                    ),
+                    "",
+                ),
+                "\\tempo:2=/4!",
+                "<metronome><beat-unit>half</beat-unit><beat-unit>quarter</beat-unit></metronome>",
+                "",
+            ),
+        ];
+        for (d, fmn, metronome, sound) in &forms {
+            let half = |c: char| note(c, 4, 4, "half", "");
+            let x = file(&[&whole('C'), &format!("{}{d}{}", half('C'), half('D'))]);
+            // (mid-bar, so it is the bar's mark, not its frame's)
+            let (s, c) = read_checked(&x);
+            assert!(c.is_empty(), "{c:?}\n{d}");
+            let (text, again) = printed_again(&s);
+            assert!(text.contains(fmn), "{fmn}\n{text}");
+            let xml = crate::musicxml::write(&again).unwrap();
+            assert!(xml.contains(metronome), "{metronome}\n{xml}");
+            let bar = &xml[xml.find("<measure number=\"2\"").unwrap()..];
+            if sound.is_empty() {
+                assert!(!bar.contains("<sound tempo"), "{xml}");
+            } else {
+                assert!(bar.contains(sound), "{sound}\n{xml}");
+            }
+        }
+        // the same at the start: the frame's tempo line
+        let (d, _, metronome, _) = &forms[0];
+        let x = file(&[&format!("{d}{}", whole('C'))]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("tempo \"Bewegt (\" 4=_! 4=72\n"), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(
+            xml.contains(metronome) && xml.contains("<sound tempo=\"72\"/>"),
+            "{xml}"
+        );
+        // a mark of these forms is printed, and a tempo played beside follows a printed mark
+        let line = "tempo \"Bewegt (\" 4=_! 4=72\n";
+        for bad in ["4=_", "4=72 4=80", "(4=72)", "4=/4", "4=_! 4=72!"] {
+            let t = text.replace(line, &format!("tempo \"x\" {bad}\n"));
+            assert!(crate::fmn::parse(&t).is_err(), "{bad}");
+        }
+        // a printed number with another tempo played beside it
+        let t = text.replace(line, "tempo \"Andante\" 4=66! 4=72\n");
+        let (s, _) = crate::fmn::parse(&t).expect("parsed");
+        let xml = crate::musicxml::write(&s).unwrap();
+        assert!(
+            xml.contains("<per-minute>66</per-minute>") && xml.contains("<sound tempo=\"72\"/>")
+        );
+        let again = crate::fmn::print(&s).unwrap();
+        assert!(again.contains("tempo \"Andante\" 4=66! 4=72\n"), "{again}");
     }
 }

@@ -570,6 +570,7 @@ fn tempo_of(d: &xml::Direction) -> Option<Tempo> {
             per,
             quarters,
             shown: true,
+            mark: Default::default(),
         }),
         (None, Some(quarters)) => Some(Bpm {
             base: 4,
@@ -577,6 +578,7 @@ fn tempo_of(d: &xml::Direction) -> Option<Tempo> {
             per: quarters,
             quarters,
             shown: false,
+            mark: Default::default(),
         }),
         (None, None) => None,
         (Some(_), None) => return None,

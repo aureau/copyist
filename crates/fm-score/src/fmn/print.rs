@@ -244,19 +244,41 @@ fn head_word(h: &str) -> &str {
 /// `"Andante" 4=72`, as a `tempo` line says it.
 fn tempo_line((words, bpm): &Tempo) -> String {
     match bpm {
-        Some(b) => format!("\"{words}\" {}", bpm_text(b)),
+        Some(b) => format!("\"{words}\" {}{}", bpm_text(b), played_text(b, ' ')),
         None => format!("\"{words}\""),
     }
 }
 
 fn bpm_text(b: &Bpm) -> String {
-    format!(
-        "{}{}={}{}",
-        b.base,
-        if b.dotted { "." } else { "" },
-        b.per,
-        if b.shown { "!" } else { "" }
-    )
+    let m = b.mark;
+    let dots = if m.double_dot {
+        ".."
+    } else if b.dotted {
+        "."
+    } else {
+        ""
+    };
+    let equals = match m.equals {
+        BeatEquals::Number => b.per.to_string(),
+        BeatEquals::Note(base, dots) => format!("/{base}{}", ".".repeat(dots as usize)),
+        BeatEquals::Nothing => "_".to_owned(),
+    };
+    let mark = format!("{}{dots}={equals}", b.base);
+    let mark = if m.parentheses {
+        format!("({mark})")
+    } else {
+        mark
+    };
+    format!("{mark}{}", if b.shown { "!" } else { "" })
+}
+
+/// The tempo played beside a mark without a number, after `sep` (`4=_! 4=72`).
+fn played_text(b: &Bpm, sep: char) -> String {
+    if b.played_apart() {
+        format!("{sep}4={}", b.quarters)
+    } else {
+        String::new()
+    }
 }
 
 /// The name a voice's line goes by: `P` for a part of one staff's first voice, else `P.2` or
@@ -736,8 +758,12 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
         DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
         DirKind::Tempo(w, None) => format!("\\tempo:\"{w}\""),
-        DirKind::Tempo(w, Some(b)) if w.is_empty() => format!("\\tempo:{}", bpm_text(b)),
-        DirKind::Tempo(w, Some(b)) => format!("\\tempo:\"{w}\":{}", bpm_text(b)),
+        DirKind::Tempo(w, Some(b)) if w.is_empty() => {
+            format!("\\tempo:{}{}", bpm_text(b), played_text(b, ':'))
+        }
+        DirKind::Tempo(w, Some(b)) => {
+            format!("\\tempo:\"{w}\":{}{}", bpm_text(b), played_text(b, ':'))
+        }
         DirKind::Pedal(p) => match *p {
             "start" => "\\ped".into(),
             "change" => "\\ped^".into(),

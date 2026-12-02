@@ -652,6 +652,12 @@ tempo "Andante con moto" 4=72  # the words as printed; the number is ours,
                                # written as <sound tempo> only. A number the
                                # score prints takes `!`: `4=72!`, `4.=60!`
                                # (the metronome mark; `tempo "" 2=50!` alone)
+                               # A printed mark of another form: two dots
+                               # `4..=132!`, in parentheses `(4=72)!`, one
+                               # note equal to another `4=/4.!`, a note with
+                               # no number (it is in the words) `4=_!`. A tempo
+                               # played that the mark does not say follows
+                               # it: `4=66! 4=72`, `4=_! 4=72`
 
 bar 0 pickup                   # bars count up by one; 0 only for a pickup
                                # short: a bar shorter than its time; free: a
@@ -797,7 +803,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
-| `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both |
+| `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both; a mark of another form as the `tempo` line has it, and the tempo played beside it after a `:` (`\tempo:"Bewegt (":4=_!:4=72`, `\tempo:(4=/4.)!:4=100`) |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |
 | `\ped:discontinue` `\ped:resume` | a pedal mark left open: it ends here with no release sign printed (`Ped.` with no star after it, a pedal line broken off); and a pedal taken up again with no new press. MusicXML's `<pedal type="discontinue">` and `type="resume"`, as MuseScore writes a pedal whose end is hidden |
 | `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |

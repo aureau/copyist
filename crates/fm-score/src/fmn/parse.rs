@@ -41,10 +41,15 @@ pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
             "tempo {s:?} is not like 4=72"
         )
     })?;
+    // (a mark of another form: in parentheses, two dots, a note or nothing after the `=`)
+    let n = n.trim_end_matches('!');
+    if s.starts_with('(') || unit.ends_with("..") || n == "_" || n.starts_with('/') {
+        return other_bpm(s);
+    }
     let dotted = unit.ends_with('.');
     let base: u32 = unit.trim_end_matches('.').parse()?;
-    let shown = n.ends_with('!');
-    let per: f64 = n.trim_end_matches('!').parse()?;
+    let shown = s.ends_with('!');
+    let per: f64 = n.parse()?;
     if shown && ![1, 2, 4, 8, 16, 32, 64].contains(&base) {
         return Err(refuse!(
             Refused::Syntax(Syntax::Tempo),
@@ -59,7 +64,106 @@ pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
         per,
         quarters: per * quarters,
         shown,
+        mark: MetronomeMark::default(),
     })
+}
+
+/// A printed metronome mark of another form: `(4=72)!`, `4..=132!`, `4=/4.!`, `4=_!`.
+fn other_bpm(s: &str) -> Result<Bpm> {
+    let bad = || {
+        refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?} is not like 4=72, 4.=60!, 4..=132!, (4=72)!, 4=/4.! or 4=_!"
+        )
+    };
+    let shown = s.ends_with('!');
+    let body = s.strip_suffix('!').unwrap_or(s);
+    let (parentheses, body) = match body.strip_prefix('(') {
+        Some(b) => (true, b.strip_suffix(')').ok_or_else(bad)?),
+        None => (false, body),
+    };
+    let (unit, n) = body.split_once('=').ok_or_else(bad)?;
+    let (base, dots) = beat_unit(unit).ok_or_else(bad)?;
+    let equals = if n == "_" {
+        BeatEquals::Nothing
+    } else if let Some(u) = n.strip_prefix('/') {
+        let (b, d) = beat_unit(u).ok_or_else(bad)?;
+        BeatEquals::Note(b, d)
+    } else {
+        BeatEquals::Number
+    };
+    let per: f64 = match equals {
+        BeatEquals::Number => n.parse()?,
+        _ => 0.0,
+    };
+    let notes = [1, 2, 4, 8, 16, 32, 64];
+    let printed_only = parentheses || dots == 2 || equals != BeatEquals::Number;
+    if (shown || printed_only)
+        && (!notes.contains(&base)
+            || matches!(equals, BeatEquals::Note(b, _) if !notes.contains(&b)))
+    {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?}: a printed beat is a note, 1 2 4 8 16 32 or 64"
+        ));
+    }
+    if printed_only && !shown {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?}: a mark of this form is printed (end it with !)"
+        ));
+    }
+    // the count in quarter notes a minute, for <sound tempo>
+    let quarters = 4.0 / base as f64 * [1.0, 1.5, 1.75][dots as usize];
+    Ok(Bpm {
+        base,
+        dotted: dots == 1,
+        per,
+        quarters: per * quarters,
+        shown,
+        mark: MetronomeMark {
+            double_dot: dots == 2,
+            equals,
+            parentheses,
+            // (a tempo played beside a mark without a number follows it: `4=_! 4=72`)
+            unplayed: equals != BeatEquals::Number,
+        },
+    })
+}
+
+/// `4`, `4.`, `4..`: a beat's note and its dots.
+fn beat_unit(u: &str) -> Option<(u32, u8)> {
+    let base = u.trim_end_matches('.');
+    let dots = (u.len() - base.len()) as u8;
+    let base: u32 = base.parse().ok()?;
+    (dots <= 2).then_some((base, dots))
+}
+
+/// A printed mark and the tempo played beside it where it is not the mark's number (`4=66! 4=72`)
+/// or the mark has none (`4=_! 4=72`).
+pub(crate) fn played_beside(mut b: Bpm, played: &str) -> Result<Bpm> {
+    let p = parse_bpm(played)?;
+    if !b.shown || p.shown || p.mark != MetronomeMark::default() {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {played:?}: a tempo played beside a mark follows a printed mark (4=66! 4=72, 4=_! 4=72)"
+        ));
+    }
+    b.quarters = p.quarters;
+    b.mark.unplayed = false;
+    Ok(b)
+}
+
+/// A mark, and after `sep` the tempo played beside it (`4=_! 4=72`); a text that is not of
+/// that form is refused as a plain mark (`4=72`) is.
+fn mark_and_played(text: &str, sep: fn(char) -> bool) -> Result<Bpm> {
+    if let Some((mark, played)) = text.split_once(sep) {
+        let played = played.trim();
+        if let (Ok(b), true) = (parse_bpm(mark), played.contains('=')) {
+            return played_beside(b, played);
+        }
+    }
+    parse_bpm(text)
 }
 
 pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
@@ -68,7 +172,8 @@ pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
     let bpm = if after.is_empty() {
         None
     } else {
-        Some(parse_bpm(after)?)
+        // `4=_! 4=72`: a mark, and the tempo played beside it
+        Some(mark_and_played(after, char::is_whitespace)?)
     };
     Ok((words, bpm))
 }
@@ -963,7 +1068,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             (String::new(), Some(m))
                         };
                         match bpm {
-                            Some(b) => DirKind::Tempo(words, Some(parse_bpm(b)?)),
+                            // `\tempo:"Bewegt (":4=_!:4=72`: the tempo played beside a mark
+                            Some(b) => {
+                                DirKind::Tempo(words, Some(mark_and_played(b, |c| c == ':')?))
+                            }
                             None => DirKind::Tempo(words, None),
                         }
                     } else if let Some(f) = d.strip_prefix("fig:") {

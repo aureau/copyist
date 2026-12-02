@@ -87,15 +87,27 @@ pub(crate) fn tempo_xml(words: &str, bpm: Option<Bpm>, tail: &str) -> String {
         );
     }
     if let Some(b) = shown {
+        let m = b.mark;
+        let dots = if m.double_dot { 2 } else { b.dotted as usize };
+        let equals = match m.equals {
+            BeatEquals::Number => format!("<per-minute>{}</per-minute>", trim_float(b.per)),
+            BeatEquals::Note(base, dots) => format!(
+                "<beat-unit>{}</beat-unit>{}",
+                type_name(base),
+                "<beat-unit-dot/>".repeat(dots as usize)
+            ),
+            BeatEquals::Nothing => "<per-minute></per-minute>".to_owned(),
+        };
         let _ = write!(
             marks,
-            "<direction-type><metronome><beat-unit>{}</beat-unit>{}<per-minute>{}</per-minute></metronome></direction-type>",
+            "<direction-type><metronome{}><beat-unit>{}</beat-unit>{}{equals}</metronome></direction-type>",
+            if m.parentheses { " parentheses=\"yes\"" } else { "" },
             type_name(b.base),
-            if b.dotted { "<beat-unit-dot/>" } else { "" },
-            trim_float(b.per)
+            "<beat-unit-dot/>".repeat(dots),
         );
     }
     let sound = bpm
+        .filter(|b| !b.mark.unplayed)
         .map(|b| format!("<sound tempo=\"{}\"/>", trim_float(b.quarters)))
         .unwrap_or_default();
     format!("      <direction placement=\"above\">{marks}{tail}{sound}</direction>\n")
@@ -2016,6 +2028,7 @@ mod given_tests {
                     per: 120.0,
                     quarters: 120.0,
                     shown: true,
+                    mark: Default::default(),
                 }),
             ),
         ];
