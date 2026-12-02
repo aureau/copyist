@@ -227,8 +227,8 @@ fn an_edit_undone_writes_nothing() {
 
 #[test]
 fn values_dots_inserts_and_deletes() {
-    // (bar 3's eighths give the file the divisions the edits need)
-    let three = "bar 3\nV: g5/8 a5 b5/4\n";
+    // (the file's divisions are a quarter's: bars 1 and 2 are written in their own)
+    let three = "bar 3\nV: g5/4 a5\n";
     let text = format!("{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: e5/2\n{three}");
     let hand = format!("{HEAD}bar 1\nV: c5/8 b4 d5/4\nbar 2\nV: e5/4. f5/8\n{three}");
     oracle(
@@ -677,8 +677,8 @@ fn marks_and_words() {
 
 #[test]
 fn chords_tuplets_voices_and_graces() {
-    // (bar 2's triplet gives the file the divisions bar 1's needs)
-    let two = "bar 2\nV: R\nP.1: 3:2{ c4/8 d4 e4 } r/4\nP.2: R\n";
+    // (bar 1's triplet needs finer divisions than the file's: it is written in its own)
+    let two = "bar 2\nV: R\nP.1: c4/8 d4 r/4\nP.2: R\n";
     let text = format!("{PIANO}bar 1\nV: c5/4 d5\nP.1: c4/8 d4 e4 f4\nP.2: c3/2\n{two}");
     let hand = format!(
         "{PIANO}bar 1\nV: <c5 e5>/4 g:b4/16 d5/4\nP.1: 3:2{{ c4/8 d4 e4 }} f4/4\nP.2: s/4 r\nP.2/2: c3/4 s\n{two}"
@@ -773,38 +773,115 @@ fn a_closed_measure_refuses_what_would_write_it() {
     assert!(matches!(edit_kind(&e), Refused::Closed(_)), "{e}");
 }
 
-#[test]
-fn a_note_finer_than_the_files_divisions_is_refused_at_commit() {
-    let text = format!("{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: e5/2\n");
-    let finer = |e: &mut Edit| {
-        let d = note(e.score(), 0, 1);
-        e.apply(Op::SetValue { ev: d, base: 32 }).unwrap();
-        for _ in 0..7 {
-            let last = *notes_in(&e.score().parts[0].measures[0].voices[&(1, 1)])
-                .last()
-                .unwrap();
-            insert(
-                e,
-                Place::After(last),
-                Kind::Pitches(vec![pitch('E', 0, 5)]),
-                32,
-            );
-        }
-    };
-    let x = musicxml::write(&compiled(&text)).unwrap();
-    let mut r = read(&x).unwrap();
+/// A note made a triplet of itself and two rests, each of half its value: as long as it was,
+/// in thirds. Returns the rests.
+fn triplet(e: &mut Edit, n: EventId) -> [EventId; 2] {
+    let base = e.score().notes[n].base * 2;
+    e.apply(Op::SetValue { ev: n, base }).unwrap();
+    let a = insert(e, Place::After(n), Kind::Rest, base);
+    let b = insert(e, Place::After(a), Kind::Rest, base);
+    let ratio = (3, 2);
+    e.apply(Op::Tuplet {
+        first: n,
+        last: b,
+        ratio,
+    })
+    .unwrap();
+    [a, b]
+}
+
+/// [`triplet`] undone.
+fn untriplet(e: &mut Edit, n: EventId, rests: [EventId; 2]) {
+    e.apply(Op::Untuplet { ev: n }).unwrap();
+    for m in rests {
+        e.apply(Op::Delete { ev: m }).unwrap();
+    }
+    let base = e.score().notes[n].base / 2;
+    e.apply(Op::SetValue { ev: n, base }).unwrap();
+}
+
+/// The file `x` read, the note `pick` names made a triplet ([`triplet`]) and committed: bar
+/// `bar` alone is listed, and its measure opens and closes stating its own divisions; every
+/// other measure is its bytes; the file spliced reads back as the edited score; and undone,
+/// it is `x` again. Returns the file spliced with the triplet.
+fn finer(x: &str, bar: usize, pick: impl Fn(&Score) -> EventId) -> String {
+    let mut r = read(x).unwrap();
+    let before = r.clone();
+    let n = pick(&r);
+    let part = find_event(&r, n).unwrap().part;
     let mut e = r.edit();
-    finer(&mut e);
-    let refusal = e.commit().expect_err("finer");
-    assert!(
-        matches!(edit_kind(&refusal), Refused::Divisions),
-        "{refusal}"
-    );
-    // compiled with no file, the same edit is written
+    let rests = triplet(&mut e, n);
+    let reaches = e.reaches();
+    let listed = e.commit().unwrap_or_else(|r| panic!("{r}"));
+    assert_eq!(listed, vec![bar]);
+    assert_eq!(reaches, listed);
+    let y = splice::write(&r).unwrap();
+    let again = read(&y).unwrap();
+    assert_eq!(said::dump(&again), said::dump(&r), "read back");
+    let (sx, sy) = (before.source().unwrap(), again.source().unwrap());
+    for p in 0..r.parts.len() {
+        for b in 0..r.bars.len() {
+            let (old, new) = (sx.measure(p, b).unwrap(), sy.measure(p, b).unwrap());
+            if b != bar {
+                assert_eq!(new, old, "part {p}, bar {b} untouched");
+            } else if p == part {
+                assert_ne!(new, old);
+                // (it opens in its own divisions and closes in the file's)
+                assert!(new.matches("<divisions>").count() >= 2, "{new}");
+                let k = sx.divisions_into(p, b).unwrap();
+                let close = format!("<divisions>{k}</divisions>");
+                assert!(new.contains(&close), "{new}");
+            }
+        }
+    }
+    let mut undo = r.clone();
+    let mut e = undo.edit();
+    untriplet(&mut e, n, rests);
+    assert_eq!(e.commit().unwrap(), Vec::<usize>::new());
+    assert_eq!(splice::write(&undo).unwrap(), x, "undone");
+    y
+}
+
+#[test]
+fn a_note_finer_than_the_files_divisions_is_written_in_its_measures_own() {
+    let text = format!("{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: e5/4 f5\nbar 3\nV: g5/2\n");
+    let x = musicxml::write(&compiled(&text)).unwrap();
+    // in a middle bar, and in the first
+    finer(&x, 1, |s| note(s, 1, 0));
+    finer(&x, 0, |s| note(s, 0, 1));
+    // the same edit on the text: the score is the same
     let mut s = compiled(&text);
     let mut e = s.edit();
-    finer(&mut e);
-    assert_eq!(e.commit().unwrap(), vec![0]);
+    let n = note(e.score(), 1, 0);
+    triplet(&mut e, n);
+    assert_eq!(e.commit().unwrap(), vec![1]);
+    let hand =
+        format!("{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: 3:2{{ e5/8 r r }} f5/4\nbar 3\nV: g5/2\n");
+    assert_eq!(said::dump(&s), said::dump(&compiled(&hand)));
+}
+
+#[test]
+fn a_finer_measure_in_a_part_of_two_staves() {
+    let text = format!(
+        "{PIANO}bar 1\nV: c5/2\nP.1: c4/4 d4\nP.2: c3/2\nbar 2\nV: d5/2\nP.1: e4/2\nP.2: g2/4 c3\nbar 3\nV: e5/2\nP.1: f4/2\nP.2: c3/2\n"
+    );
+    let x = musicxml::write(&compiled(&text)).unwrap();
+    finer(&x, 1, |s| note_of(s, 1, 1, (2, 1), 1));
+    finer(&x, 1, |s| note_of(s, 1, 1, (1, 1), 0));
+}
+
+#[test]
+fn finer_measures_twice_in_a_row() {
+    let text = format!("{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: e5/4 f5\nbar 3\nV: g5/4 a5\n");
+    let x = musicxml::write(&compiled(&text)).unwrap();
+    let y = finer(&x, 0, |s| note(s, 0, 0));
+    // the file spliced, read, edited again in another bar
+    let z = finer(&y, 2, |s| note(s, 2, 1));
+    let both = format!(
+        "{HEAD}bar 1\nV: 3:2{{ c5/8 r r }} d5/4\nbar 2\nV: e5/4 f5\nbar 3\nV: g5/4 3:2{{ a5/8 r r }}\n"
+    );
+    let want = read(&musicxml::write(&compiled(&both)).unwrap()).unwrap();
+    assert_eq!(said::dump(&read(&z).unwrap()), said::dump(&want));
 }
 
 /// Every staff of every bar replaced by its own printed lines: nothing changes.

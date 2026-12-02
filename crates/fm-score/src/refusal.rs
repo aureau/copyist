@@ -112,8 +112,6 @@ pub enum Edit {
     Syllable,
     /// A direction that cannot be made or changed so.
     Direction,
-    /// A measure that would need finer divisions than its file's.
-    Divisions,
     /// `ReplaceVoices`' text, refused: what the parser said, or a line it may not hold.
     Text(Box<Refusal>),
 }

@@ -6,16 +6,17 @@ edit fails) or DIFFERENT.
 
 The texts are those `same.py` compiles: each set's readings (GOLDEN/NAME/out/*.fmn, the sets of
 GOLDEN/sets.tsv) and the tests' texts (GOLDEN/A/*.fmn). The example `edit_check` of fm-score
-compiles each, reads the MusicXML written for it, and makes four edits, each in a draft of its
+compiles each, reads the MusicXML written for it, and makes five edits, each in a draft of its
 own (see the example): a note of the middle bar a step up (`step`), a tie across a bar line
-(`tie`), a syllable's text (`syllable`), and the middle bar's staves given their own printed
-lines (`replace`). The law E on each edit committed: it lists what it reaches; the file spliced
-differs from the file only inside the measures listed; it reads back as the edited score; and
-the edit undone writes the file again. An edit may be refused for a stated reason (counted by
-kind), find no place in a text (`none`), or need finer divisions than the file's
-(`divisions`, not checked); `forced` is an edit that holds the law but for forced accidentals
-it left said where they are no longer needed (the reader says none there; the file is the
-same).
+(`tie`), a syllable's text (`syllable`), the middle bar's staves given their own printed lines
+(`replace`), and a note of the middle bar made a triplet of itself and two rests (`finer`: its
+measure needs finer divisions than the file's, and is written in its own). The law E on each
+edit committed: it lists what it reaches; the file spliced differs from the file only inside
+the measures listed; it reads back as the edited score; and the edit undone writes the file
+again. An edit may be refused for a stated reason (counted by kind) or find no place in a text
+(`none`); `forced` and `beams` are edits that hold the law but for a hint they left said where
+the rule now gives it (a forced accidental, a beam group by hand): the reader says none there,
+and the file is the same.
 
 Printed per set: how many texts were edited with no edit failing, how many are refused by the
 compiler, and how many fail; each edit's outcomes counted; for the working set and A the
@@ -26,7 +27,7 @@ import os, subprocess, sys, tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = ".exe" if os.name == "nt" else ""
-EDITS = ["step", "tie", "syllable", "replace"]
+EDITS = ["step", "tie", "syllable", "replace", "finer"]
 
 
 def lines_of(path):
