@@ -724,15 +724,20 @@ impl Joins {
 
     /// Hairpins, lines of dashes and ottava lines: by their marks.
     fn marked(&self, s: &mut Score, rec: &mut Record, kind: SpanKind) -> Result<()> {
+        // (a hairpin alone, `\<:open` `\!:alone`, pairs with nothing: an open one's span ends
+        // nowhere, a close of none has no span)
         let opens = |k: &DirKind| match kind {
-            SpanKind::Hairpin => matches!(k, DirKind::Wedge(w, _) if *w != "stop"),
+            SpanKind::Hairpin => matches!(k, DirKind::Wedge(w, n) if *w != "stop" && *n > 0),
             SpanKind::Dashes => matches!(k, DirKind::Words { dashes: true, .. }),
             _ => matches!(k, DirKind::Octave(o) if *o != 0),
         };
         let closes = |k: &DirKind| match kind {
-            SpanKind::Hairpin => matches!(k, DirKind::Wedge("stop", _)),
+            SpanKind::Hairpin => matches!(k, DirKind::Wedge("stop", n) if *n > 0),
             SpanKind::Dashes => matches!(k, DirKind::DashesStop),
             _ => matches!(k, DirKind::Octave(0)),
+        };
+        let open_alone = |k: &DirKind| {
+            kind == SpanKind::Hairpin && matches!(k, DirKind::Wedge(w, 0) if *w != "stop")
         };
         let kind_of = |s: &Score, m: MarkId| -> Option<DirKind> {
             let l = find_mark(s, m)?;
@@ -762,16 +767,37 @@ impl Joins {
         });
         let mut left_opens: Vec<MarkId> = Vec::new();
         let mut left_closes: Vec<MarkId> = Vec::new();
+        let mut left_alone: Vec<MarkId> = Vec::new();
         for &m in &marks {
             let k = kind_of(s, m).expect("a mark");
             if opens(&k) {
                 left_opens.push(m);
             } else if closes(&k) {
                 left_closes.push(m);
+            } else if open_alone(&k) {
+                left_alone.push(m);
             }
         }
         for (id, sp) in self.spans_of(s, |k| k == kind) {
-            let end = sp.end.clone().expect("an end");
+            let Some(end) = sp.end.clone() else {
+                // a hairpin never closed: its opening is the bar's next one alone
+                if !self.here(&sp.start) || self.alive(&sp.start) {
+                    continue;
+                }
+                if left_alone.is_empty() {
+                    s.spans.remove(id);
+                    rec.lost.push(Lost::Span {
+                        span: id,
+                        kind,
+                        bars: (self.bar, self.bar),
+                    });
+                } else {
+                    let a = left_alone.remove(0);
+                    s.spans.set_ends(id, Anchor::Mark(a), None);
+                    rec.moved_spans.push(id);
+                }
+                continue;
+            };
             if (!self.here(&sp.start) || self.alive(&sp.start))
                 && (!self.here(&end) || self.alive(&end))
             {
@@ -852,6 +878,10 @@ impl Joins {
             if kind == SpanKind::Ottava {
                 rec.over.insert(self.bar);
             }
+        }
+        for a in left_alone {
+            let id = s.spans.push_open(kind, Anchor::Mark(a));
+            rec.new_spans.push(id);
         }
         if let Some(&m) = left_opens.first().or(left_closes.first()) {
             let what = match kind {
