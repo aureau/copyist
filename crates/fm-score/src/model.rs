@@ -1600,6 +1600,20 @@ pub struct MeasureGiven {
     /// No ending's bracket drawn over the part, though the bar is in one (MuseScore draws an
     /// ending over the top part alone).
     pub ending_none: bool,
+    /// The bar's jumps drawn otherwise than the writer draws them (the first part's).
+    pub jumps: Vec<JumpDrawn>,
+}
+
+/// How a file drew one of a bar's jumps (`MeasureGiven::jumps`): what it plays is the jump's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JumpDrawn {
+    pub jump: Jump,
+    /// The words drawn for it (`To Vers 4.` for a To Coda, `Da Capo al Fine.`), where they are
+    /// not the writer's; for a segno or a coda, words in place of the sign.
+    pub words: Option<String>,
+    /// At the bar's start (`Some(true)`) or its end (`Some(false)`), where the writer draws
+    /// it at the other.
+    pub at_start: Option<bool>,
 }
 
 /// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).

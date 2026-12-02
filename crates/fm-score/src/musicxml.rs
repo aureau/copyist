@@ -74,6 +74,22 @@ pub(crate) fn jump_xml(jump: Jump) -> String {
         )
 }
 
+/// A jump mark as MusicXML, drawn as the file drew it: its own words where it has them.
+fn jump_drawn_xml(jump: Jump, drawn: Option<&JumpDrawn>) -> String {
+    let x = jump_xml(jump);
+    let Some(w) = drawn.and_then(|d| d.words.as_deref()) else {
+        return x;
+    };
+    let (head, rest) = x.split_once("<direction-type>").expect("a direction-type");
+    let (_, tail) = rest
+        .split_once("</direction-type>")
+        .expect("a direction-type");
+    format!(
+        "{head}<direction-type><words>{}</words></direction-type>{tail}",
+        esc(w)
+    )
+}
+
 /// A tempo mark as MusicXML: its words, the metronome mark where the number is printed, then
 /// `tail` (the voice and staff it is on) and the tempo to play at.
 pub(crate) fn tempo_xml(words: &str, bpm: Option<Bpm>, tail: &str) -> String {
@@ -544,9 +560,16 @@ pub fn write_measure(
         let _ = writeln!(x, "      <attributes>{attrs}</attributes>");
     }
     // the signs on the first part (the score's structure is the first part's)
+    // (each jump where the file drew it, at the bar's start or end)
+    let jump_drawn = |j: &Jump| mg.and_then(|g| g.jumps.iter().find(|d| d.jump == *j));
+    let jump_starts = |j: &Jump| {
+        jump_drawn(j)
+            .and_then(|d| d.at_start)
+            .unwrap_or(j.at_start())
+    };
     if pi == 0 {
-        for j in bar.jumps.iter().filter(|j| j.at_start()) {
-            x.push_str(&jump_xml(*j));
+        for j in bar.jumps.iter().filter(|j| jump_starts(j)) {
+            x.push_str(&jump_drawn_xml(*j, jump_drawn(j)));
         }
     }
     // tempo on the first part's first staff
@@ -653,8 +676,8 @@ pub fn write_measure(
         }
     }
     if pi == 0 {
-        for j in bar.jumps.iter().filter(|j| !j.at_start()) {
-            x.push_str(&jump_xml(*j));
+        for j in bar.jumps.iter().filter(|j| !jump_starts(j)) {
+            x.push_str(&jump_drawn_xml(*j, jump_drawn(j)));
         }
     }
     // an ending closed with a hook where it repeats, open where it does not

@@ -211,7 +211,9 @@ struct PFrame {
     clefs: Vec<Option<Clef>>,
     tempo: Option<Tempo>,
     /// (jump, its time, its staff)
-    jumps: Vec<(Jump, Q, u8)>,
+    /// The jumps: what is played, where, on which staff, and the words drawn where they are
+    /// not the writer's.
+    jumps: Vec<(Jump, Q, u8, Option<String>)>,
     /// Where its lines end (none before they are made).
     end: Option<Q>,
     hidden: Vec<(Sign, Option<u8>)>,
@@ -2511,51 +2513,54 @@ impl Foreign {
         Ok(((words.unwrap_or_default(), bpm), more))
     }
 
-    /// A jump: the bar's frame's, where it is what the writer writes.
+    /// A jump: the bar's frame's. What is played is its `<sound>`'s (a D.S. or D.C. al Coda or
+    /// al Fine by its words' meaning); words the writer does not draw for it are given.
     fn jump(&mut self, pi: usize, bi: usize, d: &xml::Direction, t: Q, staff: u8, f: &mut PFrame) {
-        let Some(j) = jump_of(d) else {
+        let marks: Vec<&DirMark> = d.types.iter().flatten().collect();
+        let words = match marks.as_slice() {
+            [DirMark::Words { text, .. }] => Some(text.as_str()),
+            _ => None,
+        };
+        let Some(j) = d.sound.as_ref().and_then(|s| jump_meant(s, words)) else {
             self.gap(pi, bi, "jump mark fmn cannot write");
             return;
         };
-        let marks: Vec<&DirMark> = d.types.iter().flatten().collect();
-        let fits = match j {
-            Jump::Segno => match marks.as_slice() {
-                [DirMark::Segno(s)] => {
-                    if s.smufl.as_deref().is_some_and(|g| g != "segno") {
+        let sign = |m: &DirMark| match (j, m) {
+            (Jump::Segno, DirMark::Segno(s)) => {
+                Some(s.smufl.as_deref().is_some_and(|g| g != "segno"))
+            }
+            (Jump::Coda, DirMark::Coda(s)) => Some(s.smufl.as_deref().is_some_and(|g| g != "coda")),
+            _ => None,
+        };
+        let drawn = match (marks.as_slice(), words) {
+            ([m], None) => match sign(m) {
+                Some(variant) => {
+                    if variant {
                         self.gap(pi, bi, VARIANT_SIGN);
                     }
-                    true
+                    Some(None)
                 }
-                _ => false,
+                None => None,
             },
-            Jump::Coda => match marks.as_slice() {
-                [DirMark::Coda(s)] => {
-                    if s.smufl.as_deref().is_some_and(|g| g != "coda") {
-                        self.gap(pi, bi, VARIANT_SIGN);
-                    }
-                    true
-                }
-                _ => false,
-            },
-            _ => {
+            (_, Some(w)) => {
                 let x = jump_xml(j);
                 let want = x
                     .split("<words>")
                     .nth(1)
-                    .and_then(|w| w.split("</words>").next())
-                    .unwrap_or("");
-                matches!(marks.as_slice(), [DirMark::Words { text, .. }] if text.trim() == want)
+                    .and_then(|w| w.split("</words>").next());
+                Some(Some(w.to_owned()).filter(|w| Some(w.trim()) != want))
             }
+            _ => None,
         };
-        if !fits {
+        let Some(words) = drawn else {
             self.gap(pi, bi, "jump mark fmn cannot write");
             return;
-        }
+        };
         if pi != 0 {
             self.gap(pi, bi, "jump mark on a part but the first");
             return;
         }
-        f.jumps.push((j, t, staff));
+        f.jumps.push((j, t, staff, words));
     }
 
     /// A chord symbol, where the writer writes its root and kind as the file has them.
@@ -2627,18 +2632,33 @@ impl Foreign {
             if f0.ending_stop.is_some() {
                 ending = None;
             }
-            // the jumps, where the writer writes them: a sign at the bar's start, words at its
-            // end, on the first staff
-            for (j, at, staff) in &f0.jumps {
-                let place = if j.at_start() {
-                    Q::ZERO
-                } else {
-                    f0.end.unwrap_or(Q::ZERO)
-                };
-                if *at == place && *staff == 1 {
-                    frame.jumps.push(*j);
+            // the jumps, on the first staff at the bar's start or its end: the writer draws a
+            // sign at the start and words at the end, and where the file drew one at the
+            // other, or with words of its own, that is given
+            let mut jumps_drawn: Vec<JumpDrawn> = Vec::new();
+            for (j, at, staff, words) in &f0.jumps {
+                let end = f0.end.unwrap_or(Q::ZERO);
+                let at_start = if *at == Q::ZERO && *at == end {
+                    None
+                } else if *at == Q::ZERO {
+                    (!j.at_start()).then_some(true)
+                } else if *at == end {
+                    j.at_start().then_some(false)
                 } else {
                     self.gap(0, bi, "jump mark away from the bar's start or end");
+                    continue;
+                };
+                if *staff != 1 {
+                    self.gap(0, bi, "jump mark away from the bar's start or end");
+                    continue;
+                }
+                frame.jumps.push(*j);
+                if words.is_some() || at_start.is_some() {
+                    jumps_drawn.push(JumpDrawn {
+                        jump: *j,
+                        words: words.clone(),
+                        at_start,
+                    });
                 }
             }
             frame.jumps.sort_by_key(|j| !j.at_start());
@@ -2761,6 +2781,9 @@ impl Foreign {
                 }
                 g.sounds = f.sounds.clone();
                 g.staves = f.staves.clone();
+                if pi == 0 {
+                    g.jumps = jumps_drawn.clone();
+                }
                 if g != MeasureGiven::default() {
                     self.score.parts[pi].measures[bi].given = Some(Box::new(g));
                 }
@@ -3673,6 +3696,43 @@ impl Foreign {
 
 /// A `<swing>` as the player reads it: straight, or `first`:`second` of eighths or 16ths;
 /// `None` when it gives neither.
+/// The jump a direction's `<sound>` plays: a D.S. or a D.C. al Coda or al Fine by what its
+/// words say (their markup left out, in any case: `<b>Da Capo al Fine.</b>`).
+fn jump_meant(s: &crate::musicxml::xml::Sound, words: Option<&str>) -> Option<Jump> {
+    let mut plain = String::new();
+    let mut inside = false;
+    for c in words.unwrap_or("").chars() {
+        match c {
+            '<' => inside = true,
+            '>' => inside = false,
+            c if !inside => plain.extend(c.to_lowercase()),
+            _ => {}
+        }
+    }
+    let al = if plain.contains("al coda") {
+        " al Coda"
+    } else if plain.contains("al fine") {
+        " al Fine"
+    } else {
+        ""
+    };
+    Some(if s.segno.is_some() {
+        Jump::Segno
+    } else if s.coda.is_some() {
+        Jump::Coda
+    } else if s.tocoda.is_some() {
+        Jump::ToCoda
+    } else if s.fine.is_some() {
+        Jump::Fine
+    } else if s.dalsegno.is_some() {
+        Jump::DalSegno(al)
+    } else if s.dacapo.is_some() {
+        Jump::DaCapo(al)
+    } else {
+        return None;
+    })
+}
+
 fn swing_given(w: &crate::musicxml::xml::Swing) -> Option<SoundGiven> {
     use crate::model::{Swing, SwingUnit};
     if w.straight {
@@ -4588,5 +4648,73 @@ mod tests {
         // (a key stated is still stated)
         let (s, _) = read_checked(&file(&[&whole('C')]));
         assert!(!s.key_unstated);
+    }
+    #[test]
+    fn a_jump_is_read_by_its_sound_and_its_words_meaning_and_drawn_as_given() {
+        let dir = |w: &str, sound: &str| {
+            format!("<direction placement=\"above\"><direction-type><words>{w}</words></direction-type><sound {sound}/></direction>")
+        };
+        // (words of the file's own, at the bar's end; a To Coda at the bar's start)
+        let a = format!(
+            "{}{}",
+            whole('C'),
+            dir("&lt;b&gt;Da Capo al Fine.&lt;/b&gt;", "dacapo=\"yes\"")
+        );
+        let b = format!("{}{}", dir("To Coda", "tocoda=\"c1\""), whole('D'));
+        let c = format!("{}{}", whole('E'), dir("Fine", "fine=\"yes\""));
+        let x = file(&[&c, &a, &b]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.bars[1].jumps, vec![Jump::DaCapo(" al Fine")]);
+        assert_eq!(s.bars[2].jumps, vec![Jump::ToCoda]);
+        let given = |bi: usize| {
+            s.parts[0].measures[bi]
+                .given
+                .as_ref()
+                .unwrap()
+                .jumps
+                .clone()
+        };
+        assert_eq!(
+            given(1),
+            vec![JumpDrawn {
+                jump: Jump::DaCapo(" al Fine"),
+                words: Some("<b>Da Capo al Fine.</b>".into()),
+                at_start: None
+            }]
+        );
+        assert_eq!(given(2)[0].at_start, Some(true));
+        assert!(s.parts[0].measures[0].given.is_none());
+        let mut m = String::new();
+        crate::musicxml::write_measure(&mut m, &s, 0, 2, 2).unwrap();
+        assert!(m.find("To Coda").unwrap() < m.find("<note").unwrap(), "{m}");
+        let (text, _) = printed_again(&s);
+        assert!(
+            text.contains("jump dc-al-fine") && text.contains("jump to-coda"),
+            "{text}"
+        );
+    }
+    #[test]
+    fn a_pickup_of_a_whole_bars_rest_is_said_with_its_share() {
+        let x = file(&[
+            "<note><rest measure=\"yes\"/><duration>2</duration><voice>1</voice></note>",
+            &whole('C'),
+        ])
+        .replacen(
+            "<measure number=\"1\">",
+            "<measure number=\"0\" implicit=\"yes\">",
+            1,
+        );
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("P1: R/1*1/4\n"), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(
+            xml.contains("<rest measure=\"yes\"/><duration>1</duration>"),
+            "{xml}"
+        );
+        // (the share is the rest's alone: the next bar's note is a whole note)
+        assert_eq!(again.notes[1].scale, None);
     }
 }

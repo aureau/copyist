@@ -548,7 +548,9 @@ fn note_token(
     let say = match (ev.grace, &ev.kind) {
         (Some(_), _) => true,
         // (a whole bar's rest takes the running value, or a whole note, and no share)
-        (None, Kind::BarRest) => (ev.base, ev.dots) != run.map_or((1, 0), |r| (r.0, r.1)),
+        (None, Kind::BarRest) => {
+            (ev.base, ev.dots) != run.map_or((1, 0), |r| (r.0, r.1)) || ev.scale.is_some()
+        }
         (None, _) => Some(own) != *run,
     };
     if say {

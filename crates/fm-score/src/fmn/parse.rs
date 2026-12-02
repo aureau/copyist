@@ -1254,7 +1254,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let Some((n, d)) = share.filter(|&(n, d)| n > 0 && d > 0 && n != d) else {
                     return Err(refuse!(Refused::Syntax(Syntax::Duration), "{t}: after `*` comes the share of its value the note lasts, like /8*2/3 or /4*3/2"));
                 };
-                if grace.is_some() || kind == Kind::BarRest {
+                // (a whole bar's rest lasts its share of the bar: `R/1*1/4`, a pickup's of a
+                // quarter under 4/4)
+                if grace.is_some() {
                     return Err(refuse!(
                         Refused::Syntax(Syntax::Duration),
                         "{t}: only what takes its written time can last a share of it"
@@ -1279,7 +1281,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         // a grace note's value is its own and leaves the line's running one
         if grace.is_none() && own.is_some() {
             base = own;
-            base_scale = own_scale;
+            base_scale = own_scale.filter(|_| kind != Kind::BarRest);
         }
         // (the share goes with the value: it carries on with it, and a new value ends it)
         let scale = match (own, grace) {
