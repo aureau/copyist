@@ -1311,8 +1311,11 @@ fn mark_xml(a: &str, given: Option<&Given>) -> String {
 
 /// The number of the last of these spans, or 1 with none: of a note's glissandos or trill lines
 /// only one starts on it and one ends on it, and its marks carry that one's number.
-fn last_number<'a>(spans: impl Iterator<Item = &'a Span>) -> u8 {
-    spans.last().map_or(1, |s| s.number)
+fn last_number<'a>(doc: &Score, spans: impl Iterator<Item = (SpanId, &'a Span)>) -> u8 {
+    spans.last().map_or(1, |(id, s)| {
+        let given = doc.given_spans.get(&id).and_then(|g| g.number);
+        given.unwrap_or(s.number)
+    })
 }
 
 pub(crate) fn write_note(
@@ -1593,14 +1596,14 @@ pub(crate) fn write_note(
                 let _ = write!(
                     no,
                     "<glissando type=\"stop\" number=\"{}\"/>",
-                    last_number(spans.ending(n, SpanKind::Glissando))
+                    last_number(doc, spans.ending_ids(n, SpanKind::Glissando))
                 );
             }
             if ev.gliss_start {
                 let _ = write!(
                     no,
                     "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
-                    last_number(spans.starting(n, SpanKind::Glissando))
+                    last_number(doc, spans.starting_ids(n, SpanKind::Glissando))
                 );
             }
             for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
@@ -1636,7 +1639,10 @@ pub(crate) fn write_note(
             // trill sign the start of this note's, and its end where it is this note's alone
             let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
             let wavy_end = if ev.wavy_stop {
-                wavy("stop", last_number(spans.ending(n, SpanKind::TrillLine)))
+                wavy(
+                    "stop",
+                    last_number(doc, spans.ending_ids(n, SpanKind::TrillLine)),
+                )
             } else {
                 String::new()
             };
@@ -1653,13 +1659,13 @@ pub(crate) fn write_note(
                     if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
                         no.push_str(&wavy(
                             "start",
-                            last_number(spans.starting(n, SpanKind::TrillLine)),
+                            last_number(doc, spans.starting_ids(n, SpanKind::TrillLine)),
                         ));
                     }
                     if a == "trill-mark" && ev.wavy_whole {
                         no.push_str(&wavy(
                             "stop",
-                            last_number(spans.ending(n, SpanKind::TrillLine)),
+                            last_number(doc, spans.ending_ids(n, SpanKind::TrillLine)),
                         ));
                     }
                     if a != "turn" {
