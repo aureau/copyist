@@ -38,9 +38,10 @@
 //!   its start sounds its own length. (The MusicXML says `<tie type="start">` on it with no
 //!   stop to match.)
 //! - **A span that ends nowhere** (`end: None`) merges nothing.
-//! - A tie into or out of a **silent** cue note ([`NoteEv::silent`]: printed, not played)
-//!   merges nothing: nothing of it sounds, so the note before it is not held into it and the
-//!   note after it is struck. (The file writes no tie on a silent note either.)
+//! - A tie into or out of a **silent** cue pitch ([`silent()`]: printed, not played) merges
+//!   nothing: nothing of it sounds, so the note before it is not held into it and the note
+//!   after it is struck. (The file writes no tie on a silent pitch either.) A played pitch of a
+//!   chord whose note is a cue ([`PitchDrawn::silent`]) sounds, and its tie with it.
 //!
 //! Lengths are in quarters ([`Q`]), positions from the start of the note's bar. The whole length
 //! of a chain runs across bar lines by the part's own bar lengths ([`bar_lengths`]), from the
@@ -100,8 +101,24 @@ pub struct Heard {
     pub grace: Option<Grace>,
     /// Under a percussion clef: a place on the staff, not a pitch.
     pub unpitched: bool,
-    /// A cue note that is not played ([`NoteEv::silent`]).
+    /// A cue pitch that is not played ([`silent()`]).
     pub silent: bool,
+}
+
+/// Whether pitch `pitch` of note `n` is printed and not played: a cue note's
+/// ([`NoteEv::silent`]), unless the pitch says otherwise ([`PitchDrawn::silent`]: a chord's pitch
+/// drawn apart, `<c4 e4-cue:silent>` or `-cue:played`).
+pub fn silent(score: &Score, n: EventId, pitch: usize) -> bool {
+    let Some(ev) = score.notes.get(n) else {
+        return false;
+    };
+    match &ev.kind {
+        Kind::Pitches(ps) => ps
+            .get(pitch)
+            .and_then(|p| p.drawn.silent)
+            .unwrap_or(ev.silent),
+        _ => ev.silent,
+    }
 }
 
 /// The semitones above C of a step.
@@ -178,9 +195,8 @@ impl Ties {
                 continue;
             };
             let (from, to) = ((*a, i), (*b, j));
-            let silent = |n: EventId| score.notes[n].silent;
-            if silent(*a)
-                || silent(*b)
+            if silent(score, *a, i)
+                || silent(score, *b, j)
                 || from == to
                 || t.out.contains_key(&from)
                 || t.into.contains_key(&to)
@@ -356,7 +372,7 @@ pub fn heard(score: &Score) -> Vec<Heard> {
                             written: *p,
                             grace: graces[i],
                             unpitched: der.is_some_and(|d| d.unpitched),
-                            silent: ev.silent,
+                            silent: p.drawn.silent.unwrap_or(ev.silent),
                         });
                     }
                 }
@@ -477,8 +493,8 @@ pub fn file_voice(score: &Score, part: usize, bar: usize, line: (u8, u8)) -> Opt
 /// note along its voice, bar after bar, to its last note (in that voice, or where the slur ends
 /// in another, to that note's place in time, and that note). The voice is its part's and its
 /// file's ([`file_voice`]), whichever staff it is written on in a bar: in a bar where no line
-/// of the part is in it, the line the slur started in. Grace notes in the voice are under it
-/// too.
+/// of the part is in it (it writes nothing there, or only time with nothing written), none of
+/// the bar's notes, whatever line they are in. Grace notes in the voice are under it too.
 pub fn slurred(score: &Score) -> BTreeMap<EventId, Slurred> {
     // where each note is: (bar, its line's key, its place in the line)
     let mut place: HashMap<EventId, (usize, VoiceKey, usize)> = HashMap::new();
@@ -502,17 +518,18 @@ pub fn slurred(score: &Score) -> BTreeMap<EventId, Slurred> {
     let voice_of = |bi: usize, vk: &VoiceKey| {
         file_voice(score, *part_of.get(vk.0.as_str())?, bi, (vk.1, vk.2))
     };
-    // the line of the part that is in voice `fv` in bar `bi`, else `vk`
-    let follow = |bi: usize, vk: &VoiceKey, fv: &Option<String>| -> VoiceKey {
-        let Some(fv) = fv else { return vk.clone() };
-        let Some(&pi) = part_of.get(vk.0.as_str()) else {
-            return vk.clone();
+    // the line of the part that is in voice `fv` in bar `bi` (none where no line is), or
+    // where the voice is not known, `vk`
+    let follow = |bi: usize, vk: &VoiceKey, fv: &Option<String>| -> Option<VoiceKey> {
+        let Some(fv) = fv else {
+            return Some(vk.clone());
         };
+        let &pi = part_of.get(vk.0.as_str())?;
         score.parts[pi].measures[bi]
             .voices
             .keys()
             .find(|&&line| file_voice(score, pi, bi, line).as_ref() == Some(fv))
-            .map_or_else(|| vk.clone(), |&(st, v)| (vk.0.clone(), st, v))
+            .map(|&(st, v)| (vk.0.clone(), st, v))
     };
     let line = |bi: usize, vk: &VoiceKey| -> Vec<EventId> {
         score
@@ -548,7 +565,11 @@ pub fn slurred(score: &Score) -> BTreeMap<EventId, Slurred> {
             } else if same && bi == *bb {
                 vb.clone()
             } else {
-                follow(bi, va, &fv)
+                // (the voice writes nothing in the bar: nothing of it is under the slur)
+                let Some(here) = follow(bi, va, &fv) else {
+                    continue;
+                };
+                here
             };
             let notes = line(bi, &here);
             let from = if bi == *ba { *ka } else { 0 };
@@ -630,35 +651,57 @@ fn ending_numbers(s: &str) -> Option<Vec<u32>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether bar `f` ends in a backward repeat: a repeat's end, not a bar's end in another style
+/// (`final`, `double`, `dashed`, `heavy`, `none`, ...: [`BarFrame::right`]).
+fn ends_in_repeat(f: &BarFrame) -> bool {
+    f.right == Some("repeat-end")
+}
+
+/// Whether the file writes no `times` on the backward repeat at the end of a bar whose measure
+/// (of the first part) gives `given`, where the writer would write one.
+///
+/// The model cannot say it yet: until the reader gives `MeasureGiven::repeat_times_unsaid`,
+/// every repeat with no `times` given is played as the writer's says. With it, the body is
+/// `given.is_some_and(|g| g.repeat_times_unsaid)`.
+fn times_unsaid(given: Option<&MeasureGiven>) -> bool {
+    let _ = given;
+    false
+}
+
 /// The times the section a backward repeat at the end of bar `bar` closes is played (MusicXML's
-/// `<repeat times>`), or none where the bar ends in no backward repeat: what the file says
-/// ([`MeasureGiven::repeat_times`], the first part's), else what the writer writes. That is 2,
-/// or for a repeat closing an ending of several passes ("1, 2") one more than its last number:
-/// the music goes back after each of its passes and on to the next ending (corpus B's ending
-/// 31 says 32).
+/// `<repeat times>`), or none where the bar ends in no backward repeat (a repeat's end: a bar's
+/// end in another style is none): what the file says ([`MeasureGiven::repeat_times`], the first
+/// part's); where it writes none, what that means ([`unsaid_repeat_times`]); else what the writer
+/// writes. That is 2, or for a repeat closing an ending of several passes ("1, 2") one more than
+/// its last number: the music goes back after each of its passes and on to the next ending
+/// (corpus B's ending 31 says 32).
 ///
 /// The model cannot yet say that a file writes no `times` where the writer would write one; such
-/// a repeat is played as the writer's says. What it means is [`unsaid_repeat_times`].
+/// a repeat is played as the writer's says.
 pub fn repeat_times(score: &Score, bar: usize) -> Option<u32> {
     let f = score.bars.get(bar)?;
-    if !matches!(f.right, Some(r) if r != "final" && r != "double") {
+    if !ends_in_repeat(f) {
         return None;
     }
-    let said = score
+    let given = score
         .parts
         .first()
         .and_then(|p| p.measures.get(bar))
-        .and_then(|m| m.given.as_deref())
-        .and_then(|g| g.repeat_times);
+        .and_then(|m| m.given.as_deref());
+    if let Some(times) = given.and_then(|g| g.repeat_times) {
+        return Some(times);
+    }
+    if times_unsaid(given) {
+        return Some(endings_ask(&endings_of(score), bar));
+    }
     // (as the writer reads an ending's numbers)
-    let written = || {
-        f.ending
-            .as_deref()
-            .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
-            .filter(|&last| last >= 2)
-            .map_or(2, |last| last + 1)
-    };
-    Some(said.unwrap_or_else(written))
+    let written = f
+        .ending
+        .as_deref()
+        .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
+        .filter(|&last| last >= 2)
+        .map_or(2, |last| last + 1);
+    Some(written)
 }
 
 /// The times a backward repeat at the end of bar `bar` with no `times` written is taken
@@ -670,11 +713,18 @@ pub fn repeat_times(score: &Score, bar: usize) -> Option<u32> {
 /// at a group's last ending: no ending is left to play on it, and the music before the endings
 /// is heard again. None where the bar ends in no backward repeat.
 pub fn unsaid_repeat_times(score: &Score, bar: usize) -> Option<u32> {
-    repeat_times(score, bar)?;
-    let bars = bars_of(score);
-    let (ranges, range_of) = ending_ranges(&bars);
+    if !ends_in_repeat(score.bars.get(bar)?) {
+        return None;
+    }
+    Some(endings_ask(&endings_of(score), bar))
+}
+
+/// What the endings of bar `bar`'s group of brackets ask of a repeat at its end with no `times`
+/// ([`unsaid_repeat_times`]), over `bars` with their endings.
+fn endings_ask(bars: &[Bar], bar: usize) -> u32 {
+    let (ranges, range_of) = ending_ranges(bars);
     let Some(r) = range_of[bar] else {
-        return Some(2);
+        return 2;
     };
     // the group of brackets: the endings that follow one another with no bar between
     let mut first = r;
@@ -692,7 +742,7 @@ pub fn unsaid_repeat_times(score: &Score, bar: usize) -> Option<u32> {
         .copied()
         .max()
         .unwrap_or(2);
-    Some(highest.max(2))
+    highest.max(2)
 }
 
 /// A jump said only in words, as a player reads one with no `<sound>` for it: "Fine", "D.C.",
@@ -710,21 +760,32 @@ fn jump_words(bar: &mut Bar, text: &str) {
     }
 }
 
+/// The bars with their endings alone, from the frames. One ending drawn a bracket a bar
+/// ([`MeasureGiven::ending_again`]) is one ending: its bars are in the same ending.
+fn endings_of(score: &Score) -> Vec<Bar> {
+    score
+        .bars
+        .iter()
+        .enumerate()
+        .map(|(bi, f)| {
+            let mut bar = Bar::default();
+            if let Some(numbers) = f.ending.as_deref().and_then(ending_numbers) {
+                // (the last bar of the ending: the next is in no ending or another)
+                bar.ending_last_bar = score.bars.get(bi + 1).is_none_or(|b| b.ending != f.ending);
+                bar.ending = Some(numbers);
+            }
+            bar
+        })
+        .collect()
+}
+
 /// The bars with their repeats, endings and jumps: from the frames, and from the words of the
 /// first part (as a player reads a file, which takes its bars from its first part).
 fn bars_of(score: &Score) -> Vec<Bar> {
-    let n = score.bars.len();
-    let mut bars: Vec<Bar> = Vec::with_capacity(n);
+    let mut bars = endings_of(score);
     for (bi, f) in score.bars.iter().enumerate() {
-        let mut bar = Bar {
-            repeat_forward: f.left == Some("repeat-start"),
-            ..Bar::default()
-        };
-        if let Some(numbers) = f.ending.as_deref().and_then(ending_numbers) {
-            // (the last bar of the ending: the next is in no ending or another)
-            bar.ending_last_bar = score.bars.get(bi + 1).is_none_or(|b| b.ending != f.ending);
-            bar.ending = Some(numbers);
-        }
+        let bar = &mut bars[bi];
+        bar.repeat_forward = f.left == Some("repeat-start");
         bar.repeat_backward = repeat_times(score, bi);
         for j in &f.jumps {
             match j {
@@ -743,13 +804,12 @@ fn bars_of(score: &Score) -> Vec<Bar> {
                         Item::Dir(DirEv {
                             kind: DirKind::Words { text, .. } | DirKind::Tempo(text, _),
                             ..
-                        }) => jump_words(&mut bar, text),
+                        }) => jump_words(bar, text),
                         Item::Dir(_) | Item::Note(_) => {}
                     }
                 }
             }
         }
-        bars.push(bar);
     }
     bars
 }
@@ -1214,6 +1274,198 @@ mod tests {
             (Some(2), Some(2))
         );
         assert_eq!(unsaid_repeat_times(&s, 0), None);
+    }
+
+    /// A note of `<voice>` `voice` (divisions 2: a quarter, or a half) at `octave`: `head` at its
+    /// start (`<chord/>`, `<cue/>`), `tie` before its `<voice>`, `more` after its `<type>`.
+    fn note(
+        step: char,
+        octave: u8,
+        dur: u32,
+        voice: u8,
+        head: &str,
+        tie: &str,
+        more: &str,
+    ) -> String {
+        let kind = if dur == 4 { "half" } else { "quarter" };
+        format!("<note>{head}<pitch><step>{step}</step><octave>{octave}</octave></pitch><duration>{dur}</duration>{tie}<voice>{voice}</voice><type>{kind}</type>{more}</note>")
+    }
+
+    #[test]
+    fn a_bar_ends_in_a_repeat_only_where_it_says_one() {
+        // a bar's end in another style is no repeat (MusicXML's `<bar-style>` alone)
+        for style in [
+            "dashed",
+            "dotted",
+            "heavy",
+            "heavy-heavy",
+            "tick",
+            "short",
+            "none",
+        ] {
+            let end = format!(
+                "{}<barline location=\"right\"><bar-style>{style}</bar-style></barline>",
+                n('C', 4, "half", 1, "")
+            );
+            let s = foreign(&[((2, 4), &[&end, &n('D', 4, "half", 1, "")])]);
+            assert_eq!(s.bars[0].right, Some(style), "{style}");
+            assert_eq!(repeat_times(&s, 0), None, "{style}");
+            assert_eq!(unsaid_repeat_times(&s, 0), None, "{style}");
+            assert_eq!(playing_order(&s).unwrap(), [0, 1], "{style}");
+        }
+        let s = bars(&["barline dashed", "barline final"]);
+        assert_eq!((repeat_times(&s, 0), repeat_times(&s, 1)), (None, None));
+        assert_eq!(playing_order(&s).unwrap(), [0, 1]);
+    }
+
+    #[test]
+    fn a_chords_played_pitch_under_a_cue_head_sounds_and_holds_its_tie() {
+        // a cue C (small, not played) with a played G, tied to the same chord
+        let tied = |t: &str| format!("<notations><tied type=\"{t}\"/></notations>");
+        let tie = |t: &str| format!("<tie type=\"{t}\"/>");
+        let bar = |t: &str| {
+            format!(
+                "{}{}",
+                note('C', 4, 4, 1, "<cue/>", "", &tied(t)),
+                note('G', 4, 4, 1, "<chord/>", &tie(t), &tied(t))
+            )
+        };
+        let s = foreign(&[((2, 4), &[&bar("start"), &bar("stop")])]);
+        let h = heard(&s);
+        let row: Vec<(usize, char, bool, Q, bool)> = h
+            .iter()
+            .map(|h| {
+                (
+                    h.bar,
+                    h.written.step,
+                    h.silent,
+                    h.whole,
+                    h.tied_into.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            row,
+            [
+                (0, 'C', true, q(2, 1), false),
+                (0, 'G', false, q(4, 1), false),
+                (1, 'C', true, q(2, 1), false),
+                (1, 'G', false, q(2, 1), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tie_onto_a_sung_note_is_held_and_sounds_as_one() {
+        let sung = "<lyric number=\"1\"><syllabic>single</syllabic><text>la</text></lyric>";
+        let a = note(
+            'C',
+            4,
+            4,
+            1,
+            "",
+            "<tie type=\"start\"/>",
+            &format!("<notations><tied type=\"start\"/></notations>{sung}"),
+        );
+        let b = note(
+            'C',
+            4,
+            4,
+            1,
+            "",
+            "<tie type=\"stop\"/>",
+            &format!("<notations><tied type=\"stop\"/></notations>{sung}"),
+        );
+        let s = foreign(&[((2, 4), &[&a, &b])]);
+        let h = heard(&s);
+        assert_eq!(h[1].tied_into, Some(TieWay::Held));
+        assert_eq!((h[0].whole, h[1].head), (q(4, 1), (h[0].note, 0)));
+    }
+
+    #[test]
+    fn a_hidden_rest_is_time_in_its_bar() {
+        // a quarter, then a rest not printed (with a fermata on it: still a rest, given)
+        let rest = "<note print-object=\"no\"><rest/><duration>4</duration><voice>1</voice><type>half</type><notations><fermata/></notations></note>";
+        let s = foreign(&[((3, 4), &[&format!("{}{rest}", n('C', 2, "quarter", 1, ""))])]);
+        assert_eq!(bar_length(&s, 0), q(3, 1));
+    }
+
+    #[test]
+    fn one_ending_drawn_a_bracket_a_bar_is_played_as_one() {
+        let ending = |number: &str, start: &str, stop: &str, more: &str| {
+            format!(
+                "<barline location=\"left\"><ending number=\"{number}\" type=\"{start}\"/></barline>{}<barline location=\"right\">{more}<ending number=\"{number}\" type=\"{stop}\"/></barline>",
+                n('C', 4, "half", 1, "")
+            )
+        };
+        let back = "<bar-style>light-heavy</bar-style>";
+        let s = foreign(&[(
+            (2, 4),
+            &[
+                &n('C', 4, "half", 1, ""),
+                &ending("1", "start", "stop", ""),
+                &ending(
+                    "1",
+                    "start",
+                    "stop",
+                    &format!("{back}<repeat direction=\"backward\"/>"),
+                ),
+                &ending("2", "start", "discontinue", ""),
+            ],
+        )]);
+        let again = |b: usize| {
+            s.parts[0].measures[b]
+                .given
+                .as_deref()
+                .is_some_and(|g| g.ending_again)
+        };
+        assert!(again(2) && !again(1));
+        assert_eq!(playing_order(&s).unwrap(), [0, 1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn a_slur_takes_no_notes_of_another_voice_where_its_own_writes_nothing() {
+        // the file's voice 5 starts a slur on the lower staff; in the next bar it writes only a
+        // rest not printed (time with nothing written) while voice 1 comes down to that staff;
+        // the slur ends in voice 5 the bar after
+        let on = |st: u8, more: &str| format!("<staff>{st}</staff>{more}");
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let back = "<backup><duration>4</duration></backup>";
+        let up = |a: char, b: char| {
+            format!(
+                "{}{}",
+                n(a, 2, "quarter", 1, &on(1, "")),
+                n(b, 2, "quarter", 1, &on(1, ""))
+            )
+        };
+        let b1 = format!(
+            "{}{back}{}{}",
+            up('C', 'D'),
+            note('E', 3, 2, 5, "", "", &on(2, &slur("start"))),
+            note('F', 3, 2, 5, "", "", &on(2, ""))
+        );
+        let b2 = format!(
+            "{}{}{back}<note print-object=\"no\"><rest/><duration>4</duration><voice>5</voice><type>half</type><staff>2</staff></note>",
+            n('G', 2, "quarter", 1, &on(2, "")),
+            n('A', 2, "quarter", 1, &on(2, ""))
+        );
+        let b3 = format!(
+            "{}{back}{}{}",
+            up('E', 'F'),
+            note('G', 3, 2, 5, "", "", &on(2, &slur("stop"))),
+            note('A', 3, 2, 5, "", "", &on(2, ""))
+        );
+        let s = foreign_staves(&[((2, 4), 2, &[&b1, &b2, &b3])]);
+        let sl = slurred(&s);
+        let under: Vec<(usize, char, u8, bool)> = heard(&s)
+            .iter()
+            .filter(|h| sl.contains_key(&h.note))
+            .map(|h| (h.bar, h.written.step, h.written.octave as u8, true))
+            .collect();
+        assert_eq!(
+            under,
+            [(0, 'E', 3, true), (0, 'F', 3, true), (2, 'G', 3, true)]
+        );
     }
 
     #[test]
