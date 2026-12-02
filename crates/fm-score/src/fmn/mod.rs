@@ -12,13 +12,14 @@ pub use print::{print, print_bar};
 
 use crate::model::Score;
 
-/// A `.fmn` text as a score, or why it is not one: the refusal's sentence, as `fm-transcribe`'s
-/// `compile` has always said it. With the score come the warnings: what was left out and said.
+/// A `.fmn` text as a score, or why it is not one: a [`Refusal`](crate::refusal::Refusal),
+/// its sentence as `fm-transcribe`'s `compile` has always said it. With the score come the
+/// warnings: what was left out and said.
 ///
 /// The bars are placed one after another, each wholly before the next is looked at (its fill
 /// checked, its ties, slurs and lines paired, its words given to their notes, then its
 /// accidentals, beams and stems derived), so the first refusal is the first bar's.
-pub fn parse(text: &str) -> anyhow::Result<(Score, Vec<String>)> {
+pub fn parse(text: &str) -> crate::refusal::Result<(Score, Vec<String>)> {
     let mut score = Score::new();
     let mut words = Words::default();
     parse_lines(text, &mut score, &mut words)?;

@@ -5,7 +5,10 @@
 
 use crate::all::*;
 use crate::fill::VoiceFill;
-use anyhow::{anyhow, bail, Result};
+use crate::refusal::{
+    refuse, Dashes as DashesRefused, Fill as FillRefused, Glissando, Hairpin, Kind as Refused,
+    Lyrics, Ottava, Refusal, Result, Slur, Tie, TrillLine,
+};
 use std::collections::BTreeMap;
 
 /// Per verse: the note with the last syllable, and whether its word goes on.
@@ -138,10 +141,21 @@ pub fn place_bars(
             let bar_len = time.length();
             if len != want {
                 let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
-                if odd_bar(frame, time) {
-                    bail!("bar {number}: {who} lasts {len}, other voices {want}");
+                let odd = odd_bar(frame, time);
+                let kind = Refused::Fill(FillRefused::Voice {
+                    fill: f.clone(),
+                    odd,
+                });
+                if odd {
+                    return Err(refuse!(
+                        kind,
+                        "bar {number}: {who} lasts {len}, other voices {want}"
+                    )
+                    .bar(number)
+                    .voice(vk.clone()));
                 }
-                bail!(
+                return Err(refuse!(
+                    kind,
                     "bar {number} (line {}): {who} lasts {len}, the bar {bar_len} ({}/{}){}",
                     doc.text.bar(bi),
                     time.beats,
@@ -153,11 +167,15 @@ pub fn place_bars(
                     } else {
                         ""
                     }
-                );
+                )
+                .bar(number)
+                .voice(vk.clone())
+                .line(doc.text.bar(bi)));
             }
         }
         if frame.pickup && bi != 0 {
-            bail!("bar {number}: only the first bar is a pickup");
+            let kind = Refused::Fill(FillRefused::Pickup);
+            return Err(refuse!(kind, "bar {number}: only the first bar is a pickup").bar(number));
         }
         // what pairing needs worked out: where the notes stand, the rests of the staves with
         // no line (from here on the bar's voices are taken as placed: said and implied), and
@@ -221,10 +239,15 @@ fn pair_bar(
                     other()
                 };
                 let Some((from, _)) = from.and_then(|k| trills.remove(&k)) else {
-                    bail!(
-                        "bar {number}, line {}: a trill's line ends (-trstop) that never began (-trstart)",
-                        doc.text.note(*n)
-                    );
+                    let line = doc.text.note(*n);
+                    return Err(refuse!(
+                        Refused::TrillLine(TrillLine::EndsNeverBegan),
+                        "bar {number}, line {line}: a trill's line ends (-trstop) that never began (-trstart)"
+                    )
+                    .bar(number)
+                    .voice(vk.clone())
+                    .line(line)
+                    .note(*n));
                 };
                 doc.spans
                     .push(SpanKind::TrillLine, Anchor::Note(from), Anchor::Note(*n));
@@ -235,20 +258,30 @@ fn pair_bar(
             }
             if ev.wavy_start {
                 if let Some((_, b)) = trills.insert(vk.clone(), (*n, number)) {
-                    bail!(
-                        "bar {number}, line {}: a trill's line starts (-trstart) while the one from bar {b} is open (-trstop ends it)",
-                        doc.text.note(*n)
-                    );
+                    let line = doc.text.note(*n);
+                    return Err(refuse!(
+                        Refused::TrillLine(TrillLine::StartsWhileOpen { from_bar: b }),
+                        "bar {number}, line {line}: a trill's line starts (-trstart) while the one from bar {b} is open (-trstop ends it)"
+                    )
+                    .bar(number)
+                    .voice(vk.clone())
+                    .line(line)
+                    .note(*n));
                 }
             }
             // a glissando lands on the voice's next note
             if ev.grace.is_none() && ev.kind != Kind::Space {
                 if let Some(from_bar) = glisses.remove(vk) {
                     if !matches!(ev.kind, Kind::Pitches(_)) {
-                        bail!(
-                            "bar {number}, line {}: the glissando from bar {from_bar} ends on a rest",
-                            doc.text.note(*n)
-                        );
+                        let line = doc.text.note(*n);
+                        return Err(refuse!(
+                            Refused::Glissando(Glissando::OnRest { from_bar }),
+                            "bar {number}, line {line}: the glissando from bar {from_bar} ends on a rest"
+                        )
+                        .bar(number)
+                        .voice(vk.clone())
+                        .line(line)
+                        .note(*n));
                     }
                     landed.push(*n);
                 }
@@ -323,16 +356,23 @@ fn pair_bar(
                             );
                         } else if !tie_into_another_voice(doc, vk, tied.note, tied.ends, *w) {
                             let from_bar = tied.from_bar;
-                            match &own {
-                                Some(ps) => bail!(
+                            let refused = match &own {
+                                Some(ps) => refuse!(
+                                    Refused::Tie(Tie::WantsPitch {
+                                        from_bar,
+                                        wants: *w,
+                                        found: ps.clone(),
+                                    }),
                                     "bar {number}, line {line}: the tie from bar {from_bar} wants {} next, and this note is {}",
                                     pitch_name(*w),
                                     ps.iter().map(|p| pitch_name(*p)).collect::<Vec<_>>().join(" ")
                                 ),
-                                None => bail!(
+                                None => refuse!(
+                                    Refused::Tie(Tie::OnRest { from_bar }),
                                     "bar {number}, line {line}: a tie from bar {from_bar} ends on a rest"
                                 ),
-                            }
+                            };
+                            return Err(refused.bar(number).voice(vk.clone()).line(line).note(*n));
                         }
                     }
                 }
@@ -442,65 +482,114 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
     }
     if let Some((vk, tied)) = ties.into_iter().next() {
         let (p, b) = (tied.pitches, tied.from_bar);
-        bail!(
+        let kind = Refused::Tie(Tie::NeverLands {
+            pitch: p[0],
+            from_bar: b,
+            held: false,
+        });
+        return Err(refuse!(
+            kind,
             "a tie on {} in {}.{}/{} from bar {b} never lands",
             pitch_name(p[0]),
             vk.0,
             vk.1,
             vk.2
-        );
+        )
+        .bar(b)
+        .voice(vk)
+        .note(tied.note));
     }
     if let Some(h) = held_ties.first() {
-        bail!("{}", h.never_lands());
+        return Err(h.never_lands());
     }
-    if let Some(((p, k), (_, b))) = slurs.named.iter().next() {
-        bail!("the slur `({k}` in {p} from bar {b} never ends (`){k}`)");
+    if let Some(((p, k), (n, b))) = slurs.named.iter().next() {
+        let kind = Refused::Slur(Slur::NamedNeverEnds {
+            name: *k,
+            part: p.clone(),
+            from_bar: *b,
+        });
+        let said = refuse!(
+            kind,
+            "the slur `({k}` in {p} from bar {b} never ends (`){k}`)"
+        );
+        return Err(said.bar(*b).note(*n));
     }
     for (vk, (open, b)) in slurs.open {
         if open > 0 {
-            bail!(
+            return Err(refuse!(
+                Refused::Slur(Slur::NeverEnds { from_bar: b }),
                 "a slur in {}.{}/{} from bar {b} never ends",
                 vk.0,
                 vk.1,
                 vk.2
-            );
+            )
+            .bar(b)
+            .voice(vk));
         }
     }
     for ((p, s, k), (w, b, _)) in wedges {
         if w.is_some() {
             let nth = if k > 1 { k.to_string() } else { String::new() };
-            bail!("a hairpin on {p}.{s} from bar {b} is never closed (\\!{nth})");
+            let said = format!("a hairpin on {p}.{s} from bar {b} is never closed (\\!{nth})");
+            let kind = Refused::Hairpin(Hairpin::NeverClosed {
+                staff: (p, s),
+                number: k,
+                from_bar: b,
+            });
+            return Err(Refusal::new(kind, said).bar(b));
         }
     }
     if let Some((vk, (b, _))) = dashes.into_iter().next() {
-        bail!(
+        return Err(refuse!(
+            Refused::Dashes(DashesRefused::NeverClosed { from_bar: b }),
             "a line of dashes in {}.{}/{} from bar {b} is never closed (\\--)",
             vk.0,
             vk.1,
             vk.2
-        );
+        )
+        .bar(b)
+        .voice(vk));
     }
     if let Some((vk, b)) = glisses.into_iter().next() {
-        bail!(
+        return Err(refuse!(
+            Refused::Glissando(Glissando::NeverLands { from_bar: b }),
             "a glissando in {}.{}/{} from bar {b} has no note to land on",
             vk.0,
             vk.1,
             vk.2
-        );
+        )
+        .bar(b)
+        .voice(vk));
     }
-    if let Some((vk, (_, b))) = trills.into_iter().next() {
-        bail!(
+    if let Some((vk, (n, b))) = trills.into_iter().next() {
+        return Err(refuse!(
+            Refused::TrillLine(TrillLine::NeverEnds { from_bar: b }),
             "a trill's line in {}.{}/{} from bar {b} never ends (-trstop)",
             vk.0,
             vk.1,
             vk.2
-        );
+        )
+        .bar(b)
+        .voice(vk)
+        .note(n));
     }
     if let Some(((p, s), (_, b))) = octaves.into_iter().find(|(_, (o, _))| *o != 0) {
-        bail!("an ottava on {p}.{s} from bar {b} is never closed (\\loco)");
+        let said = format!("an ottava on {p}.{s} from bar {b} is never closed (\\loco)");
+        let kind = Refused::Ottava(Ottava::NeverClosed {
+            staff: (p, s),
+            voice: None,
+            from_bar: b,
+        });
+        return Err(Refusal::new(kind, said).bar(b));
     }
     if let Some(((p, s, v), (_, b))) = voice_octaves.into_iter().find(|(_, (o, _))| *o != 0) {
-        bail!("an ottava on {p}.{s}/{v} from bar {b} is never closed (\\loco)");
+        let said = format!("an ottava on {p}.{s}/{v} from bar {b} is never closed (\\loco)");
+        let kind = Refused::Ottava(Ottava::NeverClosed {
+            staff: (p.clone(), s),
+            voice: Some(v),
+            from_bar: b,
+        });
+        return Err(Refusal::new(kind, said).bar(b).voice((p, s, v)));
     }
     number_spans(doc)
 }
@@ -635,10 +724,15 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
             // a slur ended by its name: the one so named in the part, wherever it began
             for k in doc.notes[n].named_slur_stops.clone() {
                 let Some((start, _)) = slurs.named.remove(&(vk.0.clone(), k)) else {
-                    bail!(
-                        "bar {number}, line {}: the slur `){k}` ends was never begun (`({k}`)",
-                        doc.text.note(n)
-                    );
+                    let line = doc.text.note(n);
+                    return Err(refuse!(
+                        Refused::Slur(Slur::NamedEndsNeverBegan { name: k }),
+                        "bar {number}, line {line}: the slur `){k}` ends was never begun (`({k}`)"
+                    )
+                    .bar(number)
+                    .voice(vk)
+                    .line(line)
+                    .note(n));
                 };
                 doc.spans
                     .push(SpanKind::Slur, Anchor::Note(start), Anchor::Note(n));
@@ -658,10 +752,15 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
                 };
                 let from = if has(&vk) { Some(vk.clone()) } else { other() };
                 let Some(from) = from else {
-                    bail!(
-                        "bar {number}, line {}: a slur ends that never began",
-                        doc.text.note(n)
-                    );
+                    let line = doc.text.note(n);
+                    return Err(refuse!(
+                        Refused::Slur(Slur::EndsNeverBegan),
+                        "bar {number}, line {line}: a slur ends that never began"
+                    )
+                    .bar(number)
+                    .voice(vk)
+                    .line(line)
+                    .note(n));
                 };
                 let (k, turn) = slurs
                     .nums
@@ -686,9 +785,10 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
             s.0 += starts as i64;
             for _ in 0..starts {
                 let used = slurs.used.entry(vk.0.clone()).or_default();
-                let k = (1..=16u8)
-                    .find(|k| !used.contains(k))
-                    .ok_or_else(|| anyhow!("bar {number}: more than 16 slurs open at once"))?;
+                let k = (1..=16u8).find(|k| !used.contains(k)).ok_or_else(|| {
+                    let kind = Refused::TooManyOpen { what: "slurs" };
+                    refuse!(kind, "bar {number}: more than 16 slurs open at once").bar(number)
+                })?;
                 used.push(k);
                 slurs.opened += 1;
                 slurs.from.insert(slurs.opened, n);
@@ -700,10 +800,18 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
             }
             for k in doc.notes[n].named_slur_starts.clone() {
                 if let Some((_, b)) = slurs.named.insert((vk.0.clone(), k), (n, number)) {
-                    bail!(
-                        "bar {number}, line {}: a slur `({k}` begins while the one of that name from bar {b} is open",
-                        doc.text.note(n)
-                    );
+                    let line = doc.text.note(n);
+                    return Err(refuse!(
+                        Refused::Slur(Slur::NamedBeginsWhileOpen {
+                            name: k,
+                            from_bar: b
+                        }),
+                        "bar {number}, line {line}: a slur `({k}` begins while the one of that name from bar {b} is open"
+                    )
+                    .bar(number)
+                    .voice(vk)
+                    .line(line)
+                    .note(n));
                 }
             }
             Ok(())
@@ -840,12 +948,30 @@ pub(crate) fn hairpins_in(
                 .entry((part.clone(), staff, k))
                 .or_insert((None, number, None));
             match (w, e.0) {
-                ("stop", None) => bail!("bar {number}: \\!{nth} closes no hairpin on {part}.{staff}"),
+                ("stop", None) => {
+                    let kind = Refused::Hairpin(Hairpin::ClosesNone {
+                        staff: (part.clone(), staff),
+                        number: k,
+                    });
+                    let said = refuse!(
+                        kind,
+                        "bar {number}: \\!{nth} closes no hairpin on {part}.{staff}"
+                    );
+                    return Err(said.bar(number));
+                }
                 ("stop", Some(_)) => {
                     e.0 = None;
                     pairs.extend(e.2.take().map(|from| (from, id)));
                 }
-                (_, Some(_)) => bail!("bar {number}: a hairpin opens on {part}.{staff} while one from bar {} is open (close it with \\!{nth})", e.1),
+                (_, Some(_)) => {
+                    let kind = Refused::Hairpin(Hairpin::OpensWhileOpen {
+                        staff: (part.clone(), staff),
+                        number: k,
+                        from_bar: e.1,
+                    });
+                    let said = refuse!(kind, "bar {number}: a hairpin opens on {part}.{staff} while one from bar {} is open (close it with \\!{nth})", e.1);
+                    return Err(said.bar(number));
+                }
                 (w, None) => *e = (Some(w), number, Some(id)),
             }
             Ok(())
@@ -890,19 +1016,32 @@ pub(crate) fn pair_dashes(
             let id = d.id;
             match &d.kind {
                 DirKind::Words { dashes: true, .. } => {
-                    if let Some((from, _)) = dashes.get(&vk) {
-                        bail!("bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
+                    if let Some(&(from, _)) = dashes.get(&vk) {
+                        let kind =
+                            Refused::Dashes(DashesRefused::OpensWhileOpen { from_bar: from });
+                        let said = refuse!(kind, "bar {number}: a line of dashes opens in {who} while the one from bar {from} is open (close it with \\--)");
+                        return Err(said.bar(number).voice(vk));
                     }
                     // (the lines open in a part at once are told apart by 16 numbers)
                     if dashes.keys().filter(|k| k.0 == vk.0).count() >= 16 {
-                        bail!("bar {number}: more than 16 lines of dashes open at once");
+                        let kind = Refused::TooManyOpen {
+                            what: "lines of dashes",
+                        };
+                        let said = refuse!(
+                            kind,
+                            "bar {number}: more than 16 lines of dashes open at once"
+                        );
+                        return Err(said.bar(number).voice(vk));
                     }
                     dashes.insert(vk.clone(), (number, id));
                 }
                 DirKind::DashesStop => {
                     let Some((_, from)) = closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
                     else {
-                        bail!("bar {number}: \\-- ends no line of dashes in {who}");
+                        let kind = Refused::Dashes(DashesRefused::EndsNone);
+                        let said =
+                            refuse!(kind, "bar {number}: \\-- ends no line of dashes in {who}");
+                        return Err(said.bar(number).voice(vk));
                     };
                     pairs.push((from, id));
                 }
@@ -926,8 +1065,14 @@ pub(crate) struct HeldTie {
 }
 
 impl HeldTie {
-    pub(crate) fn never_lands(&self) -> String {
-        format!(
+    pub(crate) fn never_lands(&self) -> Refusal {
+        let kind = Refused::Tie(Tie::NeverLands {
+            pitch: self.pitch,
+            from_bar: self.from_bar,
+            held: true,
+        });
+        refuse!(
+            kind,
             "a tie on {} in {}.{}/{} from bar {} never lands",
             pitch_name(self.pitch),
             self.from.0,
@@ -935,6 +1080,9 @@ impl HeldTie {
             self.from.2,
             self.from_bar
         )
+        .bar(self.from_bar)
+        .voice(self.from.clone())
+        .note(self.note)
     }
 }
 
@@ -986,7 +1134,7 @@ pub(crate) fn land_held_ties(doc: &mut Score, bi: usize, held: &mut Vec<HeldTie>
                     );
                 }
             }
-            None if h.from_bi < bi => bail!("{}", h.never_lands()),
+            None if h.from_bi < bi => return Err(h.never_lands()),
             None => waiting.push(h),
         }
     }
@@ -1101,12 +1249,20 @@ pub(crate) fn place_lyrics(
                     _ => String::new(),
                 })
                 .collect();
-            bail!(
+            let kind = Refused::Lyrics(Lyrics::Count {
+                tokens: tokens.len(),
+                sung: sung.len(),
+            });
+            return Err(refuse!(
+                kind,
                 "bar {number}, line {ln}: {} lyric token(s) for {} sung note(s) ({}); a note with no new syllable takes `_` (the word held) or `*` (nothing)",
                 tokens.len(),
                 sung.len(),
                 notes.join(" ")
-            );
+            )
+            .bar(number)
+            .voice(vk)
+            .line(ln));
         }
         let st = state
             .entry((part.clone(), staff, voice, verse))
@@ -1121,14 +1277,24 @@ pub(crate) fn place_lyrics(
                             l.extend = true;
                         }
                     } else {
-                        bail!("bar {number}, line {ln}: `_` with no syllable before it");
+                        let kind = Refused::Lyrics(Lyrics::HoldsNothing);
+                        let said = refuse!(
+                            kind,
+                            "bar {number}, line {ln}: `_` with no syllable before it"
+                        );
+                        return Err(said.bar(number).voice(vk).line(ln).note(n));
                     }
                 }
                 "*" => {}
                 _ => {
                     let (text, cont) = lyric_text(tok);
                     if text.is_empty() {
-                        bail!("bar {number}, line {ln}: a lyric token {tok:?} has no letters");
+                        let kind = Refused::Lyrics(Lyrics::NoLetters { token: tok.clone() });
+                        let said = refuse!(
+                            kind,
+                            "bar {number}, line {ln}: a lyric token {tok:?} has no letters"
+                        );
+                        return Err(said.bar(number).voice(vk).line(ln).note(n));
                     }
                     doc.notes[n].lyrics.insert(
                         verse,

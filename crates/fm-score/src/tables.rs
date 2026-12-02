@@ -1,5 +1,5 @@
 use crate::all::*;
-use anyhow::{bail, Result};
+use crate::refusal::{refuse, Kind, Result, Syntax};
 
 /// The clefs by name: (name, sign, line, the octaves its 8 or 15 moves it).
 pub(crate) const CLEFS: &[(&str, &str, u8, i8)] = &[
@@ -35,7 +35,12 @@ pub(crate) fn clef_named(name: &str) -> Result<Clef> {
             .map(|c| c.0)
             .filter(|n| !matches!(*n, "G" | "F" | "tenorG"))
             .collect();
-        bail!("unknown clef {name:?} ({})", names.join(", "));
+        let kind = Kind::Syntax(Syntax::Clef);
+        return Err(refuse!(
+            kind,
+            "unknown clef {name:?} ({})",
+            names.join(", ")
+        ));
     };
     Ok(Clef { sign, line, octave })
 }
