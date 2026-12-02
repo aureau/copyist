@@ -914,7 +914,7 @@ impl<'t> Reader<'t> {
             }
         }
         // the jumps at the bar's start before those at its end, as written
-        frame.jumps.sort_by_key(|j| !j.at_start());
+        crate::sort_stable(&mut frame.jumps, |a, b| (!a.at_start()).cmp(&!b.at_start()));
         let mut measure = Measure::default();
         for (vi, items) in voices.iter().enumerate() {
             let (key, line, total) = self.voice(pi, bi, vi, items)?;
@@ -1986,7 +1986,7 @@ impl<'t> Reader<'t> {
             .iter()
             .filter(|e| e.line == Line::Ottava)
             .collect();
-        ends.sort_by(|a, b| by_time(&a.when, &b.when));
+        crate::sort_stable(&mut ends, |a, b| by_time(&a.when, &b.when));
         let mut open: BTreeMap<(usize, u8), &End> = BTreeMap::new();
         // (part, staff, start, end, the start's mark)
         let mut lines: Vec<(usize, u8, When, When, MarkId)> = Vec::new();
@@ -2031,7 +2031,7 @@ impl<'t> Reader<'t> {
         let mut spans: Vec<(When, SpanKind, Anchor, Anchor)> = Vec::new();
         // the numbered lines: per part and kind, by number, their ends in time
         let mut ends = self.ends.clone();
-        ends.sort_by(|a, b| by_time(&a.when, &b.when));
+        crate::sort_stable(&mut ends, |a, b| by_time(&a.when, &b.when));
         let mut open: BTreeMap<(usize, Line, u8), End> = BTreeMap::new();
         for e in ends {
             let k = (e.part, e.line, e.number);
@@ -2057,8 +2057,8 @@ impl<'t> Reader<'t> {
         // ties: each stop takes the latest start of its pitch in the part that reaches it
         let mut starts: Vec<TieEnd> = self.ties.iter().filter(|t| t.start).cloned().collect();
         let mut stops: Vec<TieEnd> = self.ties.iter().filter(|t| !t.start).cloned().collect();
-        stops.sort_by(|a, b| by_time(&a.when, &b.when));
-        starts.sort_by(|a, b| by_time(&a.when, &b.when));
+        crate::sort_stable(&mut stops, |a, b| by_time(&a.when, &b.when));
+        crate::sort_stable(&mut starts, |a, b| by_time(&a.when, &b.when));
         let mut used = vec![false; starts.len()];
         let mut held: Vec<(EventId, PitchKey)> = Vec::new();
         for z in &stops {
@@ -2118,7 +2118,7 @@ impl<'t> Reader<'t> {
                 }
             }
         }
-        spans.sort_by(|a, b| by_time(&a.0, &b.0));
+        crate::sort_stable(&mut spans, |a, b| by_time(&a.0, &b.0));
         for (_, kind, start, end) in spans {
             if kind == SpanKind::Slur {
                 if let (Some(a), Some(z)) = (start.note(), end.note()) {
@@ -2192,7 +2192,7 @@ impl<'t> Reader<'t> {
             events.push((self.mark_when(*a), *a, Some(*z)));
             events.push((self.mark_when(*z), *z, None));
         }
-        events.sort_by(|a, b| by_time(&a.0, &b.0));
+        crate::sort_stable(&mut events, |a, b| by_time(&a.0, &b.0));
         let mut open: BTreeMap<(usize, u8), Vec<(MarkId, u8)>> = BTreeMap::new();
         let mut names: BTreeMap<MarkId, u8> = BTreeMap::new();
         for (_, id, ends_at) in events {
