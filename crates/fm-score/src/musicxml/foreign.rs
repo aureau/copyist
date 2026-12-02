@@ -3294,10 +3294,9 @@ impl Foreign {
         self.score.header_gaps = header;
     }
 
-    /// The extender lines: a syllable is held (`Syllable::extend`) where `.fmn` can say it is (the
-    /// voice's next sung note has no syllable of the verse, and the syllable does not go on with
-    /// a hyphen); where the file draws its `<extend>` otherwise (over tied notes only, onto the
-    /// next syllable, after a hyphen, with a type), that drawing is a given. A syllable on a
+    /// The extender lines: a syllable is held (`Syllable::extend`) where the file draws its
+    /// `<extend/>` (`.fmn` says it by a `_` after it, or on it where none after it does); one the
+    /// file draws with a type is a given. A syllable on a
     /// note no lyric token reaches (every pitch tied into) is a gap.
     fn extenders(&mut self) {
         const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
@@ -3333,12 +3332,11 @@ impl Foreign {
                 }
             }
             for notes in lines.values() {
-                for (j, &n) in notes.iter().enumerate() {
+                for &n in notes {
                     for (verse, syl) in &score.notes[n].lyrics {
-                        let next_free = notes
-                            .get(j + 1)
-                            .is_some_and(|&m| !score.notes[m].lyrics.contains_key(verse));
-                        let say = syl.extend && !syl.continues && next_free;
+                        // (said: by a `_` after it, or on it, `ser,_`, where none after it
+                        // says it)
+                        let say = syl.extend;
                         let drawn = self
                             .files
                             .get(&n)
@@ -4280,7 +4278,7 @@ mod tests {
     }
 
     #[test]
-    fn an_extender_over_tied_notes_only_is_drawn_as_given() {
+    fn an_extender_over_tied_notes_only_is_said_on_its_syllable() {
         let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>Ah</text><extend type=\"start\"/></lyric>";
         let tie = format!("<tie type=\"start\"/>{ly}<notations><tied type=\"start\"/></notations>");
         let a = note('C', 4, 8, "whole", &tie);
@@ -4293,9 +4291,13 @@ mod tests {
         );
         let (s, c) = read_checked(&file(&[&a, &b]));
         assert!(c.is_empty(), "{c:?}");
-        // (.fmn says it is not held: no sung note follows with no syllable)
-        assert!(!s.notes[0].lyrics[&1].extend);
+        // (held, said on the syllable, `Ah_`: no sung note follows with no syllable; its type
+        // a given)
+        assert!(s.notes[0].lyrics[&1].extend);
         assert_eq!(s.given[&0].extends, vec![(1, Some("start"))]);
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("lyrics: Ah_"), "{text}");
+        assert!(again.notes[0].lyrics[&1].extend);
     }
 
     #[test]

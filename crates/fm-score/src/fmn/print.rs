@@ -370,7 +370,7 @@ fn bar_text(
             })?;
             let _ = writeln!(x, "{}", format!("{who}: {line}").trim_end());
             let vk = (p.id.clone(), staff, voice);
-            for (verse, line) in words.lines(score, &vk, items, &mut langs)? {
+            for (verse, line) in words.lines(score, &vk, bi, items, &mut langs)? {
                 let n = if verse == 1 {
                     String::new()
                 } else {
@@ -1103,6 +1103,7 @@ impl WordsSaid {
         &mut self,
         score: &Score,
         vk: &VoiceKey,
+        bi: usize,
         items: &[Item],
         langs: &mut BTreeMap<u32, String>,
     ) -> Result<Vec<(u32, String)>> {
@@ -1129,6 +1130,11 @@ impl WordsSaid {
                 match score.notes[n].lyrics.get(&verse) {
                     Some(syl) => {
                         let mut t = lyric_token(&syl.text)?;
+                        // (its extender where no `_` after it says it: the notes it is held
+                        // over are reached by ties, or its word goes on)
+                        if syl.extend && (syl.continues || !held_by_next(score, vk, bi, n, verse)) {
+                            t.push('_');
+                        }
                         if syl.continues {
                             t.push('-');
                         }
@@ -1157,6 +1163,31 @@ impl WordsSaid {
         }
         Ok(out)
     }
+}
+
+/// Whether the voice's next sung note after `n` (in bar `bi` or later) has no syllable of the
+/// verse: a `_` there holds `n`'s syllable over it.
+fn held_by_next(score: &Score, vk: &VoiceKey, bi: usize, n: EventId, verse: u32) -> bool {
+    let Some(part) = score.parts.iter().find(|p| p.id == vk.0) else {
+        return false;
+    };
+    for (b, m) in part.measures.iter().enumerate().skip(bi) {
+        let Some(items) = m.voices.get(&(vk.1, vk.2)) else {
+            continue;
+        };
+        let sung = sung(score, items);
+        let from = match b == bi {
+            true => sung
+                .iter()
+                .position(|s| *s == n)
+                .map_or(sung.len(), |i| i + 1),
+            false => 0,
+        };
+        if let Some(next) = sung.get(from) {
+            return !score.notes[*next].lyrics.contains_key(&verse);
+        }
+    }
+    false
 }
 
 /// The notes of a voice's line that take a lyric token: not a rest, not a grace note, not a
@@ -1189,7 +1220,7 @@ pub(crate) fn lyric_token(text: &str) -> Result<String> {
     if text == "*" {
         return Ok("\\*".into());
     }
-    if text.is_empty() || text == "_" {
+    if text.is_empty() || text == "_" || text.ends_with('_') {
         return Err(refuse!(
             Refused::Print(Print::Syllable),
             "the syllable {text:?} has no .fmn"
@@ -1239,6 +1270,33 @@ mod tests {
         assert_eq!(warned.len(), warnings.len(), "{printed}");
         assert_eq!(said::dump(&again), said::dump(&score), "{printed}");
         assert_eq!(print(&again).unwrap(), printed);
+    }
+
+    /// A syllable's extender over notes reached by ties (which take no token), and over the
+    /// syllables after it of a word that goes on: said on the syllable, `ser,_` and `sa_-`.
+    #[test]
+    fn an_extender_no_underscore_after_says_is_said_on_its_syllable() {
+        let text = format!(
+            "{HEAD}bar 1\nV: g4/8~ g4/16 f4 e4/8 d4\nV lyrics: ser,_ Les fri_- ce\nP.1: R\nP.2: R\n"
+        );
+        let s = parsed(&text);
+        let ex: Vec<bool> = s
+            .notes
+            .iter()
+            .filter_map(|n| n.lyrics.get(&1))
+            .map(|l| l.extend)
+            .collect();
+        assert_eq!(ex, vec![true, false, true, false]);
+        laws(&text);
+        assert!(
+            print(&s).unwrap().contains("V lyrics: ser,_ Les fri_- ce"),
+            "{}",
+            print(&s).unwrap()
+        );
+        // (where a `_` after it says it, as before)
+        laws(&format!(
+            "{HEAD}bar 1\nV: g4/8 g4/16 f4 e4/8 d4\nV lyrics: ser, _ Les la ce\nP.1: R\nP.2: R\n"
+        ));
     }
 
     const HEAD: &str = "title: Lied\ncomposer: Anon.\npart V \"Voice\" voice lang=de\npart P \"Piano\" piano\nkey -2 major\ntime 2/4\nclef P.2 bass\ntempo \"Andante\" 4=72\n";
