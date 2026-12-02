@@ -112,7 +112,11 @@ fn bars(score: &Score, upto: usize) -> Result<Vec<String>> {
 fn header(score: &Score) -> Result<String> {
     let mut x = String::new();
     for (k, v) in &score.meta {
-        let _ = writeln!(x, "{}", format!("{k}: {v}").trim_end());
+        // (a line more of it, `rights:+ ...`)
+        for (i, l) in v.split('\n').enumerate() {
+            let more = if i == 0 { "" } else { "+" };
+            let _ = writeln!(x, "{}", format!("{k}:{more} {l}").trim_end());
+        }
     }
     for p in &score.parts {
         x.push_str(&part_line(p)?);
@@ -733,6 +737,19 @@ pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
         };
         let _ = write!(s, "-{word}");
         got.push(a.to_owned());
+        // (a trill's or a mordent's accidental is said with it: `-tr:natural`)
+        if matches!(a, "trill-mark" | "inverted-mordent" | "mordent") {
+            if let Some(v) = want.get(i + 1).and_then(|n| {
+                n.strip_prefix("accidental-mark@")
+                    .and_then(|r| r.strip_prefix(a))
+                    .and_then(|r| r.strip_prefix(':'))
+            }) {
+                if crate::tables::ORNAMENT_ACCIDENTALS.contains(&v) {
+                    let _ = write!(s, ":{v}");
+                    got.push(want[i + 1].clone());
+                }
+            }
+        }
         // (a turn's accidental brings the turn, once)
         if a.starts_with("accidental-mark:") && !got.iter().any(|g| g == "turn") {
             got.push("turn".into());

@@ -60,7 +60,10 @@ pub fn write(score: &Score) -> Result<String, SpliceError> {
     let mut x = String::with_capacity(src.text().len());
     x.push_str(src.header());
     for (pi, part) in src.parts().iter().enumerate() {
-        if part.measures.len() != score.bars.len() {
+        // (a part with fewer measures than the score: those past its end are none of the
+        // file's, closed, and never written)
+        let past = part.measures.len()..score.bars.len();
+        if part.measures.len() > score.bars.len() || past.clone().any(|bi| score.is_anew(pi, bi)) {
             let what = "the score's bars are not the file's measures";
             return Err(error(Some(pi), None, what));
         }

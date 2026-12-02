@@ -428,6 +428,9 @@ pub struct Note {
     /// written; its `alter` is then the nearest semitone.
     pub alter_micro: Option<f64>,
     pub duration: Option<i64>,
+    /// No `<duration>` written, the note having a `<type>` (not a grace note's): it lasts its
+    /// value, which the reader puts in `duration`.
+    pub duration_unwritten: bool,
     /// Each `<tie type>`.
     pub ties: Vec<&'static str>,
     /// `<instrument id>`.
@@ -863,6 +866,8 @@ pub enum DirMark {
     OtherDirection {
         text: String,
         smufl: Option<String>,
+        /// `print-object` (given).
+        print_object: Option<bool>,
     },
     /// `<symbol>`: a SMuFL glyph by its name.
     Symbol(String),
@@ -978,6 +983,10 @@ pub struct Harmony {
     pub degrees: Vec<Degree>,
     pub staff: Option<u8>,
     pub offset: Option<i64>,
+    /// The `<offset sound>` (given).
+    pub offset_sound: Option<bool>,
+    /// The fretboard diagram drawn with it (given).
+    pub frame: Option<crate::model::Fretboard>,
     /// `print-frame`, `print-object` (given).
     pub print_frame: Option<bool>,
     pub print_object: Option<bool>,

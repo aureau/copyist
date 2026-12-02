@@ -383,7 +383,17 @@ pub fn parse_line(
         Some(i) => (&line[..i], line[i..].trim()),
         None => (line, ""),
     };
-    // metadata: `title: ...` before the first part
+    // metadata: `title: ...` before the first part; a line more of it `title:+ ...`, right after
+    // (anywhere else it is refused as before: a line of no kind)
+    if let Some(k) = word.strip_suffix(":+").filter(|k| META_KEYS.contains(k)) {
+        if let Some((last, v)) = doc.meta.last_mut() {
+            if last == k && bar.is_none() && doc.parts.is_empty() {
+                v.push('\n');
+                v.push_str(rest);
+                return Ok(());
+            }
+        }
+    }
     if let Some(k) = word.strip_suffix(':') {
         if META_KEYS.contains(&k) {
             if bar.is_some() || !doc.parts.is_empty() {
@@ -1055,6 +1065,17 @@ fn chord_pitch(s: &str) -> Result<Pitch> {
 }
 
 /// Whether a note has its trill sign already.
+/// An ornament's accidental after its mark's word, `:natural`: the accidental and the length
+/// of the text it takes.
+fn accidental_after(r: &str) -> Option<(&'static str, usize)> {
+    let r = r.strip_prefix(':')?;
+    // (the longest that ends where a word does: `-tr:natural-sharp`, `-tr:natural-sharpturn`)
+    let v = crate::tables::ORNAMENT_ACCIDENTALS.iter().find(|v| {
+        r.starts_with(**v) && !r[v.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    })?;
+    Some((*v, v.len() + 1))
+}
+
 pub(crate) fn has_trill(ev: &NoteEv) -> bool {
     ev.articulations.iter().any(|a| a == "trill-mark")
 }
@@ -1680,6 +1701,12 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     ev.articulations.push("trill-mark".to_owned());
                 }
                 cs = r;
+                // (the accidental over the trill: `-trline:natural`)
+                if let (true, Some((v, len))) = (w != "-trstop", accidental_after(cs)) {
+                    ev.articulations
+                        .push(crate::tables::ornament_accidental("trill-mark", v));
+                    cs = &cs[len..];
+                }
             } else if let Some(r) = cs.strip_prefix("-gliss") {
                 ev.gliss_start = true;
                 cs = r;
@@ -1741,6 +1768,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 ev.articulations.push(format!("fret:{d}"));
                 cs = &r[d.len()..];
             } else if let Some(r) = cs.strip_prefix('-') {
+                let mut orn_accidental = None;
                 let (name, len) = match r.chars().next() {
                     Some('.') => ("staccato", 1),
                     Some('>') => ("accent", 1),
@@ -1809,7 +1837,15 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                                 None => return Err(refuse!(Refused::Syntax(Syntax::Mark), "{t}: unknown mark -{w} (-. -> -_ -^ -' -fermata -tr -turn -turnsharp -turnflat -turnnatural -sharpturn -flatturn -naturalturn -mordent -prall -arp -breath -upbow -downbow -harm -aharm -open -stopped -snap ...)")),
                             },
                         };
-                        (n, w.len())
+                        // (a trill's or a mordent's accidental: `-tr:natural`, `-prall:sharp`)
+                        let after = &r[w.len()..];
+                        match (n, accidental_after(after)) {
+                            ("trill-mark" | "inverted-mordent" | "mordent", Some((v, len))) => {
+                                orn_accidental = Some(crate::tables::ornament_accidental(n, v));
+                                (n, w.len() + len)
+                            }
+                            _ => (n, w.len()),
+                        }
                     }
                     _ => {
                         return Err(refuse!(
@@ -1827,6 +1863,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 // one turn, however many accidentals it carries
                 if !(name == "turn" && ev.articulations.iter().any(|a| a == "turn")) {
                     ev.articulations.push(name.to_owned());
+                }
+                if let Some(a) = orn_accidental.take() {
+                    ev.articulations.push(a);
                 }
                 cs = &r[len..];
             } else {

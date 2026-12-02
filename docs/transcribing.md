@@ -632,6 +632,8 @@ parts, then the defaults, then the bars.
 title: Voi che sapete          # also: subtitle work number composer lyricist
 composer: W. A. Mozart         #       arranger source rights transcriber
                                #       transcribed (a date) notes
+rights: (c) 2001 A. Publisher  # a line more of the same (a line break in it):
+rights:+ All rights reserved   #   `KEY:+ ...`, right after its `KEY:` line
 part V "Cherubino" voice lang=it      # a sung part: program 54, voice.vocals
 part P "Piano" piano                  # two staves, program 1
 # other options: staves=N program=N (MusicXML's 1-based) sound=voice.soprano
@@ -789,6 +791,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-string2` `-fret3` | the string and the fret; a chord's one a note, low to high: `-string432`, `-fret0,2,2` |
 | `-doubletongue` `-tripletongue` `-heel` `-toe` | a wind player's and an organist's marks |
 | `-turnsharp` `-turnflat` `-turnnatural`; `-sharpturn` `-flatturn` `-naturalturn` | a turn with an accidental printed under it (its lower note) or over it (its upper) |
+| `-tr:sharp` `-trline:natural` `-trstart:flat` `-prall:natural` `-mordent:flat` | a trill or a mordent with the accidental printed over it (under a mordent), the note it reaches: `sharp` `flat` `natural` `double-sharp` `sharp-sharp` `flat-flat` `natural-sharp` `natural-flat` (MusicXML's `<accidental-mark>` after the ornament) |
 | `bf4!` `bf4?` `bf4??` | an accidental shown even where not needed: plain, in parentheses (a cautionary), in square brackets (an editor's: MusicXML's `bracket="yes"`) |
 | `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed), before the note it leads to |
 | `ga:c5/16` `gsa:c5/16` | a grace note after its note (a trill's closing notes): it follows the note it belongs to, and takes a share of its time |
@@ -812,7 +815,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
 | `\<:open` `\>:open` `\!:alone` | a hairpin drawn alone, paired with nothing: `\<:open` (and `\>:open`) a hairpin the file never closes, `\!:alone` a close that closes none; neither takes part in the staff's pairing, so `\<:open c4/2 \< d4 \!` is one open hairpin and one closed |
 | `^"dolce"` `_"cresc."` | words above, below. In any quoted text (words, a part's name, a tempo's, a mark's) `\"` is a double quote and `\n` a line break: `^"Solo\n\"cantabile\""` |
-| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
+| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins); `^""--`, a line from no words |
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |

@@ -1460,6 +1460,15 @@ pub struct Given {
     /// A note the file writes with no `<type>`: its value is the one its duration lasts, and
     /// the writer writes none.
     pub type_unwritten: bool,
+    /// Each verse's syllable drawn on a grace note before the note (Sibelius's): the verse and
+    /// which of the grace notes, from 0.
+    pub lyrics_on_grace: Vec<(u32, u8)>,
+    /// Each verse's `<lyric number>` as the file writes it, where it is a name and not the
+    /// verse's number (Sibelius's `part1verse1`).
+    pub lyric_numbers: Vec<(u32, String)>,
+    /// A note the file writes with no `<duration>`: it lasts its value, and the writer writes
+    /// none.
+    pub duration_unwritten: bool,
     /// A space in a tuplet the file writes as a `<forward>` (no ratio, no end of a bracket),
     /// not as the rest not printed the writer writes.
     pub forward: bool,
@@ -1496,13 +1505,15 @@ pub struct Given {
     pub duration: Option<Q>,
 }
 
-/// A space after a syllable's text.
+/// A space after a syllable's text, or a line break (which draws nothing after a syllable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blank {
     /// ` ` (U+0020).
     Space,
     /// U+00A0, the no-break space.
     NoBreak,
+    /// A line break (U+000A), as some files end a syllable.
+    LineBreak,
 }
 
 impl Blank {
@@ -1510,6 +1521,7 @@ impl Blank {
         match c {
             ' ' => Some(Blank::Space),
             '\u{a0}' => Some(Blank::NoBreak),
+            '\n' => Some(Blank::LineBreak),
             _ => None,
         }
     }
@@ -1517,6 +1529,7 @@ impl Blank {
         match self {
             Blank::Space => ' ',
             Blank::NoBreak => '\u{a0}',
+            Blank::LineBreak => '\n',
         }
     }
 }
@@ -1575,6 +1588,60 @@ pub struct MarkGiven {
     /// A tempo mark the file gives no `<sound tempo>` where another part's mark at its place
     /// does: it is drawn, and the other is played.
     pub tempo_unsounded: bool,
+    /// Words written as `<other-direction>` (Sibelius's text of its own style), not printed
+    /// (`Some(true)`, `print-object="no"`) or printed.
+    pub other_direction: Option<bool>,
+    /// A chord symbol's fretboard diagram drawn with it (MusicXML's `<frame>`).
+    pub frame: Option<Fretboard>,
+    /// A line of dashes' words (empty, `^""--`) not written: the file's line runs on from no
+    /// words.
+    pub words_unwritten: bool,
+    /// A line of dashes drawn as a bracket (MusicXML's `<bracket>`, MuseScore's text line): at
+    /// its start (on its words) and at its end (on its `\--`).
+    pub bracket: Option<BracketDrawn>,
+}
+
+/// How a line of dashes is drawn as a bracket (`MarkGiven::bracket`): MusicXML's `line-end`
+/// (`none`, `up`, `down`, `both`, `arrow`) and, at its start, its `line-type` (`solid`,
+/// `dashed`, `dotted`, `wavy`), each as the file writes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BracketDrawn {
+    pub line_end: Option<&'static str>,
+    pub line_type: Option<&'static str>,
+}
+
+/// A chord symbol's fretboard diagram: the chord as it is fingered on a fretted instrument,
+/// drawn under its symbol (`MarkGiven::frame`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fretboard {
+    /// The strings drawn, and the frets.
+    pub strings: u8,
+    pub frets: u8,
+    /// The fret the diagram starts at, where it is not the nut.
+    pub first_fret: Option<FirstFret>,
+    /// The strings stopped or played open, in the file's order.
+    pub notes: Vec<FretNote>,
+    /// What is drawn over a string not played, where not the usual x (`""`: nothing).
+    pub unplayed: Option<String>,
+}
+
+/// A fretboard diagram's first fret (`<first-fret>`): its number, the text drawn for it, and
+/// on which side (`Some(true)` the right).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FirstFret {
+    pub fret: u8,
+    pub text: Option<String>,
+    pub right: Option<bool>,
+}
+
+/// One string of a fretboard diagram (`<frame-note>`): its number (1 the highest), the fret
+/// stopped (0 open), the finger drawn, and a barre's start (`Some(true)`) or stop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FretNote {
+    pub string: u8,
+    pub fret: u8,
+    pub fingering: Option<String>,
+    pub barre: Option<bool>,
 }
 
 /// A key, a time or a clef: which of a measure's signs a hint is for.
@@ -1643,9 +1710,21 @@ pub struct MeasureGiven {
     pub tempo_after_marks: u8,
     /// An ending's printed text, where it is not the writer's ("1.").
     pub ending_text: Option<String>,
+    /// A forward repeat's barline drawn in another style than the writer's `heavy-light`
+    /// (`None` inside: no `<bar-style>` written), and a backward repeat's, against its
+    /// `light-heavy`: the repeat is the repeat whatever its style.
+    pub repeat_start_style: Option<Option<&'static str>>,
+    pub repeat_end_style: Option<Option<&'static str>>,
     /// The fermata over the bar's end barline (`BarFrame::fermata`) drawn once, over the
     /// first staff, where the writer draws one a staff.
     pub fermata_once: bool,
+    /// The fermata over the bar's end barline (`BarFrame::fermata`) not drawn over this part's
+    /// barline: the file draws it over some parts only.
+    pub fermata_unwritten: bool,
+    /// Barlines drawn inside the bar (MusicXML's `<barline location="middle">`, a dotted line
+    /// between a bar's halves): where (quarters from the bar's start), on which staff (after
+    /// the note of its first voice there that ends where it stands), and its style.
+    pub middle_barlines: Vec<(Q, u8, &'static str)>,
     /// The ending's bracket not printed.
     pub ending_hidden: bool,
     /// The ending closed with a hook (`stop`, `Some(true)`) or left open (`discontinue`,
@@ -1675,6 +1754,9 @@ pub struct JumpDrawn {
     /// At the bar's start (`Some(true)`) or its end (`Some(false)`), where the writer draws
     /// it at the other.
     pub at_start: Option<bool>,
+    /// The sign drawn with no `<sound>` saying it (a segno or a coda the player finds by its
+    /// sign alone): none is written.
+    pub unsounded: bool,
 }
 
 /// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).
@@ -1695,4 +1777,7 @@ pub struct SpanGiven {
     /// Its curve drawn otherwise than solid (`dashed`, `dotted`, `wavy`): MusicXML's
     /// `line-type`.
     pub line_type: Option<&'static str>,
+    /// The pitch of a chord (from 0, as `Kind::Pitches` has them) a slur's start and its stop
+    /// are drawn from, where not the first.
+    pub pitch: (u8, u8),
 }

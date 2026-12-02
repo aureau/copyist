@@ -76,7 +76,13 @@ pub(crate) fn jump_xml(jump: Jump) -> String {
 
 /// A jump mark as MusicXML, drawn as the file drew it: its own words where it has them.
 fn jump_drawn_xml(jump: Jump, drawn: Option<&JumpDrawn>) -> String {
-    let x = jump_xml(jump);
+    let mut x = jump_xml(jump);
+    if drawn.is_some_and(|d| d.unsounded) {
+        if let Some(a) = x.find("<sound ") {
+            let len = x[a..].find("/>").map_or(0, |l| l + 2);
+            x.replace_range(a..a + len, "");
+        }
+    }
     let Some(w) = drawn.and_then(|d| d.words.as_deref()) else {
         return x;
     };
@@ -442,8 +448,14 @@ pub fn write_measure(
         },
         _ => String::new(),
     };
+    // (a repeat's barline in a style of its own, or none written: given)
+    let style_xml = |drawn: Option<Option<&str>>, own: &str| match drawn.unwrap_or(Some(own)) {
+        Some(s) => format!("<bar-style>{s}</bar-style>"),
+        None => String::new(),
+    };
     if bar.left == Some("repeat-start") {
-        let _ = writeln!(x, "      <barline location=\"left\"><bar-style>heavy-light</bar-style>{start_mark}<repeat direction=\"forward\"/></barline>");
+        let style = style_xml(mg.and_then(|g| g.repeat_start_style), "heavy-light");
+        let _ = writeln!(x, "      <barline location=\"left\">{style}{start_mark}<repeat direction=\"forward\"/></barline>");
     } else if !start_mark.is_empty() {
         let _ = writeln!(x, "      <barline location=\"left\">{start_mark}</barline>");
     }
@@ -611,6 +623,13 @@ pub fn write_measure(
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
     let last_voice = voices.len().saturating_sub(1);
+    // (the barlines drawn inside the bar: after the note of their staff's first voice that ends
+    // where they stand)
+    let middle_xml = |s: &str| {
+        format!("      <barline location=\"middle\"><bar-style>{s}</bar-style></barline>\n")
+    };
+    let mut middle: Vec<(Q, u8, &'static str)> =
+        mg.map_or_else(Vec::new, |g| g.middle_barlines.clone());
     let mut first = true;
     let mut prev_total = Q::ZERO;
     for (vi, (vk, items)) in voices.into_iter().enumerate() {
@@ -696,8 +715,44 @@ pub fn write_measure(
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
                     let d: &dyn Fn(Q) -> i64 = if closed { &dur_after } else { &dur };
+                    let from = x.len();
                     write_note(x, (*n, doc), mv, staff, d, p, &drums)?;
                     pos = pos.add(ev.dur);
+                    if let Some(k) = middle
+                        .iter()
+                        .position(|m| m.0 == pos && m.1 == vk.1 && ev.grace.is_none())
+                    {
+                        x.push_str(&middle_xml(middle.remove(k).2));
+                    }
+                    // (the syllables of the note it leads to the file draws on it)
+                    let before =
+                        |m: EventId| doc.notes[m].grace.is_some() && doc.notes[m].steal == 0;
+                    if before(*n) {
+                        let nth = items[..ii]
+                            .iter()
+                            .rev()
+                            .filter_map(|i| match i {
+                                Item::Note(m) => Some(*m),
+                                Item::Dir(_) => None,
+                            })
+                            .take_while(|m| before(*m))
+                            .count();
+                        let lead = items[ii + 1..].iter().find_map(|i| match i {
+                            Item::Note(m) if doc.notes[*m].grace.is_none() => Some(*m),
+                            _ => None,
+                        });
+                        let drawn = |m: EventId, v: u32| {
+                            doc.given
+                                .get(&m)
+                                .is_some_and(|g| g.lyrics_on_grace.contains(&(v, nth as u8)))
+                        };
+                        if let Some(m) = lead {
+                            let ly = lyrics_xml(doc, m, p.lang.as_deref(), |v| drawn(m, v));
+                            if let Some(at) = x[from..].find("</note>") {
+                                x.insert_str(from + at, &ly);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -711,6 +766,10 @@ pub fn write_measure(
             let said = "internal: a voice short of its length";
             return Err(Refusal::new(Refused::Internal, said));
         }
+    }
+    // (any no note ends at: at the bar's end)
+    for m in middle {
+        x.push_str(&middle_xml(m.2));
     }
     if pi == 0 {
         for j in bar.jumps.iter().filter(|j| !jump_starts(j)) {
@@ -744,7 +803,10 @@ pub fn write_measure(
         .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
     // (a fermata over the barline: after its style, before its ending)
-    let end_mark = match bar.fermata {
+    let end_mark = match bar
+        .fermata
+        .filter(|_| !mg.is_some_and(|g| g.fermata_unwritten))
+    {
         Some(k) => {
             let once = mg.is_some_and(|g| g.fermata_once);
             let fs: String = barline_fermatas(k, if once { 1 } else { p.staves })
@@ -757,14 +819,15 @@ pub fn write_measure(
     };
     if let Some(r) = bar.right {
         let inner = match r {
-                "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
-                "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
-                "repeat-end" => format!(
-                    "<bar-style>light-heavy</bar-style>{end_mark}<repeat direction=\"backward\"{times}/>"
-                ),
-                // (`barline none`, `barline dashed`: its own style)
-                other => format!("<bar-style>{other}</bar-style>{end_mark}"),
-            };
+            "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
+            "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
+            "repeat-end" => format!(
+                "{}{end_mark}<repeat direction=\"backward\"{times}/>",
+                style_xml(mg.and_then(|g| g.repeat_end_style), "light-heavy")
+            ),
+            // (`barline none`, `barline dashed`: its own style)
+            other => format!("<bar-style>{other}</bar-style>{end_mark}"),
+        };
         let _ = writeln!(x, "      <barline location=\"right\">{inner}</barline>");
     } else if !end_mark.is_empty() {
         let _ = writeln!(x, "      <barline location=\"right\">{end_mark}</barline>");
@@ -805,6 +868,9 @@ fn set_attr(s: &mut String, tag: &str, name: &str, value: &str) {
 /// voice's number, its offset, the sounds beside it, a pedal's line and sign, a hairpin's
 /// niente.
 fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> String {
+    if s.contains("<harmony") {
+        return given_harmony(s, g, dur);
+    }
     if !s.contains("<direction") {
         return s;
     }
@@ -844,6 +910,37 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
             }
         }
     }
+    if let Some(hidden) = g.other_direction {
+        let po = if hidden { " print-object=\"no\"" } else { "" };
+        if let Some(a) = s.find("<words font-style=\"italic\">") {
+            let len = "<words font-style=\"italic\">".len();
+            s.replace_range(a..a + len, &format!("<other-direction{po}>"));
+            s = s.replacen("</words>", "</other-direction>", 1);
+        }
+    }
+    // (a line of dashes from no words; drawn as a bracket)
+    if g.words_unwritten {
+        s = s.replacen(
+            "<direction-type><words font-style=\"italic\"></words></direction-type>",
+            "",
+            1,
+        );
+    }
+    if let Some(b) = g.bracket {
+        if let Some(a) = s.find("<dashes ") {
+            if let Some(len) = s[a..].find("/>") {
+                let attrs = s[a + "<dashes ".len()..a + len].trim_end().to_owned();
+                let mut more = String::new();
+                if let Some(e) = b.line_end {
+                    let _ = write!(more, " line-end=\"{e}\"");
+                }
+                if let Some(t) = b.line_type {
+                    let _ = write!(more, " line-type=\"{t}\"");
+                }
+                s.replace_range(a..a + len + 2, &format!("<bracket {attrs}{more}/>"));
+            }
+        }
+    }
     if g.dynamic_as_words {
         // (`<dynamics><mf/></dynamics>` as `<other-dynamics>mf</other-dynamics>`)
         if let Some(a) = s.find("<dynamics><") {
@@ -868,6 +965,62 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
         }
     }
     s
+}
+
+/// A chord symbol as [`write_dir`] wrote it (`s`), drawn as the file drew it (`g`): its
+/// fretboard diagram and its offset, before its staff.
+fn given_harmony(mut s: String, g: &MarkGiven, dur: &dyn Fn(Q) -> i64) -> String {
+    let mut more = String::new();
+    if let Some(f) = &g.frame {
+        more.push_str(&frame_xml(f));
+    }
+    if let Some((q, sound)) = g.offset {
+        let sound = if sound { " sound=\"yes\"" } else { "" };
+        let _ = write!(more, "<offset{sound}>{}</offset>", dur(q));
+    }
+    if let Some(at) = s.find("<staff>").or_else(|| s.find("</harmony>")) {
+        s.insert_str(at, &more);
+    }
+    s
+}
+
+/// A fretboard diagram as MusicXML's `<frame>`.
+fn frame_xml(f: &crate::model::Fretboard) -> String {
+    let mut x = String::from("<frame");
+    if let Some(u) = &f.unplayed {
+        let _ = write!(x, " unplayed=\"{}\"", esc(u));
+    }
+    let _ = write!(
+        x,
+        "><frame-strings>{}</frame-strings><frame-frets>{}</frame-frets>",
+        f.strings, f.frets
+    );
+    if let Some(ff) = &f.first_fret {
+        x.push_str("<first-fret");
+        if let Some(t) = &ff.text {
+            let _ = write!(x, " text=\"{}\"", esc(t));
+        }
+        if let Some(r) = ff.right {
+            let _ = write!(x, " location=\"{}\"", if r { "right" } else { "left" });
+        }
+        let _ = write!(x, ">{}</first-fret>", ff.fret);
+    }
+    for n in &f.notes {
+        let _ = write!(
+            x,
+            "<frame-note><string>{}</string><fret>{}</fret>",
+            n.string, n.fret
+        );
+        if let Some(t) = &n.fingering {
+            let _ = write!(x, "<fingering>{}</fingering>", esc(t));
+        }
+        if let Some(b) = n.barre {
+            let _ = write!(x, "<barre type=\"{}\"/>", if b { "start" } else { "stop" });
+        }
+        x.push_str("</frame-note>");
+    }
+    x.push_str("</frame>");
+    x
 }
 
 /// `one` (a direction) written into the direction `x` ends with, after its marks: its
@@ -1539,6 +1692,87 @@ pub(crate) fn barline_fermatas(kind: &'static str, staves: u8) -> Vec<&'static s
         .collect()
 }
 
+/// A note's syllables as `<lyric>`s, of the verses `take` takes, drawn as the file drew
+/// them.
+fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) -> bool) -> String {
+    let (ev, der, given) = (&doc.notes[n], &doc.derived[n], doc.given.get(&n));
+    let mut s = String::new();
+    for (verse, l) in ev.lyrics.iter().filter(|(v, _)| take(**v)) {
+        // the verse's own language, else its part's: said on each <text> (the schema has
+        // no language on <lyric>)
+        let lang = l
+            .lang
+            .as_deref()
+            .or(lang)
+            .map(|l| format!(" xml:lang=\"{}\"", esc(l)))
+            .unwrap_or_default();
+        let number = given
+            .and_then(|g| g.lyric_numbers.iter().find(|n| n.0 == *verse))
+            .map_or_else(|| verse.to_string(), |n| esc(&n.1));
+        if given.is_some_and(|g| g.hidden_lyrics.contains(verse)) {
+            let _ = write!(s, "<lyric number=\"{number}\" print-object=\"no\">");
+        } else {
+            let _ = write!(s, "<lyric number=\"{number}\">");
+        }
+        // (the apostrophes the file draws curly)
+        let mut text = l.text.clone();
+        if let Some(g) = given.filter(|g| g.apostrophes.iter().any(|a| a.0 == *verse)) {
+            let mut k = 0u32;
+            text = text
+                .chars()
+                .map(|c| {
+                    if c != '\'' {
+                        return c;
+                    }
+                    k += 1;
+                    g.apostrophes
+                        .iter()
+                        .find(|a| a.0 == *verse && a.1 == k - 1)
+                        .map_or(c, |a| a.2.glyph())
+                })
+                .collect();
+        }
+        let parts: Vec<&str> = text.split('_').collect();
+        for (i, t) in parts.iter().enumerate() {
+            if i > 0 {
+                s.push_str("<elision>\u{203F}</elision>");
+            } else {
+                let given = given.and_then(|g| g.syllabic.iter().find(|x| x.0 == *verse));
+                match given {
+                    Some((_, Some(syllabic))) => {
+                        let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
+                    }
+                    Some((_, None)) => {}
+                    None => {
+                        let syllabic = der.syllabic.get(verse).copied().unwrap_or("single");
+                        let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
+                    }
+                }
+            }
+            let mut t = t.replace(LYRIC_UNDERSCORE, "_");
+            // (the spaces after it the file has)
+            if i + 1 == parts.len() {
+                let blanks = given.and_then(|g| g.blanks.iter().find(|x| x.0 == *verse));
+                if let Some((_, b)) = blanks {
+                    t.extend(b.iter().map(|b| b.glyph()));
+                }
+            }
+            let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
+        }
+        match given.and_then(|g| g.extends.iter().find(|x| x.0 == *verse)) {
+            Some((_, Some(""))) => s.push_str("<extend/>"),
+            Some((_, Some(t))) => {
+                let _ = write!(s, "<extend type=\"{t}\"/>");
+            }
+            Some((_, None)) => {}
+            None if l.extend => s.push_str("<extend/>"),
+            None => {}
+        }
+        s.push_str("</lyric>");
+    }
+    s
+}
+
 pub(crate) fn write_note(
     x: &mut String,
     (n, doc): (usize, &Score),
@@ -1697,7 +1931,7 @@ pub(crate) fn write_note(
                 }
             }
         }
-        if ev.grace.is_none() {
+        if ev.grace.is_none() && !given.is_some_and(|g| g.duration_unwritten) {
             let _ = write!(
                 s,
                 "<duration>{}</duration>",
@@ -1858,12 +2092,23 @@ pub(crate) fn write_note(
                     last_number(doc, spans.starting_ids(n, SpanKind::Glissando))
                 );
             }
-            for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
+        }
+        // (a slur drawn from the chord's pitch the file drew it from: the first unless given)
+        let on = |id: &SpanId, start: bool| {
+            let g = doc.given_spans.get(id);
+            g.map_or(0, |g| if start { g.pitch.0 } else { g.pitch.1 }) as usize == k
+        };
+        for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
+            if on(&id, false) {
                 no.push_str(&slur("stop", sp, doc.given_spans.get(&id)));
             }
-            for (id, sp) in spans.starting_ids(n, SpanKind::Slur) {
+        }
+        for (id, sp) in spans.starting_ids(n, SpanKind::Slur) {
+            if on(&id, true) {
                 no.push_str(&slur("start", sp, doc.given_spans.get(&id)));
             }
+        }
+        if k == 0 {
             let arts: Vec<&str> = ev
                 .articulations
                 .iter()
@@ -1913,6 +2158,23 @@ pub(crate) fn write_note(
                             "start",
                             last_number(doc, spans.starting_ids(n, SpanKind::TrillLine)),
                         ));
+                    }
+                    // (a trill's or a mordent's accidental, inside its wavy line)
+                    let acc = format!("accidental-mark@{a}:");
+                    if let Some(v) = ev.articulations.iter().find_map(|x| x.strip_prefix(&acc)) {
+                        let art = crate::tables::ornament_accidental(a, v);
+                        let side = given
+                            .and_then(|g| g.sides.iter().find(|s| s.0 == art))
+                            .map(|s| s.1);
+                        let place = match side {
+                            Some(Side::Above) => "above",
+                            Some(Side::Below) => "below",
+                            None => crate::tables::ornament_accidental_side(a),
+                        };
+                        let _ = write!(
+                            no,
+                            "<accidental-mark placement=\"{place}\">{v}</accidental-mark>"
+                        );
                     }
                     if a == "trill-mark" && ev.wavy_whole {
                         no.push_str(&wavy(
@@ -2049,76 +2311,10 @@ pub(crate) fn write_note(
             }
         }
         if k == 0 {
-            for (verse, l) in &ev.lyrics {
-                // the verse's own language, else its part's: said on each <text> (the schema has
-                // no language on <lyric>)
-                let lang = l
-                    .lang
-                    .as_deref()
-                    .or(lang)
-                    .map(|l| format!(" xml:lang=\"{}\"", esc(l)))
-                    .unwrap_or_default();
-                if given.is_some_and(|g| g.hidden_lyrics.contains(verse)) {
-                    let _ = write!(s, "<lyric number=\"{verse}\" print-object=\"no\">");
-                } else {
-                    let _ = write!(s, "<lyric number=\"{verse}\">");
-                }
-                // (the apostrophes the file draws curly)
-                let mut text = l.text.clone();
-                if let Some(g) = given.filter(|g| g.apostrophes.iter().any(|a| a.0 == *verse)) {
-                    let mut k = 0u32;
-                    text = text
-                        .chars()
-                        .map(|c| {
-                            if c != '\'' {
-                                return c;
-                            }
-                            k += 1;
-                            g.apostrophes
-                                .iter()
-                                .find(|a| a.0 == *verse && a.1 == k - 1)
-                                .map_or(c, |a| a.2.glyph())
-                        })
-                        .collect();
-                }
-                let parts: Vec<&str> = text.split('_').collect();
-                for (i, t) in parts.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str("<elision>\u{203F}</elision>");
-                    } else {
-                        let given = given.and_then(|g| g.syllabic.iter().find(|x| x.0 == *verse));
-                        match given {
-                            Some((_, Some(syllabic))) => {
-                                let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
-                            }
-                            Some((_, None)) => {}
-                            None => {
-                                let syllabic = der.syllabic.get(verse).copied().unwrap_or("single");
-                                let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
-                            }
-                        }
-                    }
-                    let mut t = t.replace(LYRIC_UNDERSCORE, "_");
-                    // (the spaces after it the file has)
-                    if i + 1 == parts.len() {
-                        let blanks = given.and_then(|g| g.blanks.iter().find(|x| x.0 == *verse));
-                        if let Some((_, b)) = blanks {
-                            t.extend(b.iter().map(|b| b.glyph()));
-                        }
-                    }
-                    let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
-                }
-                match given.and_then(|g| g.extends.iter().find(|x| x.0 == *verse)) {
-                    Some((_, Some(""))) => s.push_str("<extend/>"),
-                    Some((_, Some(t))) => {
-                        let _ = write!(s, "<extend type=\"{t}\"/>");
-                    }
-                    Some((_, None)) => {}
-                    None if l.extend => s.push_str("<extend/>"),
-                    None => {}
-                }
-                s.push_str("</lyric>");
-            }
+            // (a syllable the file draws on a grace note before it is written there)
+            let on_grace =
+                |v: u32| given.is_some_and(|g| g.lyrics_on_grace.iter().any(|x| x.0 == v));
+            s.push_str(&lyrics_xml(doc, n, lang, |v| !on_grace(v)));
         }
         s.push_str("</note>\n");
         x.push_str(&s);

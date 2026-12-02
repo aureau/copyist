@@ -1460,6 +1460,8 @@ impl<'t> Reader<'t> {
                     }
                     Notation::Ornaments(os) => {
                         let mut trill = false;
+                        // (the trill or mordent an accidental after it belongs to)
+                        let mut ornament: Option<&'static str> = None;
                         for o in os {
                             match o {
                                 Ornament::Tremolo { kind, marks } => {
@@ -1489,6 +1491,11 @@ impl<'t> Reader<'t> {
                                 }
                                 Ornament::Mark(m) => {
                                     trill = m.name == "trill-mark";
+                                    ornament = matches!(
+                                        m.name,
+                                        "trill-mark" | "inverted-mordent" | "mordent"
+                                    )
+                                    .then_some(m.name);
                                     arts.push(m.name.to_owned());
                                 }
                                 Ornament::AccidentalMark(xml::AccidentalMark {
@@ -1496,6 +1503,13 @@ impl<'t> Reader<'t> {
                                     value,
                                     ..
                                 }) => {
+                                    // a trill's or a mordent's: `-tr:natural`
+                                    if let Some(o) = ornament.take() {
+                                        if arts.last().is_some_and(|a| a == o) {
+                                            arts.push(crate::tables::ornament_accidental(o, value));
+                                            continue;
+                                        }
+                                    }
                                     trill = false;
                                     let place = placement.unwrap_or("above");
                                     let mark = format!("accidental-mark:{place}:{value}");

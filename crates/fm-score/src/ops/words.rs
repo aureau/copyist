@@ -75,6 +75,11 @@ pub(super) fn note_mark(
                 return Err(at_note(refused(Refused::Mark, said), s, &loc, ev));
             }
             n.articulations.remove(i);
+            // (a trill's or a mordent's accidental goes with it)
+            let acc = format!("accidental-mark@{a}:");
+            if n.articulations.get(i).is_some_and(|x| x.starts_with(&acc)) {
+                n.articulations.remove(i);
+            }
         }
     }
     if marks_text(&n, &mut String::new()).is_err() {
