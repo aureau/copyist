@@ -1099,6 +1099,16 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             ));
                         }
                         DirKind::Key(fifths, mode.to_owned())
+                    } else if let Some(c) = d.strip_prefix("chordtext:") {
+                        // a chord symbol of text alone: `\chordtext:4`, `\chordtext:"V7"`
+                        let c = text_of(c)?;
+                        if is_chord_symbol(&c) {
+                            return Err(refuse!(
+                                Refused::Write(crate::refusal::Write::ChordSymbol),
+                                "{t}: a chord symbol with a root and a kind is \\chord:{c}"
+                            ));
+                        }
+                        DirKind::Harmony(c)
                     } else if let Some(c) = d.strip_prefix("chord:") {
                         let c = text_of(c)?;
                         harmony_xml(&c, None)?;

@@ -954,10 +954,9 @@ pub(crate) fn write_dir(
             );
         }
         DirKind::Harmony(h) => {
-            // checked when read
-            if let Ok(h) = harmony_xml(h, staff) {
-                let _ = writeln!(x, "      {h}");
-            }
+            // checked when read: a chord symbol, or else text alone
+            let h = harmony_xml(h, staff).unwrap_or_else(|_| harmony_text_xml(h, staff));
+            let _ = writeln!(x, "      {h}");
         }
         DirKind::Tempo(words, bpm) => x.push_str(&tempo_xml(words, *bpm, &format!("{vo}{st}"))),
         DirKind::Rehearsal(m) => {
@@ -1067,6 +1066,78 @@ pub fn is_chord_symbol(text: &str) -> bool {
     harmony_xml(text, None).is_ok()
 }
 
+/// The chord symbols' kinds: what follows the root, and MusicXML's `<kind>` for it (the
+/// first of a kind its plainest).
+pub(crate) const HARMONY_KINDS: &[(&str, &str)] = &[
+    ("", "major"),
+    ("M", "major"),
+    ("maj", "major"),
+    ("m", "minor"),
+    ("min", "minor"),
+    ("-", "minor"),
+    ("aug", "augmented"),
+    ("+", "augmented"),
+    ("dim", "diminished"),
+    ("o", "diminished"),
+    ("7", "dominant"),
+    ("maj7", "major-seventh"),
+    ("M7", "major-seventh"),
+    ("ma7", "major-seventh"),
+    ("m7", "minor-seventh"),
+    ("min7", "minor-seventh"),
+    ("-7", "minor-seventh"),
+    ("dim7", "diminished-seventh"),
+    ("o7", "diminished-seventh"),
+    ("m7b5", "half-diminished"),
+    ("-7b5", "half-diminished"),
+    ("min7b5", "half-diminished"),
+    ("m7(b5)", "half-diminished"),
+    ("aug7", "augmented-seventh"),
+    ("+7", "augmented-seventh"),
+    ("7#5", "augmented-seventh"),
+    ("7+5", "augmented-seventh"),
+    ("mmaj7", "major-minor"),
+    ("mM7", "major-minor"),
+    ("m(maj7)", "major-minor"),
+    ("-maj7", "major-minor"),
+    ("minmaj7", "major-minor"),
+    ("6", "major-sixth"),
+    ("maj6", "major-sixth"),
+    ("m6", "minor-sixth"),
+    ("-6", "minor-sixth"),
+    ("min6", "minor-sixth"),
+    ("9", "dominant-ninth"),
+    ("maj9", "major-ninth"),
+    ("M9", "major-ninth"),
+    ("m9", "minor-ninth"),
+    ("-9", "minor-ninth"),
+    ("min9", "minor-ninth"),
+    ("11", "dominant-11th"),
+    ("maj11", "major-11th"),
+    ("m11", "minor-11th"),
+    ("-11", "minor-11th"),
+    ("13", "dominant-13th"),
+    ("maj13", "major-13th"),
+    ("m13", "minor-13th"),
+    ("-13", "minor-13th"),
+    ("sus2", "suspended-second"),
+    ("sus", "suspended-fourth"),
+    ("sus4", "suspended-fourth"),
+    ("5", "power"),
+];
+
+/// A chord symbol of text alone (`\chordtext:4`, a numeral, a function): MusicXML's kind
+/// `none` with its text, on a root not printed, as MuseScore writes one.
+pub(crate) fn harmony_text_xml(text: &str, staff: Option<u8>) -> String {
+    let st = staff
+        .map(|s| format!("<staff>{s}</staff>"))
+        .unwrap_or_default();
+    format!(
+        "<harmony placement=\"above\"><root><root-step text=\"\">C</root-step></root><kind text=\"{}\">none</kind>{st}</harmony>",
+        esc(text)
+    )
+}
+
 /// A chord symbol as MusicXML's `<harmony>`: its root, its kind (with the
 /// printed text kept), any added or altered degrees, and its bass.
 pub(crate) fn harmony_xml(sym: &str, staff: Option<u8>) -> Result<String> {
@@ -1110,64 +1181,7 @@ pub(crate) fn harmony_xml(sym: &str, staff: Option<u8>) -> Result<String> {
         }
         _ => (rest, None),
     };
-    const KINDS: &[(&str, &str)] = &[
-        ("", "major"),
-        ("M", "major"),
-        ("maj", "major"),
-        ("m", "minor"),
-        ("min", "minor"),
-        ("-", "minor"),
-        ("aug", "augmented"),
-        ("+", "augmented"),
-        ("dim", "diminished"),
-        ("o", "diminished"),
-        ("7", "dominant"),
-        ("maj7", "major-seventh"),
-        ("M7", "major-seventh"),
-        ("ma7", "major-seventh"),
-        ("m7", "minor-seventh"),
-        ("min7", "minor-seventh"),
-        ("-7", "minor-seventh"),
-        ("dim7", "diminished-seventh"),
-        ("o7", "diminished-seventh"),
-        ("m7b5", "half-diminished"),
-        ("-7b5", "half-diminished"),
-        ("min7b5", "half-diminished"),
-        ("m7(b5)", "half-diminished"),
-        ("aug7", "augmented-seventh"),
-        ("+7", "augmented-seventh"),
-        ("7#5", "augmented-seventh"),
-        ("7+5", "augmented-seventh"),
-        ("mmaj7", "major-minor"),
-        ("mM7", "major-minor"),
-        ("m(maj7)", "major-minor"),
-        ("-maj7", "major-minor"),
-        ("minmaj7", "major-minor"),
-        ("6", "major-sixth"),
-        ("maj6", "major-sixth"),
-        ("m6", "minor-sixth"),
-        ("-6", "minor-sixth"),
-        ("min6", "minor-sixth"),
-        ("9", "dominant-ninth"),
-        ("maj9", "major-ninth"),
-        ("M9", "major-ninth"),
-        ("m9", "minor-ninth"),
-        ("-9", "minor-ninth"),
-        ("min9", "minor-ninth"),
-        ("11", "dominant-11th"),
-        ("maj11", "major-11th"),
-        ("m11", "minor-11th"),
-        ("-11", "minor-11th"),
-        ("13", "dominant-13th"),
-        ("maj13", "major-13th"),
-        ("m13", "minor-13th"),
-        ("-13", "minor-13th"),
-        ("sus2", "suspended-second"),
-        ("sus", "suspended-fourth"),
-        ("sus4", "suspended-fourth"),
-        ("5", "power"),
-    ];
-    let kind_of = |s: &str| KINDS.iter().find(|k| k.0 == s).map(|k| k.1);
+    let kind_of = |s: &str| HARMONY_KINDS.iter().find(|k| k.0 == s).map(|k| k.1);
     // whole, or a known kind followed by its added and altered degrees
     let mut degrees: Vec<(u32, i8, &str)> = Vec::new();
     let kind = match kind_of(suffix) {

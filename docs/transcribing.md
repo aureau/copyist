@@ -807,6 +807,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
+| `\chordtext:IV` `\chordtext:"V7/V"` | a chord symbol of text alone, no root and kind (a numeral, a function): MusicXML's kind `none` with the text, on a root not printed, as MuseScore writes one. Text that is a chord symbol is refused here: it is `\chord:` |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
 | `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both; a mark of another form as the `tempo` line has it, and the tempo played beside it after a `:` (`\tempo:"Bewegt (":4=_!:4=72`, `\tempo:(4=/4.)!:4=100`) |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |

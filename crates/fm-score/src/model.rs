@@ -227,7 +227,8 @@ pub enum DirKind {
     /// A key change inside the bar, on the staff it is written on: fifths and the mode ("" when
     /// not said).
     Key(i8, String),
-    /// A chord symbol as printed (`Cm7`, `F#7b9`, `D/F#`, `N.C.`).
+    /// A chord symbol as printed (`Cm7`, `F#7b9`, `D/F#`, `N.C.`); text that is no chord
+    /// symbol (`\chordtext:4`, a numeral) is a chord symbol of text alone.
     Harmony(String),
     /// A rehearsal mark (`A`, `12`, `Verse`).
     Rehearsal(String),

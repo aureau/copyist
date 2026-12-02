@@ -802,6 +802,9 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         DirKind::Clef(c) => format!("\\clef:{}", clef_name(c)?),
         DirKind::Key(f, m) if m.is_empty() => format!("\\key:{f}"),
         DirKind::Key(f, m) => format!("\\key:{f}:{m}"),
+        DirKind::Harmony(t) if !crate::musicxml::is_chord_symbol(t) => {
+            format!("\\chordtext:{}", bare_or_quoted(t))
+        }
         DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
         DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
         DirKind::Tempo(w, None) => format!("\\tempo:\"{w}\""),

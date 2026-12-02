@@ -2564,25 +2564,46 @@ impl Foreign {
         f.jumps.push((j, t, staff, words));
     }
 
-    /// A chord symbol, where the writer writes its root and kind as the file has them.
+    /// A chord symbol, where the writer writes its root and kind as the file has them: a kind
+    /// with no text of its own as its plainest (`<kind>minor</kind>`, `m`), and text alone
+    /// (MuseScore's kind `none` on a root not printed) as text.
     fn harmony(&mut self, pi: usize, bi: usize, h: &xml::Harmony, t: Q, pend: &mut Vec<Pending>) {
-        let sym = harmony_text(h);
-        let ok = match harmony_xml(&sym, None) {
-            Ok(x) => {
-                let inner = |open: &str, close: &str| -> String {
-                    x.split(open)
-                        .nth(1)
-                        .and_then(|r| r.split_once('>').map(|(_, r)| r))
-                        .and_then(|r| r.split(close).next())
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                let root = inner("<root-step", "</root-step>");
-                let kind = inner("<kind", "</kind>");
-                root == h.root.step.to_string() && kind == h.kind.value
+        let mut sym = harmony_text(h);
+        if h.kind.text.is_none() && h.kind.value != "none" {
+            if let Some((suffix, _)) = crate::musicxml::HARMONY_KINDS
+                .iter()
+                .find(|k| k.1 == h.kind.value)
+            {
+                let mut k = h.kind.clone();
+                k.text = Some((*suffix).to_owned());
+                sym = harmony_text(&xml::Harmony {
+                    kind: k,
+                    ..h.clone()
+                });
             }
-            Err(_) => false,
-        };
+        }
+        let text_alone = h.kind.value == "none"
+            && h.root.step == 'C'
+            && !crate::musicxml::is_chord_symbol(&sym)
+            && h.root.alter.unwrap_or(0) == 0
+            && h.bass.is_none();
+        let ok = text_alone
+            || match harmony_xml(&sym, None) {
+                Ok(x) => {
+                    let inner = |open: &str, close: &str| -> String {
+                        x.split(open)
+                            .nth(1)
+                            .and_then(|r| r.split_once('>').map(|(_, r)| r))
+                            .and_then(|r| r.split(close).next())
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    let root = inner("<root-step", "</root-step>");
+                    let kind = inner("<kind", "</kind>");
+                    root == h.root.step.to_string() && kind == h.kind.value
+                }
+                Err(_) => false,
+            };
         if !ok {
             self.gap(pi, bi, HARMONY_KIND);
             return;
@@ -4765,5 +4786,28 @@ mod tests {
         );
         let (text, _) = printed_again(&s);
         assert_eq!(text.matches("ending 1").count(), 2, "{text}");
+    }
+    #[test]
+    fn a_chord_symbols_kind_with_no_text_and_text_alone_are_said() {
+        let plain = "<harmony><root><root-step>B</root-step></root><kind>minor</kind></harmony>";
+        let alone = "<harmony print-frame=\"no\"><root><root-step text=\"\">C</root-step></root><kind text=\"IV\">none</kind></harmony>";
+        let x = file(&[
+            &format!("{plain}{}", whole('C')),
+            &format!("{alone}{}", whole('D')),
+        ]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("\\chord:Bm "), "{text}");
+        assert!(text.contains("\\chordtext:IV "), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(xml.contains("<kind text=\"m\">minor</kind>"), "{xml}");
+        assert!(
+            xml.contains("<root-step text=\"\">C</root-step></root><kind text=\"IV\">none</kind>"),
+            "{xml}"
+        );
+        // (text that is a chord symbol is one: `\chordtext:` refuses it)
+        let t = text.replace("\\chordtext:IV", "\\chordtext:C7");
+        assert!(crate::fmn::parse(&t).is_err());
     }
 }
