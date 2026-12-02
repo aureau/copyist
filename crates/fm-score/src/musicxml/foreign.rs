@@ -59,6 +59,7 @@ const DASHES_ONE_END: &str = "line of dashes with one end missing";
 const CURLY_APOSTROPHE: &str = "syllable with a curly apostrophe (.fmn makes it straight)";
 const EXTENDER: &str =
     "extender line .fmn cannot say (after a hyphen, onto a syllable, over tied notes only)";
+const ENDING_AGAIN: &str = "ending started again with its number in the next bar";
 const INVISIBLE_BARLINE: &str = "invisible barline (bar-style none)";
 const BARLINE_FERMATA: &str = "fermata over a barline";
 const DASHED_SLUR: &str = "dashed slur or tie";
@@ -2578,6 +2579,17 @@ impl Foreign {
         // an ending the file leaves open (no stop where the next bar is in no ending or
         // another, or at the score's end): its end not drawn, on every part
         for bi in 0..bars {
+            // (an ending that starts again, of the same number, in the bar after one ends:
+            // .fmn reads the two as one)
+            let again = bi > 0
+                && self.frames[0][bi].ending_start.is_some()
+                && self.score.bars[bi].ending == self.score.bars[bi - 1].ending;
+            if again {
+                for pi in 0..parts {
+                    self.gap(pi, bi - 1, ENDING_AGAIN);
+                    self.gap(pi, bi, ENDING_AGAIN);
+                }
+            }
             let here = &self.score.bars[bi].ending;
             let ends = here.is_some()
                 && self
