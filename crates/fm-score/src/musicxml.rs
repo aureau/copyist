@@ -786,7 +786,10 @@ pub fn write_measure(
         .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
     // (a fermata over the barline: after its style, before its ending)
-    let end_mark = match bar.fermata {
+    let end_mark = match bar
+        .fermata
+        .filter(|_| !mg.is_some_and(|g| g.fermata_unwritten))
+    {
         Some(k) => {
             let once = mg.is_some_and(|g| g.fermata_once);
             let fs: String = barline_fermatas(k, if once { 1 } else { p.staves })
@@ -896,6 +899,29 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
             let len = "<words font-style=\"italic\">".len();
             s.replace_range(a..a + len, &format!("<other-direction{po}>"));
             s = s.replacen("</words>", "</other-direction>", 1);
+        }
+    }
+    // (a line of dashes from no words; drawn as a bracket)
+    if g.words_unwritten {
+        s = s.replacen(
+            "<direction-type><words font-style=\"italic\"></words></direction-type>",
+            "",
+            1,
+        );
+    }
+    if let Some(b) = g.bracket {
+        if let Some(a) = s.find("<dashes ") {
+            if let Some(len) = s[a..].find("/>") {
+                let attrs = s[a + "<dashes ".len()..a + len].trim_end().to_owned();
+                let mut more = String::new();
+                if let Some(e) = b.line_end {
+                    let _ = write!(more, " line-end=\"{e}\"");
+                }
+                if let Some(t) = b.line_type {
+                    let _ = write!(more, " line-type=\"{t}\"");
+                }
+                s.replace_range(a..a + len + 2, &format!("<bracket {attrs}{more}/>"));
+            }
         }
     }
     if g.dynamic_as_words {

@@ -383,7 +383,17 @@ pub fn parse_line(
         Some(i) => (&line[..i], line[i..].trim()),
         None => (line, ""),
     };
-    // metadata: `title: ...` before the first part
+    // metadata: `title: ...` before the first part; a line more of it `title:+ ...`, right after
+    // (anywhere else it is refused as before: a line of no kind)
+    if let Some(k) = word.strip_suffix(":+").filter(|k| META_KEYS.contains(k)) {
+        if let Some((last, v)) = doc.meta.last_mut() {
+            if last == k && bar.is_none() && doc.parts.is_empty() {
+                v.push('\n');
+                v.push_str(rest);
+                return Ok(());
+            }
+        }
+    }
     if let Some(k) = word.strip_suffix(':') {
         if META_KEYS.contains(&k) {
             if bar.is_some() || !doc.parts.is_empty() {

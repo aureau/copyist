@@ -1505,13 +1505,15 @@ pub struct Given {
     pub duration: Option<Q>,
 }
 
-/// A space after a syllable's text.
+/// A space after a syllable's text, or a line break (which draws nothing after a syllable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blank {
     /// ` ` (U+0020).
     Space,
     /// U+00A0, the no-break space.
     NoBreak,
+    /// A line break (U+000A), as some files end a syllable.
+    LineBreak,
 }
 
 impl Blank {
@@ -1519,6 +1521,7 @@ impl Blank {
         match c {
             ' ' => Some(Blank::Space),
             '\u{a0}' => Some(Blank::NoBreak),
+            '\n' => Some(Blank::LineBreak),
             _ => None,
         }
     }
@@ -1526,6 +1529,7 @@ impl Blank {
         match self {
             Blank::Space => ' ',
             Blank::NoBreak => '\u{a0}',
+            Blank::LineBreak => '\n',
         }
     }
 }
@@ -1589,6 +1593,21 @@ pub struct MarkGiven {
     pub other_direction: Option<bool>,
     /// A chord symbol's fretboard diagram drawn with it (MusicXML's `<frame>`).
     pub frame: Option<Fretboard>,
+    /// A line of dashes' words (empty, `^""--`) not written: the file's line runs on from no
+    /// words.
+    pub words_unwritten: bool,
+    /// A line of dashes drawn as a bracket (MusicXML's `<bracket>`, MuseScore's text line): at
+    /// its start (on its words) and at its end (on its `\--`).
+    pub bracket: Option<BracketDrawn>,
+}
+
+/// How a line of dashes is drawn as a bracket (`MarkGiven::bracket`): MusicXML's `line-end`
+/// (`none`, `up`, `down`, `both`, `arrow`) and, at its start, its `line-type` (`solid`,
+/// `dashed`, `dotted`, `wavy`), each as the file writes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BracketDrawn {
+    pub line_end: Option<&'static str>,
+    pub line_type: Option<&'static str>,
 }
 
 /// A chord symbol's fretboard diagram: the chord as it is fingered on a fretted instrument,
@@ -1699,6 +1718,9 @@ pub struct MeasureGiven {
     /// The fermata over the bar's end barline (`BarFrame::fermata`) drawn once, over the
     /// first staff, where the writer draws one a staff.
     pub fermata_once: bool,
+    /// The fermata over the bar's end barline (`BarFrame::fermata`) not drawn over this part's
+    /// barline: the file draws it over some parts only.
+    pub fermata_unwritten: bool,
     /// The ending's bracket not printed.
     pub ending_hidden: bool,
     /// The ending closed with a hook (`stop`, `Some(true)`) or left open (`discontinue`,

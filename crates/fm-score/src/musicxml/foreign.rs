@@ -82,6 +82,8 @@ const TIE_BESIDE_OWN: &str =
 const BRACKET_LINE: &str = "bracket line over the staff (text line, not dashes)";
 const METRONOME_WORDS: &str = "metronome mark without a plain number (ca. 72, note = note)";
 const ORNAMENT_ACCIDENTAL: &str = "accidental on a trill or mordent";
+const TIE_HELD_ONTO_GRACE: &str = "tie held onto a grace note";
+const FINGERS_ON_ONE_NOTE: &str = "two fingerings on one note (a change of finger)";
 const MIDDLE_BARLINE: &str = "barline inside a bar";
 const PART_SHORTER: &str = "part with fewer measures than the score";
 const INSTRUMENT_CHANGE: &str = "instrument change inside the piece";
@@ -217,6 +219,8 @@ struct PFrame {
     /// has two staves.
     fermata: Option<&'static str>,
     fermata_once: bool,
+    /// No fermata over this part's barline where another part's has one.
+    fermata_unwritten: bool,
     /// (number, printed text, hidden)
     ending_start: Option<(String, String, bool)>,
     /// (number, with a hook, hidden)
@@ -2483,6 +2487,8 @@ impl Foreign {
             Technical::Fingering {
                 text, placement, ..
             } => match text.trim().parse::<u8>() {
+                // (a second on the note: a change of finger, which .fmn does not say)
+                Ok(_) if !ev.fingers.is_empty() => self.gap(pi, bi, FINGERS_ON_ONE_NOTE),
                 Ok(f) if (1..=5).contains(&f) && text.trim() == text => {
                     ev.fingers.push(f);
                     if let Some(s) = side_of(*placement) {
@@ -2512,6 +2518,7 @@ impl Foreign {
         let ev = &mut self.score.notes[head];
         match tc {
             Technical::Fingering { text, .. } => match text.trim().parse::<u8>() {
+                Ok(_) if ev.fingers.len() > k => self.gap(pi, bi, FINGERS_ON_ONE_NOTE),
                 Ok(f) if (1..=5).contains(&f) => {
                     while ev.fingers.len() < k {
                         ev.fingers.push(0);
@@ -2682,6 +2689,9 @@ impl Foreign {
         let mut as_words: Vec<usize> = Vec::new();
         // (words written as `<other-direction>`, and whether not printed: by their place)
         let mut others: Vec<(usize, bool)> = Vec::new();
+        // (a line of dashes from no words, and one drawn as a bracket: by their place)
+        let mut unworded: Vec<usize> = Vec::new();
+        let mut brackets: Vec<(usize, BracketDrawn)> = Vec::new();
         let types: Vec<&Vec<DirMark>> = d.types.iter().collect();
         let mut ti = 0;
         while ti < types.len() {
@@ -2734,15 +2744,37 @@ impl Foreign {
                         ));
                     }
                     DirMark::Words { text, .. } => {
-                        // words a line of dashes runs on from
+                        // words a line of dashes (or a bracket) runs on from
                         let dashes = mi + 1 == ty.len()
                             && types.get(ti + 1).is_some_and(|n| {
-                                matches!(n.as_slice(), [DirMark::Dashes { kind: "start", .. }])
+                                matches!(
+                                    n.as_slice(),
+                                    [DirMark::Dashes { kind: "start", .. }]
+                                        | [DirMark::Bracket { kind: "start", .. }]
+                                )
                             });
                         let mut line = None;
                         if dashes {
-                            if let [DirMark::Dashes { number, .. }] = types[ti + 1].as_slice() {
-                                line = Some((Line::Dashes, true, number.unwrap_or(1)));
+                            match types[ti + 1].as_slice() {
+                                [DirMark::Dashes { number, .. }] => {
+                                    line = Some((Line::Dashes, true, number.unwrap_or(1)));
+                                }
+                                [DirMark::Bracket {
+                                    number,
+                                    line_end,
+                                    line_type,
+                                    ..
+                                }] => {
+                                    line = Some((Line::Dashes, true, number.unwrap_or(1)));
+                                    brackets.push((
+                                        out.len(),
+                                        BracketDrawn {
+                                            line_end: *line_end,
+                                            line_type: *line_type,
+                                        },
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                         out.push((
@@ -2762,10 +2794,54 @@ impl Foreign {
                             DirKind::DashesStop,
                             Some((Line::Dashes, false, number.unwrap_or(1))),
                         )),
-                        "start" => self.gap(pi, bi, "line of dashes with no words before it"),
+                        // (from no words: its words empty, and not written)
+                        "start" => {
+                            unworded.push(out.len());
+                            out.push((
+                                DirKind::Words {
+                                    text: String::new(),
+                                    above: d.placement == Some("above"),
+                                    dashes: true,
+                                },
+                                Some((Line::Dashes, true, number.unwrap_or(1))),
+                            ));
+                        }
                         _ => self.gap(pi, bi, "line of dashes' continue"),
                     },
-                    DirMark::Bracket { .. } => self.gap(pi, bi, BRACKET_LINE),
+                    // a bracket (a text line): a line of dashes drawn so
+                    DirMark::Bracket {
+                        kind,
+                        number,
+                        line_end,
+                        line_type,
+                    } => {
+                        let drawn = BracketDrawn {
+                            line_end: *line_end,
+                            line_type: *line_type,
+                        };
+                        match *kind {
+                            "stop" if line_type.is_none() => {
+                                brackets.push((out.len(), drawn));
+                                out.push((
+                                    DirKind::DashesStop,
+                                    Some((Line::Dashes, false, number.unwrap_or(1))),
+                                ));
+                            }
+                            "start" => {
+                                unworded.push(out.len());
+                                brackets.push((out.len(), drawn));
+                                out.push((
+                                    DirKind::Words {
+                                        text: String::new(),
+                                        above: d.placement == Some("above"),
+                                        dashes: true,
+                                    },
+                                    Some((Line::Dashes, true, number.unwrap_or(1))),
+                                ));
+                            }
+                            _ => self.gap(pi, bi, BRACKET_LINE),
+                        }
+                    }
                     DirMark::OctaveShift { kind, size, number } => {
                         let size = match size.unwrap_or(8) {
                             8 => 1,
@@ -2895,6 +2971,8 @@ impl Foreign {
             if let Some((_, hidden)) = others.iter().find(|o| o.0 == i) {
                 g.other_direction = Some(*hidden);
             }
+            g.words_unwritten = unworded.contains(&i);
+            g.bracket = brackets.iter().find(|b| b.0 == i).map(|b| b.1);
             let seq = self.next_seq();
             pend.push(Pending {
                 kind,
@@ -3205,11 +3283,18 @@ impl Foreign {
                 right: f0.right,
                 ..BarFrame::default()
             };
-            // a fermata over the barline, every part's (one some parts draw is a gap)
+            // a fermata over the barline, every part's; one some parts draw is the bar's, the
+            // others' barlines given as drawn with none (two kinds of it are a gap)
             let fermatas: Vec<Option<&'static str>> =
                 (0..parts).map(|pi| self.frames[pi][bi].fermata).collect();
+            let drawn: Vec<&'static str> = fermatas.iter().flatten().copied().collect();
             if fermatas.iter().all(|f| *f == fermatas[0]) {
                 frame.fermata = fermatas[0];
+            } else if drawn.iter().all(|k| *k == drawn[0]) {
+                frame.fermata = Some(drawn[0]);
+                for (pi, f) in fermatas.iter().enumerate() {
+                    self.frames[pi][bi].fermata_unwritten = f.is_none();
+                }
             } else {
                 for (pi, f) in fermatas.iter().enumerate() {
                     if f.is_some() {
@@ -3391,6 +3476,7 @@ impl Foreign {
                     g.repeat_times_unsaid = f.repeat_times.is_none() && default.is_some();
                 }
                 g.fermata_once = f.fermata_once && frame.fermata.is_some();
+                g.fermata_unwritten = f.fermata_unwritten;
                 g.repeat_start_style = f.left_style;
                 g.repeat_end_style = f.right_style;
                 g.sounds = f.sounds.clone();
@@ -3857,8 +3943,10 @@ impl Foreign {
                 header.push(format!("part {}'s name: {TEXT_UNSAYABLE}", p.id));
             }
         }
+        // (lines of metadata: each said a line, `rights:+ ...`, where it has no spaces at its ends)
+        let lines_unsayable = |t: &str| t.contains('\r') || t.split('\n').any(|l| l != l.trim());
         for (k, v) in &self.score.meta {
-            if breaks(v) {
+            if breaks(v) && lines_unsayable(v) {
                 header.push(format!("{k}: {TEXT_UNSAYABLE}"));
             }
         }
@@ -4484,6 +4572,11 @@ impl Foreign {
                 } else {
                     TieWay::Held
                 };
+                // (held onto a grace note: `~~` lands on the part's next note of the pitch that
+                // is not one)
+                if way == TieWay::Held && self.score.notes[z.note].grace.is_some() {
+                    self.gap(z.part, z.when.bar, TIE_HELD_ONTO_GRACE);
+                }
                 // (into another voice: .fmn lands it on the first other voice, by staff and
                 // voice, with a note of the pitch where it ends)
                 if way == TieWay::Next && a.voice != z.voice && !self.first_beside(a, z) {
@@ -5401,10 +5494,26 @@ mod tests {
             2,
             "{xml}"
         );
-        // (over one part's barline only: a gap)
+        // (over one part's barline only: the bar's, the other part's barline given as drawn
+        // with none; two kinds of it: a gap)
         let x = file_parts(&[&[&bar(up)], &[&bar("")]]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.bars[0].fermata, Some("upright"));
+        let g = |s: &Score, pi: usize| s.parts[pi].measures[0].given.clone().unwrap_or_default();
+        assert!(!g(&s, 0).fermata_unwritten && g(&s, 1).fermata_unwritten);
+        s.set_anew(0, 0);
+        s.set_anew(1, 0);
+        let anew = splice::write(&s).unwrap();
+        assert_eq!(
+            anew.matches("<fermata type=\"upright\"/>").count(),
+            1,
+            "{anew}"
+        );
+        let down = "<fermata type=\"inverted\"/>";
+        let x = file_parts(&[&[&bar(up)], &[&bar(down)]]);
         let (_, c) = read_checked(&x);
-        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c.len(), 2, "{c:?}");
         assert_eq!(c[0].3, BARLINE_FERMATA);
     }
 
@@ -5942,6 +6051,138 @@ mod tests {
         );
         let back = crate::musicxml::write(&s).unwrap();
         assert!(back.contains("<text>la\u{a0} </text>"), "{back}");
+    }
+
+    #[test]
+    fn a_syllable_ending_in_a_line_break_keeps_it_as_given() {
+        let lyric = |t: &str| {
+            format!("<lyric number=\"1\"><syllabic>single</syllabic><text>{t}</text></lyric>")
+        };
+        let x = file(&[&note(
+            'C',
+            4,
+            8,
+            "whole",
+            &lyric(
+                "Schmer
+",
+            ),
+        )]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer");
+        assert_eq!(s.given[&0].blanks, vec![(1, vec![Blank::LineBreak])]);
+        s.set_anew(0, 0);
+        assert!(splice::write(&s).unwrap().contains(
+            "<text>Schmer
+</text>"
+        ));
+        // (a line break alone: a gap)
+        let x = file(&[&note(
+            'C',
+            4,
+            8,
+            "whole",
+            &lyric(
+                "
+",
+            ),
+        )]);
+        let (_, closed) = read_checked(&x);
+        assert_eq!(closed[0].3, TEXT_UNSAYABLE);
+    }
+
+    #[test]
+    fn metadata_of_several_lines_is_said_a_line_at_a_time() {
+        let x = file(&[&whole('C')]).replace(
+            "<part-list>",
+            "<identification><rights>(c) 2001
+All rights reserved</rights></identification>
+<part-list>",
+        );
+        let s = read(&x).unwrap();
+        assert!(s.header_gaps().is_empty(), "{:?}", s.header_gaps());
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains(
+                "rights: (c) 2001
+rights:+ All rights reserved
+"
+            ),
+            "{text}"
+        );
+        assert_eq!(back.meta, s.meta);
+        // (a line with spaces at its ends: a header gap)
+        let x = file(&[&whole('C')]).replace(
+            "<part-list>",
+            "<identification><rights>(c) 2001 
+All</rights></identification>
+<part-list>",
+        );
+        assert_eq!(read(&x).unwrap().header_gaps().len(), 1);
+    }
+
+    #[test]
+    fn two_fingerings_on_one_note_are_a_gap() {
+        let f = |a: &str, b: &str| {
+            format!("<notations><technical><fingering>{a}</fingering><fingering>{b}</fingering></technical></notations>")
+        };
+        let x = file(&[&note('C', 4, 8, "whole", &f("2", "5"))]);
+        let (_, closed) = read_checked(&x);
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(closed[0].3, FINGERS_ON_ONE_NOTE);
+    }
+
+    #[test]
+    fn a_bracket_line_is_a_line_of_dashes_drawn_so() {
+        let dir = |t: &str| format!("<direction placement=\"above\">{t}</direction>");
+        let dt = |t: &str| format!("<direction-type>{t}</direction-type>");
+        let words = dir(&format!(
+            "{}{}",
+            dt("<words>poco a poco</words>"),
+            dt("<bracket type=\"start\" number=\"1\" line-end=\"none\" line-type=\"dotted\"/>")
+        ));
+        let bare = dir(&dt(
+            "<bracket type=\"start\" number=\"1\" line-end=\"down\" line-type=\"solid\" end-length=\"10\"/>",
+        ));
+        let dashes = dir(&dt("<dashes type=\"start\" number=\"1\"/>"));
+        let stop = |b: &str| dir(&dt(b));
+        let x = file(&[
+            &format!(
+                "{words}{}{}",
+                whole('C'),
+                stop("<bracket type=\"stop\" number=\"1\" line-end=\"none\"/>")
+            ),
+            &format!(
+                "{bare}{}{}",
+                whole('D'),
+                stop("<bracket type=\"stop\" number=\"1\" line-end=\"up\"/>")
+            ),
+            &format!(
+                "{dashes}{}{}",
+                whole('E'),
+                stop("<dashes type=\"stop\" number=\"1\"/>")
+            ),
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("^\"poco a poco\"--"), "{text}");
+        assert_eq!(text.matches("^\"\"--").count(), 2, "{text}");
+        for bi in 0..3 {
+            s.set_anew(0, bi);
+        }
+        let anew = splice::write(&s).unwrap();
+        for b in [
+            "<bracket type=\"start\" number=\"1\" line-end=\"none\" line-type=\"dotted\"/>",
+            "<bracket type=\"stop\" number=\"1\" line-end=\"none\"/>",
+            "<bracket type=\"start\" number=\"1\" line-end=\"down\" line-type=\"solid\"/>",
+            "<bracket type=\"stop\" number=\"1\" line-end=\"up\"/>",
+            "<dashes type=\"start\" number=\"1\"/>",
+        ] {
+            assert!(anew.contains(b), "{b} in {anew}");
+        }
+        assert_eq!(anew.matches("<words").count(), 1, "{anew}");
     }
 
     #[test]

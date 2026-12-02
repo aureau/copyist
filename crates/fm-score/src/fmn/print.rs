@@ -112,7 +112,11 @@ fn bars(score: &Score, upto: usize) -> Result<Vec<String>> {
 fn header(score: &Score) -> Result<String> {
     let mut x = String::new();
     for (k, v) in &score.meta {
-        let _ = writeln!(x, "{}", format!("{k}: {v}").trim_end());
+        // (a line more of it, `rights:+ ...`)
+        for (i, l) in v.split('\n').enumerate() {
+            let more = if i == 0 { "" } else { "+" };
+            let _ = writeln!(x, "{}", format!("{k}:{more} {l}").trim_end());
+        }
     }
     for p in &score.parts {
         x.push_str(&part_line(p)?);

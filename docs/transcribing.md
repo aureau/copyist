@@ -632,6 +632,8 @@ parts, then the defaults, then the bars.
 title: Voi che sapete          # also: subtitle work number composer lyricist
 composer: W. A. Mozart         #       arranger source rights transcriber
                                #       transcribed (a date) notes
+rights: (c) 2001 A. Publisher  # a line more of the same (a line break in it):
+rights:+ All rights reserved   #   `KEY:+ ...`, right after its `KEY:` line
 part V "Cherubino" voice lang=it      # a sung part: program 54, voice.vocals
 part P "Piano" piano                  # two staves, program 1
 # other options: staves=N program=N (MusicXML's 1-based) sound=voice.soprano
@@ -813,7 +815,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
 | `\<:open` `\>:open` `\!:alone` | a hairpin drawn alone, paired with nothing: `\<:open` (and `\>:open`) a hairpin the file never closes, `\!:alone` a close that closes none; neither takes part in the staff's pairing, so `\<:open c4/2 \< d4 \!` is one open hairpin and one closed |
 | `^"dolce"` `_"cresc."` | words above, below. In any quoted text (words, a part's name, a tempo's, a mark's) `\"` is a double quote and `\n` a line break: `^"Solo\n\"cantabile\""` |
-| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
+| `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins); `^""--`, a line from no words |
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
