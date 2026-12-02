@@ -254,9 +254,48 @@ pub fn write(doc: &Score) -> Result<String> {
     Ok(x)
 }
 
-/// One part's measure of one bar, from `<measure>` to `</measure>`, in `divisions` to the
-/// quarter note. It reads the score and what was worked out for it, and nothing of the
-/// measures written before it.
+/// The divisions part `pi`'s measure of bar `bi` is written in where `divisions` are in force:
+/// the least multiple of them in which every length and place in the measure is a whole number
+/// (`divisions` themselves where they fit, as they always do in a score written whole).
+pub fn measure_divisions(doc: &Score, pi: usize, bi: usize, divisions: i64) -> i64 {
+    doc.parts[pi]
+        .voices_placed(bi)
+        .flat_map(|(_, items)| items)
+        .filter_map(|i| match i {
+            Item::Note(n) => Some(&doc.notes[*n]),
+            Item::Dir(_) => None,
+        })
+        .fold(divisions, |a, ev| lcm(lcm(a, ev.dur.d()), ev.onset.d()))
+}
+
+/// Whether a note is written as a `<forward>` (time with nothing written, outside a tuplet).
+fn is_forward(ev: &NoteEv) -> bool {
+    ev.kind == Kind::Space && ev.tuplets.is_empty()
+}
+
+/// One part's measure of one bar, from `<measure>` to `</measure>`, into a part whose
+/// `divisions` to the quarter note are in force where the measure stands (the whole score's,
+/// when it is written whole; the file's there, when it is written into a file). It reads the
+/// score and what was worked out for it, and nothing of the measures written before it.
+///
+/// Where a length or a place in the measure is not a whole number of `divisions`, the measure
+/// is written in its own ([`measure_divisions`], a multiple of them): it **opens** by stating
+/// them, first in the `<attributes>` it writes at its start (the schema has `<divisions>`
+/// first there), or in an `<attributes>` of their own where it writes none; and it **closes**
+/// by stating `divisions` again, in an `<attributes>` of their own at the end of its last
+/// voice, so a reader keeping a running value has every duration of the measure in its own and
+/// everything after it in `divisions`, and the measures after it are their bytes:
+/// - every `<backup>` comes before the last voice, so the closing statement after the last
+///   voice's last note is after every duration counted in the measure's own; the jumps at the
+///   bar's end and the right barline (which have none) follow it;
+/// - but where the last voice's last note is a `<forward>` whose length is a whole number of
+///   `divisions`, the statement stands before that `<forward>`, which is written in
+///   `divisions`: Verovio was seen to lose the space of a `<forward>` that was a measure's
+///   last thing once an `<attributes>` stood after it (`docs/design/score-model.md`, section
+///   9). A `<forward>` that is not a whole number of them stays before the statement.
+///
+/// The first measure states its divisions whether or not they are `divisions`, and closes as
+/// any other where they are not.
 pub fn write_measure(
     x: &mut String,
     doc: &Score,
@@ -265,7 +304,13 @@ pub fn write_measure(
     divisions: i64,
 ) -> Result<()> {
     let (p, bar) = (&doc.parts[pi], &doc.bars[bi]);
-    let dur = |q: Q| -> i64 { q.n() * (divisions / q.d()) };
+    let own = measure_divisions(doc, pi, bi, divisions);
+    let dur = |q: Q| -> i64 { q.n() * (own / q.d()) };
+    let dur_after = |q: Q| -> i64 { q.n() * (divisions / q.d()) };
+    let closing = format!(
+        "      <attributes><divisions>{divisions}</divisions></attributes>
+"
+    );
     let header_keys = Held::new(doc.key.clone(), &doc.own_keys);
     let header_times = doc.time.map(|t| Held::new(t, &doc.own_times));
     // the part's drums by place, as the instruments its notes name
@@ -305,8 +350,8 @@ pub fn write_measure(
     }
     // attributes
     let mut attrs = String::new();
-    if bi == 0 {
-        let _ = write!(attrs, "<divisions>{divisions}</divisions>");
+    if bi == 0 || own != divisions {
+        let _ = write!(attrs, "<divisions>{own}</divisions>");
     }
     // the key and the time: the part's, or each staff's where they have their own
     let first = bi == 0;
@@ -427,9 +472,25 @@ pub fn write_measure(
         }
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
+    let last_voice = voices.len().saturating_sub(1);
     let mut first = true;
     let mut prev_total = Q::ZERO;
-    for (vk, items) in voices {
+    for (vi, (vk, items)) in voices.into_iter().enumerate() {
+        // where the closing statement stands in the last voice (before the item of this index)
+        let close_at = (own != divisions && vi == last_voice).then(|| {
+            let last_note = items.iter().rposition(|i| matches!(i, Item::Note(_)));
+            match last_note {
+                Some(k) => match &items[k] {
+                    Item::Note(n)
+                        if is_forward(&doc.notes[*n]) && divisions % doc.notes[*n].dur.d() == 0 =>
+                    {
+                        k
+                    }
+                    _ => items.len(),
+                },
+                None => items.len(),
+            }
+        });
         let mv = (vk.1 as u32 - 1) * 4 + vk.2 as u32;
         let staff = if p.staves > 1 { Some(vk.1) } else { None };
         let total: Q = items.iter().fold(Q::ZERO, |a, i| match i {
@@ -448,7 +509,12 @@ pub fn write_measure(
         first = false;
         prev_total = total;
         let mut pos = Q::ZERO;
-        for it in items {
+        let mut closed = false;
+        for (ii, it) in items.iter().enumerate() {
+            if close_at == Some(ii) {
+                x.push_str(&closing);
+                closed = true;
+            }
             match it {
                 Item::Dir(d) => {
                     if d.at != pos {
@@ -465,10 +531,14 @@ pub fn write_measure(
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
-                    write_note(x, (*n, doc), mv, staff, &dur, p, &drums)?;
+                    let d: &dyn Fn(Q) -> i64 = if closed { &dur_after } else { &dur };
+                    write_note(x, (*n, doc), mv, staff, d, p, &drums)?;
                     pos = pos.add(ev.dur);
                 }
             }
+        }
+        if close_at == Some(items.len()) {
+            x.push_str(&closing);
         }
         if pos.lt(total) {
             let said = "internal: a voice short of its length";

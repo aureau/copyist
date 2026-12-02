@@ -44,9 +44,10 @@ pub struct Source {
     header: Range<u32>,
     parts: Vec<PartSource>,
     tail: Range<u32>,
-    /// The file's `<divisions>` of a quarter note, once the reader has found them: a measure
-    /// written anew into the file is written in them.
+    /// The file's first `<divisions>` of a quarter note, once the reader has found them.
     divisions: Option<i64>,
+    /// Each part's measures' divisions to write into, once the reader has found them.
+    into: Vec<Vec<i64>>,
 }
 
 fn r32(r: Range<usize>) -> Range<u32> {
@@ -170,16 +171,32 @@ impl Source {
             parts,
             tail: r32(tail_start..text.len()),
             divisions: None,
+            into: Vec::new(),
         })
     }
 
-    /// The file's `<divisions>` of a quarter note, where the reader found them.
+    /// The file's first statement of `<divisions>` to the quarter note (its first part's first
+    /// measure's), where the reader found it. It is not what a measure is written into: the
+    /// divisions may change from measure to measure ([`Source::divisions_into`]).
     pub fn divisions(&self) -> Option<i64> {
         self.divisions
     }
 
-    pub(crate) fn set_divisions(&mut self, divisions: i64) {
-        self.divisions = Some(divisions);
+    /// The divisions part `part`'s measure of bar `bar` (both from 0) is written into, where the
+    /// reader found them: those in force at its start, which a reader keeps as a running value
+    /// through the part, and which the measure must leave in force at its end
+    /// (`musicxml::write_measure` closes a measure written in its own by stating them again).
+    /// The first measure has none in force at its start: it is written into those it leaves
+    /// in force at its end.
+    pub fn divisions_into(&self, part: usize, bar: usize) -> Option<i64> {
+        self.into.get(part)?.get(bar).copied()
+    }
+
+    /// What the reader found: the first statement, and each part's measures' divisions to
+    /// write into.
+    pub(crate) fn set_divisions(&mut self, first: i64, into: Vec<Vec<i64>>) {
+        self.divisions = Some(first);
+        self.into = into;
     }
 
     /// The whole text.
