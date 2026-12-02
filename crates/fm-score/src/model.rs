@@ -303,6 +303,11 @@ pub struct Measure {
     /// first voice, resting the bar). Made anew as the bar is derived (its rest keeping its
     /// slot); its rest is in [`Score::notes`] as any note.
     pub implied: BTreeMap<(u8, u8), Vec<Item>>,
+    /// Why it may not be written anew, if it may not ([`Score::gaps`]).
+    pub closed: Option<Closed>,
+    /// No longer its bytes in [`Score::source`]: an edit reached it, and it is written anew.
+    /// False when read.
+    pub anew: bool,
 }
 
 impl Measure {
@@ -606,10 +611,20 @@ pub struct Span {
     pub number: u8,
 }
 
-/// Every span of a score, in the order they were paired, with where each starts and ends.
+/// A span's name: given as the span is made, never given again, so it names the span whatever
+/// is added or taken away around it ([`Spans::get`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpanId(pub u32);
+
+/// Every span of a score, in the order they were paired, with where each starts and ends, each
+/// by its [`SpanId`].
 #[derive(Debug, Clone, Default)]
 pub struct Spans {
     list: Vec<Span>,
+    /// `ids[i]` is `list[i]`'s name.
+    ids: Vec<SpanId>,
+    /// The next name to give.
+    next: u32,
     /// By note: the spans that start on it, and those that end on it, in the order paired.
     starts: BTreeMap<usize, Vec<usize>>,
     ends: BTreeMap<usize, Vec<usize>>,
@@ -618,29 +633,118 @@ pub struct Spans {
 }
 
 impl Spans {
-    pub fn push(&mut self, kind: SpanKind, start: Anchor, end: Anchor) {
-        let i = self.list.len();
-        for (a, by_note) in [(&start, &mut self.starts), (&end, &mut self.ends)] {
-            match a {
-                Anchor::Note(n) | Anchor::Pitch(n, _) => by_note.entry(*n).or_default().push(i),
-                Anchor::Mark(id) => {
-                    self.marks.insert(*id, i);
-                }
-            }
-        }
-        self.list.push(Span {
+    /// A span made, at the end of the order: its new name.
+    pub fn push(&mut self, kind: SpanKind, start: Anchor, end: Anchor) -> SpanId {
+        let id = SpanId(self.next);
+        let span = Span {
             kind,
             start,
             end: Some(end),
             number: 1,
-        });
+        };
+        self.put(id, span);
+        id
+    }
+    /// A span put at the end of the order under a name this table gave it before: a span taken
+    /// away and made again keeps its name.
+    pub fn push_as(&mut self, id: SpanId, span: Span) {
+        debug_assert!(self.index_of(id).is_none(), "a name is one span's");
+        self.put(id, span);
+    }
+    fn put(&mut self, id: SpanId, span: Span) {
+        let i = self.list.len();
+        self.next = self.next.max(id.0 + 1);
+        self.index(i, &span);
+        self.list.push(span);
+        self.ids.push(id);
+    }
+    /// The span at place `i` of the order entered in the indexes.
+    fn index(&mut self, i: usize, span: &Span) {
+        let ends = [Some(&span.start), span.end.as_ref()];
+        for (a, by_note) in ends.into_iter().zip([&mut self.starts, &mut self.ends]) {
+            match a {
+                Some(Anchor::Note(n) | Anchor::Pitch(n, _)) => {
+                    by_note.entry(*n).or_default().push(i)
+                }
+                Some(Anchor::Mark(id)) => {
+                    self.marks.insert(*id, i);
+                }
+                None => {}
+            }
+        }
+    }
+    /// The indexes made anew from the list.
+    fn reindex(&mut self) {
+        (self.starts, self.ends, self.marks) = Default::default();
+        let list = std::mem::take(&mut self.list);
+        for (i, s) in list.iter().enumerate() {
+            self.index(i, s);
+        }
+        self.list = list;
     }
     pub fn iter(&self) -> impl Iterator<Item = &Span> {
         self.list.iter()
     }
+    /// Every span with its name, in the order paired.
+    pub fn with_ids(&self) -> impl Iterator<Item = (SpanId, &Span)> {
+        self.ids.iter().copied().zip(self.list.iter())
+    }
+    /// How many spans there are.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+    /// The span so named, if it is there.
+    pub fn get(&self, id: SpanId) -> Option<&Span> {
+        self.index_of(id).map(|i| &self.list[i])
+    }
+    /// Where the span so named is in the order paired.
+    pub fn index_of(&self, id: SpanId) -> Option<usize> {
+        self.ids.iter().position(|&i| i == id)
+    }
+    /// The name of the span at this place in the order paired.
+    pub fn id_at(&self, i: usize) -> SpanId {
+        self.ids[i]
+    }
+    /// The span so named taken away; the others keep their names and their order.
+    pub fn remove(&mut self, id: SpanId) -> Option<Span> {
+        let i = self.index_of(id)?;
+        self.ids.remove(i);
+        let span = self.list.remove(i);
+        self.reindex();
+        Some(span)
+    }
+    /// The span so named given other ends (its kind and number kept), in its place in the
+    /// order.
+    pub fn set_ends(&mut self, id: SpanId, start: Anchor, end: Option<Anchor>) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        self.list[i].start = start;
+        self.list[i].end = end;
+        self.reindex();
+        true
+    }
     /// Give the span at this place in the order paired its number.
     pub fn set_number(&mut self, i: usize, number: u8) {
         self.list[i].number = number;
+    }
+    /// The names of the spans that start or end on a note (any pitch of it), in the order
+    /// paired.
+    pub fn on_note(&self, note: usize) -> Vec<SpanId> {
+        let mut at: Vec<usize> = Vec::new();
+        for by_note in [&self.starts, &self.ends] {
+            at.extend(by_note.get(&note).into_iter().flatten());
+        }
+        at.sort_unstable();
+        at.dedup();
+        at.into_iter().map(|i| self.ids[i]).collect()
+    }
+    /// The name of the span a mark starts or ends.
+    pub fn on_mark(&self, id: MarkId) -> Option<SpanId> {
+        self.marks.get(&id).map(|&i| self.ids[i])
     }
     /// The spans of a kind that start on a note, in the order paired.
     pub fn starting(&self, note: usize, kind: SpanKind) -> impl Iterator<Item = &Span> {
@@ -669,19 +773,18 @@ impl Spans {
     pub fn of_mark(&self, id: MarkId) -> Option<&Span> {
         self.marks.get(&id).map(|&i| &self.list[i])
     }
-    /// Only the spans `keep` says, in the order they were paired (their numbers as they were).
+    /// Only the spans `keep` says, in the order they were paired (their names and numbers as
+    /// they were). A span that ends nowhere goes.
     pub fn retain(&mut self, mut keep: impl FnMut(&Span) -> bool) {
         let list = std::mem::take(&mut self.list);
-        *self = Spans::default();
-        for s in list.into_iter().filter(|s| keep(s)) {
-            let number = s.number;
-            match s.end {
-                Some(end) => self.push(s.kind, s.start, end),
-                None => continue,
+        let ids = std::mem::take(&mut self.ids);
+        for (id, s) in ids.into_iter().zip(list) {
+            if s.end.is_some() && keep(&s) {
+                self.ids.push(id);
+                self.list.push(s);
             }
-            let i = self.list.len() - 1;
-            self.list[i].number = number;
         }
+        self.reindex();
     }
 }
 
@@ -792,17 +895,10 @@ pub struct Score {
     pub text: TextMap,
     /// How many mark ids are given: the next is this one.
     pub(crate) next_mark: u32,
-    /// The measures that may not be written anew, by (part, bar), each with why
-    /// ([`Score::gaps`]). (The design has this on [`Measure`]; it is kept here until the
-    /// `.fmn` parser builds its measures with `..Measure::default()`.)
-    pub(crate) closed: BTreeMap<(usize, usize), Closed>,
     /// The file the score was read from, when it was read from one: each measure's bytes
     /// ([`crate::musicxml::splice`]). A score parsed from `.fmn` has none.
     #[cfg(feature = "read")]
     pub(crate) source: Option<Box<crate::musicxml::source::Source>>,
-    /// The measures, by (part, bar), that are no longer their bytes in [`Score::source`]: an
-    /// edit reached them, and they are written anew. None when read.
-    pub(crate) anew: std::collections::BTreeSet<(usize, usize)>,
 }
 
 /// Why a measure may not be written anew.
@@ -883,27 +979,50 @@ impl Score {
         self.next_mark += 1;
         MarkId(self.next_mark - 1)
     }
+    /// Part `part`'s measure of bar `bar`, if the score has it.
+    pub fn measure(&self, part: usize, bar: usize) -> Option<&Measure> {
+        self.parts.get(part)?.measures.get(bar)
+    }
+    fn measure_mut(&mut self, part: usize, bar: usize) -> Option<&mut Measure> {
+        self.parts.get_mut(part)?.measures.get_mut(bar)
+    }
     /// Why part `part`'s measure of bar `bar` may not be written anew, if it may not.
     pub fn closed(&self, part: usize, bar: usize) -> Option<&Closed> {
-        self.closed.get(&(part, bar))
+        self.measure(part, bar)?.closed.as_ref()
     }
     /// Part `part`'s measure of bar `bar` closed: it may not be written anew.
     pub fn close(&mut self, part: usize, bar: usize, why: Closed) {
-        self.closed.insert((part, bar), why);
+        if let Some(m) = self.measure_mut(part, bar) {
+            m.closed = Some(why);
+        }
     }
     /// Every closed measure, as (part, bar, why), by part and bar.
     pub fn gaps(&self) -> Vec<(usize, usize, &Closed)> {
-        self.closed.iter().map(|(&(p, b), c)| (p, b, c)).collect()
+        let mut all = Vec::new();
+        for (pi, p) in self.parts.iter().enumerate() {
+            for (bi, m) in p.measures.iter().enumerate() {
+                all.extend(m.closed.as_ref().map(|c| (pi, bi, c)));
+            }
+        }
+        all
     }
     /// Whether part `part`'s measure of bar `bar` is no longer its bytes in the file read (an
     /// edit reached it). Every measure of a score that was not read from a file is written
     /// anew, whatever this says.
     pub fn is_anew(&self, part: usize, bar: usize) -> bool {
-        self.anew.contains(&(part, bar))
+        self.measure(part, bar).is_some_and(|m| m.anew)
     }
     /// Part `part`'s measure of bar `bar` to be written anew: an edit reached it.
     pub fn set_anew(&mut self, part: usize, bar: usize) {
-        self.anew.insert((part, bar));
+        if let Some(m) = self.measure_mut(part, bar) {
+            m.anew = true;
+        }
+    }
+    /// Part `part`'s measure of bar `bar` its bytes in the file again: an edit undone.
+    pub fn clear_anew(&mut self, part: usize, bar: usize) {
+        if let Some(m) = self.measure_mut(part, bar) {
+            m.anew = false;
+        }
     }
     /// The file the score was read from, if it was read from one.
     #[cfg(feature = "read")]
@@ -913,7 +1032,11 @@ impl Score {
     #[cfg(feature = "read")]
     pub(crate) fn set_source(&mut self, source: crate::musicxml::source::Source) {
         self.source = Some(Box::new(source));
-        self.anew.clear();
+        for p in &mut self.parts {
+            for m in &mut p.measures {
+                m.anew = false;
+            }
+        }
     }
 }
 

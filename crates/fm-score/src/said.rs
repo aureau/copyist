@@ -55,10 +55,8 @@ pub fn dump(score: &Score) -> String {
         carries: _,
         text: _,
         next_mark: _,
-        closed: _,
         #[cfg(feature = "read")]
             source: _,
-        anew: _,
     } = score;
     let mut x = String::new();
     header(&mut x, score);

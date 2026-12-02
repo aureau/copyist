@@ -1,7 +1,7 @@
 //! Why a text, a file or an edit is refused: a kind, a place, and the sentence said.
 
 use crate::fill::VoiceFill;
-use crate::model::{EventId, PitchKey, VoiceKey};
+use crate::model::{Closed, EventId, MarkId, PitchKey, SpanId, VoiceKey};
 use std::fmt;
 
 /// A refusal: what kind it is (with what an outside reader needs of it as data), where it is
@@ -35,8 +35,7 @@ pub struct Details {
     context: Vec<String>,
 }
 
-/// What kind of refusal: by family, with what an outside reader acts on as data. (An editor's
-/// own kinds are to come: the enum is non-exhaustive.)
+/// What kind of refusal: by family, with what an outside reader acts on as data.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Kind {
@@ -71,6 +70,52 @@ pub enum Kind {
     Print(Print),
     /// What should not happen: a fault of the program, not of the text.
     Internal,
+    /// What an edit of a score refuses ([`crate::ops`]).
+    Edit(Edit),
+}
+
+/// What an edit refuses, by what it is about. The refusal's bar, voice and note say where.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Edit {
+    /// No note of that id in any voice's line.
+    NoSuchEvent { ev: EventId },
+    /// No mark of that id in any voice's line.
+    NoSuchMark { mark: MarkId },
+    /// No span of that id.
+    NoSuchSpan { span: SpanId },
+    /// No such bar, part, staff or voice, or no such pitch of a chord.
+    NoSuchPlace,
+    /// The measure may not be written anew: the gap, the misreading or what could not be read.
+    Closed(Closed),
+    /// A bar's voice does not fill it, at commit.
+    Fill(VoiceFill),
+    /// A pitch out of the language's range, or an alteration of more than two.
+    Pitch,
+    /// A length the language has no word for, or one an event of that kind cannot take.
+    Value,
+    /// What cannot be made a tuplet, or taken out of one.
+    Tuplet,
+    /// No room in the voice the note is to go to.
+    Voice,
+    /// What a grace note cannot be, or a note cannot be made one.
+    Grace,
+    /// A tie that cannot be made: to a note of another pitch, to no note, out of a grace note.
+    Tie,
+    /// A tied note that a change of pitch, length or place would part from its tie.
+    Tied,
+    /// A span that cannot be made, moved or taken away as asked.
+    Span,
+    /// A mark the language has no word for, or one the note already has or has not.
+    Mark,
+    /// A syllable that cannot go where it was asked: on a rest, a grace note, a tied note.
+    Syllable,
+    /// A direction that cannot be made or changed so.
+    Direction,
+    /// A measure that would need finer divisions than its file's.
+    Divisions,
+    /// `ReplaceVoices`' text, refused: what the parser said, or a line it may not hold.
+    Text(Box<Refusal>),
 }
 
 /// The text's syntax, by what was being read.
