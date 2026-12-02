@@ -994,6 +994,45 @@ fn a_slur_starts_in_one_voice_and_ends_in_another() {
         .contains("a slur in P.1/1 from bar 1 never ends"));
     // another part's slur is not this part's to end
     assert!(err("bar 1\nV: c5/4( d5\nP.1: c5/4 d5)\n").contains("a slur ends that never began"));
+    // from a grace note onto another voice's note at its time (the grace note sounds first):
+    // begun `(>`, taken before the marks at its time; plain or named
+    for (open, close) in [("(>", ")"), ("(1>", ")1"), ("(>(", "))")] {
+        let x = ok(&format!(
+            "bar 1\nP.1: c5/2{close}\nP.1/2: g:f4/8{open} a4/2\n"
+        ));
+        assert!(
+            x.contains("<grace/>") && x.contains("<slur type=\"start\""),
+            "{x}"
+        );
+        assert!(x.contains("<slur type=\"stop\""), "{x}");
+    }
+    // begun plainly, or with no grace note to start one, refused in the words it always was
+    assert!(err("bar 1
+P.1: c5/2)
+P.1/2: g:f4/8( a4/2
+")
+    .contains("bar 1, line 8: a slur ends that never began"));
+    assert!(err("bar 1
+P.1: c5/2)1
+P.1/2: g:f4/8(1 a4/2
+")
+    .contains("the slur `)1` ends was never begun"));
+    let not_grace = err("bar 1
+P.1: c5/2)
+P.1/2: f4/8(> a4/4.
+");
+    assert_eq!(
+        not_grace,
+        err("bar 1
+P.1: c5/2)
+P.1/2: f4/8(? a4/4.
+")
+        .replace('?', ">")
+    );
+    assert!(err("bar 1\nP.1: c5/2)\nP.1/2: g:f4/8 a4/2\n")
+        .contains("bar 1, line 8: a slur ends that never began"));
+    assert!(err("bar 1\nP.1: c5/2)1\nP.1/2: g:f4/8 a4/2\n")
+        .contains("the slur `)1` ends was never begun"));
 }
 
 #[test]

@@ -1397,6 +1397,8 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         // suffixes
         let mut cs = rest;
         let mut ends_manual = false;
+        // (a grace note before its note whose slur begins `(>`)
+        let mut early = false;
         while !cs.is_empty() {
             if let Some(r) = cs.strip_prefix('~') {
                 // (`~~`: held over the notes that follow, to the part's next note of the pitch;
@@ -1419,6 +1421,14 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     .strip_prefix('~')
                     .or_else(|| r.strip_prefix('='))
                     .unwrap_or(r);
+            } else if let Some(r) = cs
+                .strip_prefix("(>")
+                .filter(|_| ev.grace.is_some() && !after && !early)
+            {
+                // (`(>`: a grace note's slur, begun before the marks at its time)
+                ev.slur_starts += 1;
+                early = true;
+                cs = r;
             } else if let Some(r) = cs.strip_prefix('(') {
                 // (`(2`: a slur with a name, ended by `)2`)
                 match r.chars().next().and_then(|c| c.to_digit(10)) {
@@ -1431,6 +1441,14 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     Some(k) => {
                         ev.named_slur_starts.push(k as u8);
                         cs = &r[1..];
+                        // (`(2>`: as `(>`, the slur named)
+                        if let Some(r) = cs
+                            .strip_prefix('>')
+                            .filter(|_| ev.grace.is_some() && !after && !early)
+                        {
+                            early = true;
+                            cs = r;
+                        }
                     }
                     None => {
                         ev.slur_starts += 1;
@@ -1865,6 +1883,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         }
         doc.notes.push(ev);
         doc.text.notes.push(ln);
+        if early {
+            doc.text.early_slurs.insert(idx);
+        }
         items.push(Item::Note(idx));
         if ends_manual {
             in_manual = None;

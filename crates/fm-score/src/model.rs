@@ -1125,6 +1125,9 @@ impl Score {
 pub struct TextMap {
     pub bars: Vec<usize>,
     pub notes: Vec<usize>,
+    /// The grace notes whose slurs were begun `(>`: taken before the marks at their time, so a
+    /// slur from one may end on another voice's note at it.
+    pub early_slurs: std::collections::BTreeSet<usize>,
 }
 
 impl TextMap {

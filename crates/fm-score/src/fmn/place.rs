@@ -731,7 +731,12 @@ pub(crate) fn pair_slurs(doc: &mut Score, bi: usize, slurs: &mut Slurs) -> Resul
             if ev.slur_stops + ev.slur_starts > 0 || named {
                 let ends = ev.slur_stops as usize + ev.named_slur_stops.len();
                 let mark = (vk.clone(), *n, ev.slur_stops, ev.slur_starts, ends);
-                marks.push((ev.onset, vi, mark));
+                // (a grace note's slur begun `(>`: its marks a moment before its time)
+                let at = match doc.text.early_slurs.contains(n) {
+                    true => ev.onset + Q::new(-1, 1 << 20),
+                    false => ev.onset,
+                };
+                marks.push((at, vi, mark));
             }
         }
     }

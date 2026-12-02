@@ -46,7 +46,7 @@ use crate::model::*;
 use crate::refusal::{refuse, Kind as Refused, Print, Result};
 use crate::tables::{is_dynamic, BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
 use crate::Q;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// The whole score as `.fmn` text, in the printer's normal form (see the module).
@@ -581,9 +581,20 @@ fn note_token(
         let _ = write!(s, "){k}");
     }
     s.push_str(&")".repeat(slur.stops as usize));
-    s.push_str(&"(".repeat(slur.starts as usize));
+    // (a grace note's marks taken early: its first start `(>`, or `(2>` where all are named)
+    let mut early = slur.early;
+    for _ in 0..slur.starts {
+        s.push_str(if std::mem::take(&mut early) {
+            "(>"
+        } else {
+            "("
+        });
+    }
     for k in &slur.named_starts {
         let _ = write!(s, "({k}");
+        if std::mem::take(&mut early) {
+            s.push('>');
+        }
     }
     s.push_str(beams);
     if !ev.fingers.is_empty() {
@@ -867,6 +878,8 @@ struct SlurMarks {
     named_stops: Vec<u8>,
     starts: u32,
     named_starts: Vec<u8>,
+    /// A grace note's slurs begun `(>`: its marks taken before those at its time.
+    early: bool,
 }
 
 /// Each note's slur marks, from the slur spans: plain where the compiler's rule for `(` `)` pairs
@@ -900,15 +913,50 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
     }
     // the notes with a slur's mark, in the order the compiler takes them, with their voices
     let mut voice_of: BTreeMap<EventId, VoiceKey> = BTreeMap::new();
-    let mut order: Vec<EventId> = Vec::new();
+    let mut bar_of: BTreeMap<EventId, usize> = BTreeMap::new();
     for bi in 0..score.bars.len() {
-        let mut marks: Vec<(Q, usize, EventId)> = Vec::new();
-        for (vi, (vk, items)) in score.voices_placed(bi).enumerate() {
+        for (vk, items) in score.voices_placed(bi) {
             for item in items {
                 let Item::Note(n) = item else { continue };
                 voice_of.insert(*n, vk.clone());
+                bar_of.insert(*n, bi);
+            }
+        }
+    }
+    // a grace note (before its note) whose slur ends on another voice's note at its time: its
+    // marks taken early, `(>`
+    let mut early: BTreeSet<EventId> = BTreeSet::new();
+    for (z, list) in &ending {
+        for &s in list {
+            let a = start_of[s];
+            let (ea, ez) = (&score.notes[a], &score.notes[*z]);
+            if ea.grace.is_some()
+                && ea.steal == 0
+                && ez.grace.is_none()
+                && ea.onset == ez.onset
+                && bar_of.contains_key(&a)
+                && bar_of.get(&a) == bar_of.get(z)
+                && voice_of.get(&a) != voice_of.get(z)
+            {
+                early.insert(a);
+            }
+        }
+    }
+    let mut order: Vec<EventId> = Vec::new();
+    for bi in 0..score.bars.len() {
+        let mut marks: Vec<(Q, usize, EventId)> = Vec::new();
+        let before = Q::new(-1, 1 << 20);
+        for (vi, (_, items)) in score.voices_placed(bi).enumerate() {
+            for item in items {
+                let Item::Note(n) = item else { continue };
                 if starting.contains_key(n) || ending.contains_key(n) {
-                    marks.push((score.notes[*n].onset, vi, *n));
+                    let ev = &score.notes[*n];
+                    let at = if early.contains(n) {
+                        ev.onset + before
+                    } else {
+                        ev.onset
+                    };
+                    marks.push((at, vi, *n));
                 }
             }
         }
@@ -1005,6 +1053,7 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
     for &n in &order {
         let part = voice(n)?.0.clone();
         let m = out.entry(n).or_default();
+        m.early = early.contains(&n);
         for &s in ending.get(&n).into_iter().flatten() {
             if named[s] {
                 open.remove(&(part.clone(), name_of[s]));
