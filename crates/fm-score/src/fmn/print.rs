@@ -1,0 +1,1252 @@
+//! A score as `.fmn` text: [`print`] the whole of it, [`print_bar`] one bar's lines. The text is
+//! in one normal form, whatever text the score was parsed from:
+//!
+//! - the header first (metadata, the parts with their options, the key, the time, each part's
+//!   and staff's own, the clefs, staff lines and tunings, the drums, the tempo), then each bar
+//!   after a blank line: its `bar` line, its frame's lines (key, time, clef, tempo, ending,
+//!   barline, jump), then each part's voice lines in the order the parts are declared, each
+//!   voice line followed by its lines of words, verse by verse;
+//! - a voice is named `P` (a part of one staff, its first voice), `P.2` (a staff's first voice)
+//!   or `P.1/2`;
+//! - a length is said once and carried: a note says its value (and its share, `*2/3`) only where
+//!   it differs from the one before it in its line; a grace note always says its own; `R` says
+//!   one only where the value it takes from the line is not the one it has;
+//! - a tie is said after the duration (`c4/4~`, held `~~`) where every pitch of the note is tied
+//!   alike, else after each pitch inside the chord (`<c4~ e4>`);
+//! - pitches as written, with `!`, `?` or `??` where they were said; comments are gone.
+//!
+//! It prints from the said layer and the spans, never from what placing works out
+//! ([`Score::derived`], [`Score::derived_marks`], a span's number, [`Measure::implied`]); a
+//! note's onset is read only to know which of a bar's slurs the compiler pairs first.
+//!
+//! Spans, and the counters beside them:
+//! - **Slurs are printed from the spans.** A slur is a plain `(` ... `)` where the compiler's
+//!   rule for those pairs it so, and named (`(2` ... `)2`, the lowest name free in its part)
+//!   only where that rule would pair it otherwise. Where several slurs end on one note they end
+//!   in the order the spans hold them (the order MusicXML writes their stops), the named first.
+//!   The counters (`slur_starts`, the named slurs' names) are not read.
+//! - **Ties are printed from the pitches' own marks** (`Pitch::tie`, `Pitch::held`): every tie
+//!   span is one of them, and they also say what no span does (a grace note's tie that lands on
+//!   no note, a tie into a note another tie already lands on).
+//! - **A glissando and a trill's line are printed from the note's marks** (`gliss_start`, the
+//!   trill line's flags): every such span follows from them, and a glissando out of a grace note
+//!   that pairs with no landing is said by its mark alone.
+//! - Hairpins, lines of dashes and ottava lines are marks in a voice's line, printed as they
+//!   stand; their spans follow from them.
+//!
+//! Words are printed from the syllables on the notes: a bar's line for a verse of a voice has a
+//! token for each note the compiler gives one to (not a rest, a grace note or a note reached only
+//! by ties; a note a held tie lands on does), the syllable (with `-` where the word goes on,
+//! escaped where the format reads a mark), `_` for a note the syllable before is held over, `*`
+//! for one with nothing. A verse's line is printed in a bar where a syllable of it is, and where
+//! a held syllable's first `_` falls; a verse's language (`lang=`) on the first line of the bar
+//! its syllables change to it in.
+
+use crate::model::*;
+use crate::tables::{BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
+use crate::Q;
+use anyhow::{anyhow, bail, Result};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// The whole score as `.fmn` text, in the printer's normal form (see the module).
+pub fn print(score: &Score) -> Result<String> {
+    let mut out = header(score)?;
+    for bar in bars(score, score.bars.len())? {
+        out.push('\n');
+        out.push_str(&bar);
+    }
+    Ok(out)
+}
+
+/// One bar's lines (its `bar` line, its frame lines, its voices' and words' lines), as they
+/// stand in [`print`]'s text.
+pub fn print_bar(score: &Score, bar: usize) -> Result<String> {
+    if bar >= score.bars.len() {
+        bail!("no bar {bar}: the score has {}", score.bars.len());
+    }
+    let mut bars = bars(score, bar + 1)?;
+    Ok(bars.pop().expect("a text for each bar"))
+}
+
+/// The texts of the first `upto` bars.
+fn bars(score: &Score, upto: usize) -> Result<Vec<String>> {
+    let slurs = plan_slurs(score)?;
+    let mut words = WordsSaid::default();
+    (0..upto)
+        .map(|bi| bar_text(score, bi, &slurs, &mut words))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The header
+
+fn header(score: &Score) -> Result<String> {
+    let mut x = String::new();
+    for (k, v) in &score.meta {
+        let _ = writeln!(x, "{}", format!("{k}: {v}").trim_end());
+    }
+    for p in &score.parts {
+        x.push_str(&part_line(p)?);
+        x.push('\n');
+    }
+    let (fifths, mode) = &score.key;
+    let _ = writeln!(x, "key {fifths} {mode}");
+    for (s, (f, m)) in &score.own_keys {
+        let _ = writeln!(x, "key {} {f} {m}", scope(s));
+    }
+    if let Some(t) = &score.time {
+        let _ = writeln!(x, "time {}", time_text(t));
+    }
+    for (s, t) in &score.own_times {
+        let _ = writeln!(x, "time {} {}", scope(s), time_text(t));
+    }
+    for (p, st, c) in &score.clefs {
+        let _ = writeln!(x, "clef {} {}", staff_target(score, p, *st), clef_name(c)?);
+    }
+    for (p, st, lines, tuning) in &score.staff_details {
+        let _ = write!(x, "staff {}", staff_target(score, p, *st));
+        if let Some(l) = lines {
+            let _ = write!(x, " lines={l}");
+        }
+        if !tuning.is_empty() {
+            let t: Vec<String> = tuning.iter().map(|p| pitch_text(p, true)).collect();
+            let _ = write!(x, " tuning={}", t.join(","));
+        }
+        x.push('\n');
+    }
+    for (p, (step, octave, head), midi, name) in &score.drums {
+        let _ = write!(x, "drum {p} {}{octave}", step.to_ascii_lowercase());
+        if let Some(h) = head {
+            let _ = write!(x, ":{}", head_word(h));
+        }
+        let _ = writeln!(x, " {midi} \"{name}\"");
+    }
+    if let Some(t) = &score.tempo {
+        let _ = writeln!(x, "tempo {}", tempo_line(t));
+    }
+    Ok(x)
+}
+
+/// `part P "Piano" piano`: the shortest options that give the part what it has.
+fn part_line(p: &Part) -> Result<String> {
+    let mut s = format!("part {} \"{}\"", p.id, p.name);
+    // what the options said so far give it
+    let (mut staves, mut program, mut sound) = (1u8, 1u8, "keyboard.piano");
+    if p.drums {
+        s.push_str(" drums");
+        sound = "drum.group.set";
+    } else if p.staves == 2 && p.program == 1 && p.sound == "keyboard.piano" {
+        s.push_str(" piano");
+        staves = 2;
+    } else if p.program == 54 && p.sound == "voice.vocals" {
+        s.push_str(" voice");
+        (program, sound) = (54, "voice.vocals");
+    }
+    if p.staves != staves {
+        let _ = write!(s, " staves={}", p.staves);
+    }
+    if p.program != program {
+        let _ = write!(s, " program={}", p.program);
+    }
+    if p.sound != sound {
+        let _ = write!(s, " sound={}", p.sound);
+    }
+    if let Some(l) = &p.lang {
+        let _ = write!(s, " lang={l}");
+    }
+    if let Some((diatonic, chromatic)) = p.transpose {
+        // (the note that sounds where c4 is written)
+        let octave = 4 + diatonic.div_euclid(7);
+        let letter = diatonic.rem_euclid(7) as usize;
+        let alter = chromatic - [0, 2, 4, 5, 7, 9, 11][letter] - 12 * (octave - 4);
+        if octave < 0 {
+            bail!("part {}: its transposition has no `in=`", p.id);
+        }
+        let _ = write!(
+            s,
+            " in={}{}{octave}",
+            "cdefgab".as_bytes()[letter] as char,
+            alter_text(alter)
+        );
+    }
+    Ok(s)
+}
+
+/// A part's or a staff's own key or time: `P`, `P.2`.
+fn scope(s: &Scope) -> String {
+    match s {
+        Scope::Part(p) => p.clone(),
+        Scope::Staff(p, st) => format!("{p}.{st}"),
+    }
+}
+
+fn time_text(t: &Time) -> String {
+    match t.symbol {
+        Some(sign @ ("common" | "cut" | "none")) => sign.to_owned(),
+        _ => format!("{}/{}", t.beats_text(), t.beat_type),
+    }
+}
+
+fn clef_name(c: &Clef) -> Result<&'static str> {
+    CLEFS
+        .iter()
+        .find(|k| (k.1, k.2, k.3) == (c.sign, c.line, c.octave))
+        .map(|k| k.0)
+        .ok_or_else(|| anyhow!("a clef with no name in .fmn ({c:?})"))
+}
+
+/// A notehead's word after `-head:` (and after a drum's place).
+fn head_word(h: &str) -> &str {
+    match h {
+        "circle-x" => "circlex",
+        h => h,
+    }
+}
+
+/// `"Andante" 4=72`, as a `tempo` line says it.
+fn tempo_line((words, bpm): &Tempo) -> String {
+    match bpm {
+        Some(b) => format!("\"{words}\" {}", bpm_text(b)),
+        None => format!("\"{words}\""),
+    }
+}
+
+fn bpm_text(b: &Bpm) -> String {
+    format!(
+        "{}{}={}{}",
+        b.base,
+        if b.dotted { "." } else { "" },
+        b.per,
+        if b.shown { "!" } else { "" }
+    )
+}
+
+/// The name a voice's line goes by: `P` for a part of one staff's first voice, else `P.2` or
+/// `P.1/2`.
+fn target(score: &Score, part: &str, staff: u8, voice: u8) -> String {
+    if voice == 1 {
+        staff_target(score, part, staff)
+    } else {
+        format!("{part}.{staff}/{voice}")
+    }
+}
+
+fn staff_target(score: &Score, part: &str, staff: u8) -> String {
+    let staves = score.part(part).map_or(1, |p| p.staves);
+    if staves == 1 && staff == 1 {
+        part.to_owned()
+    } else {
+        format!("{part}.{staff}")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A bar
+
+fn bar_text(
+    score: &Score,
+    bi: usize,
+    slurs: &BTreeMap<EventId, SlurMarks>,
+    words: &mut WordsSaid,
+) -> Result<String> {
+    let f = &score.bars[bi];
+    let mut x = format!("bar {}", f.number);
+    for (on, w) in [
+        (f.pickup, "pickup"),
+        (f.short, "short"),
+        (f.free, "free"),
+        (f.new_system, "system"),
+        (f.new_page, "page"),
+    ] {
+        if on {
+            let _ = write!(x, " {w}");
+        }
+    }
+    x.push('\n');
+    if let Some((k, m)) = &f.key {
+        let _ = writeln!(x, "key {k} {m}");
+    }
+    for (s, (k, m)) in &f.own_keys {
+        let _ = writeln!(x, "key {} {k} {m}", scope(s));
+    }
+    if let Some(t) = &f.time {
+        let _ = writeln!(x, "time {}", time_text(t));
+    }
+    for (s, t) in &f.own_times {
+        let _ = writeln!(x, "time {} {}", scope(s), time_text(t));
+    }
+    for (p, st, c) in &f.clefs {
+        let _ = writeln!(x, "clef {} {}", staff_target(score, p, *st), clef_name(c)?);
+    }
+    if let Some(t) = &f.tempo {
+        let _ = writeln!(x, "tempo {}", tempo_line(t));
+    }
+    if let Some(e) = &f.ending {
+        let _ = writeln!(x, "ending {}", e.replace(' ', ""));
+    }
+    let sides: Vec<&str> = [f.left, f.right].into_iter().flatten().collect();
+    if !sides.is_empty() {
+        let _ = writeln!(x, "barline {}", sides.join(" "));
+    }
+    if !f.jumps.is_empty() {
+        let js: Vec<&str> = f.jumps.iter().map(|j| jump_name(*j)).collect();
+        let _ = writeln!(x, "jump {}", js.join(" "));
+    }
+    for p in &score.parts {
+        let Some(m) = p.measures.get(bi) else {
+            continue;
+        };
+        let mut langs = verse_langs(score, &p.id, m, &words.langs, f.number)?;
+        for (&(staff, voice), items) in &m.voices {
+            let who = target(score, &p.id, staff, voice);
+            let line = voice_line(score, items, slurs)
+                .map_err(|e| anyhow!("bar {}, {who}: {e}", f.number))?;
+            let _ = writeln!(x, "{}", format!("{who}: {line}").trim_end());
+            let vk = (p.id.clone(), staff, voice);
+            for (verse, line) in words.lines(score, &vk, items, &mut langs)? {
+                let n = if verse == 1 {
+                    String::new()
+                } else {
+                    verse.to_string()
+                };
+                let _ = writeln!(x, "{who} lyrics{n}{line}");
+            }
+        }
+    }
+    Ok(x)
+}
+
+fn jump_name(j: Jump) -> &'static str {
+    match j {
+        Jump::Segno => "segno",
+        Jump::Coda => "coda",
+        Jump::ToCoda => "to-coda",
+        Jump::Fine => "fine",
+        Jump::DalSegno(" al Coda") => "ds-al-coda",
+        Jump::DalSegno(" al Fine") => "ds-al-fine",
+        Jump::DalSegno(_) => "ds",
+        Jump::DaCapo(" al Coda") => "dc-al-coda",
+        Jump::DaCapo(" al Fine") => "dc-al-fine",
+        Jump::DaCapo(_) => "dc",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A voice's line
+
+/// A tuplet open as a line is printed: its ratio, whether a note that takes time is in it yet,
+/// and whether the last such note ended it (`}`).
+struct Open {
+    ratio: (u32, u32),
+    has_note: bool,
+    ended: bool,
+}
+
+/// The value a line's notes carry on: (base, dots, share), as the parser holds it.
+type Value = (u32, u32, Option<(u32, u32)>);
+
+fn voice_line(
+    score: &Score,
+    items: &[Item],
+    slurs: &BTreeMap<EventId, SlurMarks>,
+) -> Result<String> {
+    let notes: Vec<EventId> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Note(n) => Some(*n),
+            Item::Dir(_) => None,
+        })
+        .collect();
+    let mut toks: Vec<String> = Vec::new();
+    // the marks since the last note: printed after the tuplets that end on it close
+    let mut marks: Vec<String> = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    let mut run: Option<Value> = None;
+    let mut beam: Option<u32> = None;
+    let mut k = 0;
+    for item in items {
+        let n = match item {
+            Item::Dir(d) => {
+                marks.push(dir_token(d)?);
+                continue;
+            }
+            Item::Note(n) => *n,
+        };
+        let ev = &score.notes[n];
+        let grace = ev.grace.is_some();
+        // the tuplets that go on into this note; the others close
+        let mut keep = 0;
+        while keep < open.len() && keep < ev.tuplets.len() {
+            let (a, nn, first, _) = ev.tuplets[keep];
+            let o = &open[keep];
+            if o.ratio != (a, nn) || (!grace && ((first && o.has_note) || o.ended)) {
+                break;
+            }
+            keep += 1;
+        }
+        for _ in keep..open.len() {
+            toks.push("}".into());
+        }
+        open.truncate(keep);
+        toks.append(&mut marks);
+        for &(a, nn, _, _) in &ev.tuplets[keep..] {
+            toks.push(format!("{a}:{nn}{{"));
+            open.push(Open {
+                ratio: (a, nn),
+                has_note: false,
+                ended: false,
+            });
+        }
+        if !grace {
+            for (o, t) in open.iter_mut().zip(&ev.tuplets) {
+                o.has_note = true;
+                o.ended = t.3;
+            }
+        }
+        // a beam group said by hand: `[` on its first note, `]` on its last
+        let mut beams = String::new();
+        if let Some(g) = ev.manual_beam {
+            if beam != Some(g) {
+                beams.push('[');
+                beam = Some(g);
+            }
+            if notes.get(k + 1).map(|&m| score.notes[m].manual_beam) != Some(Some(g)) {
+                beams.push(']');
+                beam = None;
+            }
+        }
+        let none = SlurMarks::default();
+        toks.push(note_token(
+            ev,
+            &mut run,
+            slurs.get(&n).unwrap_or(&none),
+            &beams,
+        )?);
+        k += 1;
+    }
+    for _ in 0..open.len() {
+        toks.push("}".into());
+    }
+    toks.append(&mut marks);
+    Ok(toks.join(" "))
+}
+
+fn note_token(
+    ev: &NoteEv,
+    run: &mut Option<Value>,
+    slur: &SlurMarks,
+    beams: &str,
+) -> Result<String> {
+    let mut s = String::new();
+    s.push_str(match (ev.grace, ev.steal > 0) {
+        (None, _) => "",
+        (Some(false), false) => "g:",
+        (Some(true), false) => "gs:",
+        (Some(false), true) => "ga:",
+        (Some(true), true) => "gsa:",
+    });
+    // the ties: after the duration where every pitch is tied alike, else on each pitch
+    let mut ties = "";
+    match &ev.kind {
+        Kind::Pitches(ps) => {
+            let first = (ps[0].tie, ps[0].held);
+            let alike = ps.iter().all(|p| (p.tie, p.held) == first);
+            if alike && first.0 {
+                ties = if first.1 { "~~" } else { "~" };
+            }
+            let each: Vec<String> = ps.iter().map(|p| pitch_text(p, !alike)).collect();
+            if ps.len() == 1 {
+                s.push_str(&each[0]);
+            } else {
+                let _ = write!(s, "<{}>", each.join(" "));
+            }
+        }
+        Kind::Rest => s.push('r'),
+        Kind::BarRest => s.push('R'),
+        Kind::Space => s.push('s'),
+    }
+    // the duration, where the line's running one is not the note's
+    let own: Value = (ev.base, ev.dots, ev.scale);
+    let say = match (ev.grace, &ev.kind) {
+        (Some(_), _) => true,
+        // (a whole bar's rest takes the running value, or a whole note, and no share)
+        (None, Kind::BarRest) => (ev.base, ev.dots) != run.map_or((1, 0), |r| (r.0, r.1)),
+        (None, _) => Some(own) != *run,
+    };
+    if say {
+        s.push('/');
+        s.push_str(match ev.base {
+            BREVE => "0",
+            LONG => "00",
+            MAXIMA => "000",
+            _ => "",
+        });
+        if !matches!(ev.base, BREVE | LONG | MAXIMA) {
+            let _ = write!(s, "{}", ev.base);
+        }
+        s.push_str(&".".repeat(ev.dots as usize));
+        if let Some((n, d)) = ev.scale {
+            if d == 1 {
+                let _ = write!(s, "*{n}");
+            } else {
+                let _ = write!(s, "*{n}/{d}");
+            }
+        }
+        if ev.grace.is_none() {
+            *run = Some(own);
+        }
+    }
+    s.push_str(ties);
+    for k in &slur.named_stops {
+        let _ = write!(s, "){k}");
+    }
+    s.push_str(&")".repeat(slur.stops as usize));
+    s.push_str(&"(".repeat(slur.starts as usize));
+    for k in &slur.named_starts {
+        let _ = write!(s, "({k}");
+    }
+    s.push_str(beams);
+    if !ev.fingers.is_empty() {
+        s.push_str("-f");
+        for f in &ev.fingers {
+            let _ = write!(s, "{f}");
+        }
+    }
+    marks_text(ev, &mut s)?;
+    match ev.tremolo {
+        Some((k, "single")) => {
+            let _ = write!(s, "-trem{k}");
+        }
+        Some((k, "start")) => {
+            let _ = write!(s, "-trem{k}=");
+        }
+        // (the second note of a two-note tremolo is the one after its first)
+        _ => {}
+    }
+    if let Some(h) = ev.notehead {
+        let _ = write!(s, "-head:{}", head_word(h));
+    }
+    match ev.head_fill {
+        Some(true) => s.push_str("-head:filled"),
+        Some(false) => s.push_str("-head:hollow"),
+        None => {}
+    }
+    if ev.cue {
+        s.push_str("-cue");
+    }
+    if ev.silent {
+        s.push_str("-cue:silent");
+    }
+    if ev.wavy_stop {
+        s.push_str("-trstop");
+    }
+    if ev.gliss_start {
+        s.push_str("-gliss");
+    }
+    if let Some(st) = ev.on_staff {
+        let _ = write!(s, "@{st}");
+    }
+    Ok(s)
+}
+
+/// A note's articulations, ornaments and technical marks, in the order said. A trill with its
+/// line is said where its trill sign is (`-trline`, `-trstart`); a turn with an accidental says
+/// the turn with it.
+fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
+    let want = &ev.articulations;
+    // what the words printed so far give the note
+    let mut got: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < want.len() {
+        if i < got.len() {
+            if got[i] != want[i] {
+                bail!("its marks {want:?} have no .fmn in that order");
+            }
+            i += 1;
+            continue;
+        }
+        let a = want[i].as_str();
+        let word: String = match a {
+            "trill-mark" if ev.wavy_whole => "trline".into(),
+            "trill-mark" if ev.wavy_start => "trstart".into(),
+            "staccato" => ".".into(),
+            "accent" => ">".into(),
+            "tenuto" => "_".into(),
+            "strong-accent" => "^".into(),
+            "staccatissimo" => "'".into(),
+            "fermata" => "fermata".into(),
+            "fermata:inverted:" => "fermatabelow".into(),
+            "fermata:upright:angled" => "shortfermata".into(),
+            "fermata:upright:square" => "longfermata".into(),
+            "trill-mark" => "tr".into(),
+            "turn" => "turn".into(),
+            "mordent" => "mordent".into(),
+            "inverted-mordent" => "prall".into(),
+            "arpeggiate" => "arp".into(),
+            "breath-mark" => "breath".into(),
+            "accidental-mark:below:sharp" => "turnsharp".into(),
+            "accidental-mark:below:flat" => "turnflat".into(),
+            "accidental-mark:below:natural" => "turnnatural".into(),
+            "accidental-mark:above:sharp" => "sharpturn".into(),
+            "accidental-mark:above:flat" => "flatturn".into(),
+            "accidental-mark:above:natural" => "naturalturn".into(),
+            _ => {
+                if let Some(d) = a.strip_prefix("string:") {
+                    format!("string{d}")
+                } else if let Some(d) = a.strip_prefix("fret:") {
+                    format!("fret{d}")
+                } else {
+                    match MARKS.iter().find(|m| m.1 == a) {
+                        Some(m) => m.0.to_owned(),
+                        None => bail!("the mark {a:?} has no .fmn"),
+                    }
+                }
+            }
+        };
+        let _ = write!(s, "-{word}");
+        got.push(a.to_owned());
+        // (a turn's accidental brings the turn, once)
+        if a.starts_with("accidental-mark:") && !got.iter().any(|g| g == "turn") {
+            got.push("turn".into());
+        }
+    }
+    if got.len() != want.len() {
+        bail!("its marks {want:?} have no .fmn in that order");
+    }
+    Ok(())
+}
+
+/// A pitch as written: `bf4`, `cs5!`, `e4??`, with its tie where `tie` (inside a chord).
+fn pitch_text(p: &Pitch, tie: bool) -> String {
+    let mut s = format!(
+        "{}{}{}",
+        p.step.to_ascii_lowercase(),
+        alter_text(p.alter as i32),
+        p.octave
+    );
+    s.push_str(match (p.force, p.bracket) {
+        (Some(true), true) => "??",
+        (Some(true), false) => "?",
+        (Some(false), true) => "??!",
+        (Some(false), false) => "!",
+        (None, _) => "",
+    });
+    if tie && p.tie {
+        s.push_str(if p.held { "~~" } else { "~" });
+    }
+    s
+}
+
+fn alter_text(alter: i32) -> String {
+    if alter >= 0 {
+        "s".repeat(alter as usize)
+    } else {
+        "f".repeat((-alter) as usize)
+    }
+}
+
+fn dir_token(d: &DirEv) -> Result<String> {
+    Ok(match &d.kind {
+        DirKind::Dynamic(t) => format!("\\{t}"),
+        DirKind::Wedge(w, k) => {
+            let sign = match *w {
+                "crescendo" => "<",
+                "diminuendo" => ">",
+                _ => "!",
+            };
+            if *k > 1 {
+                format!("\\{sign}{k}")
+            } else {
+                format!("\\{sign}")
+            }
+        }
+        DirKind::Words {
+            text,
+            above,
+            dashes,
+        } => format!(
+            "{}\"{text}\"{}",
+            if *above { "^" } else { "_" },
+            if *dashes { "--" } else { "" }
+        ),
+        DirKind::DashesStop => "\\--".into(),
+        DirKind::Clef(c) => format!("\\clef:{}", clef_name(c)?),
+        DirKind::Key(f, m) if m.is_empty() => format!("\\key:{f}"),
+        DirKind::Key(f, m) => format!("\\key:{f}:{m}"),
+        DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
+        DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
+        DirKind::Tempo(w, None) => format!("\\tempo:\"{w}\""),
+        DirKind::Tempo(w, Some(b)) if w.is_empty() => format!("\\tempo:{}", bpm_text(b)),
+        DirKind::Tempo(w, Some(b)) => format!("\\tempo:\"{w}\":{}", bpm_text(b)),
+        DirKind::Pedal(p) => match *p {
+            "start" => "\\ped".into(),
+            "change" => "\\ped^".into(),
+            "stop" => "\\ped*".into(),
+            other => format!("\\ped:{other}"),
+        },
+        DirKind::Octave(o) => format!("\\{}", octave_word(*o)),
+        DirKind::OctaveVoice(o) => format!("\\{}:voice", octave_word(*o)),
+        DirKind::Figures(fs) => format!("\\fig:{}", fs.join("/")),
+    })
+}
+
+fn octave_word(o: i8) -> &'static str {
+    match o {
+        1 => "8va",
+        2 => "15ma",
+        -1 => "8vb",
+        -2 => "15mb",
+        _ => "loco",
+    }
+}
+
+/// A mark's text as it can stand after its `:`: bare where nothing in it reads otherwise.
+fn bare_or_quoted(t: &str) -> String {
+    let reads_otherwise = |c: char| c.is_whitespace() || "<>\"{".contains(c);
+    if t.is_empty() || t.chars().any(reads_otherwise) {
+        format!("\"{t}\"")
+    } else {
+        t.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slurs
+
+/// How a note says the slurs that end and start on it.
+#[derive(Debug, Clone, Default)]
+struct SlurMarks {
+    stops: u32,
+    named_stops: Vec<u8>,
+    starts: u32,
+    named_starts: Vec<u8>,
+}
+
+/// Each note's slur marks, from the slur spans: plain where the compiler's rule for `(` `)` pairs
+/// the slur so, named where it would pair it otherwise.
+///
+/// The rule (`pair_slurs`): a bar's notes with slur marks are taken by time across the part's
+/// voices; on each, the named slurs end first, then each `)` ends its voice's innermost open
+/// slur or, with none open there, the one opened last in another voice of its part (its own
+/// staff's first), then the `(` open. Taking every slur as plain and walking the notes in that
+/// order, a slur whose end the rule would not reach is named; naming a slur takes it out of the
+/// plain ones open, which changes no earlier pairing (a slur the rule did not take was not the
+/// one it took).
+fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
+    // the slurs by their own number: where each starts, and the notes' lists in span order
+    let mut start_of: Vec<EventId> = Vec::new();
+    let mut starting: BTreeMap<EventId, Vec<usize>> = BTreeMap::new();
+    let mut ending: BTreeMap<EventId, Vec<usize>> = BTreeMap::new();
+    for s in score.spans.iter().filter(|s| s.kind == SpanKind::Slur) {
+        let (Some(a), Some(z)) = (s.start.note(), s.end.as_ref().and_then(Anchor::note)) else {
+            bail!("a slur that does not end on a note has no .fmn");
+        };
+        starting.entry(a).or_default().push(start_of.len());
+        ending.entry(z).or_default().push(start_of.len());
+        start_of.push(a);
+    }
+    if start_of.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // the notes with a slur's mark, in the order the compiler takes them, with their voices
+    let mut voice_of: BTreeMap<EventId, VoiceKey> = BTreeMap::new();
+    let mut order: Vec<EventId> = Vec::new();
+    for bi in 0..score.bars.len() {
+        let mut marks: Vec<(Q, usize, EventId)> = Vec::new();
+        for (vi, (vk, items)) in score.voices_placed(bi).enumerate() {
+            for item in items {
+                let Item::Note(n) = item else { continue };
+                voice_of.insert(*n, vk.clone());
+                if starting.contains_key(n) || ending.contains_key(n) {
+                    marks.push((score.notes[*n].onset, vi, *n));
+                }
+            }
+        }
+        marks.sort_by(|a, b| (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d())));
+        while !marks.is_empty() {
+            let now = marks.iter().take_while(|m| m.0 == marks[0].0).count();
+            // each voice's first at this moment; of those, the first that ends a slur
+            let firsts = (0..now).filter(|&i| !marks[..i].iter().any(|m| m.1 == marks[i].1));
+            let pick = firsts
+                .into_iter()
+                .find(|&i| ending.contains_key(&marks[i].2))
+                .unwrap_or(0);
+            order.push(marks.remove(pick).2);
+        }
+    }
+    let voice = |n: EventId| -> Result<&VoiceKey> {
+        voice_of
+            .get(&n)
+            .ok_or_else(|| anyhow!("a slur on a note in no voice's line"))
+    };
+    // the plain slurs open, per voice: the note each started on and its turn
+    type Stacks = BTreeMap<VoiceKey, Vec<(EventId, u64)>>;
+    // the open slur the rule's `)` in `vk` ends, taken off
+    let pop = |st: &mut Stacks, vk: &VoiceKey| -> Option<EventId> {
+        let from = if st.get(vk).is_some_and(|v| !v.is_empty()) {
+            vk.clone()
+        } else {
+            st.iter()
+                .filter(|(k, v)| k.0 == vk.0 && !v.is_empty())
+                .max_by_key(|(k, v)| (k.1 == vk.1, v.last().map(|s| s.1)))
+                .map(|(k, _)| k.clone())?
+        };
+        st.get_mut(&from)?.pop().map(|s| s.0)
+    };
+    // a slur from note `a` taken out of the plain ones
+    let unplain = |st: &mut Stacks, vk: &VoiceKey, a: EventId| -> bool {
+        let Some(v) = st.get_mut(vk) else {
+            return false;
+        };
+        match v.iter().rposition(|s| s.0 == a) {
+            Some(i) => {
+                v.remove(i);
+                true
+            }
+            None => false,
+        }
+    };
+    let mut stacks: Stacks = BTreeMap::new();
+    let mut turn = 0u64;
+    let mut named = vec![false; start_of.len()];
+    for &n in &order {
+        let vk = voice(n)?.clone();
+        if let Some(e) = ending.get(&n) {
+            // the fewest named (the first ones: the named end before the plain) that leave the
+            // rest to the rule, in the order the spans end
+            let mut chosen = None;
+            for j in 0..=e.len() {
+                let mut st = stacks.clone();
+                let mut fits = true;
+                for &s in &e[..j] {
+                    fits &= unplain(&mut st, voice(start_of[s])?, start_of[s]);
+                }
+                for &s in &e[j..] {
+                    fits &= fits && pop(&mut st, &vk) == Some(start_of[s]);
+                }
+                if fits {
+                    chosen = Some((j, st));
+                    break;
+                }
+            }
+            let Some((j, st)) = chosen else {
+                bail!("a slur whose start is not before its end has no .fmn");
+            };
+            stacks = st;
+            for &s in &e[..j] {
+                named[s] = true;
+            }
+        }
+        for _ in starting.get(&n).into_iter().flatten() {
+            turn += 1;
+            stacks.entry(vk.clone()).or_default().push((n, turn));
+        }
+    }
+    // the names: the lowest free in the part as each named slur starts
+    let mut open: BTreeMap<(String, u8), usize> = BTreeMap::new();
+    let mut name_of = vec![0u8; start_of.len()];
+    let mut out: BTreeMap<EventId, SlurMarks> = BTreeMap::new();
+    for &n in &order {
+        let part = voice(n)?.0.clone();
+        let m = out.entry(n).or_default();
+        for &s in ending.get(&n).into_iter().flatten() {
+            if named[s] {
+                open.remove(&(part.clone(), name_of[s]));
+                m.named_stops.push(name_of[s]);
+            } else {
+                m.stops += 1;
+            }
+        }
+        for &s in starting.get(&n).into_iter().flatten() {
+            if named[s] {
+                let k = (1..=9u8)
+                    .find(|k| !open.contains_key(&(part.clone(), *k)))
+                    .ok_or_else(|| anyhow!("more than nine named slurs open at once in {part}"))?;
+                open.insert((part.clone(), k), s);
+                name_of[s] = k;
+                m.named_starts.push(k);
+            } else {
+                m.starts += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Words
+
+/// What the lines of words printed so far leave to the next bar: per verse of a voice, whether
+/// its last syllable is held over the notes after it and whether its first `_` is printed yet;
+/// per verse of a part, the language its lines said last.
+#[derive(Default)]
+struct WordsSaid {
+    held: BTreeMap<VerseKey, (bool, bool)>,
+    langs: BTreeMap<(String, u32), String>,
+}
+
+/// The languages a part's verses take in a bar, where they differ from what was said before:
+/// said on the first line of the verse printed in the bar.
+fn verse_langs(
+    score: &Score,
+    part: &str,
+    m: &Measure,
+    said: &BTreeMap<(String, u32), String>,
+    number: i64,
+) -> Result<BTreeMap<u32, String>> {
+    let mut want: BTreeMap<u32, Option<String>> = BTreeMap::new();
+    for items in m.voices.values() {
+        for item in items {
+            let Item::Note(n) = item else { continue };
+            for (&verse, syl) in &score.notes[*n].lyrics {
+                match want.get(&verse) {
+                    Some(l) if *l != syl.lang => {
+                        bail!("bar {number}: verse {verse} of {part} is in two languages")
+                    }
+                    _ => {
+                        want.insert(verse, syl.lang.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (verse, lang) in want {
+        let before = said.get(&(part.to_owned(), verse));
+        match (lang, before) {
+            (Some(l), b) if b != Some(&l) => {
+                out.insert(verse, l);
+            }
+            (None, Some(_)) => {
+                bail!("bar {number}: verse {verse} of {part} has no language after one was said")
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+impl WordsSaid {
+    /// A voice's lines of words in a bar: (verse, what follows `lyrics{N}`).
+    fn lines(
+        &mut self,
+        score: &Score,
+        vk: &VoiceKey,
+        items: &[Item],
+        langs: &mut BTreeMap<u32, String>,
+    ) -> Result<Vec<(u32, String)>> {
+        let sung = sung(score, items);
+        // the verses this voice has sung so far, and those it sings here
+        let mut verses: Vec<u32> = self
+            .held
+            .keys()
+            .filter(|k| (&k.0, k.1, k.2) == (&vk.0, vk.1, vk.2))
+            .map(|k| k.3)
+            .collect();
+        for &n in &sung {
+            verses.extend(score.notes[n].lyrics.keys());
+        }
+        verses.sort();
+        verses.dedup();
+        let mut out = Vec::new();
+        for verse in verses {
+            let key = (vk.0.clone(), vk.1, vk.2, verse);
+            let (mut held, mut first) = self.held.get(&key).copied().unwrap_or((false, false));
+            let mut toks: Vec<String> = Vec::new();
+            let mut print = false;
+            for &n in &sung {
+                match score.notes[n].lyrics.get(&verse) {
+                    Some(syl) => {
+                        let mut t = lyric_token(&syl.text)?;
+                        if syl.continues {
+                            t.push('-');
+                        }
+                        toks.push(t);
+                        (held, first) = (syl.extend, syl.extend);
+                        print = true;
+                    }
+                    None if held => {
+                        toks.push("_".into());
+                        print |= first;
+                        first = false;
+                    }
+                    None => toks.push("*".into()),
+                }
+            }
+            if !print {
+                continue;
+            }
+            self.held.insert(key, (held, first));
+            let mut head = String::new();
+            if let Some(l) = langs.remove(&verse) {
+                let _ = write!(head, " lang={l}");
+                self.langs.insert((vk.0.clone(), verse), l);
+            }
+            out.push((verse, format!("{head}: {}", toks.join(" "))));
+        }
+        Ok(out)
+    }
+}
+
+/// The notes of a voice's line that take a lyric token: not a rest, not a grace note, not a
+/// note every pitch of which is reached by a tie (one a held tie lands on is).
+fn sung(score: &Score, items: &[Item]) -> Vec<EventId> {
+    const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
+    items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Note(n) => Some(*n),
+            Item::Dir(_) => None,
+        })
+        .filter(|&n| {
+            let ev = &score.notes[n];
+            ev.grace.is_none()
+                && match &ev.kind {
+                    Kind::Pitches(ps) => ps.iter().any(|p| {
+                        !score.spans.tied_into(n, p.key(), TIED)
+                            || score.spans.tied_into(n, p.key(), &[TieWay::Held])
+                    }),
+                    _ => false,
+                }
+        })
+        .collect()
+}
+
+/// A syllable's text as a lyric token (its hyphen apart): a backslash before what the format
+/// reads otherwise (a space, `\`, `#`, a literal `_`, `*` alone, a hyphen at the end).
+fn lyric_token(text: &str) -> Result<String> {
+    if text == "*" {
+        return Ok("\\*".into());
+    }
+    if text.is_empty() || text == "_" {
+        bail!("the syllable {text:?} has no .fmn");
+    }
+    let mut s = String::new();
+    let last = text.chars().count() - 1;
+    for (i, c) in text.chars().enumerate() {
+        match c {
+            c if LYRIC_UNDERSCORE.starts_with(c) => s.push_str("\\_"),
+            '\\' | '#' => {
+                s.push('\\');
+                s.push(c);
+            }
+            '-' if i == last => s.push_str("\\-"),
+            c if c.is_whitespace() => {
+                s.push('\\');
+                s.push(c);
+            }
+            c => s.push(c),
+        }
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fmn, musicxml, said};
+
+    fn parsed(text: &str) -> Score {
+        fmn::parse(text)
+            .unwrap_or_else(|e| panic!("{e:#}\n{text}"))
+            .0
+    }
+
+    /// The three laws on a text the compiler takes.
+    fn laws(text: &str) {
+        let (score, warnings) = fmn::parse(text).unwrap_or_else(|e| panic!("{e:#}\n{text}"));
+        let printed = print(&score).unwrap_or_else(|e| panic!("{e:#}\n{text}"));
+        let (again, warned) = fmn::parse(&printed).unwrap_or_else(|e| panic!("{e:#}\n{printed}"));
+        assert_eq!(
+            musicxml::write(&again).unwrap(),
+            musicxml::write(&score).unwrap(),
+            "{printed}"
+        );
+        assert_eq!(warned.len(), warnings.len(), "{printed}");
+        assert_eq!(said::dump(&again), said::dump(&score), "{printed}");
+        assert_eq!(print(&again).unwrap(), printed);
+    }
+
+    const HEAD: &str = "title: Lied\ncomposer: Anon.\npart V \"Voice\" voice lang=de\npart P \"Piano\" piano\nkey -2 major\ntime 2/4\nclef P.2 bass\ntempo \"Andante\" 4=72\n";
+
+    #[test]
+    fn a_text_with_most_things_in_the_normal_form() {
+        let text = format!(
+            "{HEAD}\
+bar 0 pickup # a comment\n\
+V: f4/8\n\
+V lyrics: Ich\n\
+P.1: r/8\n\
+bar 1 system\n\
+V: bf4/8.( c5/16) d5/8 ef5~\n\
+V lyrics: hab' im_Traum ge- sehn\n\
+V lyrics2 lang=en: I have dreamt\\ of *\n\
+P.1: \\p 3:2{{ bf3/16 d4 f4 }} 3:2{{ d4/16 bf3 d4 }} <f4 af4>/4-.->\n\
+P.1/2: s/4 <c4~ ef4>/8[ <c4 d4>]\n\
+P.2: \\< bf2/4-fermata \\! r/4\n\
+bar 2 short\n\
+barline final\n\
+V: ef5/8 g:f5/16 ef5/8\n\
+V lyrics: _\n\
+P.1: <g4 bf4>/4\n\
+P.2: R\n"
+        );
+        let score = parsed(&text);
+        let printed = print(&score).unwrap();
+        let want = "title: Lied
+composer: Anon.
+part V \"Voice\" voice lang=de
+part P \"Piano\" piano
+key -2 major
+time 2/4
+clef P.2 bass
+tempo \"Andante\" 4=72
+
+bar 0 pickup
+V: f4/8
+V lyrics: Ich
+P.1: r/8
+
+bar 1 system
+V: bf4/8.( c5/16) d5/8 ef5~
+V lyrics: hab' im_Traum ge- sehn
+V lyrics2 lang=en: I have dreamt\\ of *
+P.1: \\p 3:2{ bf3/16 d4 f4 } 3:2{ d4 bf3 d4 } <f4 af4>/4-.->
+P.1/2: s/4 <c4~ ef4>/8[ <c4 d4>]
+P.2: \\< bf2/4-fermata \\! r
+
+bar 2 short
+barline final
+V: ef5/8 g:f5/16 ef5
+V lyrics: _
+P.1: <g4 bf4>/4
+P.2: R
+";
+        assert_eq!(printed, want);
+        laws(&text);
+    }
+
+    #[test]
+    fn a_bar_alone_is_its_lines_in_the_whole() {
+        let text = format!("{HEAD}bar 1\nV: c5/2\nV lyrics: la\nP.1: R\nbar 2\nV: d5/4 e5\nV lyrics: _ li\nP.2: c3/2\n");
+        let score = parsed(&text);
+        let whole = print(&score).unwrap();
+        let two = print_bar(&score, 1).unwrap();
+        assert_eq!(two, "bar 2\nV: d5/4 e5\nV lyrics: _ li\nP.2: c3/2\n");
+        assert!(whole.ends_with(&two), "{whole}");
+        assert!(print_bar(&score, 2).is_err());
+    }
+
+    #[test]
+    fn a_slur_is_named_only_where_the_plain_rule_pairs_it_otherwise() {
+        // two that cross, and two that need no names although written with them
+        let text = format!("{HEAD}bar 1\nV: c5/8( d5(2 e5) f5)2\nP.1: c4/8(3 d4)3 e4(4 f4)4\n");
+        let score = parsed(&text);
+        let printed = print(&score).unwrap();
+        assert!(printed.contains("V: c5/8(1 d5( e5)1 f5)\n"), "{printed}");
+        assert!(printed.contains("P.1: c4/8( d4) e4( f4)\n"), "{printed}");
+        laws(&text);
+        // one that leaves its voice past another's
+        laws(&format!(
+            "{HEAD}bar 1\nV: R\nP.1: c5/8( d5)2 e5) f5\nP.1/2: e4/4(2 f4\n"
+        ));
+    }
+
+    #[test]
+    fn the_laws_hold_on_small_texts() {
+        for body in [
+            // ties: held, into another voice, a grace note's that lands nowhere
+            "bar 1\nV: g:g4/16~ f4/2\nV lyrics: Voi\nP.1: a3/16 e4 g4 cs5~~ <e4 g4 cs5>/4\nP.2: c3/2~\nbar 2\nV: R\nP.1: R\nP.1/2: s/4 r\nP.2: c3/4 r\n",
+            // an ottava, words with dashes, a hairpin named, a trill's line
+            "bar 1\nV: c5/2-trstart\nV lyrics: la\nP.1: \\8va c5/4 c5 \nP.2: _\"dim.\"-- c3/4 \\<2 d3 \\!2\nbar 2\nV: d5/2-trstop\nV lyrics: _\nP.1: \\loco c4/2\nP.2: c3/2 \\--\n",
+            // tuplets nested and split round a grace note, a share, a tremolo, escaped words
+            "bar 1\nV: 3:2{ c5/8 3:2{ d5/16 e5 f5 } g5/8 } c5/8*2/3 d5 e5\nV lyrics: a\\ b c\\- \\# \\* e\\_f g h i\nP.1: 3:2{ c5/8 } g:e5/16 3:2{ d5/8 e5 } c4/4-trem2= e4\nbar 2\nV: c5/2\nV lyrics: x\nP.1: c4/2\n",
+        ] {
+            laws(&format!("{HEAD}{body}"));
+        }
+    }
+
+    #[test]
+    fn words_held_across_bars_and_a_verse_in_another_language() {
+        let text = format!(
+            "{HEAD}bar 1\nV: c5/8~~ d5 c5/4\nV lyrics: a b c\nV lyrics2 lang=en: x y z\n\
+bar 2\nV: d5/4 e5\nV lyrics: _ _\nV lyrics2: _ *\n\
+bar 3\nV: f5/2\n\
+bar 4\nV: g5/4 a5\nV lyrics: * li\nV lyrics2 lang=fr: * le\n"
+        );
+        laws(&text);
+        let printed = print(&parsed(&text)).unwrap();
+        // the held tie's note sings; `_` where the hold is said and in a line printed anyway
+        assert!(
+            printed.contains("V: c5/8~~ d5 c5/4\nV lyrics: a b c\nV lyrics2 lang=en: x y z\n"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("V: d5/4 e5\nV lyrics: _ _\nV lyrics2: _ _\n"),
+            "{printed}"
+        );
+        assert!(printed.contains("bar 3\nV: f5/2\n\n"), "{printed}");
+        assert!(
+            printed.contains("V: g5/4 a5\nV lyrics: _ li\nV lyrics2 lang=fr: _ le\n"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn the_rarer_words_of_the_language_come_back() {
+        let text = "title: All\n\
+part V \"Voice\" voice\n\
+part P \"Piano\" piano\n\
+part Cl \"Clarinet\" in=bf3 program=72 sound=wind.reed.clarinet\n\
+part D \"Drums\" drums\n\
+key 0 major\n\
+key Cl 2 major\n\
+time 4/4\n\
+time P.2 4/4\n\
+drum D f4 36 \"Bass Drum\"\n\
+drum D g5:x 42 \"Hi-hat\"\n\
+staff D.1 lines=1\n\
+tempo \"Allegro\" 4.=60!\n\
+bar 1 page\n\
+ending 1,2\n\
+barline repeat-start repeat-end\n\
+jump segno to-coda\n\
+V: \\mf c5/4-trline d5-turnsharp-flatturn e5/8-string2-fret3 ga:f5/16 gsa:e5/16 f5/8-head:x-head:hollow g5/4-cue:silent\n\
+V lyrics: a b c d e\n\
+P.1: \\key:2 <c4! e4??>/2-f13 \\clef:alto \\8va:voice d5/4 \\loco e5\n\
+P.2: \\chord:F#7b9/C# \\mark:\"Verse 2\" \\tempo:4=96! \\ped c3/4@1 \\ped:resume d3 \\fig:6/4 e3/2 \\ped:discontinue\n\
+Cl: c5/2*3/2-gliss d5/4*1/3-lv e5/4*2/3\n\
+D: f4/4-trem3 g5-head:x f4 g5\n\
+bar 2 system\n\
+time 3+2/8\n\
+key P 1 minor\n\
+V: R\n\
+P.1: c4/8 d4 e4 f4 g4\n\
+P.2: 3:2{ c3/8 d3 e3 } c3/4.\n\
+Cl: R/2\n\
+D: s/8 r r r r\n\
+bar 3 free\n\
+V: c5/0\n\
+V lyrics: o\n\
+bar 4 short\n\
+jump dc-al-fine\n\
+V: c5/8\n\
+V lyrics: _\n\
+P.1: r/8\n";
+        laws(text);
+        let printed = print(&parsed(text)).unwrap();
+        for line in [
+            "part Cl \"Clarinet\" program=72 sound=wind.reed.clarinet in=bf3\n",
+            "drum D g5:x 42 \"Hi-hat\"\n",
+            "tempo \"Allegro\" 4.=60!\n",
+            "ending 1,2\nbarline repeat-start repeat-end\njump segno to-coda\n",
+            "P.2: \\chord:F#7b9/C# \\mark:\"Verse 2\" \\tempo:4=96! \\ped c3/4@1 \\ped:resume d3 \\fig:6/4 e3/2 \\ped:discontinue\n",
+            "Cl: c5/2*3/2-gliss d5/4*1/3-lv e5/4*2/3\n",
+            "Cl: R/2\n",
+            "V: c5/0\n",
+        ] {
+            assert!(printed.contains(line), "{line}\n{printed}");
+        }
+    }
+}
