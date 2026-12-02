@@ -253,6 +253,17 @@ struct Frame {
     totals: BTreeMap<(u8, u8), Q>,
 }
 
+/// Which of a line's beam groups are given by hand ([`Reader::beam_by_hand`]).
+#[derive(Clone, Copy)]
+enum Given {
+    /// Those of two notes or more the rule groups otherwise.
+    Groups,
+    /// And a note the rule beams that the file leaves alone.
+    Alone,
+    /// Every group, and every note left alone.
+    All,
+}
+
 /// A tuplet's ratio: (actual, normal).
 type Ratio = (u32, u32);
 
@@ -2194,21 +2205,21 @@ impl<'t> Reader<'t> {
                 })
                 .collect()
         };
-        let beamed = lines(self);
-        if forced || !beamed.is_empty() {
-            for (pi, bi, vk) in &beamed {
-                self.beam_by_hand(*pi, *bi, *vk, false);
+        if forced {
+            self.derive()?;
+        }
+        // the groups the rule makes otherwise given by hand: first those of two notes or more,
+        // then a note the file leaves alone, then (where the groups given still leave the rule's
+        // around them otherwise) every group of the line
+        for given in [Given::Groups, Given::Alone, Given::All] {
+            let wrong = lines(self);
+            if wrong.is_empty() {
+                break;
+            }
+            for (pi, bi, vk) in &wrong {
+                self.beam_by_hand(*pi, *bi, *vk, given);
             }
             self.derive()?;
-            // (where the groups given still leave the rule's around them otherwise, every group
-            // of the line is given)
-            let again = lines(self);
-            if !again.is_empty() {
-                for (pi, bi, vk) in &again {
-                    self.beam_by_hand(*pi, *bi, *vk, true);
-                }
-                self.derive()?;
-            }
         }
         Ok(())
     }
@@ -2236,9 +2247,9 @@ impl<'t> Reader<'t> {
         names == self.shown[&n].beams
     }
 
-    /// A voice's line in a bar beamed as the file beams it: each group the rule groups otherwise
-    /// (with `all`, every group, and each note the file leaves alone) given by hand.
-    fn beam_by_hand(&mut self, pi: usize, bi: usize, vk: (u8, u8), all: bool) {
+    /// A voice's line in a bar beamed as the file beams it: the groups `given` says given by
+    /// hand.
+    fn beam_by_hand(&mut self, pi: usize, bi: usize, vk: (u8, u8), given: Given) {
         let Some(line) = self.score.parts[pi].measures[bi].voices.get(&vk) else {
             return;
         };
@@ -2292,8 +2303,13 @@ impl<'t> Reader<'t> {
             .unwrap_or(0);
         for g in groups {
             let wrong = g.iter().any(|n| !self.beams_agree(*n));
-            let given = g.iter().all(|n| self.score.notes[*n].manual_beam.is_some());
-            if (!all && !wrong) || given {
+            let done = g.iter().all(|n| self.score.notes[*n].manual_beam.is_some());
+            let take = match given {
+                Given::Groups => wrong && g.len() > 1,
+                Given::Alone => wrong,
+                Given::All => true,
+            };
+            if !take || done {
                 continue;
             }
             k += 1;
@@ -2342,4 +2358,132 @@ pub(crate) fn first_difference(a: &str, b: &str) -> String {
         s.chars().take(160 + at - start).collect()
     };
     format!("the file has {:?}, written {:?}", show(a), show(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fmn, musicxml, said};
+
+    const HEAD: &str = "title: T\ncomposer: C\npart P1 \"Voice\" voice\npart P2 \"Piano\" piano\nkey -2 major\ntime 2/4\n";
+
+    /// A text compiled, its MusicXML read back: the score read, the one parsed, the file.
+    fn both(body: &str) -> (Score, Score, String) {
+        let text = format!("{HEAD}{body}");
+        let (parsed, _) = fmn::parse(&text).unwrap_or_else(|e| panic!("{e:#}"));
+        let x = musicxml::write(&parsed).unwrap();
+        let read = read(&x).unwrap_or_else(|e| panic!("{e}\n{x}"));
+        assert_eq!(super::super::splice::write(&read).unwrap(), x, "R1");
+        assert_eq!(musicxml::write(&read).unwrap(), x, "R2");
+        (read, parsed, x)
+    }
+
+    /// The lines where two dumps differ, each `read | parsed`.
+    fn differences(a: &str, b: &str) -> Vec<String> {
+        let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+        (0..la.len().max(lb.len()))
+            .filter(|&i| la.get(i) != lb.get(i))
+            .map(|i| {
+                format!(
+                    "{} | {}",
+                    la.get(i).unwrap_or(&""),
+                    lb.get(i).unwrap_or(&"")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_score_of_two_parts_reads_back_as_it_was_said() {
+        // ties and slurs across the bar line, a word across it, an ottava line, a tuplet, two
+        // staves with two voices, a hairpin, a chord
+        let body = "bar 1\n\
+P1: c5/8( d5 e5/4~\n\
+P1 lyrics: glo- ri- a\n\
+P2.1: \\p <c4 e4>/4 \\< 3:2{ d4/8 e4 f4 } \\!\n\
+P2.1/2: g3/2\n\
+P2.2: \\8vb c3/4 d3~\n\
+bar 2\n\
+P1: e5/4) f5/8. g5/16\n\
+P1 lyrics: a- men\n\
+P2.1: c4/2\n\
+P2.2: d3/4 \\loco e3\n";
+        let (read, parsed, _) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_the_file_cannot_say_is_read_in_its_plainest_form() {
+        // each: a text, how it is printed once read back (the same bytes, said otherwise), and
+        // what the printed text no longer says
+        let cases = [
+            // an accidental forced where the rule shows it anyway
+            (
+                "bar 1\nP1: fs4!/4 g4\nP2.1: c4/2\nP2.2: c3/2\n",
+                "fs4/4 g4",
+                "!",
+            ),
+            // a voice's own ottava line where the staff has no other voice
+            (
+                "bar 1\nP1: c5/2\nP2.1: \\8va:voice c5/4 \\loco d5\nP2.2: c3/2\n",
+                "\\8va c5/4",
+                ":voice",
+            ),
+            // a hairpin named where no other is open
+            (
+                "bar 1\nP1: c5/2\nP2.1: \\<2 c4/4 d4 \\!2\nP2.2: c3/2\n",
+                "\\< c4/4 d4 \\!",
+                "\\<2",
+            ),
+            // a staff that rests the whole bar, said
+            (
+                "bar 1\nP1: c5/2\nP2.1: c4/2\nP2.2: R\n",
+                "P2.1: c4/2",
+                "P2.2",
+            ),
+            // a beam group the rule makes anyway
+            (
+                "bar 1\nP1: c5/8[ d5] e5/4\nP2.1: c4/2\nP2.2: c3/2\n",
+                "P1: c5/8 d5 e5/4",
+                "[",
+            ),
+        ];
+        for (body, printed, gone) in cases {
+            let (read, parsed, _) = both(body);
+            assert_ne!(said::dump(&read), said::dump(&parsed), "{body}");
+            let text = fmn::print(&read).unwrap();
+            let bar = &text[text.find("bar 1").unwrap()..];
+            assert!(
+                bar.contains(printed) && !bar.contains(gone),
+                "{body}\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accidental_and_a_beam_the_rule_would_not_give_are_said() {
+        let body = "bar 1\nP1: fs4/8 fs4!/8 c5?/8 d5/8\nP2.1: c4/8 d4/8[ e4/8] f4/8\nP2.2: c3/2\n";
+        let (read, parsed, _) = both(body);
+        assert_eq!(said::dump(&read), said::dump(&parsed));
+    }
+
+    #[test]
+    fn a_file_the_compiler_did_not_write_is_refused_naming_the_measure() {
+        let (_, _, x) = both(
+            "bar 1\nP1: c5/2\nP2.1: c4/2\nP2.2: c3/2\nbar 2\nP1: d5/2\nP2.1: d4/2\nP2.2: d3/2\n",
+        );
+        // a stem no rule gives, in the second measure of the first part
+        let at = x
+            .find("<step>D</step><octave>5</octave></pitch><duration>")
+            .unwrap();
+        let end = at + x[at..].find("</type>").unwrap() + "</type>".len();
+        let mut odd = x.clone();
+        odd.insert_str(end, "<stem>down</stem>");
+        let Err(e) = read(&odd) else {
+            panic!("read");
+        };
+        assert_eq!((e.part, e.bar), (Some(0), Some(1)), "{e}");
+        assert!(e.to_string().starts_with("part 1, measure 2: "), "{e}");
+    }
 }
