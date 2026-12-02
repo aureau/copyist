@@ -1,0 +1,399 @@
+//! The operations on marks and words: a note's marks, its syllables, and the marks of a bar
+//! (dynamics, words, chord symbols, ...).
+
+use super::find::*;
+use super::joins::only_tied;
+use super::{refused, MarkKind, Place, Record};
+use crate::fmn::parse::{lyric_text, parse_music, straight_apostrophes};
+use crate::fmn::print::{dir_token, lyric_token, marks_text};
+use crate::model::*;
+use crate::refusal::{Edit as Refused, Result};
+use crate::Q;
+
+/// Words a mark can say: not empty, no quote in them.
+pub(super) fn check_text(text: &str) -> Result<()> {
+    if text.trim().is_empty() || text.contains('"') {
+        let said = format!(
+            "{text:?} cannot be said as a mark's words: they are not empty and hold no quote"
+        );
+        return Err(refused(Refused::Direction, said));
+    }
+    Ok(())
+}
+
+/// What `.fmn` makes of a text of music, alone (in a score of its own).
+fn parsed(text: &str) -> Option<(Score, Vec<Item>)> {
+    let mut scratch = Score::new();
+    let items = parse_music(text, 0, &mut scratch).ok()?;
+    Some((scratch, items))
+}
+
+/// A note's mark, by its `.fmn` word, as the model has it.
+fn articulation(word: &str) -> Option<String> {
+    let (scratch, items) = parsed(&format!("c4/4-{word}"))?;
+    let [Item::Note(n)] = items.as_slice() else {
+        return None;
+    };
+    let ev = &scratch.notes[*n];
+    let alone = ev.articulations.len() == 1
+        && ev.fingers.is_empty()
+        && ev.tremolo.is_none()
+        && ev.notehead.is_none()
+        && ev.head_fill.is_none()
+        && !(ev.gliss_start || ev.wavy_start || ev.wavy_stop || ev.wavy_whole)
+        && !(ev.cue || ev.silent);
+    alone.then(|| ev.articulations[0].clone())
+}
+
+/// A note's mark on or off.
+pub(super) fn note_mark(
+    s: &mut Score,
+    rec: &mut Record,
+    ev: EventId,
+    word: MarkKind,
+    on: bool,
+) -> Result<()> {
+    let loc = event(s, ev)?;
+    let Some(a) = articulation(&word.0) else {
+        let said = format!(
+            "-{} is no mark of a note an edit puts on or takes off (a trill's line, a glissando, a tremolo, a fingering and a head are not)",
+            word.0
+        );
+        return Err(at_note(refused(Refused::Mark, said), s, &loc, ev));
+    };
+    let mut n = s.notes[ev].clone();
+    let has = n.articulations.iter().position(|x| *x == a);
+    match (on, has) {
+        (true, Some(_)) | (false, None) => return Ok(()),
+        (true, None) => n.articulations.push(a),
+        (false, Some(i)) => {
+            if a == "trill-mark" && (n.wavy_start || n.wavy_whole) {
+                let said = format!(
+                    "{}'s trill sign starts a trill's line: take the line off first",
+                    note_words(s, &loc)
+                );
+                return Err(at_note(refused(Refused::Mark, said), s, &loc, ev));
+            }
+            n.articulations.remove(i);
+        }
+    }
+    if marks_text(&n, &mut String::new()).is_err() {
+        let said = format!(
+            "{} would have marks .fmn cannot say in that order",
+            note_words(s, &loc)
+        );
+        return Err(at_note(refused(Refused::Mark, said), s, &loc, ev));
+    }
+    rec.touch(s, loc.part, loc.bar)?;
+    s.notes[ev].articulations = n.articulations;
+    Ok(())
+}
+
+/// Whether a note takes a syllable: a note (not a rest, not a grace note) not reached by a
+/// tie alone.
+fn sung(s: &Score, n: EventId) -> bool {
+    let ev = &s.notes[n];
+    ev.grace.is_none() && matches!(ev.kind, Kind::Pitches(_)) && !only_tied(s, n)
+}
+
+/// The sung notes of a voice from a place on, forward or back, across bar lines (where the
+/// next bar has a line for the voice): each with where it is.
+fn sung_from(s: &Score, loc: &Loc, forward: bool) -> Vec<(Loc, EventId)> {
+    let mut out = Vec::new();
+    let mut bar = loc.bar;
+    let measures = &s.parts[loc.part].measures;
+    loop {
+        if let Some(items) = measures.get(bar).and_then(|m| m.voices.get(&loc.line)) {
+            let mut idx: Vec<usize> = (0..items.len()).collect();
+            if bar == loc.bar {
+                idx.retain(|&i| {
+                    if forward {
+                        i > loc.index
+                    } else {
+                        i < loc.index
+                    }
+                });
+            }
+            if !forward {
+                idx.reverse();
+            }
+            for i in idx {
+                if let Item::Note(n) = items[i] {
+                    if sung(s, n) {
+                        let at = Loc {
+                            bar,
+                            index: i,
+                            ..loc.clone()
+                        };
+                        out.push((at, n));
+                    }
+                }
+            }
+        }
+        if forward {
+            bar += 1;
+            if bar >= measures.len() {
+                break;
+            }
+        } else {
+            if bar == 0 {
+                break;
+            }
+            bar -= 1;
+        }
+    }
+    out
+}
+
+/// The note's verse's syllable before it in its voice, and whether a sung note is between.
+fn syllable_before(s: &Score, loc: &Loc, verse: u32) -> Option<(Loc, EventId, bool)> {
+    sung_from(s, loc, false)
+        .into_iter()
+        .enumerate()
+        .find(|(_, (_, n))| s.notes[*n].lyrics.contains_key(&verse))
+        .map(|(k, (l, n))| (l, n, k > 0))
+}
+
+/// The language a new syllable of a part's verse takes: the one its verse has where it stands
+/// (the last said before it).
+fn verse_lang(s: &Score, loc: &Loc, verse: u32) -> Option<String> {
+    for b in (0..=loc.bar).rev() {
+        let m = &s.parts[loc.part].measures[b];
+        for items in m.voices.values() {
+            for n in notes_in(items) {
+                if let Some(syl) = s.notes[n].lyrics.get(&verse) {
+                    return syl.lang.clone();
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A note's syllable in a verse: its text set, or (an empty text) taken away.
+pub(super) fn set_syllable(
+    s: &mut Score,
+    rec: &mut Record,
+    ev: EventId,
+    verse: u32,
+    text: String,
+) -> Result<()> {
+    let loc = event(s, ev)?;
+    if verse == 0 {
+        let said = "verses are numbered from 1";
+        return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
+    }
+    if text.is_empty() {
+        if s.notes[ev].lyrics.contains_key(&verse) {
+            rec.touch(s, loc.part, loc.bar)?;
+            s.notes[ev].lyrics.remove(&verse);
+        }
+        return Ok(());
+    }
+    let why = if s.notes[ev].grace.is_some() {
+        Some("a grace note sings nothing")
+    } else if !matches!(s.notes[ev].kind, Kind::Pitches(_)) {
+        Some("a rest sings nothing")
+    } else if only_tied(s, ev) {
+        Some("a tied note sings nothing")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        let said = format!("{} cannot sing '{text}': {why}", note_words(s, &loc));
+        return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
+    }
+    let token = lyric_token(&text).ok();
+    let says = token.as_deref().map(lyric_text);
+    if straight_apostrophes(&text) != text || says != Some((text.clone(), false)) {
+        let said = format!("'{text}' cannot be said as a syllable in .fmn");
+        return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
+    }
+    rec.touch(s, loc.part, loc.bar)?;
+    if let Some(syl) = s.notes[ev].lyrics.get_mut(&verse) {
+        syl.text = text;
+        return Ok(());
+    }
+    // a syllable held over the notes after it holds over none now that this one sings
+    if let Some((at, prev, between)) = syllable_before(s, &loc, verse) {
+        if !between && s.notes[prev].lyrics[&verse].extend {
+            rec.touch(s, at.part, at.bar)?;
+            if let Some(syl) = s.notes[prev].lyrics.get_mut(&verse) {
+                syl.extend = false;
+            }
+        }
+    }
+    let lang = verse_lang(s, &loc, verse);
+    s.notes[ev].lyrics.insert(
+        verse,
+        Syllable {
+            text,
+            continues: false,
+            extend: false,
+            lang,
+        },
+    );
+    Ok(())
+}
+
+/// A syllable joined to the verse's next (a hyphen), held over the notes after it (a line), or
+/// neither.
+pub(super) fn join_syllable(
+    s: &mut Score,
+    rec: &mut Record,
+    ev: EventId,
+    verse: u32,
+    continues: bool,
+    extends: bool,
+) -> Result<()> {
+    let loc = event(s, ev)?;
+    if !s.notes[ev].lyrics.contains_key(&verse) {
+        let said = format!("{} has no syllable in verse {verse}", note_words(s, &loc));
+        return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
+    }
+    if continues && extends {
+        let said = format!(
+            "{}'s syllable cannot both go on with a hyphen and be held by a line: a held syllable ends its word",
+            note_words(s, &loc)
+        );
+        return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
+    }
+    if extends {
+        let next = sung_from(s, &loc, true).into_iter().next();
+        if next.is_none_or(|(_, n)| s.notes[n].lyrics.contains_key(&verse)) {
+            let said = format!(
+                "{}'s syllable has no note after it, with no syllable of its own, to be held over",
+                note_words(s, &loc)
+            );
+            return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
+        }
+    }
+    rec.touch(s, loc.part, loc.bar)?;
+    let syl = s.notes[ev].lyrics.get_mut(&verse).expect("its syllable");
+    syl.continues = continues;
+    syl.extend = extends;
+    Ok(())
+}
+
+/// Whether two marks are the same (the model's marks have no `==`).
+fn same_kind(a: &DirKind, b: &DirKind) -> bool {
+    format!("{a:?}") == format!("{b:?}")
+}
+
+/// A bar's mark as `.fmn` says it, read back as the same mark: or the refusal.
+fn sayable(kind: &DirKind) -> Result<()> {
+    let probe = DirEv {
+        kind: kind.clone(),
+        at: Q::ZERO,
+        id: MarkId(0),
+    };
+    let back = dir_token(&probe)
+        .ok()
+        .and_then(|t| parsed(&format!("{t} c4/4")));
+    let ok = back.is_some_and(|(_, items)| match items.first() {
+        Some(Item::Dir(d)) => same_kind(&d.kind, kind),
+        _ => false,
+    });
+    if !ok {
+        let said = format!("{kind:?} cannot be said as a mark in .fmn");
+        return Err(refused(Refused::Direction, said));
+    }
+    Ok(())
+}
+
+/// A mark's words set: words, a rehearsal mark, a chord symbol, a dynamic, a tempo mark's words.
+pub(super) fn set_words(s: &mut Score, rec: &mut Record, dir: MarkId, text: String) -> Result<()> {
+    let loc = mark(s, dir)?;
+    let Item::Dir(d) = &line(s, &loc)[loc.index] else {
+        unreachable!("a mark")
+    };
+    let kind = match &d.kind {
+        DirKind::Words { above, dashes, .. } => {
+            check_text(&text)?;
+            DirKind::Words {
+                text: text.clone(),
+                above: *above,
+                dashes: *dashes,
+            }
+        }
+        DirKind::Rehearsal(_) => DirKind::Rehearsal(text.clone()),
+        DirKind::Harmony(_) => DirKind::Harmony(text.clone()),
+        DirKind::Dynamic(_) => DirKind::Dynamic(text.clone()),
+        DirKind::Tempo(_, bpm) => DirKind::Tempo(text.clone(), *bpm),
+        _ => {
+            let said = format!("the mark {} has no words to set", dir.0);
+            let r = refused(Refused::Direction, said);
+            return Err(r.bar(number(s, loc.bar)).voice(loc.voice(s)));
+        }
+    };
+    if !matches!(kind, DirKind::Words { .. }) && text.contains('"') {
+        let said = format!("{text:?} cannot be said as a mark's words: they hold no quote");
+        return Err(refused(Refused::Direction, said));
+    }
+    sayable(&kind).map_err(|r| r.bar(number(s, loc.bar)).voice(loc.voice(s)))?;
+    rec.touch(s, loc.part, loc.bar)?;
+    if let Item::Dir(d) = &mut line_mut(s, &loc)[loc.index] {
+        d.kind = kind;
+    }
+    Ok(())
+}
+
+/// A bar's mark put at a place. Marks that are the ends of spans (a hairpin's, a line of
+/// dashes', an ottava line's) are made by [`super::Op::AddSpan`].
+pub(super) fn add_direction(
+    s: &mut Score,
+    rec: &mut Record,
+    at: Place,
+    dir: DirKind,
+) -> Result<()> {
+    let span_end = matches!(
+        dir,
+        DirKind::Wedge(..)
+            | DirKind::DashesStop
+            | DirKind::Words { dashes: true, .. }
+            | DirKind::Octave(_)
+            | DirKind::OctaveVoice(_)
+    );
+    if span_end {
+        let said = "a hairpin's, a line of dashes' or an ottava line's mark is made with its span (AddSpan)";
+        return Err(refused(Refused::Direction, said));
+    }
+    if let DirKind::Words { text, .. } = &dir {
+        check_text(text)?;
+    }
+    sayable(&dir)?;
+    let before = s.clone();
+    let loc = resolve(s, &at, false)?;
+    if let Err(e) = rec.touch(s, loc.part, loc.bar) {
+        *s = before;
+        return Err(e);
+    }
+    let id = s.new_mark_id();
+    line_mut(s, &loc).insert(
+        loc.index,
+        Item::Dir(DirEv {
+            kind: dir,
+            at: Q::ZERO,
+            id,
+        }),
+    );
+    rec.mark = Some(id);
+    Ok(())
+}
+
+/// A bar's mark taken away (not the end of a span: that goes with its span).
+pub(super) fn remove_direction(s: &mut Score, rec: &mut Record, dir: MarkId) -> Result<()> {
+    let loc = mark(s, dir)?;
+    if let Some(sp) = s.spans.on_mark(dir) {
+        let said = format!(
+            "the mark {} is an end of span {}: take the span away instead",
+            dir.0, sp.0
+        );
+        let r = refused(Refused::Direction, said);
+        return Err(r.bar(number(s, loc.bar)).voice(loc.voice(s)));
+    }
+    rec.touch(s, loc.part, loc.bar)?;
+    line_mut(s, &loc).remove(loc.index);
+    drop_if_empty(s, loc.part, loc.bar, loc.line);
+    Ok(())
+}

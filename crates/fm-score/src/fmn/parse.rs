@@ -158,7 +158,7 @@ impl OpenBar {
             let voices = by_part.remove(&p.id).unwrap_or_default();
             p.measures.push(Measure {
                 voices,
-                implied: BTreeMap::new(),
+                ..Measure::default()
             });
         }
         doc.bars.push(frame);

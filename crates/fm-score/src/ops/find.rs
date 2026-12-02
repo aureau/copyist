@@ -1,0 +1,361 @@
+//! Finding what an operation names, and saying where it is.
+
+use super::{refused, Place};
+use crate::model::*;
+use crate::refusal::{Edit as Refused, Refusal, Result};
+use crate::Q;
+use std::collections::BTreeMap;
+
+/// Where a note or a mark is in the said lines: its part (by index), its bar, its line (staff,
+/// voice) and its place in the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Loc {
+    pub(crate) part: usize,
+    pub(crate) bar: usize,
+    pub(crate) line: (u8, u8),
+    pub(crate) index: usize,
+}
+
+impl Loc {
+    /// Its voice, by name.
+    pub(crate) fn voice(&self, s: &Score) -> VoiceKey {
+        (s.parts[self.part].id.clone(), self.line.0, self.line.1)
+    }
+}
+
+/// Where note `ev` is said, if it is in a said line.
+pub(crate) fn find_event(s: &Score, ev: EventId) -> Option<Loc> {
+    find(s, |it| matches!(it, Item::Note(n) if *n == ev))
+}
+
+/// Where mark `id` is said.
+pub(crate) fn find_mark(s: &Score, id: MarkId) -> Option<Loc> {
+    find(s, |it| matches!(it, Item::Dir(d) if d.id == id))
+}
+
+fn find(s: &Score, is: impl Fn(&Item) -> bool) -> Option<Loc> {
+    for (pi, p) in s.parts.iter().enumerate() {
+        for (bi, m) in p.measures.iter().enumerate() {
+            for (&line, items) in &m.voices {
+                if let Some(index) = items.iter().position(&is) {
+                    return Some(Loc {
+                        part: pi,
+                        bar: bi,
+                        line,
+                        index,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Where a span's end is said.
+pub(crate) fn anchor_loc(s: &Score, a: &Anchor) -> Option<Loc> {
+    match a {
+        Anchor::Mark(id) => find_mark(s, *id),
+        a => find_event(s, a.note()?),
+    }
+}
+
+/// Note `ev`'s place, or the refusal: no such note.
+pub(crate) fn event(s: &Score, ev: EventId) -> Result<Loc> {
+    find_event(s, ev).ok_or_else(|| {
+        let said = format!("there is no note {ev} in the score");
+        refused(Refused::NoSuchEvent { ev }, said)
+    })
+}
+
+/// Mark `id`'s place, or the refusal: no such mark.
+pub(crate) fn mark(s: &Score, id: MarkId) -> Result<Loc> {
+    find_mark(s, id).ok_or_else(|| {
+        let said = format!("there is no mark {} in the score", id.0);
+        refused(Refused::NoSuchMark { mark: id }, said)
+    })
+}
+
+/// The line a place is in.
+pub(crate) fn line<'a>(s: &'a Score, loc: &Loc) -> &'a Vec<Item> {
+    &s.parts[loc.part].measures[loc.bar].voices[&loc.line]
+}
+
+pub(crate) fn line_mut<'a>(s: &'a mut Score, loc: &Loc) -> &'a mut Vec<Item> {
+    s.parts[loc.part].measures[loc.bar]
+        .voices
+        .get_mut(&loc.line)
+        .expect("a said line")
+}
+
+/// A line taken out of its measure where it holds nothing any more: a staff with no line rests.
+pub(crate) fn drop_if_empty(s: &mut Score, part: usize, bar: usize, line: (u8, u8)) {
+    let m = &mut s.parts[part].measures[bar];
+    if m.voices.get(&line).is_some_and(Vec::is_empty) {
+        m.voices.remove(&line);
+    }
+}
+
+/// The bar's number as its text says it.
+pub(crate) fn number(s: &Score, bar: usize) -> i64 {
+    s.bars.get(bar).map_or(bar as i64, |f| f.number)
+}
+
+/// A refusal at a note: its bar, voice and id.
+pub(crate) fn at_note(r: Refusal, s: &Score, loc: &Loc, ev: EventId) -> Refusal {
+    r.bar(number(s, loc.bar)).voice(loc.voice(s)).note(ev)
+}
+
+/// "first", "second", ... "10th".
+pub(crate) fn ordinal(i: usize) -> String {
+    const WORDS: [&str; 9] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    ];
+    match WORDS.get(i) {
+        Some(w) => (*w).to_owned(),
+        None => format!("{}th", i + 1),
+    }
+}
+
+/// A note as a person names it: "bar 64's first note" (its place among the notes of its
+/// voice's line; "last" where it is the last of several).
+pub(crate) fn note_words(s: &Score, loc: &Loc) -> String {
+    let items = line(s, loc);
+    let notes: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it, Item::Note(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let k = notes.iter().position(|&i| i == loc.index).unwrap_or(0);
+    let which = if k + 1 == notes.len() && k > 0 {
+        "last".to_owned()
+    } else {
+        ordinal(k)
+    };
+    format!("bar {}'s {which} note", number(s, loc.bar))
+}
+
+/// A pitch's name: `c5`, `fs4`.
+pub(crate) fn pitch_name(k: PitchKey) -> String {
+    crate::fmn::place::pitch_name(k)
+}
+
+/// The notes of a line, by id, in order.
+pub(crate) fn notes_in(items: &[Item]) -> Vec<EventId> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Note(n) => Some(*n),
+            Item::Dir(_) => None,
+        })
+        .collect()
+}
+
+/// A note, rest or space with nothing on it.
+pub(crate) fn blank(kind: Kind, base: u32, dots: u32) -> NoteEv {
+    NoteEv {
+        kind,
+        base,
+        dots,
+        tuplets: Vec::new(),
+        fingers: Vec::new(),
+        tremolo: None,
+        gliss_start: false,
+        on_staff: None,
+        grace: None,
+        steal: 0,
+        notehead: None,
+        head_fill: None,
+        cue: false,
+        scale: None,
+        wavy_start: false,
+        wavy_stop: false,
+        wavy_whole: false,
+        silent: false,
+        slur_starts: 0,
+        slur_stops: 0,
+        named_slur_starts: Vec::new(),
+        named_slur_stops: Vec::new(),
+        articulations: Vec::new(),
+        lyrics: BTreeMap::new(),
+        dur: Q::ZERO,
+        onset: Q::ZERO,
+        manual_beam: None,
+    }
+}
+
+/// A note put in the score's arena: its new id.
+pub(crate) fn new_note(s: &mut Score, ev: NoteEv) -> EventId {
+    let n = s.notes.len();
+    s.notes.push(ev);
+    if s.text.notes.len() == n {
+        s.text.notes.push(0);
+    }
+    s.derived.resize_with(s.notes.len(), Derived::default);
+    n
+}
+
+/// A note gone from every line: its slot stays (an id is never given again) and lasts nothing,
+/// so nothing counts it.
+pub(crate) fn tombstone(s: &mut Score, n: EventId) {
+    s.notes[n].onset = Q::ZERO;
+    s.notes[n].dur = Q::ZERO;
+}
+
+/// The next note of a voice after `loc` that a tie or a glissando out of it lands on: not a
+/// grace note, not time with nothing written; in its own line, else in its voice's line in the
+/// next bar.
+pub(crate) fn next_in_voice(s: &Score, loc: &Loc) -> Option<(Loc, EventId)> {
+    let takes = |n: EventId| {
+        let ev = &s.notes[n];
+        ev.grace.is_none() && ev.kind != Kind::Space
+    };
+    let items = line(s, loc);
+    for (i, it) in items.iter().enumerate().skip(loc.index + 1) {
+        if let Item::Note(n) = it {
+            if takes(*n) {
+                let at = Loc {
+                    index: i,
+                    ..loc.clone()
+                };
+                return Some((at, *n));
+            }
+        }
+    }
+    let next = s.parts[loc.part].measures.get(loc.bar + 1)?;
+    let items = next.voices.get(&loc.line)?;
+    for (i, it) in items.iter().enumerate() {
+        if let Item::Note(n) = it {
+            if takes(*n) {
+                let at = Loc {
+                    part: loc.part,
+                    bar: loc.bar + 1,
+                    line: loc.line,
+                    index: i,
+                };
+                return Some((at, *n));
+            }
+        }
+    }
+    None
+}
+
+/// When a note or mark is: (its bar, its time in the bar).
+pub(crate) fn when(s: &Score, loc: &Loc) -> (usize, Q) {
+    let at = match &line(s, loc)[loc.index] {
+        Item::Note(n) => s.notes[*n].onset,
+        Item::Dir(d) => d.at,
+    };
+    (loc.bar, at)
+}
+
+/// Whether `a` is earlier than `b`.
+pub(crate) fn earlier(a: (usize, Q), b: (usize, Q)) -> bool {
+    a.0 < b.0 || a.0 == b.0 && a.1.lt(b.1)
+}
+
+/// The fifths of the key in force on a staff as bar `bar` starts.
+pub(crate) fn fifths(s: &Score, bar: usize, part: &str, staff: u8) -> Result<i8> {
+    let mut key = super::carry_before(s, bar)?.key;
+    let frame = &s.bars[bar];
+    let own = crate::derive::fifths_of(&frame.own_keys);
+    key.take(frame.key.as_ref().map(|k| &k.0), &own);
+    Ok(*key.of(part, staff))
+}
+
+/// Where a place is: (part, bar, line, index to put something at), the line made empty where
+/// the bar has none. `note`: a note is put (before a note it goes before the marks that stand
+/// before it).
+pub(crate) fn resolve(s: &mut Score, at: &Place, note: bool) -> Result<Loc> {
+    match at {
+        Place::Before(ev) | Place::After(ev) => {
+            let mut loc = event(s, *ev)?;
+            if matches!(at, Place::After(_)) {
+                loc.index += 1;
+            } else if note {
+                let items = line(s, &loc);
+                while loc.index > 0 && matches!(items[loc.index - 1], Item::Dir(_)) {
+                    loc.index -= 1;
+                }
+            }
+            Ok(loc)
+        }
+        Place::Start { bar, voice } | Place::End { bar, voice } => {
+            let part = s.parts.iter().position(|p| p.id == voice.0);
+            let ok = |p: &Part| (1..=p.staves).contains(&voice.1) && (1..=4).contains(&voice.2);
+            let part = part
+                .filter(|&p| ok(&s.parts[p]) && *bar < s.bars.len())
+                .ok_or_else(|| {
+                    let said = format!(
+                        "there is no voice {}.{}/{} in bar {bar}",
+                        voice.0, voice.1, voice.2
+                    );
+                    refused(Refused::NoSuchPlace, said)
+                })?;
+            let line = (voice.1, voice.2);
+            let items = s.parts[part].measures[*bar].voices.entry(line).or_default();
+            let index = match at {
+                Place::Start { .. } => 0,
+                _ => items.len(),
+            };
+            Ok(Loc {
+                part,
+                bar: *bar,
+                line,
+                index,
+            })
+        }
+    }
+}
+
+/// The pitches of a note at `note` (all where `None`), or the refusal: a rest has none, a chord
+/// has no such pitch.
+pub(crate) fn pitch_indexes(
+    s: &Score,
+    loc: &Loc,
+    ev: EventId,
+    note: Option<u8>,
+) -> Result<Vec<usize>> {
+    let Kind::Pitches(ps) = &s.notes[ev].kind else {
+        let said = format!("{} is not a note: it has no pitch", note_words(s, loc));
+        return Err(at_note(refused(Refused::Pitch, said), s, loc, ev));
+    };
+    match note {
+        None => Ok((0..ps.len()).collect()),
+        Some(i) if (i as usize) < ps.len() => Ok(vec![i as usize]),
+        Some(i) => {
+            let said = format!(
+                "{} has {} pitch(es), not a pitch {}",
+                note_words(s, loc),
+                ps.len(),
+                i + 1
+            );
+            Err(at_note(refused(Refused::NoSuchPlace, said), s, loc, ev))
+        }
+    }
+}
+
+/// Whether a pitch of a note is an end of a tie (out of it or into it).
+pub(crate) fn is_tied(s: &Score, ev: EventId, p: &Pitch) -> bool {
+    let key = p.key();
+    p.tie
+        || s.spans
+            .tied_into(ev, key, &[TieWay::Next, TieWay::Held, TieWay::FromGrace])
+        || s.spans
+            .iter()
+            .any(|sp| matches!(sp.kind, SpanKind::Tie(_)) && sp.start == Anchor::Pitch(ev, key))
+}
+
+/// The refusal of a change that would part a tied note from its tie.
+pub(crate) fn tied_refusal(s: &Score, loc: &Loc, ev: EventId) -> Refusal {
+    let said = format!(
+        "{} is tied: take its tie off before its pitch or its place changes",
+        note_words(s, loc)
+    );
+    at_note(refused(Refused::Tied, said), s, loc, ev)
+}
+
+/// Whether a pitch is one `.fmn` says (octaves 0 to 9, at most two sharps or flats).
+pub(crate) fn in_range(p: &Pitch) -> bool {
+    (0..=9).contains(&p.octave) && (-2..=2).contains(&p.alter) && "CDEFGAB".contains(p.step)
+}

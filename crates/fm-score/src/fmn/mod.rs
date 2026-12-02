@@ -4,11 +4,11 @@
 
 pub(crate) mod parse;
 pub(crate) mod place;
-mod print;
+pub(crate) mod print;
 
 pub use parse::{parse_line, parse_lines, strip_comment, BarWords, LyricLine, OpenBar, Words};
 pub use place::{check_and_place, finish_place, place_bars, PlaceState};
-pub use print::{print, print_bar};
+pub use print::{print, print_bar, print_staff};
 
 use crate::model::Score;
 

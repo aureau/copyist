@@ -73,6 +73,27 @@ pub fn print_bar(score: &Score, bar: usize) -> Result<String> {
     Ok(bars.pop().expect("a text for each bar"))
 }
 
+/// A staff's lines of one bar as [`print_bar`] prints them: its voices' lines and their lines of
+/// words, in order (what [`crate::ops::Op::ReplaceVoices`] takes). Nothing where the staff has
+/// no line in the bar.
+pub fn print_staff(score: &Score, bar: usize, part: &str, staff: u8) -> Result<String> {
+    let text = print_bar(score, bar)?;
+    let whos: Vec<String> = (1..=4).map(|v| target(score, part, staff, v)).collect();
+    let mut out = String::new();
+    for l in text.lines() {
+        let head = l.split(':').next().unwrap_or("");
+        let who = head.split_whitespace().next().unwrap_or("");
+        let words = head
+            .strip_prefix(who)
+            .is_some_and(|r| r.is_empty() || r.starts_with(" lyrics"));
+        if words && whos.iter().any(|w| w == who) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
 /// The texts of the first `upto` bars.
 fn bars(score: &Score, upto: usize) -> Result<Vec<String>> {
     let slurs = plan_slurs(score)?;
@@ -569,7 +590,7 @@ fn note_token(
 /// A note's articulations, ornaments and technical marks, in the order said. A trill with its
 /// line is said where its trill sign is (`-trline`, `-trstart`); a turn with an accidental says
 /// the turn with it.
-fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
+pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
     let want = &ev.articulations;
     // what the words printed so far give the note
     let mut got: Vec<String> = Vec::new();
@@ -673,7 +694,7 @@ fn alter_text(alter: i32) -> String {
     }
 }
 
-fn dir_token(d: &DirEv) -> Result<String> {
+pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
     Ok(match &d.kind {
         DirKind::Dynamic(t) => format!("\\{t}"),
         DirKind::Wedge(w, k) => {
@@ -1066,7 +1087,7 @@ fn sung(score: &Score, items: &[Item]) -> Vec<EventId> {
 
 /// A syllable's text as a lyric token (its hyphen apart): a backslash before what the format
 /// reads otherwise (a space, `\`, `#`, a literal `_`, `*` alone, a hyphen at the end).
-fn lyric_token(text: &str) -> Result<String> {
+pub(crate) fn lyric_token(text: &str) -> Result<String> {
     if text == "*" {
         return Ok("\\*".into());
     }

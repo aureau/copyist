@@ -902,18 +902,7 @@ pub(crate) fn number_dashes(
 /// again on a numbered score, and gives the same numbers where nothing it reads changed.
 pub fn number_spans(doc: &mut Score) -> Result<()> {
     // where each note and each mark is written
-    let mut note_at: BTreeMap<usize, Written> = BTreeMap::new();
-    let mut mark_at: BTreeMap<MarkId, Written> = BTreeMap::new();
-    for bi in 0..doc.bars.len() {
-        for (vk, items) in voices_placed(&doc.parts, bi) {
-            for (ii, item) in items.iter().enumerate() {
-                match item {
-                    Item::Note(n) => note_at.insert(*n, (bi, vk.clone(), ii)),
-                    Item::Dir(d) => mark_at.insert(d.id, (bi, vk.clone(), ii)),
-                };
-            }
-        }
-    }
+    let (note_at, mark_at) = written_places(doc);
     let place = |a: &Anchor| -> Option<Written> {
         match a {
             Anchor::Mark(id) => mark_at.get(id).cloned(),
@@ -948,6 +937,108 @@ pub fn number_spans(doc: &mut Score) -> Result<()> {
 /// place in the voice's line.
 pub(crate) type Written = (usize, VoiceKey, usize);
 
+/// A mark's moment (bar, time in it) and its place as written (bar, voice, item).
+type Place = ((usize, Q), (usize, usize, usize));
+
+fn place_of(doc: &Score, id: &Written) -> Place {
+    let vi = voices_placed(&doc.parts, id.0)
+        .position(|(k, _)| k == id.1)
+        .unwrap_or(0);
+    let at = match voice_placed(&doc.parts, id.0, &id.1).and_then(|v| v.get(id.2)) {
+        Some(Item::Dir(d)) => d.at,
+        Some(Item::Note(n)) => doc.notes[*n].onset,
+        None => Q::ZERO,
+    };
+    ((id.0, at), (id.0, vi, id.2))
+}
+
+/// Whether the span `a` (its start's place and its end's) is over before `b` starts, by time
+/// and as written (on one note an end is written before a start).
+fn before(a: &(Place, Place), b: &(Place, Place)) -> bool {
+    let no_later = |a: (usize, Q), b: (usize, Q)| a.0 < b.0 || a.0 == b.0 && a.1.le(b.1);
+    no_later(a.1 .0, b.0 .0) && a.1 .1 <= b.0 .1 && a.1 .1 < b.1 .1 && a.0 .1 < b.0 .1.min(b.1 .1)
+}
+
+/// Where every note and every mark is written, as placed.
+fn written_places(doc: &Score) -> (BTreeMap<usize, Written>, BTreeMap<MarkId, Written>) {
+    let mut note_at: BTreeMap<usize, Written> = BTreeMap::new();
+    let mut mark_at: BTreeMap<MarkId, Written> = BTreeMap::new();
+    for bi in 0..doc.bars.len() {
+        for (vk, items) in voices_placed(&doc.parts, bi) {
+            for (ii, item) in items.iter().enumerate() {
+                match item {
+                    Item::Note(n) => note_at.insert(*n, (bi, vk.clone(), ii)),
+                    Item::Dir(d) => mark_at.insert(d.id, (bi, vk.clone(), ii)),
+                };
+            }
+        }
+    }
+    (note_at, mark_at)
+}
+
+/// The spans a file numbered keep their numbers, and `these` (spans an edit made, or whose
+/// ends it moved) are numbered among them: each the lowest number that no other span of its
+/// kind in its part holds which is not over, in time and as written, before it starts or the
+/// other way round. A moved span keeps its own number where that is still free. Refused where
+/// none from 1 to 16 is. ([`number_spans`] is the rule for a score with no file: it numbers
+/// every span anew.)
+pub fn number_spans_keeping(doc: &mut Score, these: &[SpanId], moved: &[SpanId]) -> Result<()> {
+    let (note_at, mark_at) = written_places(doc);
+    let place = |a: &Anchor| -> Option<Written> {
+        match a {
+            Anchor::Mark(id) => mark_at.get(id).cloned(),
+            a => note_at.get(&a.note()?).cloned(),
+        }
+    };
+    let ends = |s: &Span| Some((place(&s.start)?, place(s.end.as_ref()?)?));
+    for &id in these {
+        let Some(i) = doc.spans.index_of(id) else {
+            continue;
+        };
+        let span = doc.spans.iter().nth(i).expect("there").clone();
+        if matches!(span.kind, SpanKind::Tie(_)) {
+            continue;
+        }
+        let Some(mine) = ends(&span) else { continue };
+        let me = (place_of(doc, &mine.0), place_of(doc, &mine.1));
+        let others: Vec<(u8, (Place, Place))> = doc
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(j, s)| *j != i && s.kind == span.kind)
+            .filter_map(|(_, s)| {
+                let (a, z) = ends(s)?;
+                (a.1 .0 == mine.0 .1 .0).then(|| (s.number, (place_of(doc, &a), place_of(doc, &z))))
+            })
+            .collect();
+        let free = |k: u8| {
+            others
+                .iter()
+                .filter(|o| o.0 == k)
+                .all(|o| before(&o.1, &me) || before(&me, &o.1))
+        };
+        let own = moved.contains(&id).then_some(span.number);
+        let k = own
+            .filter(|&k| free(k))
+            .or_else(|| (1..=16u8).find(|&k| free(k)))
+            .ok_or_else(|| {
+                let number = doc.bars[mine.0 .0].number;
+                let what = match span.kind {
+                    SpanKind::Slur => "slurs",
+                    SpanKind::TrillLine => "trill lines",
+                    SpanKind::Glissando => "glissandos",
+                    SpanKind::Hairpin => "hairpins",
+                    SpanKind::Dashes => "lines of dashes",
+                    _ => "ottava lines",
+                };
+                let kind = Refused::TooManyOpen { what };
+                refuse!(kind, "bar {number}: more than 16 {what} open at once").bar(number)
+            })?;
+        doc.spans.set_number(i, k);
+    }
+    Ok(())
+}
+
 /// A number for each of `spans` (where each starts and ends), all of one kind: the lowest (1 to
 /// 16) that no span of its part has which is not over, both in time and as written, before this
 /// one starts or the other way round.
@@ -956,29 +1047,10 @@ pub(crate) fn numbers_for(
     spans: &[(Written, Written)],
     what: &'static str,
 ) -> Result<Vec<u8>> {
-    // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
-    type Place = ((usize, Q), (usize, usize, usize));
-    let place = |id: &Written| -> Place {
-        let vi = voices_placed(&doc.parts, id.0)
-            .position(|(k, _)| k == id.1)
-            .unwrap_or(0);
-        let at = match voice_placed(&doc.parts, id.0, &id.1).and_then(|v| v.get(id.2)) {
-            Some(Item::Dir(d)) => d.at,
-            Some(Item::Note(n)) => doc.notes[*n].onset,
-            None => Q::ZERO,
-        };
-        ((id.0, at), (id.0, vi, id.2))
-    };
-    let placed: Vec<(Place, Place)> = spans.iter().map(|(a, z)| (place(a), place(z))).collect();
-    let no_later = |a: (usize, Q), b: (usize, Q)| a.0 < b.0 || a.0 == b.0 && a.1.le(b.1);
-    // `a` is over before `b` starts, by time and as written (on one note an end is written
-    // before a start)
-    let before = |a: &(Place, Place), b: &(Place, Place)| {
-        no_later(a.1 .0, b.0 .0)
-            && a.1 .1 <= b.0 .1
-            && a.1 .1 < b.1 .1
-            && a.0 .1 < b.0 .1.min(b.1 .1)
-    };
+    let placed: Vec<(Place, Place)> = spans
+        .iter()
+        .map(|(a, z)| (place_of(doc, a), place_of(doc, z)))
+        .collect();
     let mut order: Vec<usize> = (0..spans.len()).collect();
     order.sort_by(|&i, &j| {
         let (a, b) = (&placed[i].0, &placed[j].0);
