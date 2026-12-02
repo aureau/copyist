@@ -1151,3 +1151,23 @@ fn chords_tuplets_staves_sizes_and_lines() {
     );
     assert!(matches!(edit_kind(&r), Refused::Span), "{r}");
 }
+
+#[test]
+fn a_syllable_set_ending_in_an_underscore_draws_its_extender() {
+    // (`la_` typed as a syllable is `la` with its extender, as a token is read)
+    let text = format!("{HEAD}bar 1\nV: c5/4 d5\nV lyrics: lo li\n");
+    let hand = format!("{HEAD}bar 1\nV: c5/4 d5\nV lyrics: la_ li\n");
+    let mut s = compiled(&text);
+    let mut e = s.edit();
+    let c = note(e.score(), 0, 0);
+    e.apply(Op::SetSyllable {
+        ev: c,
+        verse: 1,
+        text: "la_".into(),
+    })
+    .unwrap();
+    let sung = &e.score().notes[c].lyrics[&1];
+    assert_eq!((sung.text.as_str(), sung.extend), ("la", true));
+    e.commit().unwrap();
+    assert_eq!(said::dump(&s), said::dump(&compiled(&hand)));
+}

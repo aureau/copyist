@@ -49,7 +49,7 @@ fn facts(path: &str, out: &mut String) -> Result<(), String> {
                 divisions,
                 first: bi == 0,
             };
-            match of_measure(&text[m.range()], &cx, false) {
+            match of_measure(&text[m.range()], &cx, false, None) {
                 Ok((fs, d)) => {
                     divisions = d;
                     for f in fs {

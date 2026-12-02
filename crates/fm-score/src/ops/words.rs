@@ -203,15 +203,24 @@ pub(super) fn set_syllable(
         let said = format!("{} cannot sing '{text}': {why}", note_words(s, &loc));
         return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
     }
+    // (`ser_`: the syllable `ser` with its extender, as `fmn/place.rs` and a replaced voice read
+    // a token)
+    let typed = text.clone();
+    let mut text = text;
+    let extend = text.len() > 1 && text.ends_with('_');
+    if extend {
+        text.pop();
+    }
     let token = lyric_token(&text).ok();
     let says = token.as_deref().map(lyric_text);
     if straight_apostrophes(&text) != text || says != Some((text.clone(), false)) {
-        let said = format!("'{text}' cannot be said as a syllable in .fmn");
+        let said = format!("'{typed}' cannot be said as a syllable in .fmn");
         return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
     }
     rec.touch(s, loc.part, loc.bar)?;
     if let Some(syl) = s.notes[ev].lyrics.get_mut(&verse) {
         syl.text = text;
+        syl.extend |= extend;
         return Ok(());
     }
     // a syllable held over the notes after it holds over none now that this one sings
@@ -229,7 +238,7 @@ pub(super) fn set_syllable(
         Syllable {
             text,
             continues: false,
-            extend: false,
+            extend,
             lang,
         },
     );

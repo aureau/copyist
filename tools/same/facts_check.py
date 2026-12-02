@@ -19,9 +19,12 @@ OUT_DIR/report.md holds all of it; the headline line is printed:
 
   files F read R refused X | bars B closed: gap G (g%) misread M unreadable U | R1 fail a | R3 differing part-measures b | R4 differing c (hint-only h), unprintable d (header gap g), refused e | C candidates k
 
-(a bar is counted under the first of gap, misread, unreadable that closes it). In a bar whose voices'
-time lengths differ (a stretched rest, a voice short or long), a rest's duration is not compared and a
-rest moves its voice by its written value, as fm-score's `facts::check_measure` does (barfacts itself is
+(a bar is counted under the first of gap, misread, unreadable that closes it). In a bar of local times
+(staves in times of different lengths, or all in times of another length than the score's where the
+file's bar is the score's), a rest's duration is not compared and a rest moves its voice by its written
+value; and a part's measure the reader reads by the score's bar (MuseScore's: its notes at their values,
+its backups, forwards and whole bar's rests by the score's bar) is read so in the input, a backup going
+back d*l/g from where the voice is, as fm-score's `splice::check_measure` does (barfacts itself is
 unchanged). R4's hint-only files differ from the input only where a given hint draws otherwise: the
 file written back without its hints (`bare.musicxml`) has the compiled file's facts. A file whose
 header `.fmn` cannot hold (`Score::header_gaps`) is unprintable for `header gap`. A file's R3 and R4
@@ -120,31 +123,6 @@ VALUES = {"maxima": F(32), "long": F(16), "breve": F(8), "whole": F(4), "half": 
           "256th": F(1, 64), "512th": F(1, 128), "1024th": F(1, 256)}
 
 
-def local_bars(root):
-    """The bars (0-based) where parts or staves are in times of different lengths at once (the
-    local-time rule of docs/local-time-signatures.md, as `splice::check_measure` applies it)."""
-    per_part = []
-    for part in root.findall("part"):
-        staves, cur, seq = 1, {}, []
-        for m in part.findall("measure"):
-            for a in m.findall("attributes"):
-                if a.findtext("staves"):
-                    staves = int(a.findtext("staves"))
-                for t in a.findall("time"):
-                    try:
-                        length = F(int(t.findtext("beats")), int(t.findtext("beat-type"))) * 4
-                    except (TypeError, ValueError, ZeroDivisionError):
-                        length = None
-                    if t.get("number"):
-                        cur[t.get("number")] = length
-                    else:
-                        cur = {str(k): length for k in range(1, staves + 1)}
-            seq.append(set(cur.values()))
-        per_part.append(seq)
-    bars = max((len(s) for s in per_part), default=0)
-    return {bi for bi in range(bars) if len(set().union(*[s[bi] for s in per_part if bi < len(s)])) > 1}
-
-
 def written(el):
     v = VALUES.get((el.findtext("type") or "").strip())
     if v is None:
@@ -164,47 +142,195 @@ def written(el):
     return v
 
 
-def localized(root, bars):
-    """A copy of the score where, in `bars`, a plain rest moves its voice by its written value (the
-    next <backup> taking the difference back), as facts.rs reads a bar of local times. None where a
-    written value does not fall on the divisions."""
+def time_length(beats, beat_type):
+    """A time's length in quarters (its beats may be a sum, `3+2`), None where it has none."""
+    try:
+        return F(sum(int(b) for b in (beats or "").split("+")), int(beat_type)) * 4
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def said_lengths(m, div):
+    """What a measure says of its bar's length as the file writes it, as fm-score's reader takes it
+    (`facts::said_lengths`): its backups, its whole bar's rests, and each voice (by staff) that holds a
+    rest whose duration is not its value. And the divisions in force after it."""
+    said, voices = [], {}
+    for el in m:
+        if el.tag == "attributes" and el.findtext("divisions"):
+            div = int(el.findtext("divisions"))
+        elif el.tag == "backup":
+            said.append(F(int(el.findtext("duration")), div))
+        elif el.tag == "note" and el.find("chord") is None and el.find("grace") is None:
+            d = F(int(el.findtext("duration")), div) if el.findtext("duration") else F(0)
+            v = voices.setdefault((el.findtext("staff") or "1", el.findtext("voice") or ""), [F(0), False])
+            v[0] += d
+            r = el.find("rest")
+            if r is None:
+                continue
+            if r.get("measure") == "yes":
+                said.append(d)
+            elif written(el) is not None:
+                v[1] |= written(el) != d
+    return said + [v[0] for v in voices.values() if v[1]], div
+
+
+def keeps_values(m, div, own):
+    """Whether a measure keeps its notes at their values, as fm-score's reader asks before it reads a
+    part's measure by the score's bar (`facts::keeps_values`): every typed note that is not a rest nor a
+    grace note lasts its value, and no voice's values overfill `own`."""
+    sums = {}
+    for el in m:
+        if el.tag == "attributes" and el.findtext("divisions"):
+            div = int(el.findtext("divisions"))
+        elif el.tag == "note":
+            want, d = written(el), el.findtext("duration")
+            if want is None or not d or el.find("grace") is not None or el.find("rest") is not None:
+                continue
+            v = el.findtext("voice")
+            if el.find("chord") is None:
+                sums[v] = sums.get(v, F(0)) + want
+            if F(int(d), div) != want or sums.get(v, F(0)) > own:
+                return False
+    return True
+
+
+def local_bars(root):
+    """The bars (0-based) of local times, and {(part, bar): (l, g)} for each part's measure the reader
+    reads by the score's bar: the rule of docs/local-time-signatures.md as fm-score's reader and
+    `splice::check_measure` apply it. A bar is of local times where its staves are in times of different
+    lengths, or all in times of another length than the score's g (the time last stated by every staff
+    in one bar, the commonest of them) where the file's bar (its backups, its whole bar's rests) is the
+    score's. A part's measure there is read by the score's bar where its staves share one length l
+    other than g and its notes keep their values."""
+    parts = root.findall("part")
+    measures = [p.findall("measure") for p in parts]
+    bars = max((len(ms) for ms in measures), default=0)
+    staves = [1] * len(parts)
+    divs = [1] * len(parts)
+    cur = [{} for _ in parts]
+    score = None
+    local, scales = set(), {}
+    for bi in range(bars):
+        stated = []
+        for pi, ms in enumerate(measures):
+            here = {}
+            for el in (ms[bi] if bi < len(ms) else []):
+                if el.tag in ("note", "backup", "forward"):
+                    break
+                if el.tag != "attributes":
+                    continue
+                if el.findtext("staves"):
+                    staves[pi] = int(el.findtext("staves"))
+                for t in el.findall("time"):
+                    n, key = t.get("number"), (t.findtext("beats"), t.findtext("beat-type"), t.get("symbol"))
+                    if n is None:
+                        here = {st: key for st in range(1, staves[pi] + 1)}
+                    elif n.isdigit() and 1 <= int(n) <= staves[pi]:
+                        here[int(n)] = key
+            stated.append(here)
+        starts, said = list(divs), []
+        for pi, ms in enumerate(measures):
+            if bi < len(ms):
+                s, divs[pi] = said_lengths(ms[bi], divs[pi])
+                said += s
+        # (the score's: the commonest where every staff states one, but the one whose length the
+        # file's bar has where another's has it more often, as the reader's `scoped_time`)
+        every = all(set(s) == set(range(1, staves[pi] + 1)) for pi, s in enumerate(stated))
+        keys = [k for s in stated for k in s.values()]
+        commonest = lambda ks: max(ks, key=lambda k: (ks.count(k), -ks.index(k)))
+        if keys and every:
+            score = commonest(keys)
+            count = lambda k: sum(1 for l in said if l == time_length(*k[:2]))
+            best = max(count(k) for k in keys)
+            if best and count(score) != best:
+                score = commonest([k for k in keys if count(k) == best])
+        elif keys and score is None:
+            score = commonest(keys)
+        for pi, s in enumerate(stated):
+            cur[pi].update(s)
+        g = time_length(*score[:2]) if score else None
+        lengths = [[time_length(*cur[pi].get(st, score or (None, None))[:2]) for st in range(1, staves[pi] + 1)]
+                   for pi in range(len(parts))]
+        flat = [l for ls in lengths for l in ls]
+        differ = len(set(flat)) > 1
+        other = bool(g) and all(l and l != g for l in flat)
+        theirs = bool(said) and all(l == g for l in said)
+        if not (differ or (other and theirs)):
+            continue
+        local.add(bi)
+        for pi, ls in enumerate(lengths):
+            l = ls[0] if ls else None
+            if l and g and l != g and all(x == l for x in ls) and bi < len(measures[pi]) \
+                    and keeps_values(measures[pi][bi], starts[pi], l):
+                scales[(pi, bi)] = (l, g)
+    return local, scales
+
+
+def localized(root, bars, scales):
+    """A copy of the score where, in `bars`, a plain rest moves its voice by its written value (the next
+    <backup> taking the difference back), as facts.rs reads a bar of local times; and in a part's measure
+    of `scales` (l, g), read by the score's bar as the reader reads it, a <backup> goes back d*l/g from
+    where the voice is, a <forward> goes on d*l/g, a rest with no type lasts d*l/g and a whole bar's rest
+    l. Where a length does not fall on the divisions, the part's divisions are multiplied until it does.
+    None where the part states no divisions to multiply."""
     root = copy.deepcopy(root)
-    for part in root.findall("part"):
-        div = 1
+    for pi, part in enumerate(root.findall("part")):
+        div, new = 1, []
         for bi, m in enumerate(part.findall("measure")):
             drift = F(0)
+            sc = scales.get((pi, bi))
+            k = sc[0] / sc[1] if sc else None
             for el in m:
                 if el.tag == "attributes" and el.findtext("divisions"):
                     div = int(el.findtext("divisions"))
-                if bi not in bars:
+                if bi not in bars or el.find("duration") is None:
                     continue
-                if el.tag == "backup" and drift:
-                    d = F(int(el.findtext("duration")), div) + drift
-                    if d.denominator != 1 and (d * div).denominator != 1:
-                        return None
-                    el.find("duration").text = str(int(d * div))
+                d = F(int(el.findtext("duration")), div)
+                if el.tag == "backup":
+                    if k is not None:
+                        new.append((el, d * k, div))
+                    elif drift:
+                        new.append((el, d + drift, div))
                     drift = F(0)
+                elif el.tag == "forward" and k is not None:
+                    new.append((el, d * k, div))
                 elif el.tag == "note":
                     r = el.find("rest")
-                    if r is None or r.get("measure") == "yes" or el.find("grace") is not None or el.find("chord") is not None:
+                    if r is None or el.find("grace") is not None or el.find("chord") is not None:
                         continue
-                    v, d = written(el), el.findtext("duration")
-                    if v is None or not d:
-                        continue
-                    if (v * div).denominator != 1:
-                        return None
-                    drift += v - F(int(d), div)
-                    el.find("duration").text = str(int(v * div))
+                    v = written(el)
+                    if r.get("measure") == "yes":
+                        if k is not None:
+                            new.append((el, sc[0], div))
+                    elif v is not None:
+                        drift += v - d
+                        new.append((el, v, div))
+                    elif k is not None:
+                        new.append((el, d * k, div))
+        times = 1
+        for _, q, dv in new:
+            times = times * (q * dv * times).denominator
+        if times > 1:
+            first = part.find("measure")
+            if first is None or not any(a.findtext("divisions") for a in first.findall("attributes")):
+                return None
+            for el in part.iter():
+                if el.tag in ("divisions", "duration") and el.text and el.text.strip().lstrip("-").isdigit():
+                    el.text = str(int(el.text) * times)
+        for el, q, dv in new:
+            el.find("duration").text = str(int(q * dv * times))
     return root
 
 
-def fact_diff(ra, rb, skip):
+def fact_diff(ra, rb, skip, scaled=True):
     """[(part, bar, only_a, only_b, loose_differs)] where the facts differ, strictly; and whether they would
     with the accidentals shown left out. In a bar of local times a rest's duration is left out and a
-    plain rest moves its voice by its written value, on both sides (as `splice::check_measure`)."""
-    bars = local_bars(ra)
+    plain rest moves its voice by its written value, on both sides (as `splice::check_measure`); with
+    `scaled`, the first file's measures the reader reads by the score's bar are read so (the second is
+    written anew, in its own time)."""
+    bars, scales = local_bars(ra)
     if bars:
-        la, lb = localized(ra, bars), localized(rb, bars)
+        la, lb = localized(ra, bars, scales if scaled else {}), localized(rb, bars, {})
         if la is not None and lb is not None:
             ra, rb = la, lb
     def rest_length(fs, bi):
@@ -351,7 +477,7 @@ def work(task):
                         if res["r4"] and os.path.exists(bare):
                             with open(bare, "rb") as f:
                                 rbare = root_of_bytes(f.read())
-                            res["r4_hint_only"] = rbare is not None and not fact_diff(rbare, rc, set())
+                            res["r4_hint_only"] = rbare is not None and not fact_diff(rbare, rc, set(), scaled=False)
                 if c_dir is not None:
                     res["fmn_text"] = read_text(fmn)
     except Exception as e:  # noqa

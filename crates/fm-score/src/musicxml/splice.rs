@@ -10,6 +10,7 @@
 use super::facts::{self, FactsIn};
 use crate::derive::Carry;
 use crate::model::{Closed, Score, Why};
+use crate::Q;
 use std::fmt;
 
 /// Why a score could not be written: where (part and measure, from 0, when in one) and what.
@@ -104,7 +105,8 @@ fn measure_anew(
 /// section 4, "The check that makes writing a measure anew safe"): written unedited, it is its
 /// bytes in the file (the compiler's own files), or else its facts are the facts of its bytes
 /// ([`facts::of_measure`], each read in the divisions in force where the measure stands, and as
-/// a bar of local times where parts or staves are in times of different lengths at once).
+/// a bar of local times where the reader read one, the file's bytes by the score's bar where
+/// the reader read them so).
 /// Where they are not, the reader misread it: it is closed ([`Why::Misread`], with the first
 /// fact only one side has); where its bytes' facts cannot be taken, [`Why::Unreadable`]. A
 /// closed measure says why it is; a score not read from a file has every measure open.
@@ -130,10 +132,12 @@ pub fn check_measure(score: &mut Score, part: usize, bar: usize) -> Result<(), C
                 divisions,
                 first: bar == 0,
             };
-            let local = local_time(score, bar);
+            // (the file's bytes by the score's bar where the reader read them so; the measure
+            // written anew is in its own time)
+            let (local, scale) = local_time(score, part, bar);
             match (
-                facts::of_measure(bytes, &cx, local),
-                facts::of_measure(&x, &cx, local),
+                facts::of_measure(bytes, &cx, local, scale),
+                facts::of_measure(&x, &cx, local, None),
             ) {
                 (Err(e), _) => (Why::Unreadable, format!("its facts cannot be taken: {e}")),
                 (Ok(_), Err(e)) => (
@@ -168,26 +172,65 @@ fn said_of(d: &str) -> String {
     }
 }
 
-/// Whether bar `bar` is one where parts or staves are in times of different lengths at once
-/// (`docs/local-time-signatures.md`).
-fn local_time(score: &Score, bar: usize) -> bool {
+/// How bar `bar` stands in local times (`docs/local-time-signatures.md`), as the reader
+/// (`musicxml::foreign`) read it, for part `part`: whether it is a bar of local times (parts or
+/// staves in times of different lengths at once, or every staff in a time of another length
+/// than the score's where the file's bar, its backups and whole bar's rests, is the score's),
+/// and where the part's staves share one length `l` other than the score's `g` and the reader
+/// read its measure by the score's bar, `l/g`.
+fn local_time(score: &Score, part: usize, bar: usize) -> (bool, Option<Q>) {
     let carry = match bar {
         0 => Carry::new(score).ok(),
         _ => score.carries.get(bar - 1).cloned(),
     };
     let (Some(carry), Some(frame)) = (carry, score.bars.get(bar)) else {
-        return false;
+        return (false, None);
     };
     let times = carry.times_in(frame);
-    let mut lengths = score
+    let g = times.score.length();
+    let lengths: Vec<Vec<Q>> = score
         .parts
         .iter()
-        .flat_map(|p| (1..=p.staves).map(move |st| (p, st)))
-        .map(|(p, st)| times.of(&p.id, st).length());
-    let Some(first) = lengths.next() else {
-        return false;
+        .map(|p| {
+            (1..=p.staves)
+                .map(|st| times.of(&p.id, st).length())
+                .collect()
+        })
+        .collect();
+    let all: Vec<Q> = lengths.iter().flatten().copied().collect();
+    let Some(&first) = all.first() else {
+        return (false, None);
     };
-    lengths.any(|l| l != first)
+    let differ = all.iter().any(|l| *l != first);
+    let other = Q::ZERO.lt(g) && all.iter().all(|l| Q::ZERO.lt(*l) && *l != g);
+    let src = score.source();
+    // (the file's bar: what every part's measure says of its length)
+    let theirs = || {
+        let Some(src) = src else { return false };
+        let mut said = Vec::new();
+        for pi in 0..score.parts.len() {
+            let (Some(x), Some(div)) = (src.measure(pi, bar), src.divisions_into(pi, bar)) else {
+                return false;
+            };
+            match facts::said_lengths(x, div) {
+                Ok(s) => said.extend(s),
+                Err(_) => return false,
+            }
+        }
+        !said.is_empty() && said.iter().all(|l| *l == g)
+    };
+    let local = differ || (other && theirs());
+    let own = match lengths.get(part).map(Vec::as_slice) {
+        Some([l, rest @ ..]) if rest.iter().all(|x| x == l) => *l,
+        _ => return (local, None),
+    };
+    if !local || !Q::ZERO.lt(g) || !Q::ZERO.lt(own) || own == g {
+        return (local, None);
+    }
+    let kept = src
+        .and_then(|s| Some((s.measure(part, bar)?, s.divisions_into(part, bar)?)))
+        .is_some_and(|(x, div)| facts::keeps_values(x, div, own) == Ok(true));
+    (local, kept.then(|| own * Q::new(g.d(), g.n())))
 }
 
 #[cfg(test)]
@@ -566,5 +609,66 @@ bar 4\nbarline final\nP1: g5/4 a5 b5 c6\nP2.1: f4/1\nP2.2: f3/1\n";
         let m = measure_of(&out, 0, 2);
         assert!(!m.contains("<divisions>"), "{m}");
         assert!(m.contains("<duration>3</duration>"), "{m}");
+    }
+
+    /// Two parts of 2/4 bars (divisions 2), MuseScore's: in bar 2 P1 takes 6/8 of its own, in
+    /// bar 3 P2 too, so every staff is in 6/8 and the file's bar is still the score's 2/4. In
+    /// bar 3 P2's second voice comes after a backup by the score's bar (4: two quarters, where
+    /// the first voice's values reach three).
+    fn every_staff_its_own() -> String {
+        let six = "<attributes><time><beats>6</beats><beat-type>8</beat-type></time></attributes>";
+        let n = |step: char, dur: u32, kind: &str, more: &str, voice: u8| {
+            format!("<note><pitch><step>{step}</step><octave>4</octave></pitch><duration>{dur}</duration><voice>{voice}</voice><type>{kind}</type>{more}</note>")
+        };
+        let rest = "<note><rest measure=\"yes\"/><duration>4</duration><voice>1</voice></note>";
+        let head = "<attributes><divisions>2</divisions><key><fifths>0</fifths></key><time><beats>2</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>";
+        let parts = [
+            [
+                format!("{head}{}", n('C', 4, "half", "", 1)),
+                format!("{six}{}", n('D', 6, "half", "<dot/>", 1)),
+                rest.to_owned(),
+            ],
+            [
+                format!("{head}{}", n('E', 4, "half", "", 1)),
+                n('F', 4, "half", "", 1),
+                format!(
+                    "{six}{}<backup><duration>4</duration></backup>{}{}{}",
+                    n('G', 6, "half", "<dot/>", 1),
+                    n('A', 2, "quarter", "", 2),
+                    n('B', 2, "quarter", "", 2),
+                    n('C', 2, "quarter", "", 2),
+                ),
+            ],
+        ];
+        let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"4.0\">\n<part-list>\n<score-part id=\"P1\"><part-name>A</part-name></score-part>\n<score-part id=\"P2\"><part-name>B</part-name></score-part>\n</part-list>\n");
+        for (pi, ms) in parts.iter().enumerate() {
+            x.push_str(&format!("<part id=\"P{}\">\n", pi + 1));
+            for (bi, m) in ms.iter().enumerate() {
+                x.push_str(&format!("<measure number=\"{}\">{m}</measure>\n", bi + 1));
+            }
+            x.push_str("</part>\n");
+        }
+        x.push_str("</score-partwise>\n");
+        x
+    }
+
+    #[test]
+    fn a_bar_where_every_staff_is_in_a_time_of_its_own_is_one_of_local_times() {
+        let x = every_staff_its_own();
+        let mut score = read(&x).expect("read");
+        let half = Some(Q::new(3, 2));
+        // (bar 1 the score's; bar 2 P1's own beside the score's; bar 3 every staff's own, read
+        // by the score's bar)
+        assert_eq!(local_time(&score, 0, 0), (false, None));
+        assert_eq!(local_time(&score, 0, 1), (true, half));
+        assert_eq!(local_time(&score, 1, 1), (true, None));
+        assert_eq!(local_time(&score, 0, 2), (true, half));
+        assert_eq!(local_time(&score, 1, 2), (true, half));
+        for pi in 0..2 {
+            for bi in 0..3 {
+                let checked = check_measure(&mut score, pi, bi);
+                assert!(checked.is_ok(), "{pi} {bi}: {checked:?}");
+            }
+        }
     }
 }

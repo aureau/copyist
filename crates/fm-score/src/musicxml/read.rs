@@ -2061,6 +2061,7 @@ impl<'t> Reader<'t> {
         crate::sort_stable(&mut starts, |a, b| by_time(&a.when, &b.when));
         let mut used = vec![false; starts.len()];
         let mut held: Vec<(EventId, PitchKey)> = Vec::new();
+        let mut to_grace: Vec<(EventId, PitchKey)> = Vec::new();
         for z in &stops {
             let mut best: Option<(usize, (usize, Q))> = None;
             for (i, a) in starts.iter().enumerate() {
@@ -2089,9 +2090,14 @@ impl<'t> Reader<'t> {
             };
             used[i] = true;
             let a = &starts[i];
+            // (onto the grace note its voice goes on with: `~g`)
+            let onto_grace = !a.grace
+                && self.score.notes[z.note].grace.is_some()
+                && a.voice == z.voice
+                && self.next_or_grace(a, z.when.bar) == Some(z.note);
             let way = if a.grace {
                 TieWay::FromGrace
-            } else if self.lands_next(a, z) {
+            } else if onto_grace || self.lands_next(a, z) {
                 TieWay::Next
             } else {
                 TieWay::Held
@@ -2107,6 +2113,9 @@ impl<'t> Reader<'t> {
             if way == TieWay::Held {
                 held.push((a.note, from));
             }
+            if onto_grace {
+                to_grace.push((a.note, from));
+            }
         }
         // every tie's start is said on its pitch, landing or not
         for a in &starts {
@@ -2115,6 +2124,7 @@ impl<'t> Reader<'t> {
                 for p in ps.iter_mut().filter(|p| p.key() == from) {
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
+                    p.to_grace |= to_grace.contains(&(a.note, from));
                 }
             }
         }
@@ -2146,6 +2156,26 @@ impl<'t> Reader<'t> {
         } else {
             (a.when.bar, end)
         }
+    }
+
+    /// The next note of `a`'s voice after it, grace notes counted (time with nothing written
+    /// passed over, and bars where the voice has no line), up to bar `last`.
+    fn next_or_grace(&self, a: &TieEnd, last: usize) -> Option<EventId> {
+        let &(_, bi, vk, ii) = self.notes_at.get(&a.note)?;
+        for bar in bi..=last.min(self.score.bars.len().saturating_sub(1)) {
+            let from = if bar == bi { ii + 1 } else { 0 };
+            let Some(line) = self.score.parts[a.part].measures[bar].voices.get(&vk) else {
+                continue;
+            };
+            for it in &line[from.min(line.len())..] {
+                let Item::Note(n) = it else { continue };
+                if self.score.notes[*n].kind == Kind::Space {
+                    continue;
+                }
+                return Some(*n);
+            }
+        }
+        None
     }
 
     /// Whether the parser would land a plain tie (`~`) from `a` on `z`: on its voice's next note

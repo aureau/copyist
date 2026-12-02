@@ -1095,12 +1095,6 @@ fn named(set: &[&'static str], name: &str) -> Option<&'static str> {
     set.iter().find(|s| **s == name).copied()
 }
 
-/// Only for a test in `lenient.rs`, which compares against "the strict reading" it once had.
-#[cfg(test)]
-fn read(text: &str) -> Result<XScore, Unread> {
-    read_lenient(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,11 +1239,6 @@ mod tests {
         "      <barline location=\"right\"><bar-style>light-heavy</bar-style><ending number=\"1, 2\" type=\"stop\"/><repeat direction=\"backward\" times=\"3\"/></barline>\n",
         "    </measure>\n",
     );
-
-    /// A file of the writer's rarer forms.
-    pub(super) fn rare_file() -> String {
-        file(RARE)
-    }
 
     #[test]
     fn the_writers_rarer_forms_are_read() {
