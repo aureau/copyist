@@ -789,6 +789,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-string2` `-fret3` | the string and the fret; a chord's one a note, low to high: `-string432`, `-fret0,2,2` |
 | `-doubletongue` `-tripletongue` `-heel` `-toe` | a wind player's and an organist's marks |
 | `-turnsharp` `-turnflat` `-turnnatural`; `-sharpturn` `-flatturn` `-naturalturn` | a turn with an accidental printed under it (its lower note) or over it (its upper) |
+| `-tr:sharp` `-trline:natural` `-trstart:flat` `-prall:natural` `-mordent:flat` | a trill or a mordent with the accidental printed over it (under a mordent), the note it reaches: `sharp` `flat` `natural` `double-sharp` `sharp-sharp` `flat-flat` `natural-sharp` `natural-flat` (MusicXML's `<accidental-mark>` after the ornament) |
 | `bf4!` `bf4?` `bf4??` | an accidental shown even where not needed: plain, in parentheses (a cautionary), in square brackets (an editor's: MusicXML's `bracket="yes"`) |
 | `g:d5/16` `gs:d5/8` | a grace note, an acciaccatura (slashed), before the note it leads to |
 | `ga:c5/16` `gsa:c5/16` | a grace note after its note (a trill's closing notes): it follows the note it belongs to, and takes a share of its time |

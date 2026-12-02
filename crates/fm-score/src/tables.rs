@@ -168,6 +168,35 @@ pub(crate) const ORNAMENTS: &[&str] = &[
     "haydn",
 ];
 
+/// The accidentals a trill or a mordent may carry over it (under a mordent), as `.fmn` and
+/// MusicXML's `<accidental-mark>` name them: `-tr:natural`, `-prall:sharp`, `-mordent:flat`.
+/// Longest first, so that one is not read as the start of another.
+pub(crate) const ORNAMENT_ACCIDENTALS: &[&str] = &[
+    "natural-sharp",
+    "natural-flat",
+    "double-sharp",
+    "sharp-sharp",
+    "flat-flat",
+    "natural",
+    "sharp",
+    "flat",
+];
+
+/// The articulation an ornament's accidental is held as on its note: `accidental-mark@` the
+/// ornament's MusicXML name, `:` the accidental (a turn's are `accidental-mark:PLACE:VALUE`).
+pub(crate) fn ornament_accidental(ornament: &str, value: &str) -> String {
+    format!("accidental-mark@{ornament}:{value}")
+}
+
+/// Where an ornament's accidental is drawn: under a mordent, over a trill or an inverted one.
+pub(crate) fn ornament_accidental_side(ornament: &str) -> &'static str {
+    if ornament == "mordent" {
+        "below"
+    } else {
+        "above"
+    }
+}
+
 /// The lengths longer than a whole note, as a note's `base`: a double whole note (a breve), a
 /// long and a maxima (`/0`, `/00`, `/000`).
 pub(crate) const BREVE: u32 = 1_000_002;

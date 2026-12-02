@@ -2116,6 +2116,23 @@ pub(crate) fn write_note(
                             last_number(doc, spans.starting_ids(n, SpanKind::TrillLine)),
                         ));
                     }
+                    // (a trill's or a mordent's accidental, inside its wavy line)
+                    let acc = format!("accidental-mark@{a}:");
+                    if let Some(v) = ev.articulations.iter().find_map(|x| x.strip_prefix(&acc)) {
+                        let art = crate::tables::ornament_accidental(a, v);
+                        let side = given
+                            .and_then(|g| g.sides.iter().find(|s| s.0 == art))
+                            .map(|s| s.1);
+                        let place = match side {
+                            Some(Side::Above) => "above",
+                            Some(Side::Below) => "below",
+                            None => crate::tables::ornament_accidental_side(a),
+                        };
+                        let _ = write!(
+                            no,
+                            "<accidental-mark placement=\"{place}\">{v}</accidental-mark>"
+                        );
+                    }
                     if a == "trill-mark" && ev.wavy_whole {
                         no.push_str(&wavy(
                             "stop",

@@ -1937,6 +1937,8 @@ impl Foreign {
                     Notation::Ornaments(os) => {
                         let mut trill = false;
                         let mut turn = false;
+                        // (the trill or mordent an accidental after it belongs to)
+                        let mut ornament: Option<&'static str> = None;
                         for o in os {
                             match o {
                                 Ornament::Tremolo { kind, marks } => {
@@ -1975,6 +1977,11 @@ impl Foreign {
                                 Ornament::Mark(m) => {
                                     trill = m.name == "trill-mark";
                                     turn = m.name == "turn";
+                                    ornament = matches!(
+                                        m.name,
+                                        "trill-mark" | "inverted-mordent" | "mordent"
+                                    )
+                                    .then_some(m.name);
                                     if ORNAMENTS.contains(&m.name) && m.kind.is_none() {
                                         arts.push(m.name.to_owned());
                                         if let Some(s) = side_of(m.placement) {
@@ -1991,6 +1998,20 @@ impl Foreign {
                                     value,
                                     ..
                                 }) => {
+                                    // a trill's or a mordent's, once, drawn on its own side
+                                    if let Some(o) = ornament.take() {
+                                        let side = crate::tables::ornament_accidental_side(o);
+                                        if placement.is_none_or(|p| p == side)
+                                            && crate::tables::ORNAMENT_ACCIDENTALS.contains(value)
+                                            && arts.last().is_some_and(|a| a == o)
+                                        {
+                                            arts.push(crate::tables::ornament_accidental(o, value));
+                                            if let Some(s) = side_of(*placement) {
+                                                given.sides.push((arts[arts.len() - 1].clone(), s));
+                                            }
+                                            continue;
+                                        }
+                                    }
                                     trill = false;
                                     if !turn {
                                         self.gap(pi, bi, ORNAMENT_ACCIDENTAL);
@@ -7119,6 +7140,56 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
         assert!(anew.contains("<barline location=\"left\"><bar-style>light-light</bar-style><repeat direction=\"forward\"/></barline>"), "{anew}");
         assert!(
             anew.contains("<barline location=\"right\"><repeat direction=\"backward\"/></barline>"),
+            "{anew}"
+        );
+    }
+
+    #[test]
+    fn a_trills_or_a_mordents_accidental_is_said_with_it() {
+        let orn = |o: &str| format!("<notations><ornaments>{o}</ornaments></notations>");
+        let x = file(&[
+            &note('C', 5, 8, "whole", &orn("<trill-mark/><wavy-line type=\"start\" number=\"1\"/><accidental-mark cautionary=\"yes\" parentheses=\"no\" placement=\"above\">natural</accidental-mark><wavy-line type=\"stop\" number=\"1\"/>")),
+            &note('D', 5, 8, "whole", &orn("<inverted-mordent/><accidental-mark placement=\"above\">sharp</accidental-mark>")),
+            &note('E', 5, 8, "whole", &orn("<mordent/><accidental-mark placement=\"below\">flat</accidental-mark>")),
+            &note('F', 5, 8, "whole", &orn("<mordent/><accidental-mark placement=\"above\">flat</accidental-mark>")),
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(
+            (closed[0].1, closed[0].3.as_str()),
+            (3, ORNAMENT_ACCIDENTAL)
+        );
+        let arts = |s: &Score, i: usize| s.notes[i].articulations.clone();
+        assert_eq!(
+            arts(&s, 0),
+            ["trill-mark", "accidental-mark@trill-mark:natural"]
+        );
+        assert_eq!(
+            arts(&s, 1),
+            ["inverted-mordent", "accidental-mark@inverted-mordent:sharp"]
+        );
+        assert_eq!(arts(&s, 2), ["mordent", "accidental-mark@mordent:flat"]);
+        let text = crate::fmn::print(&s).unwrap();
+        for w in ["-trline:natural", "-prall:sharp", "-mordent:flat"] {
+            assert!(text.contains(w), "{w} in {text}");
+        }
+        let (back, _) = crate::fmn::parse(&text).unwrap();
+        for i in 0..3 {
+            assert_eq!(arts(&back, i), arts(&s, i));
+        }
+        for bi in 0..3 {
+            s.set_anew(0, bi);
+        }
+        let anew = splice::write(&s).unwrap();
+        assert!(anew.contains("<trill-mark/><wavy-line type=\"start\" number=\"1\"/><accidental-mark placement=\"above\">natural</accidental-mark><wavy-line type=\"stop\" number=\"1\"/>"), "{anew}");
+        assert!(
+            anew.contains(
+                "<inverted-mordent/><accidental-mark placement=\"above\">sharp</accidental-mark>"
+            ),
+            "{anew}"
+        );
+        assert!(
+            anew.contains("<mordent/><accidental-mark placement=\"below\">flat</accidental-mark>"),
             "{anew}"
         );
     }

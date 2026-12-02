@@ -227,6 +227,32 @@ fn a_turn_carries_the_accidental_printed_under_or_over_it() {
 }
 
 #[test]
+fn a_trill_or_a_mordent_carries_the_accidental_printed_with_it() {
+    let x = ok("bar 1
+V: c5/8-tr:sharp-arp d5-prall:natural f5-mordent:flat g5-trline:double-sharp
+");
+    assert!(x.contains(
+        "<ornaments><trill-mark/><accidental-mark placement=\"above\">sharp</accidental-mark></ornaments><arpeggiate/>"
+    ));
+    assert!(x.contains("<ornaments><inverted-mordent/><accidental-mark placement=\"above\">natural</accidental-mark></ornaments>"));
+    assert!(x.contains(
+        "<ornaments><mordent/><accidental-mark placement=\"below\">flat</accidental-mark></ornaments>"
+    ));
+    assert!(x.contains("<trill-mark/><wavy-line type=\"start\" number=\"1\"/><accidental-mark placement=\"above\">double-sharp</accidental-mark><wavy-line type=\"stop\" number=\"1\"/>"));
+    // the accidental is the ornament's: the note itself shows none
+    assert!(!x.contains("<accidental>"), "{x}");
+    // only an accidental, and only on a trill or a mordent
+    let e = err("bar 1
+V: c5/2-tr:sharpish
+");
+    assert!(e.contains("cannot read \":"), "{e}");
+    let e = err("bar 1
+V: c5/2-turn:sharp
+");
+    assert!(e.contains("cannot read \":"), "{e}");
+}
+
+#[test]
 fn a_bar_too_long_is_refused_with_its_number() {
     let e = err("bar 1\nV: f4/4 g4 a4\n");
     assert!(e.contains("bar 1"), "{e}");
