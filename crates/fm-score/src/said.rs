@@ -57,6 +57,9 @@ pub fn dump(score: &Score) -> String {
         next_mark: _,
         #[cfg(feature = "read")]
             source: _,
+        given: _,
+        given_marks: _,
+        given_spans: _,
     } = score;
     let mut x = String::new();
     header(&mut x, score);
@@ -130,6 +133,38 @@ pub fn dump(score: &Score) -> String {
     spans.sort();
     for s in spans {
         let _ = writeln!(x, "{s}");
+    }
+    // the given layer, where there is one (a score from `.fmn` has none, and dumps as before)
+    let mut given: Vec<String> = Vec::new();
+    for (n, g) in &score.given {
+        let at = place(&Anchor::Note(*n));
+        given.push(format!("given {at} {g:?}"));
+    }
+    for (id, g) in &score.given_marks {
+        let at = place(&Anchor::Mark(*id));
+        given.push(format!("given {at} {g:?}"));
+    }
+    for (id, g) in &score.given_spans {
+        let Some(sp) = score.spans.get(*id) else {
+            continue;
+        };
+        let end = sp.end.as_ref().map_or("nowhere".to_owned(), &place);
+        given.push(format!(
+            "given span {:?} {} -> {end} {g:?}",
+            sp.kind,
+            place(&sp.start)
+        ));
+    }
+    given.sort();
+    for p in &score.parts {
+        for (bi, m) in p.measures.iter().enumerate() {
+            if let Some(g) = &m.given {
+                given.push(format!("given bar {bi} part {} {g:?}", p.id));
+            }
+        }
+    }
+    for g in given {
+        let _ = writeln!(x, "{g}");
     }
     x
 }

@@ -1,6 +1,8 @@
 //! A `Score` written as MusicXML.
 
 #[cfg(feature = "read")]
+pub mod facts;
+#[cfg(feature = "read")]
 pub mod read;
 #[cfg(feature = "read")]
 pub mod source;
@@ -258,14 +260,42 @@ pub fn write(doc: &Score) -> Result<String> {
 /// the least multiple of them in which every length and place in the measure is a whole number
 /// (`divisions` themselves where they fit, as they always do in a score written whole).
 pub fn measure_divisions(doc: &Score, pi: usize, bi: usize, divisions: i64) -> i64 {
-    doc.parts[pi]
+    let own = doc.parts[pi]
         .voices_placed(bi)
         .flat_map(|(_, items)| items)
         .filter_map(|i| match i {
             Item::Note(n) => Some(&doc.notes[*n]),
             Item::Dir(_) => None,
         })
-        .fold(divisions, |a, ev| lcm(lcm(a, ev.dur.d()), ev.onset.d()))
+        .fold(divisions, |a, ev| lcm(lcm(a, ev.dur.d()), ev.onset.d()));
+    if doc.given.is_empty() && doc.given_marks.is_empty() {
+        return own;
+    }
+    // the lengths the given layer states in divisions: a direction's offset, a grace note's
+    // time of its own
+    doc.parts[pi]
+        .voices_placed(bi)
+        .flat_map(|(_, items)| items)
+        .filter_map(|i| match i {
+            Item::Note(n) => doc.given.get(n)?.grace?.make_time,
+            Item::Dir(d) => doc.given_marks.get(&d.id)?.offset.map(|o| o.0),
+        })
+        .fold(own, |a, q| lcm(a, q.d()))
+}
+
+/// ` print-object="no"` put into the first tag of `xml` (`<key>`, `<time>`, `<clef>`) where the
+/// measure's given layer hides that sign of that staff.
+fn hidden_sign(xml: String, given: Option<&MeasureGiven>, sign: Sign, n: Option<u8>) -> String {
+    match given {
+        Some(g) if g.hidden.contains(&(sign, n)) => match xml.find('>') {
+            Some(at) => {
+                let at = if xml[..at].ends_with('/') { at - 1 } else { at };
+                format!("{} print-object=\"no\"{}", &xml[..at], &xml[at..])
+            }
+            None => xml,
+        },
+        _ => xml,
+    }
 }
 
 /// Whether a note is written as a `<forward>` (time with nothing written, outside a tuplet).
@@ -327,8 +357,18 @@ pub fn write_measure(
                 .then(|| (('-', 0, None), format!("P{}-I1", pi + 1))),
         )
         .collect();
-    let implicit = if bar.pickup { " implicit=\"yes\"" } else { "" };
-    let _ = writeln!(x, "    <measure number=\"{}\"{implicit}>", bar.number);
+    // what the file drew for the measure, where the writer would draw otherwise
+    let mg = p.measures.get(bi).and_then(|m| m.given.as_deref());
+    let pickup = mg.and_then(|g| g.implicit).unwrap_or(bar.pickup);
+    let implicit = if pickup { " implicit=\"yes\"" } else { "" };
+    match mg.and_then(|g| g.number.as_deref()) {
+        Some(number) => {
+            let _ = writeln!(x, "    <measure number=\"{}\"{implicit}>", esc(number));
+        }
+        None => {
+            let _ = writeln!(x, "    <measure number=\"{}\"{implicit}>", bar.number);
+        }
+    }
     if bar.new_page {
         x.push_str("      <print new-page=\"yes\"/>\n");
     } else if bar.new_system {
@@ -339,8 +379,19 @@ pub fn write_measure(
     let ending_starts = bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending);
     let ending_ends =
         bar.ending.is_some() && doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending);
+    let ending_hidden = if mg.is_some_and(|g| g.ending_hidden) {
+        " print-object=\"no\""
+    } else {
+        ""
+    };
     let start_mark = match (&bar.ending, ending_starts) {
-        (Some(n), true) => format!("<ending number=\"{n}\" type=\"start\">{n}.</ending>"),
+        (Some(n), true) => match mg.and_then(|g| g.ending_text.as_deref()) {
+            Some(text) => format!(
+                "<ending number=\"{n}\" type=\"start\"{ending_hidden}>{}</ending>",
+                esc(text)
+            ),
+            None => format!("<ending number=\"{n}\" type=\"start\"{ending_hidden}>{n}.</ending>"),
+        },
         _ => String::new(),
     };
     if bar.left == Some("repeat-start") {
@@ -361,7 +412,9 @@ pub fn write_measure(
         &bar.own_keys,
         p,
     );
-    attrs.push_str(&per_staff(&keys, |(f, m), n| key_xml(*f, m, n)));
+    attrs.push_str(&per_staff(&keys, |(f, m), n| {
+        hidden_sign(key_xml(*f, m, n), mg, Sign::Key, n)
+    }));
     let times = stated(
         header_times.as_ref().filter(|_| first),
         bar.time.as_ref(),
@@ -374,14 +427,16 @@ pub fn write_measure(
             .map(|s| format!(" symbol=\"{s}\""))
             .unwrap_or_default();
         if t.unmeasured() {
-            return format!("<time{}><senza-misura/></time>", number_attr(n));
+            let xml = format!("<time{}><senza-misura/></time>", number_attr(n));
+            return hidden_sign(xml, mg, Sign::Time, n);
         }
-        format!(
+        let xml = format!(
             "<time{}{symbol}><beats>{}</beats><beat-type>{}</beat-type></time>",
             number_attr(n),
             t.beats_text(),
             t.beat_type
-        )
+        );
+        hidden_sign(xml, mg, Sign::Time, n)
     }));
     if bi == 0 && p.staves > 1 {
         let _ = write!(attrs, "<staves>{}</staves>", p.staves);
@@ -407,8 +462,22 @@ pub fn write_measure(
                 .map(|c| c.2)
         };
         if let Some(c) = c {
-            attrs.push_str(&clef_xml(c, if p.staves > 1 { Some(st) } else { None }));
+            let n = if p.staves > 1 { Some(st) } else { None };
+            attrs.push_str(&hidden_sign(clef_xml(c, n), mg, Sign::Clef, n));
         }
+    }
+    // a staff hidden, shown again or drawn at another size from this bar on
+    for (st, drawn) in mg.map_or(&[][..], |g| g.staves.as_slice()) {
+        let number = number_attr((p.staves > 1).then_some(*st));
+        let _ = match drawn {
+            StaffDrawn::Hidden => write!(attrs, "<staff-details{number} print-object=\"no\"/>"),
+            StaffDrawn::Shown => write!(attrs, "<staff-details{number} print-object=\"yes\"/>"),
+            StaffDrawn::Size(size) => write!(
+                attrs,
+                "<staff-details{number}><staff-size>{}</staff-size></staff-details>",
+                trim_float(*size)
+            ),
+        };
     }
     if bi == 0 {
         // the staves' lines and strings, then what a transposing part sounds
@@ -527,7 +596,21 @@ pub fn write_measure(
                     // line it starts or ends)
                     let span = doc.spans.of_mark(d.id);
                     let derived = doc.derived_marks.get(&d.id).copied().unwrap_or_default();
-                    write_dir(x, d, derived, mv, staff, span.map(|s| s.number));
+                    let number = span.map(|s| {
+                        let given = doc
+                            .spans
+                            .on_mark(d.id)
+                            .and_then(|id| doc.given_spans.get(&id));
+                        given.and_then(|g| g.number).unwrap_or(s.number)
+                    });
+                    match doc.given_marks.get(&d.id) {
+                        None => write_dir(x, d, derived, mv, staff, number),
+                        Some(g) => {
+                            let mut one = String::new();
+                            write_dir(&mut one, d, derived, mv, staff, number);
+                            x.push_str(&given_dir(one, g, mv, &dur));
+                        }
+                    }
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
@@ -553,23 +636,25 @@ pub fn write_measure(
     // an ending closed with a hook where it repeats, open where it does not
     let end_mark = match (&bar.ending, ending_ends) {
         (Some(n), true) => {
-            let kind = if bar.right == Some("repeat-end") {
-                "stop"
-            } else {
-                "discontinue"
-            };
-            format!("<ending number=\"{n}\" type=\"{kind}\"/>")
+            let hook = mg
+                .and_then(|g| g.ending_hook)
+                .unwrap_or(bar.right == Some("repeat-end"));
+            let kind = if hook { "stop" } else { "discontinue" };
+            format!("<ending number=\"{n}\" type=\"{kind}\"{ending_hidden}/>")
         }
         _ => String::new(),
     };
     // a repeat closing an ending of several passes ("1, 2") is taken
     // that many times, and the music goes on to the next ending after
-    let times = bar
-        .ending
-        .as_deref()
-        .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
-        .filter(|&last| last >= 2)
-        .map(|last| format!(" times=\"{}\"", last + 1))
+    let times = mg
+        .and_then(|g| g.repeat_times)
+        .or(bar
+            .ending
+            .as_deref()
+            .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
+            .filter(|&last| last >= 2)
+            .map(|last| last + 1))
+        .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
     if let Some(r) = bar.right {
         let inner = match r {
@@ -585,6 +670,81 @@ pub fn write_measure(
     }
     x.push_str("    </measure>\n");
     Ok(())
+}
+
+/// An attribute set in the first tag `tag` opens in `s`: its value replaced, or the attribute
+/// put at the tag's end. Nothing where `s` has no such tag.
+fn set_attr(s: &mut String, tag: &str, name: &str, value: &str) {
+    let open = format!("<{tag}");
+    let Some(at) = s
+        .match_indices(&open)
+        .map(|m| m.0)
+        .find(|&i| matches!(s.as_bytes().get(i + open.len()), Some(b' ' | b'>' | b'/')))
+    else {
+        return;
+    };
+    let close = at + s[at..].find('>').unwrap_or(s.len() - at);
+    let close = if s[..close].ends_with('/') {
+        close - 1
+    } else {
+        close
+    };
+    let key = format!(" {name}=\"");
+    match s[at..close].find(&key) {
+        Some(i) => {
+            let from = at + i + key.len();
+            let to = from + s[from..].find('"').unwrap_or(0);
+            s.replace_range(from..to, value);
+        }
+        None => s.insert_str(close, &format!("{key}{value}\"")),
+    }
+}
+
+/// A direction as [`write_dir`] wrote it (`s`), drawn as the file drew it (`g`): its side, its
+/// voice's number, its offset, the sounds beside it, a pedal's line and sign, a hairpin's
+/// niente.
+fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> String {
+    if !s.contains("<direction") {
+        return s;
+    }
+    if let Some(side) = g.side {
+        set_attr(&mut s, "direction", "placement", side.placement());
+    }
+    if let Some(v) = &g.voice {
+        s = s.replacen(
+            &format!("<voice>{mv}</voice>"),
+            &format!("<voice>{}</voice>", esc(v)),
+            1,
+        );
+    }
+    if let Some((q, sound)) = g.offset {
+        let sound = if sound { " sound=\"yes\"" } else { "" };
+        let offset = format!("<offset{sound}>{}</offset>", dur(q));
+        let at = ["<voice>", "<staff>", "<sound", "</direction>"]
+            .iter()
+            .find_map(|t| s.find(t));
+        if let Some(at) = at {
+            s.insert_str(at, &offset);
+        }
+    }
+    if let Some(p) = g.pedal {
+        set_attr(&mut s, "pedal", "line", if p.line { "yes" } else { "no" });
+        if let Some(sign) = p.sign {
+            set_attr(&mut s, "pedal", "sign", if sign { "yes" } else { "no" });
+        }
+    }
+    if g.niente {
+        set_attr(&mut s, "wedge", "niente", "yes");
+    }
+    for (name, v) in [("dynamics", g.sound_dynamics), ("tempo", g.sound_tempo)] {
+        let Some(v) = v else { continue };
+        if s.contains("<sound") {
+            set_attr(&mut s, "sound", name, &trim_float(v));
+        } else if let Some(at) = s.rfind("</direction>") {
+            s.insert_str(at, &format!("<sound {name}=\"{}\"/>", trim_float(v)));
+        }
+    }
+    s
 }
 
 pub(crate) fn trim_float(v: f64) -> String {
@@ -1043,10 +1203,119 @@ pub(crate) fn tuplet_marks(ev: &NoteEv) -> String {
     no
 }
 
+/// [`tuplet_marks`] drawn as a file drew them: each tuplet's number shown or hidden, its bracket
+/// drawn or not (`shown`, by the tuplet's level).
+pub(crate) fn tuplet_marks_shown(ev: &NoteEv, shown: &[TupletShown]) -> String {
+    let no = tuplet_marks(ev);
+    // (the starts are written outermost first, one for each tuplet the note starts)
+    let levels: Vec<usize> = ev
+        .tuplets
+        .iter()
+        .enumerate()
+        .filter(|t| t.1 .2)
+        .map(|t| t.0)
+        .collect();
+    let mut out = String::new();
+    let mut rest = no.as_str();
+    let mut k = 0;
+    while let Some(at) = rest.find("<tuplet type=\"start\"") {
+        out.push_str(&rest[..at]);
+        let end = at + rest[at..].find('>').map_or(rest.len() - at, |e| e + 1);
+        let mut tag = rest[at..end].to_owned();
+        let level = levels.get(k).copied();
+        if let Some(t) = shown.iter().find(|t| Some(t.level as usize) == level) {
+            if let Some(b) = t.bracket {
+                set_attr(&mut tag, "tuplet", "bracket", if b { "yes" } else { "no" });
+            }
+            if let Some(sn) = t.number {
+                set_attr(&mut tag, "tuplet", "show-number", sn.name());
+            }
+        }
+        out.push_str(&tag);
+        rest = &rest[end..];
+        k += 1;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A tie's end on a note (`<tied>`), its curve drawn as the file drew it (`given`).
+fn tied(ty: &str, given: Option<&SpanGiven>) -> String {
+    let mut t = format!("<tied type=\"{ty}\"/>");
+    if let Some(o) = given.and_then(|g| g.orientation) {
+        set_attr(&mut t, "tied", "orientation", o.orientation());
+    }
+    if let Some(o) = given.and_then(|g| g.side) {
+        set_attr(&mut t, "tied", "placement", o.placement());
+    }
+    t
+}
+
+/// What the file drew for the tie that starts (or ends) on this pitch of note `n`.
+fn tie_given<'a>(
+    doc: &'a Score,
+    n: usize,
+    written: Option<&Pitch>,
+    start: bool,
+) -> Option<&'a SpanGiven> {
+    if doc.given_spans.is_empty() {
+        return None;
+    }
+    let at = Anchor::Pitch(n, written?.key());
+    let ways = [TieWay::Next, TieWay::Held, TieWay::FromGrace];
+    ways.into_iter().find_map(|w| {
+        let id = if start {
+            doc.spans
+                .starting_ids(n, SpanKind::Tie(w))
+                .find(|t| t.1.start == at)?
+                .0
+        } else {
+            doc.spans
+                .ending_ids(n, SpanKind::Tie(w))
+                .find(|t| t.1.end.as_ref() == Some(&at))?
+                .0
+        };
+        doc.given_spans.get(&id)
+    })
+}
+
+/// A slur's end on a note, its number and its curve as the file drew them (`given`).
+fn slur(ty: &str, sp: &Span, given: Option<&SpanGiven>) -> String {
+    let number = given.and_then(|g| g.number).unwrap_or(sp.number);
+    let mut t = format!("<slur type=\"{ty}\" number=\"{number}\"/>");
+    if let Some(o) = given.and_then(|g| g.side) {
+        set_attr(&mut t, "slur", "placement", o.placement());
+    }
+    if let Some(o) = given.and_then(|g| g.orientation) {
+        set_attr(&mut t, "slur", "orientation", o.orientation());
+    }
+    t
+}
+
+/// An articulation or an ornament (`<staccato/>`), drawn as the file drew it (`given`): its
+/// side, a breath mark's or a caesura's shape.
+fn mark_xml(a: &str, given: Option<&Given>) -> String {
+    let Some(g) = given else {
+        return format!("<{a}/>");
+    };
+    let mut t = match (a, g.breath, g.caesura) {
+        ("breath-mark", Some(b), _) => format!("<{a}>{}</{a}>", b.name()),
+        ("caesura", _, Some(c)) => format!("<{a}>{}</{a}>", c.name()),
+        _ => format!("<{a}/>"),
+    };
+    if let Some((_, side)) = g.sides.iter().find(|x| x.0 == a) {
+        set_attr(&mut t, a, "placement", side.placement());
+    }
+    t
+}
+
 /// The number of the last of these spans, or 1 with none: of a note's glissandos or trill lines
 /// only one starts on it and one ends on it, and its marks carry that one's number.
-fn last_number<'a>(spans: impl Iterator<Item = &'a Span>) -> u8 {
-    spans.last().map_or(1, |s| s.number)
+fn last_number<'a>(doc: &Score, spans: impl Iterator<Item = (SpanId, &'a Span)>) -> u8 {
+    spans.last().map_or(1, |(id, s)| {
+        let given = doc.given_spans.get(&id).and_then(|g| g.number);
+        given.unwrap_or(s.number)
+    })
 }
 
 pub(crate) fn write_note(
@@ -1061,6 +1330,12 @@ pub(crate) fn write_note(
 ) -> Result<()> {
     let (ev, der, spans) = (&doc.notes[n], &doc.derived[n], &doc.spans);
     let (lang, max_staff) = (part.lang.as_deref(), part.staves);
+    // what the file drew for it where the writer would draw otherwise
+    let given = doc.given.get(&n);
+    let voice = match given.and_then(|g| g.voice.as_deref()) {
+        Some(v) => esc(v),
+        None => mv.to_string(),
+    };
     if let Some(on) = ev.on_staff {
         match staff {
             Some(_) if on <= max_staff => {}
@@ -1097,7 +1372,7 @@ pub(crate) fn write_note(
             };
             let _ = writeln!(
                 x,
-                "      <note print-object=\"no\"><rest/><duration>{}</duration><voice>{mv}</voice><type>{}</type>{}{}{st}{notations}</note>",
+                "      <note print-object=\"no\"><rest/><duration>{}</duration><voice>{voice}</voice><type>{}</type>{}{}{st}{notations}</note>",
                 dur(ev.dur),
                 type_name(ev.base),
                 "<dot/>".repeat(ev.dots as usize),
@@ -1108,7 +1383,7 @@ pub(crate) fn write_note(
         Kind::Space => {
             let _ = writeln!(
                 x,
-                "      <forward><duration>{}</duration><voice>{mv}</voice>{st}</forward>",
+                "      <forward><duration>{}</duration><voice>{voice}</voice>{st}</forward>",
                 dur(ev.dur)
             );
             return Ok(());
@@ -1126,14 +1401,34 @@ pub(crate) fn write_note(
         let sounding = written.map(|p| doc.sounding(n, p));
         let p = sounding.as_ref();
         let mut s = String::from("      <note>");
+        if let Some(g) = given {
+            if let Some(Some(id)) = g.ids.get(k) {
+                set_attr(&mut s, "note", "id", &esc(id));
+            }
+            if let Some(v) = g.dynamics {
+                set_attr(&mut s, "note", "dynamics", &trim_float(v));
+            }
+            if let Some(v) = g.end_dynamics {
+                set_attr(&mut s, "note", "end-dynamics", &trim_float(v));
+            }
+        }
         if let Some(sl) = ev.grace {
             let slash = if sl { " slash=\"yes\"" } else { "" };
-            if ev.steal > 0 {
+            let mut grace = if ev.steal > 0 {
                 // after its note: the time it takes is that note's
-                let _ = write!(s, "<grace{slash} steal-time-previous=\"{}\"/>", ev.steal);
+                format!("<grace{slash} steal-time-previous=\"{}\"/>", ev.steal)
             } else {
-                let _ = write!(s, "<grace{slash}/>");
+                format!("<grace{slash}/>")
+            };
+            if let Some(g) = given.and_then(|g| g.grace) {
+                if let Some(f) = g.steal_following {
+                    set_attr(&mut grace, "grace", "steal-time-following", &f.to_string());
+                }
+                if let Some(t) = g.make_time {
+                    set_attr(&mut grace, "grace", "make-time", &dur(t).to_string());
+                }
             }
+            s.push_str(&grace);
         }
         if ev.silent {
             s.push_str("<cue/>");
@@ -1161,8 +1456,20 @@ pub(crate) fn write_note(
                     p.step, p.octave
                 );
             }
-            None if bar_rest => s.push_str("<rest measure=\"yes\"/>"),
-            None => s.push_str("<rest/>"),
+            None => {
+                let measure = if bar_rest { " measure=\"yes\"" } else { "" };
+                match given.and_then(|g| g.rest_at) {
+                    Some((step, octave)) => {
+                        let _ = write!(
+                            s,
+                            "<rest{measure}><display-step>{step}</display-step><display-octave>{octave}</display-octave></rest>"
+                        );
+                    }
+                    None => {
+                        let _ = write!(s, "<rest{measure}/>");
+                    }
+                }
+            }
         }
         if ev.grace.is_none() {
             let _ = write!(s, "<duration>{}</duration>", dur(ev.dur));
@@ -1182,7 +1489,10 @@ pub(crate) fn write_note(
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's
-        if let (Some(p), Some(own)) = (p, drums.last()) {
+        // (or the one the file names)
+        if let Some(Some(id)) = given.and_then(|g| g.instruments.get(k)) {
+            let _ = write!(s, "<instrument id=\"{}\"/>", esc(id));
+        } else if let (Some(p), Some(own)) = (p, drums.last()) {
             // (the drum of its head there first, then the place's whatever the head)
             let at = |head| {
                 let place = (p.step, p.octave, head);
@@ -1195,8 +1505,14 @@ pub(crate) fn write_note(
                 .unwrap_or(own);
             let _ = write!(s, "<instrument id=\"{}\"/>", drum.1);
         }
-        let size = if ev.cue { " size=\"cue\"" } else { "" };
-        let _ = write!(s, "<voice>{mv}</voice>");
+        let size = if given.is_some_and(|g| g.grace_cue) {
+            " size=\"grace-cue\""
+        } else if ev.cue {
+            " size=\"cue\""
+        } else {
+            ""
+        };
+        let _ = write!(s, "<voice>{voice}</voice>");
         if !bar_rest {
             let _ = write!(s, "<type{size}>{}</type>", type_name(ev.base));
             for _ in 0..ev.dots {
@@ -1204,11 +1520,14 @@ pub(crate) fn write_note(
             }
         }
         if let Some(Some((alter, paren))) = der.accidentals.get(k) {
-            let name = match alter {
-                -2 => "flat-flat",
-                -1 => "flat",
-                1 => "sharp",
-                2 => "double-sharp",
+            let natural = given.and_then(|g| g.naturals.get(k).copied().flatten());
+            let name = match (alter, natural) {
+                (1, Some(NaturalWith::Sharp)) => "natural-sharp",
+                (-1, Some(NaturalWith::Flat)) => "natural-flat",
+                (-2, _) => "flat-flat",
+                (-1, _) => "flat",
+                (1, _) => "sharp",
+                (2, _) => "double-sharp",
                 _ => "natural",
             };
             let par = match (p.is_some_and(|p| p.bracket), *paren) {
@@ -1219,7 +1538,11 @@ pub(crate) fn write_note(
             let _ = write!(s, "<accidental{par}>{name}</accidental>");
         }
         s.push_str(&time_modification(ev));
-        if let Some(stem) = der.stem {
+        let stem = match given.and_then(|g| g.stem) {
+            Some(stem) => Some(stem.name()),
+            None => der.stem,
+        };
+        if let Some(stem) = stem {
             if p.is_some() {
                 let _ = write!(s, "<stem>{stem}</stem>");
             }
@@ -1240,7 +1563,8 @@ pub(crate) fn write_note(
         }
         s.push_str(&st);
         if k == 0 {
-            for (lvl, b) in der.beams.iter().enumerate() {
+            let beams = given.and_then(|g| g.beams.as_ref()).unwrap_or(&der.beams);
+            for (lvl, b) in beams.iter().enumerate() {
                 let t = match b {
                     BeamMark::Begin => "begin",
                     BeamMark::Continue => "continue",
@@ -1254,36 +1578,39 @@ pub(crate) fn write_note(
         // notations
         let mut no = String::new();
         if tie_stop {
-            no.push_str("<tied type=\"stop\"/>");
+            no.push_str(&tied("stop", tie_given(doc, n, *written, false)));
         }
         if tie_start {
-            no.push_str("<tied type=\"start\"/>");
+            no.push_str(&tied("start", tie_given(doc, n, *written, true)));
         }
         // (left to ring: a tie's curve from each of its notes, landing on none)
         if p.is_some() && ev.articulations.iter().any(|a| a == "let-ring") {
             no.push_str("<tied type=\"let-ring\"/>");
         }
         if k == 0 {
-            no.push_str(&tuplet_marks(ev));
+            match given.filter(|g| !g.tuplets.is_empty()) {
+                Some(g) => no.push_str(&tuplet_marks_shown(ev, &g.tuplets)),
+                None => no.push_str(&tuplet_marks(ev)),
+            }
             if der.gliss_stop {
                 let _ = write!(
                     no,
                     "<glissando type=\"stop\" number=\"{}\"/>",
-                    last_number(spans.ending(n, SpanKind::Glissando))
+                    last_number(doc, spans.ending_ids(n, SpanKind::Glissando))
                 );
             }
             if ev.gliss_start {
                 let _ = write!(
                     no,
                     "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
-                    last_number(spans.starting(n, SpanKind::Glissando))
+                    last_number(doc, spans.starting_ids(n, SpanKind::Glissando))
                 );
             }
-            for s in spans.ending(n, SpanKind::Slur) {
-                let _ = write!(no, "<slur type=\"stop\" number=\"{}\"/>", s.number);
+            for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
+                no.push_str(&slur("stop", sp, doc.given_spans.get(&id)));
             }
-            for s in spans.starting(n, SpanKind::Slur) {
-                let _ = write!(no, "<slur type=\"start\" number=\"{}\"/>", s.number);
+            for (id, sp) in spans.starting_ids(n, SpanKind::Slur) {
+                no.push_str(&slur("start", sp, doc.given_spans.get(&id)));
             }
             let arts: Vec<&str> = ev
                 .articulations
@@ -1294,7 +1621,7 @@ pub(crate) fn write_note(
             if !arts.is_empty() {
                 no.push_str("<articulations>");
                 for a in arts {
-                    let _ = write!(no, "<{a}/>");
+                    no.push_str(&mark_xml(a, given));
                 }
                 no.push_str("</articulations>");
             }
@@ -1312,7 +1639,10 @@ pub(crate) fn write_note(
             // trill sign the start of this note's, and its end where it is this note's alone
             let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
             let wavy_end = if ev.wavy_stop {
-                wavy("stop", last_number(spans.ending(n, SpanKind::TrillLine)))
+                wavy(
+                    "stop",
+                    last_number(doc, spans.ending_ids(n, SpanKind::TrillLine)),
+                )
             } else {
                 String::new()
             };
@@ -1325,17 +1655,17 @@ pub(crate) fn write_note(
                 no.push_str(&wavy_end);
                 // an accidental-mark belongs to the ornament before it: the turn's go right after the turn
                 for a in orns {
-                    let _ = write!(no, "<{a}/>");
+                    no.push_str(&mark_xml(a, given));
                     if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
                         no.push_str(&wavy(
                             "start",
-                            last_number(spans.starting(n, SpanKind::TrillLine)),
+                            last_number(doc, spans.starting_ids(n, SpanKind::TrillLine)),
                         ));
                     }
                     if a == "trill-mark" && ev.wavy_whole {
                         no.push_str(&wavy(
                             "stop",
-                            last_number(spans.ending(n, SpanKind::TrillLine)),
+                            last_number(doc, spans.ending_ids(n, SpanKind::TrillLine)),
                         ));
                     }
                     if a != "turn" {
@@ -1356,8 +1686,27 @@ pub(crate) fn write_note(
                 }
                 no.push_str("</ornaments>");
             }
+            // (the first drawn as the file drew it, where it says more than `.fmn`)
+            let mut fermata_given = given.and_then(|g| g.fermata);
+            let mut fermata = |ty: &str, shape: &str| {
+                let (ty, shape): (&str, &str) = match fermata_given.take() {
+                    Some(f) => (
+                        if f.inverted { "inverted" } else { "upright" },
+                        match f.shape {
+                            Some(sh) => sh.name(),
+                            None => shape,
+                        },
+                    ),
+                    None => (ty, shape),
+                };
+                if shape.is_empty() {
+                    let _ = write!(no, "<fermata type=\"{ty}\"/>");
+                } else {
+                    let _ = write!(no, "<fermata type=\"{ty}\">{shape}</fermata>");
+                }
+            };
             if ev.articulations.iter().any(|a| a == "fermata") {
-                no.push_str("<fermata type=\"upright\"/>");
+                fermata("upright", "");
             }
             // (under the note, or of another shape: `fermata:TYPE:SHAPE`)
             for f in ev
@@ -1366,11 +1715,7 @@ pub(crate) fn write_note(
                 .filter_map(|a| a.strip_prefix("fermata:"))
             {
                 let (ty, shape) = f.split_once(':').unwrap_or((f, ""));
-                if shape.is_empty() {
-                    let _ = write!(no, "<fermata type=\"{ty}\"/>");
-                } else {
-                    let _ = write!(no, "<fermata type=\"{ty}\">{shape}</fermata>");
-                }
+                fermata(ty, shape);
             }
         }
         // fingering: one for the note, or the chord note's own
@@ -1411,6 +1756,12 @@ pub(crate) fn write_note(
                 let _ = write!(tech, "<fret>{n}</fret>");
             }
         }
+        if let Some(g) = given.filter(|g| !g.sides.is_empty()) {
+            // (a technical mark's side, as the file drew it)
+            for (name, side) in &g.sides {
+                set_attr(&mut tech, name, "placement", side.placement());
+            }
+        }
         if !tech.is_empty() {
             let _ = write!(no, "<technical>{tech}</technical>");
         }
@@ -1430,7 +1781,11 @@ pub(crate) fn write_note(
                     .or(lang)
                     .map(|l| format!(" xml:lang=\"{}\"", esc(l)))
                     .unwrap_or_default();
-                let _ = write!(s, "<lyric number=\"{verse}\">");
+                if given.is_some_and(|g| g.hidden_lyrics.contains(verse)) {
+                    let _ = write!(s, "<lyric number=\"{verse}\" print-object=\"no\">");
+                } else {
+                    let _ = write!(s, "<lyric number=\"{verse}\">");
+                }
                 let parts: Vec<&str> = l.text.split('_').collect();
                 for (i, t) in parts.iter().enumerate() {
                     if i > 0 {
@@ -1452,4 +1807,218 @@ pub(crate) fn write_note(
         x.push_str(&s);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod given_tests {
+    //! The writer honours the given layer: a hint is written where there is one, the derived
+    //! thing where there is none.
+    use super::*;
+
+    fn parsed(body: &str) -> Score {
+        let text = format!("part V \"Voice\" voice\ntime 2/4\n{body}");
+        crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}")).0
+    }
+
+    fn measure(s: &Score, bi: usize) -> String {
+        let mut x = String::new();
+        write_measure(&mut x, s, 0, bi, divisions(s)).unwrap();
+        x
+    }
+
+    fn notes(s: &Score, bi: usize) -> Vec<EventId> {
+        s.parts[0].measures[bi].voices[&(1, 1)]
+            .iter()
+            .filter_map(|i| match i {
+                Item::Note(n) => Some(*n),
+                Item::Dir(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_notes_hints_are_written() {
+        let mut s = parsed("bar 1\nV: c4/8 d4 r/4\n");
+        let ns = notes(&s, 0);
+        let plain = measure(&s, 0);
+        assert!(plain.contains("<beam number=\"1\">begin</beam>"), "{plain}");
+        s.notes[ns[0]]
+            .articulations
+            .extend(["staccato".to_owned(), "breath-mark".to_owned()]);
+        s.notes[ns[0]].fingers = vec![2];
+        s.derived[ns[0]].accidentals = vec![Some((1, false))];
+        s.notes[ns[1]].grace = Some(true);
+        s.notes[ns[1]].lyrics.insert(
+            1,
+            Syllable {
+                text: "la".into(),
+                ..Syllable::default()
+            },
+        );
+        s.given.insert(
+            ns[0],
+            Given {
+                stem: Some(Stem::None),
+                beams: Some(Vec::new()),
+                ids: vec![Some("a1".into())],
+                voice: Some("3".into()),
+                sides: vec![
+                    ("staccato".into(), Side::Above),
+                    ("fingering".into(), Side::Below),
+                ],
+                breath: Some(BreathShape::Tick),
+                instruments: vec![Some("P1-I2".into())],
+                dynamics: Some(90.0),
+                end_dynamics: Some(70.5),
+                naturals: vec![Some(NaturalWith::Sharp)],
+                ..Given::default()
+            },
+        );
+        s.given.insert(
+            ns[1],
+            Given {
+                grace: Some(GraceGiven {
+                    steal_following: Some(30),
+                    make_time: Some(Q::new(1, 2)),
+                }),
+                grace_cue: true,
+                hidden_lyrics: vec![1],
+                ..Given::default()
+            },
+        );
+        s.given.insert(
+            ns[2],
+            Given {
+                rest_at: Some(('B', 4)),
+                ..Given::default()
+            },
+        );
+        let m = measure(&s, 0);
+        for want in [
+            "<note id=\"a1\" dynamics=\"90\" end-dynamics=\"70.5\"><pitch><step>C</step><octave>4</octave></pitch>",
+            "<instrument id=\"P1-I2\"/><voice>3</voice>",
+            "<accidental>natural-sharp</accidental><stem>none</stem><notations>",
+            "<articulations><staccato placement=\"above\"/><breath-mark>tick</breath-mark></articulations>",
+            "<technical><fingering placement=\"below\">2</fingering></technical>",
+            "<grace slash=\"yes\" steal-time-following=\"30\" make-time=\"1\"/>",
+            "<type size=\"grace-cue\">eighth</type>",
+            "<lyric number=\"1\" print-object=\"no\">",
+            "<rest><display-step>B</display-step><display-octave>4</display-octave></rest>",
+        ] {
+            assert!(m.contains(want), "{want}\n{m}");
+        }
+        // (the first note's beams are the file's: none)
+        assert!(!m.contains("<beam number=\"1\">begin</beam>"), "{m}");
+    }
+
+    #[test]
+    fn a_measures_hints_are_written() {
+        let mut s = parsed("bar 1\nV: c4/2\nbar 2\nV: d4/2\n");
+        s.bars[0].ending = Some("1".into());
+        s.bars[0].right = Some("repeat-end");
+        let plain = measure(&s, 0);
+        assert!(plain.contains("<ending number=\"1\" type=\"start\">1.</ending>"));
+        s.parts[0].measures[0].given = Some(Box::new(MeasureGiven {
+            number: Some("1a".into()),
+            implicit: Some(true),
+            hidden: vec![(Sign::Key, None), (Sign::Time, None), (Sign::Clef, None)],
+            repeat_times: Some(3),
+            ending_text: Some("1.-3.".into()),
+            ending_hidden: true,
+            ending_hook: Some(false),
+            staves: vec![(1, StaffDrawn::Size(75.0))],
+            ..MeasureGiven::default()
+        }));
+        let m = measure(&s, 0);
+        for want in [
+            "<measure number=\"1a\" implicit=\"yes\">",
+            "<key print-object=\"no\"><fifths>0</fifths>",
+            "<time print-object=\"no\"><beats>2</beats>",
+            "<clef print-object=\"no\"><sign>G</sign>",
+            "<staff-details><staff-size>75</staff-size></staff-details>",
+            "<ending number=\"1\" type=\"start\" print-object=\"no\">1.-3.</ending>",
+            "<ending number=\"1\" type=\"discontinue\" print-object=\"no\"/><repeat direction=\"backward\" times=\"3\"/>",
+        ] {
+            assert!(m.contains(want), "{want}\n{m}");
+        }
+    }
+
+    #[test]
+    fn a_directions_hints_are_written() {
+        let mut s = parsed("bar 1\nV: c4/2\n");
+        let marks = [
+            DirKind::Pedal("start"),
+            DirKind::Wedge("crescendo", 1),
+            DirKind::Tempo(
+                "Allegro".into(),
+                Some(Bpm {
+                    base: 4,
+                    dotted: false,
+                    per: 120.0,
+                    quarters: 120.0,
+                    shown: true,
+                }),
+            ),
+        ];
+        let mut ids = Vec::new();
+        for kind in marks {
+            let id = s.new_mark_id();
+            ids.push(id);
+            let d = DirEv {
+                kind,
+                at: Q::ZERO,
+                id,
+            };
+            s.parts[0].measures[0]
+                .voices
+                .get_mut(&(1, 1))
+                .unwrap()
+                .insert(0, Item::Dir(d));
+        }
+        let given = [
+            MarkGiven {
+                pedal: Some(PedalDrawn {
+                    line: true,
+                    sign: Some(false),
+                }),
+                voice: Some("2".into()),
+                ..MarkGiven::default()
+            },
+            MarkGiven {
+                niente: true,
+                side: Some(Side::Above),
+                ..MarkGiven::default()
+            },
+            MarkGiven {
+                sound_tempo: Some(100.0),
+                ..MarkGiven::default()
+            },
+        ];
+        for (id, g) in ids.into_iter().zip(given) {
+            s.given_marks.insert(id, g);
+        }
+        let m = measure(&s, 0);
+        for want in [
+            "<pedal type=\"start\" line=\"yes\" sign=\"no\"/></direction-type><voice>2</voice><sound damper-pedal=\"yes\"/>",
+            "<direction placement=\"above\"><direction-type><wedge type=\"crescendo\" niente=\"yes\"/>",
+            "<sound tempo=\"100\"/>",
+        ] {
+            assert!(m.contains(want), "{want}\n{m}");
+        }
+    }
+
+    #[test]
+    fn a_ties_curve_is_written_at_both_ends() {
+        let mut s = parsed("bar 1\nV: c4/2~\nbar 2\nV: c4/2\n");
+        let (id, _) = s.spans.with_ids().next().unwrap();
+        s.given_spans.insert(
+            id,
+            SpanGiven {
+                orientation: Some(Side::Below),
+                ..SpanGiven::default()
+            },
+        );
+        assert!(measure(&s, 0).contains("<tied type=\"start\" orientation=\"under\"/>"));
+        assert!(measure(&s, 1).contains("<tied type=\"stop\" orientation=\"under\"/>"));
+    }
 }

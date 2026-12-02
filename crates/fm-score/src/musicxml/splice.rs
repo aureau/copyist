@@ -7,6 +7,8 @@
 //! the compiler does. [`check_measure`] says whether a measure may be written anew: written
 //! unedited it must be its bytes, else the reader misread it and it is closed.
 
+use super::facts::{self, FactsIn};
+use crate::derive::Carry;
 use crate::model::{Closed, Score, Why};
 use std::fmt;
 
@@ -98,9 +100,14 @@ fn measure_anew(
     Ok(x)
 }
 
-/// Whether part `part`'s measure of bar `bar` may be written anew: written unedited, it is its
-/// bytes in the file. Where it is not, the reader misread it: it is closed ([`Why::Misread`]).
-/// A closed measure says why it is; a score not read from a file has every measure open.
+/// Whether part `part`'s measure of bar `bar` may be written anew (`docs/design/score-model.md`,
+/// section 4, "The check that makes writing a measure anew safe"): written unedited, it is its
+/// bytes in the file (the compiler's own files), or else its facts are the facts of its bytes
+/// ([`facts::of_measure`], each read in the divisions in force where the measure stands, and as
+/// a bar of local times where parts or staves are in times of different lengths at once).
+/// Where they are not, the reader misread it: it is closed ([`Why::Misread`], with the first
+/// fact only one side has); where its bytes' facts cannot be taken, [`Why::Unreadable`]. A
+/// closed measure says why it is; a score not read from a file has every measure open.
 pub fn check_measure(score: &mut Score, part: usize, bar: usize) -> Result<(), Closed> {
     if let Some(c) = score.closed(part, bar) {
         return Err(c.clone());
@@ -116,21 +123,71 @@ pub fn check_measure(score: &mut Score, part: usize, bar: usize) -> Result<(), C
         });
     };
     let divisions = src.divisions_into(part, bar).unwrap_or(1);
-    let what = match measure_anew(score, part, bar, divisions) {
+    let (why, what) = match measure_anew(score, part, bar, divisions) {
         Ok(x) if x == bytes => return Ok(()),
-        Ok(x) => format!(
-            "written anew it is otherwise: {}",
-            super::read::first_difference(bytes, &x)
-        ),
-        Err(e) => e.what,
+        Ok(x) => {
+            let cx = FactsIn {
+                divisions,
+                first: bar == 0,
+            };
+            let local = local_time(score, bar);
+            match (
+                facts::of_measure(bytes, &cx, local),
+                facts::of_measure(&x, &cx, local),
+            ) {
+                (Err(e), _) => (Why::Unreadable, format!("its facts cannot be taken: {e}")),
+                (Ok(_), Err(e)) => (
+                    Why::Misread,
+                    format!("written anew its facts cannot be taken: {e}"),
+                ),
+                (Ok((theirs, _)), Ok((ours, _))) => match facts::difference(&theirs, &ours) {
+                    None => return Ok(()),
+                    Some(d) => (Why::Misread, said_of(&d)),
+                },
+            }
+        }
+        Err(e) => (Why::Misread, e.what),
     };
     let closed = Closed {
-        why: Why::Misread,
+        why,
         what,
         at: None,
     };
     score.close(part, bar, closed.clone());
     Err(closed)
+}
+
+/// [`facts::difference`]'s words of the file's facts against the measure written anew.
+fn said_of(d: &str) -> String {
+    if let Some(f) = d.strip_prefix("only the first has ") {
+        format!("the file has {f}, and written anew it has not")
+    } else if let Some(f) = d.strip_prefix("only the second has ") {
+        format!("written anew it has {f}, and the file has not")
+    } else {
+        d.to_owned()
+    }
+}
+
+/// Whether bar `bar` is one where parts or staves are in times of different lengths at once
+/// (`docs/local-time-signatures.md`).
+fn local_time(score: &Score, bar: usize) -> bool {
+    let carry = match bar {
+        0 => Carry::new(score).ok(),
+        _ => score.carries.get(bar - 1).cloned(),
+    };
+    let (Some(carry), Some(frame)) = (carry, score.bars.get(bar)) else {
+        return false;
+    };
+    let times = carry.times_in(frame);
+    let mut lengths = score
+        .parts
+        .iter()
+        .flat_map(|p| (1..=p.staves).map(move |st| (p, st)))
+        .map(|(p, st)| times.of(&p.id, st).length());
+    let Some(first) = lengths.next() else {
+        return false;
+    };
+    lengths.any(|l| l != first)
 }
 
 #[cfg(test)]
@@ -207,6 +264,79 @@ mod tests {
         assert_eq!(closed.why, Why::Misread);
         assert_eq!(score.gaps().len(), 1);
         assert_eq!(check_measure(&mut score, 0, 0), Err(closed));
+    }
+
+    /// The score of `x` read, its source then the file with part 0's measure `bar` replaced by
+    /// `new` (in the divisions the file had).
+    fn with_bytes(x: &str, bar: usize, new: &str) -> Score {
+        let mut s = read(x).unwrap();
+        let old = s.source().unwrap();
+        let altered = old.with_measure(0, bar, new).unwrap();
+        let mut src = Source::scan(&altered).unwrap();
+        let into = (0..s.parts.len())
+            .map(|p| {
+                (0..s.bars.len())
+                    .map(|b| old.divisions_into(p, b).unwrap())
+                    .collect()
+            })
+            .collect();
+        src.set_divisions(old.divisions().unwrap(), into);
+        s.set_source(src);
+        s
+    }
+
+    #[test]
+    fn a_measure_altered_in_layout_only_passes_and_in_music_is_closed_as_misread() {
+        let x = compiled(
+            "bar 1
+V: c4/8( d4) e4/4
+bar 2
+V: e4/2
+",
+        );
+        let m = measure_of(&x, 0, 0);
+        assert!(m.contains("<beam number=\"1\">begin</beam>"), "{m}");
+        // positions, a width, no beams, a stem, another voice number, a sound: the same music
+        let layout = m
+            .replace(
+                "<measure number=\"1\">",
+                "<measure number=\"1\" width=\"210.5\">",
+            )
+            .replace("<note>", "<note default-x=\"12.5\" default-y=\"-20\">")
+            .replace("<beam number=\"1\">begin</beam>", "")
+            .replace("<beam number=\"1\">end</beam>", "<stem>up</stem>")
+            .replace("<voice>1</voice>", "<voice>2</voice>")
+            .replace("</measure>", "<sound tempo=\"80\"/></measure>");
+        assert_ne!(layout, m);
+        let mut s = with_bytes(&x, 0, &layout);
+        assert_eq!(check_measure(&mut s, 0, 0), Ok(()));
+        assert!(s.gaps().is_empty());
+        // another pitch: closed, saying which
+        let music = m.replace("<step>D</step>", "<step>F</step>");
+        let mut s = with_bytes(&x, 0, &music);
+        let closed = check_measure(&mut s, 0, 0).unwrap_err();
+        assert_eq!(closed.why, Why::Misread);
+        assert_eq!(
+            closed.what,
+            "written anew it has note 1 1/2 D4 1/2 eighth slur-stop, and the file has not"
+        );
+        assert_eq!(s.gaps().len(), 1);
+        // a slur dropped, a length changed: closed
+        for music in [
+            m.replace("<slur type=\"start\" number=\"1\"/>", ""),
+            m.replace("<type>quarter</type>", "<type>half</type>"),
+        ] {
+            let mut s = with_bytes(&x, 0, &music);
+            let closed = check_measure(&mut s, 0, 0).unwrap_err();
+            assert_eq!(closed.why, Why::Misread, "{}", closed.what);
+        }
+        // bytes whose facts cannot be taken
+        let bad = m.replacen("<duration>1</duration>", "<duration>one</duration>", 1);
+        let mut s = with_bytes(&x, 0, &bad);
+        assert_eq!(
+            check_measure(&mut s, 0, 0).unwrap_err().why,
+            Why::Unreadable
+        );
     }
 
     #[test]
