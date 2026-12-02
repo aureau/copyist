@@ -6,6 +6,7 @@ pub mod read;
 pub mod source;
 #[cfg(feature = "read")]
 pub mod splice;
+pub mod text;
 #[cfg(feature = "read")]
 pub mod xml;
 

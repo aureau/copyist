@@ -11,9 +11,17 @@ publish = false
 default = ["read"]
 # the MusicXML reader (`musicxml::read`): the one thing here that needs an XML parser
 read = ["dep:roxmltree"]
+# a compressed `.mxl` unpacked by `musicxml::text::text` (its container read with the XML parser)
+mxl = ["dep:zip", "dep:flate2", "dep:roxmltree"]
 
 [dependencies]
 roxmltree = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+# the example `sound_check` hears the compiled MusicXML with it
+readback.workspace = true
 
 [lints]
 workspace = true

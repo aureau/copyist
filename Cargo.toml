@@ -19,6 +19,10 @@ hayro-syntax = { version = "0.9", default-features = false, features = ["std"] }
 # the tests and examples read the compiled MusicXML back with it
 readback = { path = "crates/readback" }
 roxmltree = "0.20"
+# an `.mxl` unpacked (fm-score's feature `mxl`), as Fermata's workspace has them: these build in
+# a wasm worker
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # (optional: the review's types for an app that shares them, `--features serde`)
 serde = { version = "1", features = ["derive"] }
 
