@@ -385,7 +385,8 @@ pub fn write_measure(
     } else {
         ""
     };
-    let start_mark = match (&bar.ending, ending_starts) {
+    let ending_none = mg.is_some_and(|g| g.ending_none);
+    let start_mark = match (&bar.ending, ending_starts && !ending_none) {
         (Some(n), true) => match mg.and_then(|g| g.ending_text.as_deref()) {
             Some(text) => format!(
                 "<ending number=\"{n}\" type=\"start\"{ending_hidden}>{}</ending>",
@@ -635,7 +636,7 @@ pub fn write_measure(
         }
     }
     // an ending closed with a hook where it repeats, open where it does not
-    let end_mark = match (&bar.ending, ending_ends) {
+    let end_mark = match (&bar.ending, ending_ends && !ending_none) {
         (Some(n), true) => {
             let hook = mg
                 .and_then(|g| g.ending_hook)
@@ -1538,7 +1539,15 @@ pub(crate) fn write_note(
             };
             let _ = write!(s, "<accidental{par}>{name}</accidental>");
         }
-        s.push_str(&time_modification(ev));
+        match given.and_then(|g| g.time_modification) {
+            Some((a, n)) => {
+                let _ = write!(
+                    s,
+                    "<time-modification><actual-notes>{a}</actual-notes><normal-notes>{n}</normal-notes></time-modification>"
+                );
+            }
+            None => s.push_str(&time_modification(ev)),
+        }
         let stem = match given.and_then(|g| g.stem) {
             Some(stem) => Some(stem.name()),
             None => der.stem,
@@ -1792,8 +1801,17 @@ pub(crate) fn write_note(
                     if i > 0 {
                         s.push_str("<elision>\u{203F}</elision>");
                     } else {
-                        let syllabic = der.syllabic.get(verse).copied().unwrap_or("single");
-                        let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
+                        let given = given.and_then(|g| g.syllabic.iter().find(|x| x.0 == *verse));
+                        match given {
+                            Some((_, Some(syllabic))) => {
+                                let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
+                            }
+                            Some((_, None)) => {}
+                            None => {
+                                let syllabic = der.syllabic.get(verse).copied().unwrap_or("single");
+                                let _ = write!(s, "<syllabic>{syllabic}</syllabic>");
+                            }
+                        }
                     }
                     let t = t.replace(LYRIC_UNDERSCORE, "_");
                     let _ = write!(s, "<text{lang}>{}</text>", esc(&t));

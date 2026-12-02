@@ -124,7 +124,22 @@ fn fail_score<T>(what: impl Into<String>) -> R<T> {
 ///
 /// What the writer never writes (meta `notes`; the parts' ids, which are `P1`, `P2` ... here) is
 /// not in the score read.
+///
+/// A file the compiler did not write is read by the general front-end (`foreign`) instead:
+/// as far as the model can say it, every measure it cannot closed (`Score::gaps`). Only a text
+/// that is not a partwise score, or whose parts have measures of different counts, is refused.
 pub fn read(text: &str) -> R<Score> {
+    match read_strict(text) {
+        Ok(score) => Ok(score),
+        Err(_) => foreign::read(text),
+    }
+}
+
+#[path = "foreign.rs"]
+mod foreign;
+
+/// The strict reader: a file the compiler wrote, or a refusal.
+fn read_strict(text: &str) -> R<Score> {
     let x = xml::read(text)?;
     let source = Source::scan(text).map_err(|e| ReadError {
         part: None,
@@ -167,6 +182,7 @@ pub fn read(text: &str) -> R<Score> {
     let mut score = r.score;
     let mut source = source;
     source.set_divisions(r.first_div, r.into);
+    source.set_events(r.events);
     score.set_source(source);
     Ok(score)
 }
@@ -307,6 +323,8 @@ struct Reader<'t> {
     /// An ottava line is in the file.
     ottava: bool,
     seq: usize,
+    /// Each note's elements in the text: its `<note>`s, or its `<forward>` ([`Source::event_ranges`]).
+    events: BTreeMap<EventId, Vec<std::ops::Range<u32>>>,
 }
 
 /// A voice's line being read: the tuplets open, the note a chord's next note joins, the value a
@@ -680,6 +698,7 @@ impl<'t> Reader<'t> {
             drum_list: Vec::new(),
             ottava: false,
             seq: 0,
+            events: BTreeMap::new(),
         })
     }
 
@@ -1008,9 +1027,14 @@ impl<'t> Reader<'t> {
                         return fail(pi, bi, format!("a note of another voice in voice {mv}"));
                     }
                     let at = (pi, bi, key, line.len());
+                    let range = it.range.start..it.range.end;
                     if let Some(id) = self.note(at, n, pos, &mut state)? {
+                        self.events.entry(id).or_default().push(range);
                         line.push(Item::Note(id));
                         pos = pos.add(self.score.notes[id].dur);
+                    } else if let Some(head) = state.last {
+                        // (a chord's next note: its head's)
+                        self.events.entry(head).or_default().push(range);
                     }
                 }
                 What::Forward(f) => {
@@ -1026,6 +1050,8 @@ impl<'t> Reader<'t> {
                     ev.dur = d;
                     ev.onset = pos;
                     let id = self.push_note(ev, (pi, bi, key, line.len()));
+                    let range = it.range.start..it.range.end;
+                    self.events.entry(id).or_default().push(range);
                     state.last = None;
                     line.push(Item::Note(id));
                     pos = pos.add(d);
@@ -2522,7 +2548,7 @@ P2.2: d3/4 \\loco e3\n";
     }
 
     #[test]
-    fn a_file_the_compiler_did_not_write_is_refused_naming_the_measure() {
+    fn a_file_the_compiler_did_not_write_is_refused_by_the_strict_reader_naming_the_measure() {
         let (_, _, x) = both(
             "bar 1\nP1: c5/2\nP2.1: c4/2\nP2.2: c3/2\nbar 2\nP1: d5/2\nP2.1: d4/2\nP2.2: d3/2\n",
         );
@@ -2533,7 +2559,7 @@ P2.2: d3/4 \\loco e3\n";
         let end = at + x[at..].find("</type>").unwrap() + "</type>".len();
         let mut odd = x.clone();
         odd.insert_str(end, "<stem>down</stem>");
-        let Err(e) = read(&odd) else {
+        let Err(e) = read_strict(&odd) else {
             panic!("read");
         };
         assert_eq!((e.part, e.bar), (Some(0), Some(1)), "{e}");

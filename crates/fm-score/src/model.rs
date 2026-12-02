@@ -1326,6 +1326,12 @@ pub struct Given {
     pub grace: Option<GraceGiven>,
     /// A grace note drawn at a cue's grace size (`size="grace-cue"`).
     pub grace_cue: bool,
+    /// The `<time-modification>` as the file writes it, where that is not the writer's (the
+    /// ratio of its tuplets in lowest terms): MuseScore's sextuplet is `6:4`.
+    pub time_modification: Option<(u32, u32)>,
+    /// Each verse's syllable's place in its word as the file has it (`<syllabic>`; none where
+    /// the file says none), where the words around it would give another.
+    pub syllabic: Vec<(u32, Option<&'static str>)>,
 }
 
 /// A pedal mark drawn other than the writer draws it: with a line (`line`), and its sign shown
@@ -1409,6 +1415,9 @@ pub struct MeasureGiven {
     pub sounds: Vec<(Q, SoundGiven)>,
     /// A staff hidden or drawn at another size from this bar on.
     pub staves: Vec<(u8, StaffDrawn)>,
+    /// No ending's bracket drawn over the part, though the bar is in one (MuseScore draws an
+    /// ending over the top part alone).
+    pub ending_none: bool,
 }
 
 /// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).

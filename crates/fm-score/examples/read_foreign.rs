@@ -115,7 +115,14 @@ fn main() {
         exit(4);
     }
     let text = match fs::read(&a[1]) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        // (UTF-16, Latin-1 and, with the feature `mxl`, a zipped .mxl, as the app reads them)
+        Ok(b) => match fm_score::musicxml::text::text(&b) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = fs::write(out.join("refused.txt"), format!("unreadable file: {e}"));
+                exit(2);
+            }
+        },
         Err(e) => {
             let _ = fs::write(out.join("refused.txt"), format!("unreadable file: {e}"));
             exit(2);
