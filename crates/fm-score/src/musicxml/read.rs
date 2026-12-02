@@ -528,6 +528,7 @@ fn tempo_of(d: &xml::Direction) -> Option<Tempo> {
                     beat_unit,
                     dots,
                     per_minute,
+                    ..
                 } => {
                     let per = per_minute.parse::<f64>().ok()?;
                     shown = Some((base_of(beat_unit), *dots == 1, per));
@@ -1084,6 +1085,7 @@ impl<'t> Reader<'t> {
                 What::Print(_) | What::Barline(_) | What::Backup(_) => {
                     return fail(pi, bi, "a frame's element inside a voice");
                 }
+                _ => return fail(pi, bi, "an element the reader does not read"),
             }
         }
         if !state.tuplets.is_empty() {
@@ -1123,7 +1125,7 @@ impl<'t> Reader<'t> {
                 [xml::Dynamic::Other(m)] => DirKind::Dynamic(m.clone()),
                 _ => return bad(),
             },
-            [[DirMark::Wedge { kind, number }]] => {
+            [[DirMark::Wedge { kind, number, .. }]] => {
                 let k: &'static str = match *kind {
                     "crescendo" => "crescendo",
                     "diminuendo" => "diminuendo",
@@ -1269,7 +1271,7 @@ impl<'t> Reader<'t> {
             // the chord's note's own fingering, string and fret
             for t in technical {
                 match t {
-                    Technical::Fingering(f) => {
+                    Technical::Fingering { text: f, .. } => {
                         let Ok(f) = f.parse::<u8>() else {
                             return fail(pi, bi, format!("the fingering {f:?}"));
                         };
@@ -1314,6 +1316,7 @@ impl<'t> Reader<'t> {
                 None,
                 xml::Sounding::Rest {
                     measure: Some(true),
+                    ..
                 },
             ) => Kind::BarRest,
             (None, _) if !print => Kind::Space,
@@ -1360,7 +1363,7 @@ impl<'t> Reader<'t> {
             for item in &no.items {
                 match item {
                     Notation::Tied { .. } | Notation::Technical(_) => {}
-                    Notation::Slur { kind, number } => match *kind {
+                    Notation::Slur { kind, number, .. } => match *kind {
                         "start" | "stop" => {
                             lines.push((Line::Slur, *kind == "start", number.unwrap_or(1)))
                         }
@@ -1386,7 +1389,7 @@ impl<'t> Reader<'t> {
                         lines.push((Line::Glissando, *kind == "start", number.unwrap_or(1)));
                     }
                     Notation::Articulations(a) => {
-                        arts.extend(a.iter().map(|a| (*a).to_owned()));
+                        arts.extend(a.iter().map(|a| a.name.to_owned()));
                     }
                     Notation::Ornaments(os) => {
                         let mut trill = false;
@@ -1418,10 +1421,14 @@ impl<'t> Reader<'t> {
                                     ));
                                 }
                                 Ornament::Mark(m) => {
-                                    trill = *m == "trill-mark";
-                                    arts.push((*m).to_owned());
+                                    trill = m.name == "trill-mark";
+                                    arts.push(m.name.to_owned());
                                 }
-                                Ornament::AccidentalMark { placement, value } => {
+                                Ornament::AccidentalMark(xml::AccidentalMark {
+                                    placement,
+                                    value,
+                                    ..
+                                }) => {
                                     trill = false;
                                     let place = placement.unwrap_or("above");
                                     let mark = format!("accidental-mark:{place}:{value}");
@@ -1441,7 +1448,8 @@ impl<'t> Reader<'t> {
                             arts.push(format!("fermata:{kind}:{shape}"));
                         }
                     }
-                    Notation::Arpeggiate => arts.push("arpeggiate".into()),
+                    Notation::Arpeggiate { .. } => arts.push("arpeggiate".into()),
+                    _ => return fail(pi, bi, "a notation the reader does not read"),
                 }
             }
         }
@@ -1450,13 +1458,13 @@ impl<'t> Reader<'t> {
         }
         for t in &technical {
             match t {
-                Technical::Fingering(f) => {
+                Technical::Fingering { text: f, .. } => {
                     let Ok(f) = f.parse::<u8>() else {
                         return fail(pi, bi, format!("the fingering {f:?}"));
                     };
                     ev.fingers.push(f);
                 }
-                Technical::Mark(m) => arts.push((*m).to_owned()),
+                Technical::Mark(m) => arts.push(m.name.to_owned()),
                 Technical::Harmonic {
                     kind: Some("natural"),
                     ..
@@ -1468,6 +1476,7 @@ impl<'t> Reader<'t> {
                 Technical::String(s) => arts.push(format!("string:{s}")),
                 Technical::Fret(f) => arts.push(format!("fret:{f}")),
                 Technical::Harmonic { .. } => return fail(pi, bi, "a harmonic"),
+                _ => return fail(pi, bi, "a technical mark the reader does not read"),
             }
         }
         ev.articulations = arts;
