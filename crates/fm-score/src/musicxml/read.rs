@@ -1,7 +1,7 @@
 //! The compiler's own MusicXML read back into a score: the inverse of [`crate::musicxml::write`],
 //! element by element (round 1 of `docs/design/score-model.md`, section 4).
 //!
-//! [`read`] takes the file as typed data ([`super::xml::read`]) and cut into its pieces
+//! [`read`] takes the file as typed data ([`super::xml::read_lenient`], with no gap) and cut into its pieces
 //! ([`Source::scan`]), then makes the said layer of the model from it: the header's metadata and
 //! parts; the first bar's keys, times, clefs and tempo as the score's header, the later ones as
 //! the bars' frames; each part's measures voice by voice (a `<backup>` ends a voice, `<voice>`
@@ -140,7 +140,7 @@ mod foreign;
 
 /// The strict reader: a file the compiler wrote, or a refusal.
 fn read_strict(text: &str) -> R<Score> {
-    let x = xml::read(text)?;
+    let x = whole(text)?;
     let source = Source::scan(text).map_err(|e| ReadError {
         part: None,
         bar: None,
@@ -186,6 +186,38 @@ fn read_strict(text: &str) -> R<Score> {
     source.set_programs_stated(r.programs);
     score.set_source(source);
     Ok(score)
+}
+
+/// The file as typed data, read by the one XML layer both readers share ([`xml::read_lenient`]):
+/// a gap it records (in the header or in a measure) or an element of a measure it has no word
+/// for refuses the file. What else it takes that the compiler never writes (a layout attribute,
+/// a value of MusicXML's larger sets) is refused where each measure is written again
+/// ([`Reader::check`]). The typed data is what the strict layer ([`xml::read`]) gives wherever
+/// that reads the file.
+fn whole(text: &str) -> R<xml::XScore> {
+    let x = xml::read_lenient(text)?;
+    let refuse = |part, bar, g: &xml::Gap| ReadError {
+        part,
+        bar,
+        what: format!("{}: {}", g.path, g.what),
+    };
+    if let Some(g) = x.header.gaps.first() {
+        return Err(refuse(None, None, g));
+    }
+    for (pi, p) in x.parts.iter().enumerate() {
+        for (bi, m) in p.measures.iter().enumerate() {
+            if let Some(g) = m.gaps.first() {
+                return Err(refuse(Some(pi), Some(bi), g));
+            }
+            if let Some(name) = m.items.iter().find_map(|i| match &i.what {
+                What::Unknown(name) => Some(name),
+                _ => None,
+            }) {
+                return fail(pi, bi, format!("element {name}"));
+            }
+        }
+    }
+    Ok(x)
 }
 
 /// What the file shows of a note that the model derives, or only the file's writing says:
