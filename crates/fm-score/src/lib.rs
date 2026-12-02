@@ -15,6 +15,7 @@ pub mod ops;
 mod q;
 pub mod refusal;
 pub mod said;
+pub mod sound;
 mod tables;
 
 pub use q::{gcd, lcm, Q};
