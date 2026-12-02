@@ -886,7 +886,9 @@ pub fn write_measure(
     {
         Some(k) => {
             let once = mg.is_some_and(|g| g.fermata_once);
-            let fs: String = barline_fermatas(k, if once { 1 } else { p.staves })
+            let drawn = mg.and_then(|g| g.fermatas_drawn.clone());
+            let fs: String = drawn
+                .unwrap_or_else(|| barline_fermatas(k, if once { 1 } else { p.staves }))
                 .iter()
                 .map(|k| format!("<fermata type=\"{k}\"/>"))
                 .collect();
@@ -1836,6 +1838,10 @@ fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) ->
             }
             let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
         }
+        // (an empty text after it, the file's)
+        if given.is_some_and(|g| g.empty_texts.contains(verse)) {
+            let _ = write!(s, "<text{lang}></text>");
+        }
         match given.and_then(|g| g.extends.iter().find(|x| x.0 == *verse)) {
             Some((_, Some(""))) => s.push_str("<extend/>"),
             Some((_, Some(t))) => {
@@ -2028,10 +2034,20 @@ pub(crate) fn write_note(
         let start_given = tie_given(doc, n, *written, true).filter(|_| tie_start);
         // (a cue note does not sound, so it has the tie's curve and not its sound; nor a tie
         // whose file leaves its sound out)
-        if tie_stop && !silent && !stop_given.is_some_and(|g| g.tie_unsounded.1) {
+        let lone_unsounded = given.is_some_and(|g| g.lone_ties_unsounded);
+        let (lone_start, lone_stop) = written.map_or((false, false), |p| (p.tie_open, p.tie_end));
+        if tie_stop
+            && !silent
+            && !stop_given.is_some_and(|g| g.tie_unsounded.1)
+            && !(lone_stop && lone_unsounded)
+        {
             s.push_str("<tie type=\"stop\"/>");
         }
-        if tie_start && !silent && !start_given.is_some_and(|g| g.tie_unsounded.0) {
+        if tie_start
+            && !silent
+            && !start_given.is_some_and(|g| g.tie_unsounded.0)
+            && !(lone_start && lone_unsounded)
+        {
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's

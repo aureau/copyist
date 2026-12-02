@@ -1502,6 +1502,13 @@ pub struct Given {
     /// Each verse's syllable's spaces after its text, which draw nothing (`.fmn` keeps none at
     /// a line's end).
     pub blanks: Vec<(u32, Vec<Blank>)>,
+    /// The verses whose syllable the file ends with an empty `<text/>` of no elision, which
+    /// draws nothing (as Finale ends a syllable it breaks the line after: `Schmer\n`, then
+    /// `<text/>`).
+    pub empty_texts: Vec<u32>,
+    /// Its ties' ends alone (`~:open`, `~:end`) drawn without their sound (`<tied>` and no
+    /// `<tie>`), as Finale writes a curve before a repeat.
+    pub lone_ties_unsounded: bool,
     /// Its marks sound but are not drawn: every `<notations>` of its elements is
     /// `print-object="no"` (a staccato or an arpeggio for playback only).
     pub notations_hidden: bool,
@@ -1730,6 +1737,10 @@ pub struct MeasureGiven {
     /// The fermata over the bar's end barline (`BarFrame::fermata`) not drawn over this part's
     /// barline: the file draws it over some parts only.
     pub fermata_unwritten: bool,
+    /// The fermatas over the bar's end barline as the file draws them, staff by staff, where
+    /// the writer would draw others: two upright where it draws the lower inverted, or one
+    /// part's inverted where the bar's (`BarFrame::fermata`) is upright.
+    pub fermatas_drawn: Option<Vec<&'static str>>,
     /// Barlines drawn inside the bar (MusicXML's `<barline location="middle">`, a dotted line
     /// between a bar's halves): where (quarters from the bar's start), on which staff (after
     /// the note of its first voice there that ends where it stands), and its style.

@@ -221,6 +221,10 @@ struct PFrame {
     fermata_once: bool,
     /// No fermata over this part's barline where another part's has one.
     fermata_unwritten: bool,
+    /// Its fermatas, staff by staff, where the writer would draw others (a given); and as
+    /// the file draws them, where the writer draws them so.
+    fermatas_drawn: Option<Vec<&'static str>>,
+    fermata_kinds: Vec<&'static str>,
     /// Barlines inside the bar: where, on which staff, of what style.
     middle: Vec<(Q, u8, &'static str)>,
     /// (number, printed text, hidden)
@@ -1215,12 +1219,24 @@ impl Foreign {
                 kinds.len() == b.fermatas.len()
                     && (kinds == crate::musicxml::barline_fermatas(k, staves) || kinds == [*k])
             });
-            match (b.location.unwrap_or("right"), said) {
-                ("right", Some(k)) => {
+            // (plain fermatas, one a staff at most, drawn otherwise than the writer draws
+            // them: the first's kind the bar's, how they are drawn a given)
+            let drawn = (kinds.len() == b.fermatas.len() && kinds.len() <= staves as usize)
+                .then(|| kinds.first().copied())
+                .flatten();
+            match (b.location.unwrap_or("right"), said, drawn) {
+                ("right", Some(k), _) => {
                     f.fermata = Some(k);
                     f.fermata_once = staves > 1 && kinds.len() == 1;
                 }
+                ("right", None, Some(k)) => {
+                    f.fermata = Some(k);
+                    f.fermatas_drawn = Some(kinds.clone());
+                }
                 _ => self.gap(pi, bi, BARLINE_FERMATA),
+            }
+            if f.fermata.is_some() && f.fermatas_drawn.is_none() {
+                f.fermata_kinds = kinds;
             }
         }
         if b.segno.is_some() || b.coda.is_some() {
@@ -2384,10 +2400,17 @@ impl Foreign {
                 given.hidden_lyrics.push(verse);
             }
             file.syllabic.push((verse, first.syllabic));
+            // (an empty text after the syllable, of no elision, draws nothing: a given)
+            let mut syllables = &l.syllables[..];
+            if let [before @ .., last] = syllables {
+                if !before.is_empty() && last.text.is_empty() && last.elision.is_none() {
+                    given.empty_texts.push(verse);
+                    syllables = before;
+                }
+            }
             file.extends
                 .push((verse, l.extend.then(|| l.extend_type.unwrap_or(""))));
-            let text: Vec<String> = l
-                .syllables
+            let text: Vec<String> = syllables
                 .iter()
                 .map(|s| s.text.replace('_', LYRIC_UNDERSCORE))
                 .collect();
@@ -3353,9 +3376,14 @@ impl Foreign {
                     self.frames[pi][bi].fermata_unwritten = f.is_none();
                 }
             } else {
+                // (of two kinds: the first part's drawing it the bar's, each other kind as
+                // the part draws it, a given)
+                frame.fermata = Some(drawn[0]);
                 for (pi, f) in fermatas.iter().enumerate() {
-                    if f.is_some() {
-                        self.gap(pi, bi, BARLINE_FERMATA);
+                    let pf = &mut self.frames[pi][bi];
+                    pf.fermata_unwritten = f.is_none();
+                    if f.is_some_and(|k| k != drawn[0]) && pf.fermatas_drawn.is_none() {
+                        pf.fermatas_drawn = Some(std::mem::take(&mut pf.fermata_kinds));
                     }
                 }
             }
@@ -3535,6 +3563,7 @@ impl Foreign {
                 }
                 g.fermata_once = f.fermata_once && frame.fermata.is_some();
                 g.fermata_unwritten = f.fermata_unwritten;
+                g.fermatas_drawn = f.fermatas_drawn.clone().filter(|_| frame.fermata.is_some());
                 g.middle_barlines = f.middle.clone();
                 g.decimal_lengths = f.decimals;
                 g.divisions_after = f.leave;
@@ -4694,8 +4723,21 @@ impl Foreign {
         // curve) and no other tie of its pitch could be read as reaching it or from it; else a
         // gap
         let alone = {
+            // (drawn plain: its curve, with its sound or without)
             let plain = |t: &TieEnd| {
-                self.tie_drawn.get(&(t.note, t.sounding, t.start)) == Some(&SpanGiven::default())
+                self.tie_drawn
+                    .get(&(t.note, t.sounding, t.start))
+                    .is_some_and(|g| {
+                        SpanGiven {
+                            tie_unsounded: (false, false),
+                            ..*g
+                        } == SpanGiven::default()
+                    })
+            };
+            let unsounded = |t: &TieEnd| {
+                self.tie_drawn
+                    .get(&(t.note, t.sounding, t.start))
+                    .is_some_and(|g| g.tie_unsounded.0)
             };
             let le = |x: (usize, Q), y: (usize, Q)| x.0 < y.0 || (x.0 == y.0 && x.1.le(y.1));
             let on = |t: &TieEnd| (t.when.bar, t.when.at);
@@ -4729,8 +4771,23 @@ impl Foreign {
                 .enumerate()
                 .map(|(i, a)| !used[i] && start_alone(a))
                 .collect();
-            (stops_alone, starts_alone)
+            // (the notes whose lone ends are drawn without their sound)
+            let mut quiet: Vec<EventId> = Vec::new();
+            for (zi, ok) in &stops_alone {
+                if *ok && unsounded(&stops[*zi]) {
+                    quiet.push(stops[*zi].note);
+                }
+            }
+            for (i, a) in starts.iter().enumerate() {
+                if starts_alone[i] && unsounded(a) {
+                    quiet.push(a.note);
+                }
+            }
+            (stops_alone, starts_alone, quiet)
         };
+        for n in &alone.2 {
+            self.score.given.entry(*n).or_default().lone_ties_unsounded = true;
+        }
         for (zi, ok) in alone.0 {
             let z = &stops[zi];
             if !ok {
@@ -5126,6 +5183,8 @@ impl Foreign {
                 && g.extends.is_empty()
                 && g.cents.iter().all(Option::is_none)
                 && g.blanks.is_empty()
+                && g.empty_texts.is_empty()
+                && !g.lone_ties_unsounded
                 && !g.notations_hidden
                 && !g.rest_hidden
                 && g.duration.is_none()
@@ -5634,11 +5693,39 @@ mod tests {
             1,
             "{anew}"
         );
+        // (two kinds of it: the first part's the bar's, the other's as drawn a given; two
+        // upright over a part of two staves, where the writer draws the lower inverted: given)
         let down = "<fermata type=\"inverted\"/>";
         let x = file_parts(&[&[&bar(up)], &[&bar(down)]]);
-        let (_, c) = read_checked(&x);
-        assert_eq!(c.len(), 2, "{c:?}");
-        assert_eq!(c[0].3, BARLINE_FERMATA);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.bars[0].fermata, Some("upright"));
+        assert_eq!(g(&s, 1).fermatas_drawn, Some(vec!["inverted"]));
+        s.set_anew(0, 0);
+        s.set_anew(1, 0);
+        let anew = splice::write(&s).unwrap();
+        assert_eq!(
+            (anew.matches(up).count(), anew.matches(down).count()),
+            (1, 1),
+            "{anew}"
+        );
+        let two = |f: &str| {
+            format!(
+                "<attributes><staves>2</staves><clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>{}<barline location=\"right\">{f}</barline>",
+                whole('C')
+            )
+        };
+        let x = file(&[&two(&format!("{up}{up}"))]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(g(&s, 0).fermatas_drawn, Some(vec!["upright", "upright"]));
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        assert_eq!(
+            (anew.matches(up).count(), anew.matches(down).count()),
+            (2, 0),
+            "{anew}"
+        );
     }
 
     #[test]
@@ -6195,6 +6282,21 @@ mod tests {
         let w = splice::write(&s).expect("written");
         assert_eq!(w.matches(start).count(), 1, "{w}");
         assert_eq!(w.matches("<tied type=\"stop\"/>").count(), 1, "{w}");
+        // (its curve alone, no sound, as Finale draws one before a repeat: given)
+        let x = file(&[&note('B', 4, 8, "whole", &tied("start"))]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert!(s.given[&0].lone_ties_unsounded);
+        s.set_anew(0, 0);
+        let w = splice::write(&s).expect("written");
+        assert_eq!(
+            (
+                w.matches(start).count(),
+                w.matches("<tied type=\"start\"/>").count()
+            ),
+            (0, 1),
+            "{w}"
+        );
         // (E4 from bar 1, E4 into bar 4: as written, a tie)
         let x = file(&[
             &note('E', 4, 8, "whole", &format!("{start}{}", tied("start"))),
@@ -6374,6 +6476,22 @@ mod tests {
             "<text>Schmer
 </text>"
         ));
+        // (a line break, then an empty text: Finale's; both given)
+        let x = file(&[&note(
+            'C',
+            4,
+            8,
+            "whole",
+            &lyric("Schmer\n").replace("</text>", "</text><text/>"),
+        )]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer");
+        assert_eq!(s.given[&0].empty_texts, vec![1]);
+        s.set_anew(0, 0);
+        assert!(splice::write(&s)
+            .unwrap()
+            .contains("<text>Schmer\n</text><text></text>"));
         // (a line break alone: a gap)
         let x = file(&[&note(
             'C',
