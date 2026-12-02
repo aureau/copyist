@@ -546,7 +546,9 @@ impl Joins {
         let mut left_starts: Vec<EventId> = Vec::new();
         let mut left_stops: Vec<EventId> = Vec::new();
         let mut by_time: Vec<EventId> = self.here_notes.keys().copied().collect();
-        by_time.sort_by(|a, b| order(s, &self.here_notes[a], &self.here_notes[b]));
+        crate::sort_stable(&mut by_time, |a, b| {
+            order(s, &self.here_notes[a], &self.here_notes[b])
+        });
         // within the bar: a stop closes the latest start before it
         let mut pairs: Vec<(EventId, EventId)> = Vec::new();
         for &n in &by_time {
@@ -755,7 +757,9 @@ impl Joins {
             .copied()
             .filter(|m| !used.contains(m))
             .collect();
-        marks.sort_by(|a, b| order(s, &self.here_marks[a], &self.here_marks[b]));
+        crate::sort_stable(&mut marks, |a, b| {
+            order(s, &self.here_marks[a], &self.here_marks[b])
+        });
         let mut left_opens: Vec<MarkId> = Vec::new();
         let mut left_closes: Vec<MarkId> = Vec::new();
         for &m in &marks {
@@ -828,8 +832,12 @@ impl Joins {
             }
         }
         // what is left pairs in the bar, an opening with the closing after it
-        left_opens.sort_by(|a, b| order(s, &self.here_marks[a], &self.here_marks[b]));
-        left_closes.sort_by(|a, b| order(s, &self.here_marks[a], &self.here_marks[b]));
+        crate::sort_stable(&mut left_opens, |a, b| {
+            order(s, &self.here_marks[a], &self.here_marks[b])
+        });
+        crate::sort_stable(&mut left_closes, |a, b| {
+            order(s, &self.here_marks[a], &self.here_marks[b])
+        });
         while let Some(&a) = left_opens.first() {
             let at = &self.here_marks[&a];
             let after =
@@ -1031,7 +1039,12 @@ fn lyrics(
                     after_last += 1;
                 }
                 _ => {
-                    let (text, cont) = lyric_text(tok);
+                    let (mut text, cont) = lyric_text(tok);
+                    // (`ser,_`: its extender drawn over the notes after it that take no token)
+                    let extend = text.len() > 1 && text.ends_with('_');
+                    if extend {
+                        text.pop();
+                    }
                     if text.is_empty() {
                         let said = format!("bar {number}: a lyric token {tok:?} has no letters");
                         return Err(refused(Refused::Syllable, said).bar(number).note(n));
@@ -1041,7 +1054,7 @@ fn lyrics(
                         Syllable {
                             text: straight_apostrophes(&text),
                             continues: cont,
-                            extend: false,
+                            extend,
                             lang: lang.clone(),
                         },
                     );

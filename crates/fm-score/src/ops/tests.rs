@@ -973,6 +973,49 @@ fn a_staff_replaced_keeps_what_it_says_again() {
 }
 
 #[test]
+fn a_lyric_token_ending_in_an_underscore_draws_its_extender() {
+    // (`la_`: the extender is drawn over the notes after it that take no token, as the
+    // compiler reads it)
+    let text = format!(
+        "{HEAD}bar 1
+V: c5/4 d5
+V lyrics: la li
+"
+    );
+    let hand = format!(
+        "{HEAD}bar 1
+V: c5/4 d5
+V lyrics: la_ li
+"
+    );
+    let mut s = compiled(&text);
+    let mut e = s.edit();
+    let fmn = "V: c5/4 d5
+V lyrics: la_ li
+"
+    .to_owned();
+    e.apply(Op::ReplaceVoices {
+        bar: 0,
+        staff: voice(e.score()),
+        fmn,
+    })
+    .unwrap();
+    let sung: Vec<(String, bool)> = e
+        .score()
+        .notes
+        .iter()
+        .filter_map(|n| n.lyrics.get(&1))
+        .map(|l| (l.text.clone(), l.extend))
+        .collect();
+    assert_eq!(
+        sung,
+        vec![("la".to_owned(), true), ("li".to_owned(), false)]
+    );
+    e.commit().unwrap();
+    assert_eq!(said::dump(&s), said::dump(&compiled(&hand)));
+}
+
+#[test]
 fn a_staff_replaced_ties_out_and_rests() {
     let text = format!(
         "{HEAD}bar 1\nV: c5/4 d5\nbar 2\nV: d5/2\nbar 3\nV: e5/4 \\< f5\nbar 4\nV: g5/2 \\!\n"
