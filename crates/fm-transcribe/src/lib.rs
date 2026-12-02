@@ -84,3 +84,99 @@ pub(crate) fn refused(r: Refusal) -> anyhow::Error {
     }
     e
 }
+
+/// `compile`'s refusals: the words as they always were, `{}` and `{:#}`, and the typed
+/// [`Refusal`] got back from the error. (`compile_text` is `compile` unrecorded: the texts here
+/// are no frozen test's, and `tools/same` compares the tests' records.)
+#[cfg(test)]
+mod refused_tests {
+    use crate::compile_text as compile;
+    use fm_score::refusal::{Fill, Hairpin, Kind, Refusal, Syntax, Tie};
+
+    const HEAD: &str = "part V \"Voice\" voice\npart P \"Piano\" piano\n\nkey 0 major\ntime 4/4\nclef V treble\nclef P.1 treble\nclef P.2 bass\n";
+
+    fn refused(body: &str) -> anyhow::Error {
+        match compile(&format!("{HEAD}{body}")) {
+            Ok(_) => panic!("compiles: {body}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn the_syntax_with_its_line() {
+        let e = refused("bar 1\nV: x4/4\n");
+        let said = "\"x4\" is not a pitch (a pitch is like bf4, fs5, c4)";
+        assert_eq!(e.to_string(), "line 10: V: x4/4");
+        assert_eq!(format!("{e:#}"), format!("line 10: V: x4/4: {said}"));
+        let r = e.downcast_ref::<Refusal>().expect("a refusal");
+        assert_eq!(r.kind, Kind::Syntax(Syntax::Pitch));
+        assert_eq!(r.line, Some(10));
+        assert_eq!(r.to_string(), said);
+        // (the chain: the line's context, then the refusal)
+        let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
+        assert_eq!(chain, ["line 10: V: x4/4", said]);
+    }
+
+    #[test]
+    fn two_contexts() {
+        let e = refused("bar x\n");
+        assert_eq!(e.to_string(), "line 9: bar x");
+        let said = "line 9: bar x: bar number: invalid digit found in string";
+        assert_eq!(format!("{e:#}"), said);
+        let r = e.downcast_ref::<Refusal>().expect("a refusal");
+        assert_eq!(r.kind, Kind::Syntax(Syntax::Number));
+        assert_eq!(r.sentence(), "invalid digit found in string");
+    }
+
+    #[test]
+    fn the_fill() {
+        let e = refused("bar 0 pickup\nV: c5/2\nP.1: c4/4\nP.2: c3/4\n");
+        let said = "bar 0: V.1/1 lasts 2 quarter(s), other voices 1 quarter(s)";
+        assert_eq!(e.to_string(), said);
+        assert_eq!(format!("{e:#}"), said);
+        let r = e.downcast_ref::<Refusal>().expect("a refusal");
+        let Kind::Fill(Fill::Voice { fill, odd: true }) = &r.kind else {
+            panic!("{:?}", r.kind);
+        };
+        assert_eq!(fill.voice, ("V".to_owned(), 1, 1));
+        assert_eq!(
+            (fill.has, fill.wants),
+            (crate::Q::new(2, 1), crate::Q::new(1, 1))
+        );
+        assert_eq!(r.bar, Some(0));
+    }
+
+    #[test]
+    fn a_tie_and_a_hairpin() {
+        let e = refused(
+            "bar 1\nV: c5/1~\nP.1: c4/1\nP.2: c3/1\nbar 2\nV: d5/1\nP.1: c4/1\nP.2: c3/1\n",
+        );
+        let said = "bar 2, line 14: the tie from bar 1 wants c5 next, and this note is d5";
+        assert_eq!(
+            (e.to_string(), format!("{e:#}")),
+            (said.into(), said.into())
+        );
+        let r = e.downcast_ref::<Refusal>().expect("a refusal");
+        let kind = Tie::WantsPitch {
+            from_bar: 1,
+            wants: ('C', 0, 5),
+            found: vec![('D', 0, 5)],
+        };
+        assert_eq!(r.kind, Kind::Tie(kind));
+        assert_eq!((r.bar, r.line), (Some(2), Some(14)));
+
+        let e = refused("bar 1\nV: c5/1\nP.1: \\< c4/1\nP.2: c3/1\n");
+        let said = "a hairpin on P.1 from bar 1 is never closed (\\!)";
+        assert_eq!(
+            (e.to_string(), format!("{e:#}")),
+            (said.into(), said.into())
+        );
+        let r = e.downcast_ref::<Refusal>().expect("a refusal");
+        let kind = Hairpin::NeverClosed {
+            staff: ("P".to_owned(), 1),
+            number: 1,
+            from_bar: 1,
+        };
+        assert_eq!(r.kind, Kind::Hairpin(kind));
+    }
+}

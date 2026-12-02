@@ -71,8 +71,6 @@ pub enum Kind {
     Print(Print),
     /// What should not happen: a fault of the program, not of the text.
     Internal,
-    /// Not yet given a kind of its own.
-    Other,
 }
 
 /// The text's syntax, by what was being read.
@@ -328,10 +326,6 @@ impl Refusal {
         }))
     }
 
-    pub(crate) fn other(said: impl Into<String>) -> Refusal {
-        Refusal::new(Kind::Other, said)
-    }
-
     /// With the bar it names.
     pub fn bar(mut self, bar: i64) -> Refusal {
         self.bar = Some(bar);
@@ -438,27 +432,14 @@ impl<T, E: Into<Refusal>> Within<T> for std::result::Result<T, E> {
 
 impl From<std::num::ParseIntError> for Refusal {
     fn from(e: std::num::ParseIntError) -> Refusal {
-        Refusal::other(e.to_string())
+        Refusal::new(Kind::Syntax(Syntax::Number), e.to_string())
     }
 }
 
 impl From<std::num::ParseFloatError> for Refusal {
     fn from(e: std::num::ParseFloatError) -> Refusal {
-        Refusal::other(e.to_string())
+        Refusal::new(Kind::Syntax(Syntax::Number), e.to_string())
     }
-}
-
-/// `anyhow::anyhow!`'s like: a refusal not yet given a kind.
-macro_rules! anyhow {
-    ($msg:literal $(,)?) => {
-        $crate::refusal::Refusal::other(format!($msg))
-    };
-    ($fmt:literal, $($arg:tt)*) => {
-        $crate::refusal::Refusal::other(format!($fmt, $($arg)*))
-    };
-    ($e:expr $(,)?) => {
-        $crate::refusal::Refusal::other(($e).to_string())
-    };
 }
 
 /// A refusal of a kind, its sentence made as `format!` makes one.
@@ -468,11 +449,243 @@ macro_rules! refuse {
     };
 }
 
-/// `anyhow::bail!`'s like.
-macro_rules! bail {
-    ($($t:tt)*) => {
-        return Err($crate::refusal::anyhow!($($t)*))
-    };
-}
+pub(crate) use refuse;
 
-pub(crate) use {anyhow, bail, refuse};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fmn;
+    use crate::Q;
+
+    /// A voice and a piano; the bars start on line 9.
+    const HEAD: &str = "part V \"Voice\" voice\npart P \"Piano\" piano\n\nkey 0 major\ntime 4/4\nclef V treble\nclef P.1 treble\nclef P.2 bass\n";
+
+    /// The refusal of a text of `HEAD` and `body`.
+    fn refused(body: &str) -> Refusal {
+        match fmn::parse(&format!("{HEAD}{body}")) {
+            Ok(_) => panic!("compiles: {body}"),
+            Err(r) => r,
+        }
+    }
+
+    fn v() -> VoiceKey {
+        ("V".to_owned(), 1, 1)
+    }
+
+    #[test]
+    fn the_syntax() {
+        let r = refused("bar 1\nV: x4/4\n");
+        assert_eq!(r.kind, Kind::Syntax(Syntax::Pitch));
+        assert_eq!(r.line, Some(10));
+        let said = "\"x4\" is not a pitch (a pitch is like bf4, fs5, c4)";
+        assert_eq!(r.sentence(), said);
+        assert_eq!(r.to_string(), "line 10: V: x4/4");
+        assert_eq!(format!("{r:#}"), format!("line 10: V: x4/4: {said}"));
+
+        let r = refused("bar 1\nQ: c4/4\n");
+        let id = "Q".to_owned();
+        assert_eq!(r.kind, Kind::Syntax(Syntax::UnknownPart { id }));
+        let said = "line 10: Q: c4/4: no part \"Q\" (declare it with `part Q \"Name\" ...`)";
+        assert_eq!(format!("{r:#}"), said);
+
+        // a context inside the line's: what was being read
+        let r = refused("bar x\n");
+        assert_eq!(r.kind, Kind::Syntax(Syntax::Number));
+        assert_eq!(r.line, Some(9));
+        assert_eq!(r.context(), ["bar number", "line 9: bar x"]);
+        let said = "line 9: bar x: bar number: invalid digit found in string";
+        assert_eq!(format!("{r:#}"), said);
+        assert_eq!(r.to_string(), "line 9: bar x");
+    }
+
+    #[test]
+    fn the_fill() {
+        let r = refused("bar 1\nV: c5/2\nP.1: c4/1\nP.2: c3/1\n");
+        let fill = VoiceFill {
+            voice: v(),
+            has: Q::new(2, 1),
+            wants: Q::new(4, 1),
+        };
+        let odd = false;
+        assert_eq!(r.kind, Kind::Fill(Fill::Voice { fill, odd }));
+        assert_eq!(
+            (r.bar, r.voice.clone(), r.line),
+            (Some(1), Some(v()), Some(9))
+        );
+        let said = "bar 1 (line 9): V.1/1 lasts 2 quarter(s), the bar 4 quarter(s) (4/4); a pickup bar says `bar 0 pickup`";
+        assert_eq!(format!("{r:#}"), said);
+        assert_eq!(r.to_string(), said);
+
+        let r = refused("bar 0 pickup\nV: c5/2\nP.1: c4/4\nP.2: c3/4\n");
+        let fill = VoiceFill {
+            voice: v(),
+            has: Q::new(2, 1),
+            wants: Q::new(1, 1),
+        };
+        let odd = true;
+        assert_eq!(r.kind, Kind::Fill(Fill::Voice { fill, odd }));
+        let said = "bar 0: V.1/1 lasts 2 quarter(s), other voices 1 quarter(s)";
+        assert_eq!(r.to_string(), said);
+    }
+
+    #[test]
+    fn ties() {
+        let r = refused(
+            "bar 1\nV: c5/1~\nP.1: c4/1\nP.2: c3/1\nbar 2\nV: d5/1\nP.1: c4/1\nP.2: c3/1\n",
+        );
+        let kind = Tie::WantsPitch {
+            from_bar: 1,
+            wants: ('C', 0, 5),
+            found: vec![('D', 0, 5)],
+        };
+        assert_eq!(r.kind, Kind::Tie(kind));
+        assert_eq!(
+            (r.bar, r.voice.clone(), r.line),
+            (Some(2), Some(v()), Some(14))
+        );
+        assert!(r.note.is_some());
+        let said = "bar 2, line 14: the tie from bar 1 wants c5 next, and this note is d5";
+        assert_eq!(r.to_string(), said);
+
+        let r = refused("bar 1\nV: c5/1~\nP.1: c4/1\nP.2: c3/1\n");
+        let kind = Tie::NeverLands {
+            pitch: ('C', 0, 5),
+            from_bar: 1,
+            held: false,
+        };
+        assert_eq!(r.kind, Kind::Tie(kind));
+        assert_eq!((r.bar, r.voice.clone()), (Some(1), Some(v())));
+        assert_eq!(r.to_string(), "a tie on c5 in V.1/1 from bar 1 never lands");
+    }
+
+    #[test]
+    fn slurs() {
+        let r = refused("bar 1\nV: c5/1)\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::Slur(Slur::EndsNeverBegan));
+        assert_eq!(
+            (r.bar, r.voice.clone(), r.line),
+            (Some(1), Some(v()), Some(10))
+        );
+        assert_eq!(
+            r.to_string(),
+            "bar 1, line 10: a slur ends that never began"
+        );
+
+        let r = refused("bar 1\nV: c5/1(\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::Slur(Slur::NeverEnds { from_bar: 1 }));
+        assert_eq!(r.voice, Some(v()));
+        assert_eq!(r.to_string(), "a slur in V.1/1 from bar 1 never ends");
+    }
+
+    #[test]
+    fn hairpins() {
+        let r = refused("bar 1\nV: c5/1\nP.1: \\< c4/1\nP.2: c3/1\n");
+        let kind = Hairpin::NeverClosed {
+            staff: ("P".to_owned(), 1),
+            number: 1,
+            from_bar: 1,
+        };
+        assert_eq!(r.kind, Kind::Hairpin(kind));
+        assert_eq!(r.bar, Some(1));
+        assert_eq!(
+            r.to_string(),
+            "a hairpin on P.1 from bar 1 is never closed (\\!)"
+        );
+
+        let r = refused("bar 1\nV: c5/1\nP.1: \\!2 c4/1\nP.2: c3/1\n");
+        let kind = Hairpin::ClosesNone {
+            staff: ("P".to_owned(), 1),
+            number: 2,
+        };
+        assert_eq!(r.kind, Kind::Hairpin(kind));
+        assert_eq!(r.to_string(), "bar 1: \\!2 closes no hairpin on P.1");
+    }
+
+    #[test]
+    fn lines_of_dashes() {
+        let r = refused("bar 1\nV: ^\"cresc.\"-- c5/1\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::Dashes(Dashes::NeverClosed { from_bar: 1 }));
+        assert_eq!((r.bar, r.voice.clone()), (Some(1), Some(v())));
+        let said = "a line of dashes in V.1/1 from bar 1 is never closed (\\--)";
+        assert_eq!(r.to_string(), said);
+
+        let r = refused("bar 1\nV: c5/1 \\--\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::Dashes(Dashes::EndsNone));
+        assert_eq!(r.to_string(), "bar 1: \\-- ends no line of dashes in V.1/1");
+    }
+
+    #[test]
+    fn ottavas() {
+        let r = refused("bar 1\nV: c5/1\nP.1: \\8va c4/1\nP.2: c3/1\n");
+        let kind = Ottava::NeverClosed {
+            staff: ("P".to_owned(), 1),
+            voice: None,
+            from_bar: 1,
+        };
+        assert_eq!(r.kind, Kind::Ottava(kind));
+        let said = "an ottava on P.1 from bar 1 is never closed (\\loco)";
+        assert_eq!(r.to_string(), said);
+
+        let r = refused("bar 1\nV: c5/1\nP.1: c4/1 \\loco\nP.2: c3/1\n");
+        let staff = ("P".to_owned(), 1);
+        assert_eq!(r.kind, Kind::Ottava(Ottava::EndsNone { staff }));
+        assert_eq!(r.to_string(), "bar 1: \\loco ends no ottava on P.1");
+    }
+
+    #[test]
+    fn trill_lines_and_glissandos() {
+        let r = refused("bar 1\nV: c5/1-trstop\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::TrillLine(TrillLine::EndsNeverBegan));
+        assert_eq!((r.line, r.voice.clone()), (Some(10), Some(v())));
+        let said = "bar 1, line 10: a trill's line ends (-trstop) that never began (-trstart)";
+        assert_eq!(r.to_string(), said);
+
+        let r = refused("bar 1\nV: c5/1-gliss\nP.1: c4/1\nP.2: c3/1\n");
+        let kind = Glissando::NeverLands { from_bar: 1 };
+        assert_eq!(r.kind, Kind::Glissando(kind));
+        let said = "a glissando in V.1/1 from bar 1 has no note to land on";
+        assert_eq!(r.to_string(), said);
+    }
+
+    #[test]
+    fn lyrics() {
+        let r = refused("bar 1\nV: c5/2 d5/2\nV lyrics: la\nP.1: c4/1\nP.2: c3/1\n");
+        let kind = Lyrics::Count { tokens: 1, sung: 2 };
+        assert_eq!(r.kind, Kind::Lyrics(kind));
+        assert_eq!(
+            (r.bar, r.voice.clone(), r.line),
+            (Some(1), Some(v()), Some(11))
+        );
+        let said = "bar 1, line 11: 1 lyric token(s) for 2 sung note(s) (c5 d5); a note with no new syllable takes `_` (the word held) or `*` (nothing)";
+        assert_eq!(r.to_string(), said);
+
+        let r = refused("bar 1\nV: c5/1\nV lyrics: _\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::Lyrics(Lyrics::HoldsNothing));
+        let said = "bar 1, line 11: `_` with no syllable before it";
+        assert_eq!(r.to_string(), said);
+    }
+
+    #[test]
+    fn what_the_writer_refuses() {
+        // (a chord symbol the writer does not know is refused as the line is read)
+        let r = refused("bar 1\nV: \\chord:H c5/1\nP.1: c4/1\nP.2: c3/1\n");
+        assert_eq!(r.kind, Kind::Write(Write::ChordSymbol));
+        assert_eq!(r.line, Some(10));
+        let said = "chord \"H\": a chord symbol is a root and its kind, like C, Cm7, F#7b9, Bb/D";
+        assert_eq!(r.sentence(), said);
+        assert_eq!(
+            format!("{r:#}"),
+            format!("line 10: V: \\chord:H c5/1: {said}")
+        );
+    }
+
+    #[test]
+    fn a_pickup_after_the_first_bar() {
+        let r = refused(
+            "bar 1\nV: c5/1\nP.1: c4/1\nP.2: c3/1\nbar 2 pickup\nV: c5/1\nP.1: c4/1\nP.2: c3/1\n",
+        );
+        assert_eq!(r.kind, Kind::Fill(Fill::Pickup));
+        assert_eq!(r.bar, Some(2));
+        assert_eq!(r.to_string(), "bar 2: only the first bar is a pickup");
+    }
+}

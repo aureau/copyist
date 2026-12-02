@@ -1,11 +1,14 @@
 use crate::all::*;
-use crate::refusal::{anyhow, bail, Result, Within};
+use crate::refusal::{refuse, Kind as Refused, Refusal, Result, Syntax, Within};
 use std::collections::BTreeMap;
 
 /// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
 pub(crate) fn parse_scope(s: &str, doc: &Score) -> Result<Scope> {
     if s.contains('/') {
-        bail!("{s:?}: a key or a time is a part's (`P`) or a staff's (`P.2`), not a voice's");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Target),
+            "{s:?}: a key or a time is a part's (`P`) or a staff's (`P.2`), not a voice's"
+        ));
     }
     let (part, staff, _) = parse_target(s, doc)?;
     Ok(if s.contains('.') {
@@ -17,25 +20,36 @@ pub(crate) fn parse_scope(s: &str, doc: &Score) -> Result<Scope> {
 
 pub(crate) fn quoted(s: &str) -> Result<(String, &str)> {
     let s = s.trim_start();
-    let rest = s
-        .strip_prefix('"')
-        .ok_or_else(|| anyhow!("expected a quoted name, found {s:?}"))?;
-    let end = rest.find('"').ok_or_else(|| anyhow!("unclosed quote"))?;
+    let rest = s.strip_prefix('"').ok_or_else(|| {
+        refuse!(
+            Refused::Syntax(Syntax::Quote),
+            "expected a quoted name, found {s:?}"
+        )
+    })?;
+    let end = rest
+        .find('"')
+        .ok_or_else(|| refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"))?;
     Ok((rest[..end].to_owned(), &rest[end + 1..]))
 }
 
 /// `4=72` or `4.=60`: the beat's note and its count a minute; `4=72!` where the score prints
 /// the number.
 pub(crate) fn parse_bpm(s: &str) -> Result<Bpm> {
-    let (unit, n) = s
-        .split_once('=')
-        .ok_or_else(|| anyhow!("tempo {s:?} is not like 4=72"))?;
+    let (unit, n) = s.split_once('=').ok_or_else(|| {
+        refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?} is not like 4=72"
+        )
+    })?;
     let dotted = unit.ends_with('.');
     let base: u32 = unit.trim_end_matches('.').parse()?;
     let shown = n.ends_with('!');
     let per: f64 = n.trim_end_matches('!').parse()?;
     if shown && ![1, 2, 4, 8, 16, 32, 64].contains(&base) {
-        bail!("tempo {s:?}: a printed beat is a note, 1 2 4 8 16 32 or 64");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tempo),
+            "tempo {s:?}: a printed beat is a note, 1 2 4 8 16 32 or 64"
+        ));
     }
     // the count in quarter notes a minute, for <sound tempo>
     let quarters = 4.0 / base as f64 * if dotted { 1.5 } else { 1.0 };
@@ -69,14 +83,24 @@ pub(crate) fn parse_target(s: &str, doc: &Score) -> Result<VoiceKey> {
         Some((p, st)) => (p, st.parse::<u8>().within("staff number")?),
         None => (head, 1),
     };
-    let part = doc
-        .part(id)
-        .ok_or_else(|| anyhow!("no part {id:?} (declare it with `part {id} \"Name\" ...`)"))?;
+    let part = doc.part(id).ok_or_else(|| {
+        refuse!(
+            Refused::Syntax(Syntax::UnknownPart { id: id.to_owned() }),
+            "no part {id:?} (declare it with `part {id} \"Name\" ...`)"
+        )
+    })?;
     if staff == 0 || staff > part.staves {
-        bail!("part {id} has {} staff(s), not staff {staff}", part.staves);
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Target),
+            "part {id} has {} staff(s), not staff {staff}",
+            part.staves
+        ));
     }
     if voice == 0 || voice > 4 {
-        bail!("voices are numbered 1 to 4 on a staff");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Target),
+            "voices are numbered 1 to 4 on a staff"
+        ));
     }
     Ok((id.to_owned(), staff, voice))
 }
@@ -161,7 +185,7 @@ pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()>
         b.close(doc, words);
     }
     if doc.bars.is_empty() {
-        bail!("no bars");
+        return Err(refuse!(Refused::Syntax(Syntax::NoBars), "no bars"));
     }
     Ok(())
 }
@@ -200,7 +224,10 @@ pub fn parse_line(
     if let Some(k) = word.strip_suffix(':') {
         if META_KEYS.contains(&k) {
             if bar.is_some() || !doc.parts.is_empty() {
-                bail!("metadata ({k}:) goes before the parts");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "metadata ({k}:) goes before the parts"
+                ));
             }
             doc.meta.push((k.to_owned(), rest.to_owned()));
             return Ok(());
@@ -209,12 +236,18 @@ pub fn parse_line(
     match word {
         "part" => {
             if bar.is_some() {
-                bail!("parts are declared before the first bar");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "parts are declared before the first bar"
+                ));
             }
             let mut it = rest.splitn(2, char::is_whitespace);
             let id = it.next().unwrap_or("").to_owned();
             if id.is_empty() || id.contains(['.', '/', ':']) {
-                bail!("a part's id is a short name with no . / or :");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Part),
+                    "a part's id is a short name with no . / or :"
+                ));
             }
             let (name, after) = quoted(it.next().unwrap_or(""))?;
             let mut part = Part {
@@ -257,17 +290,24 @@ pub fn parse_line(
                             semis + p.alter as i32 + 12 * (p.octave as i32 - 4),
                         ));
                     }
-                    _ => bail!("unknown part option {opt:?} (voice, piano, drums, staves=, program=, sound=, lang=, in=)"),
+                    _ => return Err(refuse!(Refused::Syntax(Syntax::Part), "unknown part option {opt:?} (voice, piano, drums, staves=, program=, sound=, lang=, in=)")),
                 }
             }
             if doc.part(&part.id).is_some() {
-                bail!("part {} declared twice", part.id);
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Twice),
+                    "part {} declared twice",
+                    part.id
+                ));
             }
             doc.parts.push(part);
         }
         "bar" => {
             if doc.parts.is_empty() {
-                bail!("declare the parts before the first bar");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "declare the parts before the first bar"
+                ));
             }
             if let Some(b) = bar.take() {
                 b.close(doc, words);
@@ -275,7 +315,7 @@ pub fn parse_line(
             let mut words = rest.split_whitespace();
             let number: i64 = words
                 .next()
-                .ok_or_else(|| anyhow!("bar needs its number"))?
+                .ok_or_else(|| refuse!(Refused::Syntax(Syntax::Bar), "bar needs its number"))?
                 .parse()
                 .within("bar number")?;
             let mut b = OpenBar {
@@ -293,16 +333,28 @@ pub fn parse_line(
                     "free" => b.frame.free = true,
                     "system" => b.frame.new_system = true,
                     "page" => b.frame.new_page = true,
-                    _ => bail!("unknown bar option {w:?} (pickup, short, free, system, page)"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Bar),
+                            "unknown bar option {w:?} (pickup, short, free, system, page)"
+                        ))
+                    }
                 }
             }
             let expected = doc.bars.last().map(|p| p.number + 1);
             if let Some(e) = expected {
                 if number != e {
-                    bail!("bar {number} follows bar {}: expected bar {e}", e - 1);
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Bar),
+                        "bar {number} follows bar {}: expected bar {e}",
+                        e - 1
+                    ));
                 }
             } else if number != 0 && number != 1 {
-                bail!("the first bar is 1 (or 0 for a pickup)");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Bar),
+                    "the first bar is 1 (or 0 for a pickup)"
+                ));
             }
             *bar = Some(b);
         }
@@ -312,15 +364,26 @@ pub fn parse_line(
             let mut w = rest.split_whitespace();
             let fifths: i8 = w
                 .next()
-                .ok_or_else(|| anyhow!("key needs its fifths, e.g. `key -2 major`"))?
+                .ok_or_else(|| {
+                    refuse!(
+                        Refused::Syntax(Syntax::Key),
+                        "key needs its fifths, e.g. `key -2 major`"
+                    )
+                })?
                 .parse()
                 .within("key fifths (-7 to 7: flats negative)")?;
             if !(-7..=7).contains(&fifths) {
-                bail!("key fifths run from -7 to 7");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Key),
+                    "key fifths run from -7 to 7"
+                ));
             }
             let mode = w.next().unwrap_or("major").to_owned();
             if mode != "major" && mode != "minor" {
-                bail!("mode is major or minor");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Key),
+                    "mode is major or minor"
+                ));
             }
             match (scope, bar) {
                 (None, Some(b)) => b.frame.key = Some((fifths, mode)),
@@ -339,9 +402,12 @@ pub fn parse_line(
                 // no time printed, and none kept: every bar holds what it holds
                 "none" => Time::plain(0, 0, Some("none")),
                 _ => {
-                    let (a, b2) = rest
-                        .split_once('/')
-                        .ok_or_else(|| anyhow!("time is like 2/4 (or `common`, `cut`, `none`)"))?;
+                    let (a, b2) = rest.split_once('/').ok_or_else(|| {
+                        refuse!(
+                            Refused::Syntax(Syntax::Time),
+                            "time is like 2/4 (or `common`, `cut`, `none`)"
+                        )
+                    })?;
                     let mut t = Time::plain(0, b2.trim().parse()?, None);
                     match a.split_once('+') {
                         // printed as a sum: 3+2/8
@@ -350,9 +416,17 @@ pub fn parse_line(
                                 .split('+')
                                 .map(|g| g.trim().parse::<u8>())
                                 .collect::<Result<_, _>>()
-                                .map_err(|_| anyhow!("time is like 2/4 or 3+2/8"))?;
+                                .map_err(|_| {
+                                    refuse!(
+                                        Refused::Syntax(Syntax::Time),
+                                        "time is like 2/4 or 3+2/8"
+                                    )
+                                })?;
                             if groups.len() > 6 || groups.contains(&0) {
-                                bail!("a time's sum has six numbers at most, each above 0");
+                                return Err(refuse!(
+                                    Refused::Syntax(Syntax::Time),
+                                    "a time's sum has six numbers at most, each above 0"
+                                ));
                             }
                             t.groups[..groups.len()].copy_from_slice(&groups);
                             t.beats = groups.iter().map(|g| *g as u32).sum();
@@ -360,7 +434,7 @@ pub fn parse_line(
                         None => t.beats = a.trim().parse()?,
                     }
                     if (scope.is_some() || t.groups[0] > 0) && (t.beats == 0 || t.beat_type == 0) {
-                        bail!("time is like 2/4");
+                        return Err(refuse!(Refused::Syntax(Syntax::Time), "time is like 2/4"));
                     }
                     t
                 }
@@ -374,11 +448,17 @@ pub fn parse_line(
         }
         "clef" => {
             let mut w = rest.split_whitespace();
-            let target = w
-                .next()
-                .ok_or_else(|| anyhow!("clef needs a staff, e.g. `clef P.2 bass`"))?;
+            let target = w.next().ok_or_else(|| {
+                refuse!(
+                    Refused::Syntax(Syntax::Clef),
+                    "clef needs a staff, e.g. `clef P.2 bass`"
+                )
+            })?;
             let (part, staff, _) = parse_target(target, doc)?;
-            let clef = clef_named(w.next().ok_or_else(|| anyhow!("clef needs its name"))?)?;
+            let clef =
+                clef_named(w.next().ok_or_else(|| {
+                    refuse!(Refused::Syntax(Syntax::Clef), "clef needs its name")
+                })?)?;
             match bar {
                 Some(b) => b.frame.clefs.push((part, staff, clef)),
                 None => doc.clefs.push((part, staff, clef)),
@@ -387,7 +467,10 @@ pub fn parse_line(
         "drum" => {
             // `drum D f4 36 "Bass Drum"`: the drum a place of the part's percussion staves is
             if bar.is_some() {
-                bail!("a part's drums are said before the first bar");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "a part's drums are said before the first bar"
+                ));
             }
             let mut w = rest.splitn(4, char::is_whitespace);
             let usage =
@@ -395,15 +478,22 @@ pub fn parse_line(
             let part = w
                 .next()
                 .filter(|p| !p.is_empty())
-                .ok_or_else(|| anyhow!(usage))?;
+                .ok_or_else(|| Refusal::new(Refused::Syntax(Syntax::Drums), usage))?;
             if doc.part(part).is_none() {
-                bail!("no part {part:?}");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::UnknownPart {
+                        id: part.to_owned()
+                    }),
+                    "no part {part:?}"
+                ));
             }
             // (`g5:x`: the notes with that head there)
-            let place = w.next().ok_or_else(|| anyhow!(usage))?;
+            let place = w
+                .next()
+                .ok_or_else(|| Refusal::new(Refused::Syntax(Syntax::Drums), usage))?;
             let (place, head) = match place.split_once(':') {
                 Some((p, h)) => (p, Some(head_named(h).ok_or_else(|| {
-                    anyhow!("unknown notehead {h:?} (x diamond triangle slash square cross circlex)")
+                    refuse!(Refused::Syntax(Syntax::Drums), "unknown notehead {h:?} (x diamond triangle slash square cross circlex)")
                 })?)),
                 None => (place, None),
             };
@@ -412,26 +502,36 @@ pub fn parse_line(
                 .next()
                 .and_then(|m| m.parse().ok())
                 .filter(|m| *m < 128)
-                .ok_or_else(|| anyhow!(usage))?;
+                .ok_or_else(|| Refusal::new(Refused::Syntax(Syntax::Drums), usage))?;
             let name = match w.next().map(str::trim).filter(|n| !n.is_empty()) {
                 Some(n) => quoted(n)?.0,
                 None => format!("Drum {midi}"),
             };
             let at = (place.step, place.octave, head);
             if doc.drums.iter().any(|d| d.0 == part && d.1 == at) {
-                bail!("two drums on {} in part {part}", place.name());
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Drums),
+                    "two drums on {} in part {part}",
+                    place.name()
+                ));
             }
             doc.drums.push((part.to_owned(), at, midi, name));
         }
         "staff" => {
             // `staff D.1 lines=1`, `staff G.1 tuning=e2,a2,d3,g3,b3,e4`
             if bar.is_some() {
-                bail!("a staff's lines and tuning are said before the first bar");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "a staff's lines and tuning are said before the first bar"
+                ));
             }
             let mut w = rest.split_whitespace();
-            let target = w
-                .next()
-                .ok_or_else(|| anyhow!("staff needs a staff, e.g. `staff D.1 lines=1`"))?;
+            let target = w.next().ok_or_else(|| {
+                refuse!(
+                    Refused::Syntax(Syntax::Staff),
+                    "staff needs a staff, e.g. `staff D.1 lines=1`"
+                )
+            })?;
             let (part, staff, _) = parse_target(target, doc)?;
             let (mut lines, mut tuning) = (None, Vec::new());
             for opt in w {
@@ -440,11 +540,19 @@ pub fn parse_line(
                     Some(("tuning", t)) => {
                         tuning = t.split(',').map(parse_pitch).collect::<Result<_>>()?;
                     }
-                    _ => bail!("unknown staff option {opt:?} (lines=, tuning=)"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Staff),
+                            "unknown staff option {opt:?} (lines=, tuning=)"
+                        ))
+                    }
                 }
             }
             if lines.is_none() && tuning.is_empty() {
-                bail!("staff says its lines (lines=1) or its strings (tuning=e2,a2,d3,g3,b3,e4)");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Staff),
+                    "staff says its lines (lines=1) or its strings (tuning=e2,a2,d3,g3,b3,e4)"
+                ));
             }
             doc.staff_details.push((part, staff, lines, tuning));
         }
@@ -456,12 +564,13 @@ pub fn parse_line(
             }
         }
         "jump" => {
-            let b = bar
-                .as_mut()
-                .ok_or_else(|| anyhow!("jump goes inside a bar"))?;
+            let b = bar.as_mut().ok_or_else(|| {
+                refuse!(Refused::Syntax(Syntax::Misplaced), "jump goes inside a bar")
+            })?;
             for w in rest.split_whitespace() {
                 let j = Jump::named(w).ok_or_else(|| {
-                    anyhow!(
+                    refuse!(
+                        Refused::Syntax(Syntax::Jump),
                         "unknown jump {w:?} (segno, coda, to-coda, fine, ds, ds-al-coda, \
                          ds-al-fine, dc, dc-al-coda, dc-al-fine)"
                     )
@@ -470,16 +579,27 @@ pub fn parse_line(
             }
         }
         "ending" => {
-            let b = bar
-                .as_mut()
-                .ok_or_else(|| anyhow!("ending goes inside a bar"))?;
+            let b = bar.as_mut().ok_or_else(|| {
+                refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "ending goes inside a bar"
+                )
+            })?;
             let nums: Vec<u32> = rest
                 .split(',')
                 .map(|n| n.trim().parse::<u32>())
                 .collect::<Result<_, _>>()
-                .map_err(|_| anyhow!("ending is its numbers, e.g. `ending 1` or `ending 1,2`"))?;
+                .map_err(|_| {
+                    refuse!(
+                        Refused::Syntax(Syntax::Ending),
+                        "ending is its numbers, e.g. `ending 1` or `ending 1,2`"
+                    )
+                })?;
             if nums.contains(&0) {
-                bail!("ending numbers start at 1");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Ending),
+                    "ending numbers start at 1"
+                ));
             }
             b.frame.ending = Some(
                 nums.iter()
@@ -489,29 +609,43 @@ pub fn parse_line(
             );
         }
         "barline" => {
-            let b = bar
-                .as_mut()
-                .ok_or_else(|| anyhow!("barline goes inside a bar"))?;
+            let b = bar.as_mut().ok_or_else(|| {
+                refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "barline goes inside a bar"
+                )
+            })?;
             for w in rest.split_whitespace() {
                 match w {
                     "final" => b.frame.right = Some("final"),
                     "double" => b.frame.right = Some("double"),
                     "repeat-end" => b.frame.right = Some("repeat-end"),
                     "repeat-start" => b.frame.left = Some("repeat-start"),
-                    _ => bail!("unknown barline {w:?} (final, double, repeat-start, repeat-end)"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Barline),
+                            "unknown barline {w:?} (final, double, repeat-start, repeat-end)"
+                        ))
+                    }
                 }
             }
         }
         _ => {
             // `TARGET: tokens` or `TARGET lyrics[N]: tokens`
-            let colon = line
-                .find(':')
-                .ok_or_else(|| anyhow!("unknown line (a voice line is `V: ...`)"))?;
+            let colon = line.find(':').ok_or_else(|| {
+                refuse!(
+                    Refused::Syntax(Syntax::UnknownLine),
+                    "unknown line (a voice line is `V: ...`)"
+                )
+            })?;
             let head = line[..colon].trim();
             let body = line[colon + 1..].trim();
-            let b = bar
-                .as_mut()
-                .ok_or_else(|| anyhow!("music goes inside a bar (`bar 1`)"))?;
+            let b = bar.as_mut().ok_or_else(|| {
+                refuse!(
+                    Refused::Syntax(Syntax::Misplaced),
+                    "music goes inside a bar (`bar 1`)"
+                )
+            })?;
             if let Some((target, verse)) = head.split_once(char::is_whitespace) {
                 // `lyrics2`, then what the line says of itself: `lang=en`
                 let mut words = verse.split_whitespace();
@@ -519,7 +653,12 @@ pub fn parse_line(
                 let n: u32 = match verse.strip_prefix("lyrics") {
                     Some("") => 1,
                     Some(n) => n.parse().within("verse number after lyrics")?,
-                    None => bail!("expected `{target} lyrics:` or `{target} lyrics2:`"),
+                    None => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::LyricsLine),
+                            "expected `{target} lyrics:` or `{target} lyrics2:`"
+                        ))
+                    }
                 };
                 let (part, staff, voice) = parse_target(target, doc)?;
                 for w in words {
@@ -527,7 +666,12 @@ pub fn parse_line(
                         Some(("lang", l)) if !l.is_empty() => {
                             b.words.langs.push((part.clone(), n, l.to_owned()));
                         }
-                        _ => bail!("unknown lyrics option {w:?} (lang=en)"),
+                        _ => {
+                            return Err(refuse!(
+                                Refused::Syntax(Syntax::LyricsLine),
+                                "unknown lyrics option {w:?} (lang=en)"
+                            ))
+                        }
                     }
                 }
                 let tokens = lyric_tokens(body);
@@ -536,12 +680,18 @@ pub fn parse_line(
                     .insert((part, staff, voice, n), (tokens, ln))
                     .is_some()
                 {
-                    bail!("two lyrics lines for {target} verse {n} in one bar");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Twice),
+                        "two lyrics lines for {target} verse {n} in one bar"
+                    ));
                 }
             } else {
                 let key = parse_target(head, doc)?;
                 if b.voices.contains_key(&key) {
-                    bail!("two lines for {head} in one bar");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Twice),
+                        "two lines for {head} in one bar"
+                    ));
                 }
                 let items = parse_music(body, ln, doc)?;
                 b.voices.insert(key, items);
@@ -596,7 +746,7 @@ pub(crate) fn lex(body: &str) -> Result<Vec<String>> {
             i += 1;
         }
         if quoted {
-            bail!("unclosed quote");
+            return Err(refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"));
         }
         out.push(chars[start..i].iter().collect());
     }
@@ -608,7 +758,12 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
     let step = cs
         .next()
         .filter(|c| ('a'..='g').contains(c))
-        .ok_or_else(|| anyhow!("{s:?} is not a pitch (a pitch is like bf4, fs5, c4)"))?;
+        .ok_or_else(|| {
+            refuse!(
+                Refused::Syntax(Syntax::Pitch),
+                "{s:?} is not a pitch (a pitch is like bf4, fs5, c4)"
+            )
+        })?;
     let mut alter = 0i8;
     while let Some(&c) = cs.peek() {
         match c {
@@ -629,7 +784,10 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
         }
     }
     if digits.is_empty() {
-        bail!("{s:?} has no octave (c4 is middle C)");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Pitch),
+            "{s:?} has no octave (c4 is middle C)"
+        ));
     }
     let mut force = None;
     let mut bracket = false;
@@ -640,12 +798,22 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
             '!' => force = Some(false),
             // (`??`: in square brackets)
             '?' if force == Some(true) && !bracket => bracket = true,
-            '?' if force == Some(true) => bail!("{s:?}: `?` is parentheses, `??` square brackets"),
+            '?' if force == Some(true) => {
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Pitch),
+                    "{s:?}: `?` is parentheses, `??` square brackets"
+                ))
+            }
             '?' => force = Some(true),
             // (`~~`: the tie is held over the notes that follow)
             '~' if tie => held = true,
             '~' => tie = true,
-            _ => bail!("{s:?}: unexpected {c:?} after the pitch"),
+            _ => {
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Pitch),
+                    "{s:?}: unexpected {c:?} after the pitch"
+                ))
+            }
         }
     }
     Ok(Pitch {
@@ -682,22 +850,25 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         let t = tok.as_str();
         // tuplets: `3:2{` ... `}`, one inside another as printed
         if let Some(r) = t.strip_suffix('{') {
-            let (a, n) = r
-                .split_once(':')
-                .ok_or_else(|| anyhow!("a tuplet opens like 3:2{{"))?;
+            let (a, n) = r.split_once(':').ok_or_else(|| {
+                refuse!(Refused::Syntax(Syntax::Tuplet), "a tuplet opens like 3:2{{")
+            })?;
             let (a, n): (u32, u32) = (a.parse()?, n.parse()?);
             if a == 0 || n == 0 {
-                bail!("a tuplet's numbers are above 0 ({t})");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Tuplet),
+                    "a tuplet's numbers are above 0 ({t})"
+                ));
             }
             tuplets.push((a, n, true, None, false));
             continue;
         }
         if t == "}" {
-            let (_, _, _, last, holds) = tuplets
-                .pop()
-                .ok_or_else(|| anyhow!("`}}` with no tuplet open"))?;
+            let (_, _, _, last, holds) = tuplets.pop().ok_or_else(|| {
+                refuse!(Refused::Syntax(Syntax::Tuplet), "`}}` with no tuplet open")
+            })?;
             if !holds {
-                bail!("an empty tuplet");
+                return Err(refuse!(Refused::Syntax(Syntax::Tuplet), "an empty tuplet"));
             }
             // (one of grace notes alone has no bracket to end)
             if let Some(last) = last {
@@ -711,11 +882,17 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 if v.starts_with('"') {
                     let (text, rest) = quoted(v)?;
                     if !rest.is_empty() {
-                        bail!("text after the closing quote of {t}");
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Quote),
+                            "text after the closing quote of {t}"
+                        ));
                     }
                     Ok(text)
                 } else if v.is_empty() {
-                    bail!("{t} needs its text")
+                    Err(refuse!(
+                        Refused::Syntax(Syntax::Quote),
+                        "{t} needs its text"
+                    ))
                 } else {
                     Ok(v.to_owned())
                 }
@@ -755,10 +932,16 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             .ok()
                             .filter(|f| (-7..=7).contains(f))
                             .ok_or_else(|| {
-                                anyhow!("{t}: a key is its fifths, -7 to 7 (\\key:-3)")
+                                refuse!(
+                                    Refused::Syntax(Syntax::Key),
+                                    "{t}: a key is its fifths, -7 to 7 (\\key:-3)"
+                                )
                             })?;
                         if !matches!(mode, "" | "major" | "minor") {
-                            bail!("{t}: mode is major or minor (\\key:-3:minor)");
+                            return Err(refuse!(
+                                Refused::Syntax(Syntax::Key),
+                                "{t}: mode is major or minor (\\key:-3:minor)"
+                            ));
                         }
                         DirKind::Key(fifths, mode.to_owned())
                     } else if let Some(c) = d.strip_prefix("chord:") {
@@ -786,11 +969,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         }
                         DirKind::Figures(figs)
                     } else {
-                        bail!(
-                                "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
+                        return Err(refuse!(Refused::Syntax(Syntax::Mark), "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
                              \\key:2, \\tempo:4=96, \\chord:Cm7, \\mark:A, \\ped \\ped^ \\ped* \\ped:discontinue \\ped:resume, \
-                             \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)"
-                            )
+                             \\8va \\8vb \\15ma \\15mb \\loco, \\8va:voice, \\--, \\fig:6/4)"));
                     }
                 }
             };
@@ -806,7 +987,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let (text, rest) = quoted(w)?;
                 // `--` after the words: a line of dashes runs on from them, to `\--`
                 if !rest.is_empty() && rest != "--" {
-                    bail!("text after the closing quote of {t}");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Quote),
+                        "text after the closing quote of {t}"
+                    ));
                 }
                 items.push(Item::Dir(DirEv {
                     kind: DirKind::Words {
@@ -840,7 +1024,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         }
         // the body: chord, rest or pitch, up to the duration's slash
         let (head, tail) = if s.starts_with('<') {
-            let end = s.find('>').ok_or_else(|| anyhow!("unclosed chord {t}"))?;
+            let end = s
+                .find('>')
+                .ok_or_else(|| refuse!(Refused::Syntax(Syntax::Chord), "unclosed chord {t}"))?;
             (&s[..=end], &s[end + 1..])
         } else {
             let end = s
@@ -856,7 +1042,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 .map(parse_pitch)
                 .collect::<Result<_>>()?;
             if ps.len() < 2 {
-                bail!("a chord {t} needs two pitches or more");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Chord),
+                    "a chord {t} needs two pitches or more"
+                ));
             }
             Kind::Pitches(ps)
         } else if head == "r" {
@@ -883,10 +1072,11 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 d => d.parse().within("duration after /")?,
             };
             if ![1, 2, 4, 8, 16, 32, 64, 128, 256, BREVE, LONG, MAXIMA].contains(&b) {
-                bail!(
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Duration),
                     "{t}: a duration is /1 /2 /4 /8 /16 /32 /64 /128 or /256, /0 (a double whole \
                      note), /00 (a long) or /000"
-                );
+                ));
             }
             own = Some((b, dots));
             rest = &after[dots as usize..];
@@ -901,22 +1091,29 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 }
                 let share = n.parse::<u32>().ok().zip(d.parse::<u32>().ok());
                 let Some((n, d)) = share.filter(|&(n, d)| n > 0 && d > 0 && n != d) else {
-                    bail!(
-                        "{t}: after `*` comes the share of its value the note lasts, like /8*2/3 or /4*3/2"
-                    );
+                    return Err(refuse!(Refused::Syntax(Syntax::Duration), "{t}: after `*` comes the share of its value the note lasts, like /8*2/3 or /4*3/2"));
                 };
                 if grace.is_some() || kind == Kind::BarRest {
-                    bail!("{t}: only what takes its written time can last a share of it");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Duration),
+                        "{t}: only what takes its written time can last a share of it"
+                    ));
                 }
                 own_scale = Some((n, d));
                 rest = r;
             }
         } else if grace.is_some() {
-            bail!("{t}: a grace note gives its own duration (like g:d5/16)");
+            return Err(refuse!(
+                Refused::Syntax(Syntax::Duration),
+                "{t}: a grace note gives its own duration (like g:d5/16)"
+            ));
         } else if kind == Kind::BarRest {
             // R takes the bar's length later
         } else if base.is_none() {
-            bail!("{t}: the line's first note needs its duration (like /8)");
+            return Err(refuse!(
+                Refused::Syntax(Syntax::Duration),
+                "{t}: the line's first note needs its duration (like /8)"
+            ));
         }
         // a grace note's value is its own and leaves the line's running one
         if grace.is_none() && own.is_some() {
@@ -972,13 +1169,21 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         p.held |= held;
                     }
                 } else {
-                    bail!("{t}: a rest cannot be tied");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: a rest cannot be tied"
+                    ));
                 }
                 cs = r.strip_prefix('~').unwrap_or(r);
             } else if let Some(r) = cs.strip_prefix('(') {
                 // (`(2`: a slur with a name, ended by `)2`)
                 match r.chars().next().and_then(|c| c.to_digit(10)) {
-                    Some(0) => bail!("{t}: a slur's name is 1 to 9"),
+                    Some(0) => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::SlurName),
+                            "{t}: a slur's name is 1 to 9"
+                        ))
+                    }
                     Some(k) => {
                         ev.named_slur_starts.push(k as u8);
                         cs = &r[1..];
@@ -990,7 +1195,12 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 }
             } else if let Some(r) = cs.strip_prefix(')') {
                 match r.chars().next().and_then(|c| c.to_digit(10)) {
-                    Some(0) => bail!("{t}: a slur's name is 1 to 9"),
+                    Some(0) => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::SlurName),
+                            "{t}: a slur's name is 1 to 9"
+                        ))
+                    }
                     Some(k) => {
                         ev.named_slur_stops.push(k as u8);
                         cs = &r[1..];
@@ -1002,7 +1212,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 }
             } else if let Some(r) = cs.strip_prefix('[') {
                 if in_manual.is_some() {
-                    bail!("{t}: a beam group is already open");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Beam),
+                        "{t}: a beam group is already open"
+                    ));
                 }
                 beam_group += 1;
                 in_manual = Some(beam_group);
@@ -1010,7 +1223,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 cs = r;
             } else if let Some(r) = cs.strip_prefix(']') {
                 if in_manual.is_none() {
-                    bail!("{t}: `]` with no beam group open");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Beam),
+                        "{t}: `]` with no beam group open"
+                    ));
                 }
                 ends_manual = true;
                 cs = r;
@@ -1018,10 +1234,16 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 // drawn on another staff of the part: `@2`
                 let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
                 let st: u8 = d.parse().map_err(|_| {
-                    anyhow!("{t}: `@` names the staff the note is drawn on, like @2")
+                    refuse!(
+                        Refused::Syntax(Syntax::Target),
+                        "{t}: `@` names the staff the note is drawn on, like @2"
+                    )
                 })?;
                 if st == 0 {
-                    bail!("{t}: staves count from 1");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Target),
+                        "{t}: staves count from 1"
+                    ));
                 }
                 ev.on_staff = Some(st);
                 cs = &r[d.len()..];
@@ -1033,24 +1255,41 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
                 ev.fingers = d.bytes().map(|b| b - b'0').collect();
                 if ev.fingers.iter().any(|&f| !(1..=5).contains(&f)) {
-                    bail!("{t}: fingers are 1 to 5");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: fingers are 1 to 5"
+                    ));
                 }
                 let n = match &ev.kind {
                     Kind::Pitches(ps) => ps.len(),
-                    _ => bail!("{t}: a rest has no fingering"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Mark),
+                            "{t}: a rest has no fingering"
+                        ))
+                    }
                 };
                 if ev.fingers.len() != 1 && ev.fingers.len() != n {
-                    bail!("{t}: one finger, or one for each of the chord's {n} notes");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: one finger, or one for each of the chord's {n} notes"
+                    ));
                 }
                 cs = &r[d.len()..];
             } else if let Some(r) = cs.strip_prefix("-trem") {
                 // tremolo strokes: `-trem3`, `-trem3=` with the next note
                 let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
-                let k: u8 = d
-                    .parse()
-                    .map_err(|_| anyhow!("{t}: a tremolo gives its strokes, like -trem3"))?;
+                let k: u8 = d.parse().map_err(|_| {
+                    refuse!(
+                        Refused::Syntax(Syntax::Tremolo),
+                        "{t}: a tremolo gives its strokes, like -trem3"
+                    )
+                })?;
                 if !(1..=4).contains(&k) {
-                    bail!("{t}: a tremolo has 1 to 4 strokes");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Tremolo),
+                        "{t}: a tremolo has 1 to 4 strokes"
+                    ));
                 }
                 let r = &r[d.len()..];
                 if let Some(r) = r.strip_prefix('=') {
@@ -1061,7 +1300,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     cs = r;
                 }
                 if !matches!(ev.kind, Kind::Pitches(_)) {
-                    bail!("{t}: a rest has no tremolo");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Tremolo),
+                        "{t}: a rest has no tremolo"
+                    ));
                 }
             } else if let Some(r) = cs.strip_prefix("-head:") {
                 let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
@@ -1071,14 +1313,15 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     "hollow" => ev.head_fill = Some(false),
                     _ => {
                         ev.notehead = Some(head_named(&w).ok_or_else(|| {
-                            anyhow!(
-                                "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none, filled hollow)"
-                            )
+                            refuse!(Refused::Syntax(Syntax::Mark), "{t}: unknown notehead -head:{w} (x diamond triangle slash square cross circlex none, filled hollow)")
                         })?)
                     }
                 }
                 if !matches!(ev.kind, Kind::Pitches(_)) {
-                    bail!("{t}: a rest has no notehead");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: a rest has no notehead"
+                    ));
                 }
                 cs = &r[w.len()..];
             } else if let Some(r) = cs
@@ -1087,7 +1330,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             {
                 // printed small, taking its time (a second verse's other rhythm, an ossia)
                 if matches!(ev.kind, Kind::Space | Kind::BarRest) {
-                    bail!("{t}: only a note or a rest is printed small");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: only a note or a rest is printed small"
+                    ));
                 }
                 // `-cue:silent`: a cue note, small and not played
                 match r.strip_prefix(":silent") {
@@ -1108,7 +1354,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 // a trill with its wavy line: over this note alone (`-trline`), or from this
                 // note (`-trstart`) to the end of a later one (`-trstop`)
                 if !matches!(ev.kind, Kind::Pitches(_)) {
-                    bail!("{t}: a trill's line starts and ends on a note");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: a trill's line starts and ends on a note"
+                    ));
                 }
                 match w {
                     "-trline" => ev.wavy_whole = true,
@@ -1116,7 +1365,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     _ => ev.wavy_stop = true,
                 }
                 if (ev.wavy_whole && ev.wavy_start) || (w != "-trstop" && has_trill(&ev)) {
-                    bail!("{t}: one trill a note (-tr, -trline or -trstart)");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: one trill a note (-tr, -trline or -trstart)"
+                    ));
                 }
                 if w != "-trstop" {
                     ev.articulations.push("trill-mark".to_owned());
@@ -1133,10 +1385,18 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
                 let n = match &ev.kind {
                     Kind::Pitches(ps) => ps.len(),
-                    _ => bail!("{t}: a rest is on no string"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Mark),
+                            "{t}: a rest is on no string"
+                        ))
+                    }
                 };
                 if d.contains('0') || (d.len() != 1 && d.len() != n) {
-                    bail!("{t}: one string (from 1), or one for each of the chord's {n} notes");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: one string (from 1), or one for each of the chord's {n} notes"
+                    ));
                 }
                 ev.articulations.push(format!("string:{d}"));
                 cs = &r[d.len()..];
@@ -1152,11 +1412,19 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let d = d.trim_end_matches(',');
                 let n = match &ev.kind {
                     Kind::Pitches(ps) => ps.len(),
-                    _ => bail!("{t}: a rest has no fret"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Mark),
+                            "{t}: a rest has no fret"
+                        ))
+                    }
                 };
                 let frets = d.split(',').count();
                 if d.split(',').any(|f| f.parse::<u8>().is_err()) || (frets != 1 && frets != n) {
-                    bail!("{t}: one fret, or one for each of the chord's {n} notes (-fret0,2,2)");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: one fret, or one for each of the chord's {n} notes (-fret0,2,2)"
+                    ));
                 }
                 ev.articulations.push(format!("fret:{d}"));
                 cs = &r[d.len()..];
@@ -1189,15 +1457,19 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             _ => 0,
                         };
                         if w == "harm" && pitches == 0 {
-                            bail!("{t}: a rest has no harmonic");
+                            return Err(refuse!(
+                                Refused::Syntax(Syntax::Mark),
+                                "{t}: a rest has no harmonic"
+                            ));
                         }
                         if w == "lv" && pitches == 0 {
-                            bail!("{t}: a rest does not ring on");
+                            return Err(refuse!(
+                                Refused::Syntax(Syntax::Mark),
+                                "{t}: a rest does not ring on"
+                            ));
                         }
                         if w == "aharm" && !(2..=3).contains(&pitches) {
-                            bail!(
-                                "{t}: an artificial harmonic is a chord of the stopped note and the one touched (and the one that sounds)"
-                            );
+                            return Err(refuse!(Refused::Syntax(Syntax::Mark), "{t}: an artificial harmonic is a chord of the stopped note and the one touched (and the one that sounds)"));
                         }
                         let n = match w.as_str() {
                             "fermata" => "fermata",
@@ -1213,15 +1485,23 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             "breath" => "breath-mark",
                             _ => match MARKS.iter().find(|m| m.0 == w) {
                                 Some(m) => m.1,
-                                None => bail!("{t}: unknown mark -{w} (-. -> -_ -^ -' -fermata -tr -turn -turnsharp -turnflat -turnnatural -sharpturn -flatturn -naturalturn -mordent -prall -arp -breath -upbow -downbow -harm -aharm -open -stopped -snap ...)"),
+                                None => return Err(refuse!(Refused::Syntax(Syntax::Mark), "{t}: unknown mark -{w} (-. -> -_ -^ -' -fermata -tr -turn -turnsharp -turnflat -turnnatural -sharpturn -flatturn -naturalturn -mordent -prall -arp -breath -upbow -downbow -harm -aharm -open -stopped -snap ...)")),
                             },
                         };
                         (n, w.len())
                     }
-                    _ => bail!("{t}: `-` must be followed by a mark"),
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Mark),
+                            "{t}: `-` must be followed by a mark"
+                        ))
+                    }
                 };
                 if name == "trill-mark" && has_trill(&ev) {
-                    bail!("{t}: one trill a note (-tr, -trline or -trstart)");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: one trill a note (-tr, -trline or -trstart)"
+                    ));
                 }
                 // one turn, however many accidentals it carries
                 if !(name == "turn" && ev.articulations.iter().any(|a| a == "turn")) {
@@ -1229,7 +1509,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 }
                 cs = &r[len..];
             } else {
-                bail!("{t}: cannot read {cs:?}");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Mark),
+                    "{t}: cannot read {cs:?}"
+                ));
             }
         }
         // a mark that could not be written is refused, not dropped: time with nothing written
@@ -1242,12 +1525,18 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     || !ev.named_slur_stops.is_empty()
                     || ev.gliss_start =>
             {
-                bail!("{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Mark),
+                    "{t}: time with nothing written (`s`) carries no mark; a rest (`r`) can"
+                ));
             }
             Kind::Rest | Kind::BarRest => {
                 let of_notes = |a: &&String| TECHNICAL.contains(&a.as_str()) || *a == "arpeggiate";
                 if let Some(a) = ev.articulations.iter().find(of_notes) {
-                    bail!("{t}: a rest has no {a}");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: a rest has no {a}"
+                    ));
                 }
             }
             _ => {}
@@ -1255,10 +1544,16 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         let idx = doc.notes.len();
         if after {
             let Some((main, graces)) = after_of.as_mut() else {
-                bail!("{t}: a grace note after its note (ga:) follows a note in its line");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Grace),
+                    "{t}: a grace note after its note (ga:) follows a note in its line"
+                ));
             };
             if !matches!(ev.kind, Kind::Pitches(_)) {
-                bail!("{t}: a grace note is a note, not a rest");
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Grace),
+                    "{t}: a grace note is a note, not a rest"
+                ));
             }
             graces.push(idx);
             let main_len = written(doc.notes[*main].base, doc.notes[*main].dots);
@@ -1283,17 +1578,26 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             // the second note of an alternating tremolo
             if let Some(k) = trem_open.take() {
                 if ev.tremolo.is_some() {
-                    bail!("{t}: the tremolo before pairs with this note, which has its own");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Tremolo),
+                        "{t}: the tremolo before pairs with this note, which has its own"
+                    ));
                 }
                 if !matches!(ev.kind, Kind::Pitches(_)) {
-                    bail!("{t}: a tremolo's second note is a note, not a rest");
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Tremolo),
+                        "{t}: a tremolo's second note is a note, not a rest"
+                    ));
                 }
                 ev.tremolo = Some((k, "stop"));
             } else if let Some((k, "start")) = ev.tremolo {
                 trem_open = Some(k);
             }
         } else if ev.tremolo.is_some() {
-            bail!("{t}: a grace note has no tremolo");
+            return Err(refuse!(
+                Refused::Syntax(Syntax::Tremolo),
+                "{t}: a grace note has no tremolo"
+            ));
         }
         // a tuplet's bracket starts and ends on what takes its time: a note, a rest, or time
         // with nothing written (which MusicXML gets as a rest that is not printed, so that the
@@ -1315,13 +1619,22 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         }
     }
     if !tuplets.is_empty() {
-        bail!("a tuplet is still open at the end of the line");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tuplet),
+            "a tuplet is still open at the end of the line"
+        ));
     }
     if trem_open.is_some() {
-        bail!("a tremolo (`-trem…=`) has no second note in its line");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Tremolo),
+            "a tremolo (`-trem…=`) has no second note in its line"
+        ));
     }
     if in_manual.is_some() {
-        bail!("a beam group is still open at the end of the line");
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Beam),
+            "a beam group is still open at the end of the line"
+        ));
     }
     join_split_tuplets(&items, &mut doc.notes);
     Ok(items)

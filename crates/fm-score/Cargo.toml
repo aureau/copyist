@@ -13,7 +13,6 @@ default = ["read"]
 read = ["dep:roxmltree"]
 
 [dependencies]
-anyhow.workspace = true
 roxmltree = { workspace = true, optional = true }
 
 [lints]
