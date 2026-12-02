@@ -664,8 +664,7 @@ fn ends_in_repeat(f: &BarFrame) -> bool {
 /// every repeat with no `times` given is played as the writer's says. With it, the body is
 /// `given.is_some_and(|g| g.repeat_times_unsaid)`.
 fn times_unsaid(given: Option<&MeasureGiven>) -> bool {
-    let _ = given;
-    false
+    given.is_some_and(|g| g.repeat_times_unsaid)
 }
 
 /// The times the section a backward repeat at the end of bar `bar` closes is played (MusicXML's
