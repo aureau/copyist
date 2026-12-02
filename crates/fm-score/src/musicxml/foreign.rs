@@ -58,11 +58,6 @@ const CHORD_DIFFERS: &str =
 const NON_ARPEGGIATE: &str = "non-arpeggiate bracket";
 const SLUR_OTHER_PART: &str = "slur from one part into another";
 const ENDING_OPEN: &str = "ending left open in a bar it starts in";
-const ACCIDENTAL_AFTER_TIED: &str =
-    "accidental left out after a courtesy one on a tied-over note (counted for the bar)";
-const ACCIDENTAL_LEFT_OUT: &str = "accidental the rules call for, left out";
-const ACCIDENTAL_ONE_OF_TWO: &str =
-    "accidental on one of two notes of a pitch at once (which takes it is .fmn's to say)";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
 const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn holds none)";
@@ -4476,42 +4471,6 @@ impl Foreign {
     fn differences(&mut self) -> R<()> {
         self.derive()?;
         let ids: Vec<EventId> = self.files.keys().copied().collect();
-        // two notes of one written pitch at once, the file's accidental on one only and not on
-        // the one of the first voice: .fmn gives it to the first (by its order of the voices)
-        type AtOnce = (usize, usize, (u64, u64), PitchKey);
-        type Shown = ((u8, u8), bool);
-        let mut at_once: BTreeMap<AtOnce, Vec<Shown>> = BTreeMap::new();
-        for &n in &ids {
-            let (Some((pi, bi, vk, _)), Kind::Pitches(ps)) =
-                (self.notes_at.get(&n).cloned(), &self.score.notes[n].kind)
-            else {
-                continue;
-            };
-            let ev = &self.score.notes[n];
-            if ev.grace.is_some() {
-                continue;
-            }
-            let onset = (ev.onset.n() as u64, ev.onset.d() as u64);
-            for (k, p) in ps.iter().enumerate() {
-                // (a tied-over note shows none but forced: it takes no part)
-                const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held, TieWay::FromGrace];
-                if self.score.spans.tied_into(n, p.key(), TIED) {
-                    continue;
-                }
-                let shown = self.files[&n].accidentals.get(k).copied().flatten();
-                at_once
-                    .entry((pi, bi, onset, p.key()))
-                    .or_default()
-                    .push((vk, shown.is_some()));
-            }
-        }
-        for ((pi, bi, ..), mut two) in at_once {
-            two.sort();
-            let first_only = two[0].1 && two[1..].iter().all(|t| !t.1 && t.0 != two[0].0);
-            if two.iter().any(|t| t.1) && !two.iter().all(|t| t.1) && !first_only {
-                self.gap(pi, bi, ACCIDENTAL_ONE_OF_TWO);
-            }
-        }
         let mut forced = false;
         for &n in &ids {
             let file = &self.files[&n];
@@ -4542,56 +4501,27 @@ impl Foreign {
         if forced {
             self.derive()?;
         }
-        // an accidental the rules show and the file leaves out: fmn cannot hide one (MuseScore
-        // counts a courtesy accidental on a tied-over note for the rest of its bar)
-        let mut hidden: Vec<(usize, usize, bool)> = Vec::new();
+        // an accidental the rules show and the file leaves out: said left out (`-acc:none`),
+        // as MuseScore leaves one out after a courtesy accidental on a tied-over note (counted
+        // for the rest of its bar), or on one of two notes of a pitch at once
+        let mut hidden = false;
         for &n in &ids {
             let file = &self.files[&n];
             let der = &self.score.derived[n];
-            let Kind::Pitches(ps) = &self.score.notes[n].kind else {
+            let Kind::Pitches(ps) = &mut self.score.notes[n].kind else {
                 continue;
             };
-            for (k, p) in ps.iter().enumerate() {
+            for (k, p) in ps.iter_mut().enumerate() {
                 let shown = file.accidentals.get(k).copied().flatten();
                 let rule = der.accidentals.get(k).copied().flatten();
-                if shown.is_some() || rule.is_none() {
-                    continue;
+                if shown.is_none() && rule.is_some() {
+                    p.drawn.accidental_hidden = true;
+                    hidden = true;
                 }
-                let Some(&(pi, bi, _, _)) = self.notes_at.get(&n) else {
-                    continue;
-                };
-                let onset = self.score.notes[n].onset;
-                // (a tied-over note of the same written step and octave before it in its bar,
-                // its accidental shown)
-                let after_tied = ids.iter().any(|&m| {
-                    self.notes_at
-                        .get(&m)
-                        .is_some_and(|at| (at.0, at.1) == (pi, bi))
-                        && self.score.notes[m].onset.lt(onset)
-                        && match &self.score.notes[m].kind {
-                            Kind::Pitches(qs) => qs.iter().enumerate().any(|(j, q)| {
-                                (q.step, q.octave) == (p.step, p.octave)
-                                    && self.ties.iter().any(|t| t.note == m && !t.start)
-                                    && self.files[&m]
-                                        .accidentals
-                                        .get(j)
-                                        .copied()
-                                        .flatten()
-                                        .is_some()
-                            }),
-                            _ => false,
-                        }
-                });
-                hidden.push((pi, bi, after_tied));
             }
         }
-        for (pi, bi, after_tied) in hidden {
-            let what = if after_tied {
-                ACCIDENTAL_AFTER_TIED
-            } else {
-                ACCIDENTAL_LEFT_OUT
-            };
-            self.gap(pi, bi, what);
+        if hidden {
+            self.derive()?;
         }
         for &n in &ids {
             let file = &self.files[&n];
@@ -5164,7 +5094,7 @@ mod tests {
     }
 
     #[test]
-    fn a_courtesy_accidental_on_a_tied_over_note_counted_for_the_bar_is_a_gap() {
+    fn an_accidental_left_out_after_a_courtesy_one_on_a_tied_over_note_is_said() {
         // an F# tied into a bar that shows its sharp again, then an F# the file leaves bare
         let start = "<tie type=\"start\"/><accidental>sharp</accidental><notations><tied type=\"start\"/></notations>";
         let a = format!(
@@ -5178,13 +5108,17 @@ mod tests {
             sharp(note('F', 4, 4, "half", stop)),
             sharp(note('F', 4, 4, "half", ""))
         );
-        let (_, c) = read_checked(&file(&[&a, &b]));
-        assert!(c.iter().any(|r| r.3 == ACCIDENTAL_AFTER_TIED), "{c:?}");
-        assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+        let x = file(&[&a, &b]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("fs4!/2 fs4-acc:none"), "{text}");
+        let again = crate::musicxml::write(&back).unwrap();
+        assert_eq!(again.matches("<accidental").count(), 2, "{again}");
     }
 
     #[test]
-    fn an_accidental_on_the_second_voice_of_two_notes_of_a_pitch_at_once_is_a_gap() {
+    fn an_accidental_on_the_second_voice_of_two_notes_of_a_pitch_at_once_is_said() {
         // an F# whole in each of two voices; the file shows the sharp on one of them
         let v2 = |n: String| n.replace("<voice>1</voice>", "<voice>2</voice>");
         let acc = "<accidental>sharp</accidental>";
@@ -5195,11 +5129,17 @@ mod tests {
         let first = format!("{shown}{backup}{}", v2(bare.clone()));
         let (_, c) = read_checked(&file(&[&first]));
         assert!(c.is_empty(), "{c:?}");
-        // (on the second: .fmn would give it to the first)
+        // (on the second: the first's left out, the second's forced)
         let second = format!("{bare}{backup}{}", v2(shown));
-        let (_, c) = read_checked(&file(&[&second]));
-        assert!(c.iter().any(|r| r.3 == ACCIDENTAL_ONE_OF_TWO), "{c:?}");
-        assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+        let (s, c) = read_checked(&file(&[&second]));
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains("fs4/1-acc:none") && text.contains("fs4!/1"),
+            "{text}"
+        );
+        let again = crate::musicxml::write(&back).unwrap();
+        assert_eq!(again.matches("<accidental").count(), 1, "{again}");
     }
 
     /// A part in 12/8 whose whole bar's rests last 4/4 beside one in 4/4, twice: the score's

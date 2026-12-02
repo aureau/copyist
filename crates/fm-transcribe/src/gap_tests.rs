@@ -84,6 +84,9 @@ fn a_mark_that_cannot_be_written_is_refused_not_dropped() {
         let e = err(&format!("bar 1\nV: {bad}\n"));
         assert!(e.contains("a symbol is a SMuFL glyph's name"), "{bad}: {e}");
     }
+    // a rest has no accidental to leave out
+    let e = err("bar 1\nV: r/1-acc:none\n");
+    assert!(e.contains("a rest has no accidental to leave out"), "{e}");
 }
 
 #[test]

@@ -54,6 +54,10 @@ pub struct PitchDrawn {
     /// A cue note's pitch, small and not played, or not one (`-cue:silent`, `-cue:played`):
     /// against its note's `NoteEv::silent`.
     pub silent: Option<bool>,
+    /// Its accidental not shown where the rules show one (`-acc:none`): as MuseScore leaves
+    /// one out after a courtesy accidental on a tied-over note (counted for the bar), or on
+    /// one of two notes of a pitch at once.
+    pub accidental_hidden: bool,
 }
 
 impl Pitch {

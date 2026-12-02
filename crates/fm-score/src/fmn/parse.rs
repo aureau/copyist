@@ -1039,6 +1039,7 @@ fn chord_pitch(s: &str) -> Result<Pitch> {
                 None => return Err(refused()),
             },
             None => match m {
+                "acc:none" => d.accidental_hidden = true,
                 "cue" => d.cue = Some(true),
                 "cue:no" => d.cue = Some(false),
                 "cue:silent" => d.silent = Some(true),
@@ -1583,6 +1584,22 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         "{t}: a rest has no tremolo"
                     ));
                 }
+            } else if let Some(r) = cs.strip_prefix("-acc:none") {
+                // its accidental not shown where the rules show one: every pitch's
+                match &mut ev.kind {
+                    Kind::Pitches(ps) => {
+                        for p in ps {
+                            p.drawn.accidental_hidden = true;
+                        }
+                    }
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Mark),
+                            "{t}: a rest has no accidental to leave out (-acc:none)"
+                        ))
+                    }
+                }
+                cs = r;
             } else if let Some(r) = cs.strip_prefix("-head:") {
                 let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
                 // filled or hollow against its value, whatever its shape; else the shape

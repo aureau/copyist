@@ -534,10 +534,18 @@ fn note_token(
             } else {
                 // (a pitch's head drawn otherwise than its note's: after it)
                 let paren_all = ps.iter().all(|p| p.drawn.parentheses);
+                let hidden_all = ps.iter().all(|p| p.drawn.accidental_hidden);
                 let each: Vec<String> = each
                     .into_iter()
                     .zip(ps)
-                    .map(|(t, p)| t + &drawn_text(p.drawn, !paren_all))
+                    .map(|(t, p)| {
+                        let hidden = if p.drawn.accidental_hidden && !hidden_all {
+                            "-acc:none"
+                        } else {
+                            ""
+                        };
+                        t + &drawn_text(p.drawn, !paren_all) + hidden
+                    })
                     .collect();
                 let _ = write!(s, "<{}>", each.join(" "));
             }
@@ -628,6 +636,9 @@ fn note_token(
     if let Kind::Pitches(ps) = &ev.kind {
         if ps.iter().all(|p| p.drawn.parentheses) {
             s.push_str("-head:paren");
+        }
+        if ps.iter().all(|p| p.drawn.accidental_hidden) {
+            s.push_str("-acc:none");
         }
     }
     if ev.cue {
