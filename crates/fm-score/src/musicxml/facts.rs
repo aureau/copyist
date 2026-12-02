@@ -66,6 +66,11 @@ pub struct FactsIn {
     pub first: bool,
 }
 
+/// `-q`.
+fn minus(q: Q) -> Q {
+    Q::new(-q.n(), q.d())
+}
+
 fn word(s: impl Into<String>) -> Field {
     Field::Word(s.into())
 }
@@ -172,14 +177,23 @@ fn written_value(el: Node) -> Option<Q> {
 /// the divisions in force where it starts, with the divisions in force after it.
 ///
 /// `local_time`: the measure is in a bar where parts or staves are in times of different
-/// lengths at once (`docs/local-time-signatures.md`, "Decided"). A rest's `<duration>` is then
-/// left out and the rest compared by its written value (its `<type>`, dots and tuplet ratio,
-/// which also move the voice on: the onsets after a stretched rest are the written ones, until
-/// the next `<backup>`), and a whole bar's rest is a `barrest` whatever its duration.
+/// lengths at once, or all in times of another length than the score's (`docs/local-time-
+/// signatures.md`, "Decided"). A rest's `<duration>` is then left out and the rest compared by
+/// its written value (its `<type>`, dots and tuplet ratio, which also move the voice on: the
+/// onsets after a stretched rest are the written ones, until the next `<backup>`), and a whole
+/// bar's rest is a `barrest` whatever its duration.
+///
+/// `scale`: in such a bar, a part in a time of its own of length `l` where the score's is `g`,
+/// which MuseScore writes by the score's bar (its notes at their values, the rest by `g`): `l/g`,
+/// as the reader reads it (`musicxml::foreign`). A `<backup>` then goes back its duration times
+/// `l/g` from where the voice is, a `<forward>` goes on its duration times `l/g`, and a rest with
+/// no type or a whole bar's rest moves its voice by its duration times `l/g`. Only for the file's
+/// bytes: a measure written anew is in its own time.
 pub fn of_measure(
     measure_xml: &str,
     cx: &FactsIn,
     local_time: bool,
+    scale: Option<Q>,
 ) -> Result<(Vec<Fact>, i64), String> {
     // (wrapped, so a prefix the measure uses and the score's root declares is known)
     let wrapped = format!(
@@ -256,15 +270,25 @@ pub fn of_measure(
             }
             "backup" => {
                 let d = find_text(el, "duration").ok_or("a <backup> with no <duration>")?;
-                t = t + of(-int(&d, "duration")?, div)?;
+                let d = of(int(&d, "duration")?, div)?;
+                // (by the score's bar: back from where the voice is)
+                t = match scale {
+                    Some(k) => t + drift + minus(d * k),
+                    None => t + minus(d),
+                };
                 drift = Q::ZERO;
             }
             "forward" => {
                 let d = find_text(el, "duration").ok_or("a <forward> with no <duration>")?;
-                t = t + of(int(&d, "duration")?, div)?;
+                let d = of(int(&d, "duration")?, div)?;
+                t = t + scale.map_or(d, |k| d * k);
             }
             "note" => note(
-                el, div, &mut t, &mut drift, &mut onset, local_time, &mut out,
+                el,
+                div,
+                (&mut t, &mut drift, &mut onset),
+                (local_time, scale),
+                &mut out,
             )?,
             "direction" => {
                 let st = find_text(el, "staff")
@@ -370,14 +394,126 @@ pub fn of_measure(
     Ok((out, div))
 }
 
+/// A measure's `<measure>` element, wrapped so a prefix the score's root declares is known.
+fn with_measure<T>(
+    measure_xml: &str,
+    f: impl FnOnce(Node) -> Result<T, String>,
+) -> Result<T, String> {
+    let wrapped = format!(
+        "<facts xmlns:xlink=\"http://www.w3.org/1999/xlink\">{}</facts>",
+        measure_xml.trim_start_matches('\u{feff}')
+    );
+    let doc = roxmltree::Document::parse(&wrapped).map_err(|e| e.to_string())?;
+    let m = elements(doc.root_element())
+        .find(|c| tag(*c) == "measure")
+        .ok_or("no <measure>")?;
+    f(m)
+}
+
+/// An element's `<duration>` in quarters in `div`, where it is a whole number.
+fn duration_of(n: Node, div: i64) -> Option<Q> {
+    let d = find_text(n, "duration")?.trim().parse::<i64>().ok()?;
+    (div > 0).then(|| Q::new(d, div))
+}
+
+/// What one part's measure says of its bar's length as the file writes it, as the reader
+/// takes it (`musicxml::foreign`): each `<backup>`'s length, each whole bar's rest's duration,
+/// and the length of each voice (by staff) that holds a rest whose duration is not its value.
+/// Read in the divisions in force where it starts.
+pub fn said_lengths(measure_xml: &str, divisions: i64) -> Result<Vec<Q>, String> {
+    with_measure(measure_xml, |m| {
+        let mut div = divisions;
+        let mut said = Vec::new();
+        let mut voices: Vec<((String, String), Q, bool)> = Vec::new();
+        for el in elements(m) {
+            match tag(el) {
+                "attributes" => {
+                    if let Some(d) = find_text(el, "divisions") {
+                        div = int(&d, "divisions")?;
+                    }
+                }
+                "backup" => said.extend(duration_of(el, div)),
+                "note" if child(el, "chord").is_none() && child(el, "grace").is_none() => {
+                    let d = duration_of(el, div).unwrap_or(Q::ZERO);
+                    let key = (
+                        find_text(el, "staff").unwrap_or_else(|| "1".into()),
+                        find_text(el, "voice").unwrap_or_default(),
+                    );
+                    let i = match voices.iter().position(|v| v.0 == key) {
+                        Some(i) => i,
+                        None => {
+                            voices.push((key, Q::ZERO, false));
+                            voices.len() - 1
+                        }
+                    };
+                    voices[i].1 = voices[i].1 + d;
+                    let Some(r) = child(el, "rest") else { continue };
+                    if r.attribute("measure") == Some("yes") {
+                        said.push(d);
+                    } else if let Some(w) = written_value(el) {
+                        voices[i].2 |= w != d;
+                    }
+                }
+                _ => {}
+            }
+        }
+        said.extend(voices.iter().filter(|v| v.2).map(|v| v.1));
+        Ok(said)
+    })
+}
+
+/// Whether a part's measure in a time of its own of length `own` keeps its notes at their
+/// values, as the reader asks before it reads the measure by the score's bar: every typed note
+/// that is not a rest nor a grace note lasts its value, and no voice's values overfill `own`.
+/// Read in the divisions in force where it starts.
+pub fn keeps_values(measure_xml: &str, divisions: i64, own: Q) -> Result<bool, String> {
+    with_measure(measure_xml, |m| {
+        let mut div = divisions;
+        let mut sums: Vec<(Option<String>, Q)> = Vec::new();
+        for el in elements(m) {
+            match tag(el) {
+                "attributes" => {
+                    if let Some(d) = find_text(el, "divisions") {
+                        div = int(&d, "divisions")?;
+                    }
+                }
+                "note" => {
+                    let (Some(want), Some(d), None, None) = (
+                        written_value(el),
+                        duration_of(el, div),
+                        child(el, "grace"),
+                        child(el, "rest"),
+                    ) else {
+                        continue;
+                    };
+                    let voice = find_text(el, "voice");
+                    let i = match sums.iter().position(|v| v.0 == voice) {
+                        Some(i) => i,
+                        None => {
+                            sums.push((voice, Q::ZERO));
+                            sums.len() - 1
+                        }
+                    };
+                    if child(el, "chord").is_none() {
+                        sums[i].1 = sums[i].1 + want;
+                    }
+                    if d != want || !sums[i].1.le(own) {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    })
+}
+
 /// A `<note>`'s fact, and the voice moved on past it.
 fn note(
     el: Node,
     div: i64,
-    t: &mut Q,
-    drift: &mut Q,
-    onset: &mut Q,
-    local_time: bool,
+    (t, drift, onset): (&mut Q, &mut Q, &mut Q),
+    (local_time, scale): (bool, Option<Q>),
     out: &mut Vec<Fact>,
 ) -> Result<(), String> {
     let chord = child(el, "chord").is_some();
@@ -400,13 +536,18 @@ fn note(
     let bar_rest = rest.is_some_and(|r| r.attribute("measure") == Some("yes"));
     // (local time: a rest moves the voice by its written value, not its duration)
     let stretched = local_time && rest.is_some() && !bar_rest && grace.is_none() && !chord;
-    let advance = match written_value(el) {
-        Some(v) if stretched => {
-            *drift = *drift + v + Q::new(-dur.n(), dur.d());
-            dur
+    match (written_value(el), scale) {
+        (Some(v), _) if stretched => *drift = *drift + v + minus(dur),
+        // (by the score's bar: a whole bar's rest, or a rest with no type)
+        (None, Some(k)) if local_time && rest.is_some() && grace.is_none() && !chord => {
+            *drift = *drift + dur * k + minus(dur);
         }
-        _ => dur,
-    };
+        (_, Some(k)) if bar_rest && grace.is_none() && !chord => {
+            *drift = *drift + dur * k + minus(dur);
+        }
+        _ => {}
+    }
+    let advance = dur;
     if !hidden_rest {
         let name = match child(el, "pitch") {
             None if bar_rest => "barrest".to_owned(),
@@ -577,7 +718,7 @@ mod tests {
             divisions,
             first: false,
         };
-        let (fs, _) = of_measure(x, &cx, false).unwrap();
+        let (fs, _) = of_measure(x, &cx, false, None).unwrap();
         fs.iter().map(ToString::to_string).collect()
     }
 
@@ -613,12 +754,12 @@ mod tests {
             divisions: 2,
             first: false,
         };
-        let (fa, da) = of_measure(a, &cx, false).unwrap();
-        let (fb, db) = of_measure(b, &cx, false).unwrap();
+        let (fa, da) = of_measure(a, &cx, false, None).unwrap();
+        let (fb, db) = of_measure(b, &cx, false, None).unwrap();
         assert_eq!(difference(&fa, &fb), None);
         assert_eq!((da, db), (2, 4));
         let c = a.replace("<step>E</step>", "<step>F</step>");
-        let (fc, _) = of_measure(&c, &cx, false).unwrap();
+        let (fc, _) = of_measure(&c, &cx, false, None).unwrap();
         assert_eq!(
             difference(&fa, &fc).unwrap(),
             "only the first has note 1 1/2 E4 1/2 eighth"
@@ -634,9 +775,43 @@ mod tests {
             divisions: 2,
             first: false,
         };
-        let f = |x: &str, local| of_measure(x, &cx, local).unwrap().0;
+        let f = |x: &str, local| of_measure(x, &cx, local, None).unwrap().0;
         assert!(difference(&f(a, false), &f(b, false)).is_some());
         assert_eq!(difference(&f(a, true), &f(b, true)), None);
+    }
+
+    #[test]
+    fn by_the_scores_bar_a_backup_goes_back_from_where_the_voice_is() {
+        // a part in 6/8 under the score's 2/4 (divisions 2): its notes at their values, its
+        // backup by the score's bar (two quarters for three), a rest with no type by it too
+        let x = r#"<measure number="3"><note><pitch><step>G</step><octave>4</octave></pitch><duration>6</duration><voice>1</voice><type>half</type><dot/></note><backup><duration>4</duration></backup><note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration><voice>2</voice><type>quarter</type></note><note><rest/><duration>2</duration><voice>2</voice></note><note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>2</voice><type>quarter</type></note><backup><duration>2</duration></backup><forward><duration>2</duration></forward><note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>3</voice><type>eighth</type></note></measure>"#;
+        let cx = FactsIn {
+            divisions: 2,
+            first: false,
+        };
+        let onsets = |scale| -> Vec<String> {
+            let (fs, _) = of_measure(x, &cx, true, scale).unwrap();
+            fs.iter()
+                .filter(|f| f.0[3] != word("G4"))
+                .map(|f| format!("{} {}", f.0[3], f.0[2]))
+                .collect()
+        };
+        assert_eq!(
+            onsets(Some(Q::new(3, 2))),
+            vec!["A4 0", "rest 1", "C4 5/2", "E4 7/2"]
+        );
+        assert_eq!(onsets(None), vec!["A4 1", "rest 2", "C4 3", "E4 4"]);
+    }
+
+    #[test]
+    fn the_readers_questions_of_a_measure_in_a_time_of_its_own() {
+        let x = r#"<measure number="3"><attributes><divisions>4</divisions></attributes><note><pitch><step>G</step><octave>4</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note><backup><duration>8</duration></backup><note><rest measure="yes"/><duration>8</duration><voice>2</voice></note><note><rest/><duration>3</duration><voice>1</voice><staff>2</staff><type>quarter</type></note></measure>"#;
+        let (two, three) = (Q::new(2, 1), Q::new(3, 1));
+        assert_eq!(said_lengths(x, 2).unwrap(), vec![two, two, Q::new(3, 4)]);
+        assert_eq!(keeps_values(x, 2, three), Ok(true));
+        assert_eq!(keeps_values(x, 2, two), Ok(false));
+        let stretched = x.replace("<duration>12</duration>", "<duration>8</duration>");
+        assert_eq!(keeps_values(&stretched, 2, three), Ok(false));
     }
 
     #[test]
@@ -646,6 +821,6 @@ mod tests {
             divisions: 1,
             first: false,
         };
-        assert!(of_measure(x, &cx, false).is_err());
+        assert!(of_measure(x, &cx, false, None).is_err());
     }
 }
