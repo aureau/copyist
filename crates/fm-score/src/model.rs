@@ -1587,6 +1587,10 @@ pub struct MeasureGiven {
     pub hidden: Vec<(Sign, Option<u8>)>,
     /// A backward repeat's `times`, where the writer says another.
     pub repeat_times: Option<u32>,
+    /// A backward repeat the file writes no `times` for, where the writer would write one (a
+    /// repeat closing an ending of several passes): none is written. What it plays is then
+    /// left to the player (`sound::unsaid_repeat_times`).
+    pub repeat_times_unsaid: bool,
     /// An ending's printed text, where it is not the writer's ("1.").
     pub ending_text: Option<String>,
     /// The ending's bracket not printed.

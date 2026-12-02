@@ -701,14 +701,17 @@ pub fn write_measure(
     };
     // a repeat closing an ending of several passes ("1, 2") is taken
     // that many times, and the music goes on to the next ending after
+    let unsaid = mg.is_some_and(|g| g.repeat_times_unsaid);
     let times = mg
         .and_then(|g| g.repeat_times)
+        .filter(|_| !unsaid)
         .or(bar
             .ending
             .as_deref()
             .and_then(|n| n.split(", ").filter_map(|n| n.parse::<u32>().ok()).max())
             .filter(|&last| last >= 2)
-            .map(|last| last + 1))
+            .map(|last| last + 1)
+            .filter(|_| !unsaid))
         .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
     if let Some(r) = bar.right {

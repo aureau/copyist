@@ -255,6 +255,12 @@ struct Foreign {
     dashes_open: BTreeMap<(usize, u8), u32>,
     ottava: bool,
     seq: usize,
+    /// What each bar's measures say of its length as the file writes it, whatever their times
+    /// say: a `<backup>`'s length, a whole bar's rest's `<duration>`, a voice's that holds a
+    /// rest stretched (MuseScore writes them by its score's bar, `local-time-signatures.md`).
+    said_lengths: Vec<Vec<Q>>,
+    /// Each bar: one of local times (parts or staves in times of different lengths at once).
+    local: Vec<bool>,
 }
 
 /// The score of a MusicXML text the strict reader refused.
@@ -309,8 +315,11 @@ pub(super) fn read(text: &str) -> R<Score> {
         dashes_open: BTreeMap::new(),
         ottava: false,
         seq: 0,
+        said_lengths: Vec::new(),
+        local: Vec::new(),
     };
     f.header(&x);
+    f.bar_lengths(&x);
     for (pi, p) in x.parts.iter().enumerate() {
         f.frames.push(Vec::new());
         f.div = f.first_div.unwrap_or(1);
@@ -496,6 +505,9 @@ impl Foreign {
             }
         }
         let mut t = Q::ZERO;
+        // (the file's cursor: where its durations put it. A rest stretched in a bar of local
+        // times moves `t` by its written value, until the next backup)
+        let mut ft = Q::ZERO;
         let mut reach = Q::ZERO;
         let mut heads: Vec<Head> = Vec::new();
         let mut pend: Vec<Pending> = Vec::new();
@@ -510,6 +522,9 @@ impl Foreign {
                 What::Barline(b) => self.barline(pi, bi, b, &mut f),
                 What::Attributes(a) => self.attributes(pi, bi, a, t, &mut f, &mut pend),
                 What::Note(n) => {
+                    if !n.chord && n.grace.is_none() {
+                        ft = ft.add(n.duration.map_or(Q::ZERO, |d| self.q(d)));
+                    }
                     let seq = self.next_seq();
                     self.note(
                         (pi, bi),
@@ -524,15 +539,17 @@ impl Foreign {
                 }
                 What::Backup(d) => {
                     last = None;
-                    t = sub(t, self.q(*d));
-                    if t.lt(Q::ZERO) {
+                    ft = sub(ft, self.q(*d));
+                    if ft.lt(Q::ZERO) {
                         self.unreadable(pi, bi, "a backup to before the measure's start");
-                        t = Q::ZERO;
+                        ft = Q::ZERO;
                     }
+                    t = ft;
                 }
                 What::Forward(fw) => {
                     last = None;
                     t = t.add(self.q(fw.duration));
+                    ft = ft.add(self.q(fw.duration));
                 }
                 What::Direction(d) => self.direction(pi, bi, d, t, &mut f, &mut pend),
                 What::Harmony(h) => self.harmony(pi, bi, h, t, &mut pend),
@@ -1389,7 +1406,7 @@ impl Foreign {
             self.gap(pi, bi, "note not printed (print-object=no)");
         }
         let grace = n.grace.is_some();
-        let dur = if grace {
+        let mut dur = if grace {
             Q::ZERO
         } else {
             n.duration.map_or(Q::ZERO, |d| self.q(d))
@@ -1856,6 +1873,12 @@ impl Foreign {
             }
             if alternating {
                 want = want.mul(Q::new(1, 2));
+            }
+            // (a plain rest in a bar of local times: its written value, whatever its duration,
+            // `local-time-signatures.md`, "Decided")
+            let stretched = matches!(kind, Kind::Rest | Kind::Space) && n.kind.is_some();
+            if stretched && self.local.get(bi) == Some(&true) && want != Q::ZERO {
+                dur = want;
             }
             if want != dur && want != Q::ZERO && Q::ZERO.lt(dur) {
                 let s = dur.mul(Q::new(want.d(), want.n()));
@@ -2705,7 +2728,7 @@ impl Foreign {
                 .map(|pi| (ids[pi].clone(), self.frames[pi][bi].times.clone()))
                 .collect();
             let (key, own_keys) = scoped(&keys);
-            let (time, own_times) = scoped(&times);
+            let (time, own_times) = scoped_time(&times, &self.said_lengths[bi]);
             if bi == 0 {
                 let all_keys: Vec<&(i8, String)> =
                     keys.iter().flat_map(|x| x.1.iter()).flatten().collect();
@@ -2814,6 +2837,8 @@ impl Foreign {
                     if f.repeat_times.is_some() && f.repeat_times != default {
                         g.repeat_times = f.repeat_times;
                     }
+                    // (none written where the writer writes one)
+                    g.repeat_times_unsaid = f.repeat_times.is_none() && default.is_some();
                 }
                 g.sounds = f.sounds.clone();
                 g.staves = f.staves.clone();
@@ -2912,6 +2937,106 @@ impl Foreign {
             frame.free = long;
             frame.short = short && !long;
         }
+    }
+
+    /// What each bar's measures say of its length as the file writes it (`said_lengths`), and
+    /// which bars are of local times (`local`): read before the measures, which need it.
+    fn bar_lengths(&mut self, x: &xml::XScore) {
+        let bars = x.parts[0].measures.len();
+        let mut said: Vec<Vec<Q>> = vec![Vec::new(); bars];
+        let mut stated: Vec<Stated<Time>> = vec![Vec::new(); bars];
+        for (pi, p) in x.parts.iter().enumerate() {
+            let staves = self.score.parts[pi].staves;
+            let id = self.score.parts[pi].id.clone();
+            let mut div = self.first_div.unwrap_or(1).max(1);
+            for (bi, m) in p.measures.iter().enumerate() {
+                let mut times: Vec<Option<Time>> = vec![None; staves as usize];
+                let mut t = Q::ZERO;
+                let mut voices: BTreeMap<(u8, String), (Q, bool)> = BTreeMap::new();
+                for it in &m.items {
+                    match &it.what {
+                        What::Attributes(a) => {
+                            if let Some(d) = a.divisions.filter(|d| *d > 0) {
+                                div = d;
+                            }
+                            for tm in &a.times {
+                                let ok = tm.number.is_none_or(|n| n >= 1 && n <= staves);
+                                let (Some(time), true, true) = (time_of(tm), ok, t == Q::ZERO)
+                                else {
+                                    continue;
+                                };
+                                match tm.number {
+                                    None => times.fill(Some(time)),
+                                    Some(n) => times[n as usize - 1] = Some(time),
+                                }
+                            }
+                        }
+                        What::Backup(d) => {
+                            said[bi].push(Q::new(*d, div));
+                            t = sub(t, Q::new(*d, div));
+                        }
+                        What::Forward(fw) => t = t.add(Q::new(fw.duration, div)),
+                        What::Note(n) if !n.chord && n.grace.is_none() => {
+                            let d = n.duration.map_or(Q::ZERO, |d| Q::new(d, div));
+                            t = t.add(d);
+                            let v = voices
+                                .entry((n.staff.unwrap_or(1), n.voice.clone().unwrap_or_default()))
+                                .or_insert((Q::ZERO, false));
+                            v.0 = v.0.add(d);
+                            let xml::Sounding::Rest { measure, .. } = &n.sound else {
+                                continue;
+                            };
+                            if *measure == Some(true) {
+                                said[bi].push(d);
+                            } else if let Some(k) = &n.kind {
+                                let mut w = written(base_of(k.value), n.dots);
+                                if let Some(tm) = &n.time_modification {
+                                    w = w.mul(Q::new(
+                                        tm.normal.max(1) as i64,
+                                        tm.actual.max(1) as i64,
+                                    ));
+                                }
+                                v.1 |= w != d;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                said[bi].extend(voices.values().filter(|v| v.1).map(|v| v.0));
+                stated[bi].push((id.clone(), times));
+            }
+        }
+        // the times each staff is in, bar by bar, as `frames` will say them
+        let mut local = Vec::with_capacity(bars);
+        let mut held: Option<Held<Time>> = None;
+        for bi in 0..bars {
+            let (time, own) = scoped_time(&stated[bi], &said[bi]);
+            match &mut held {
+                None => {
+                    let all: Vec<&Time> = stated[bi]
+                        .iter()
+                        .flat_map(|x| x.1.iter())
+                        .flatten()
+                        .collect();
+                    let t =
+                        time.or_else(|| commonest(&all))
+                            .unwrap_or(Time::plain(0, 0, Some("none")));
+                    held = Some(Held::new(t, &own));
+                }
+                Some(h) => h.take(time.as_ref(), &own),
+            }
+            let h = held.as_ref().expect("held");
+            let mut lengths = self
+                .score
+                .parts
+                .iter()
+                .flat_map(|p| (1..=p.staves).map(move |st| (p, st)))
+                .map(|(p, st)| h.of(&p.id, st).length());
+            let first = lengths.next();
+            local.push(lengths.any(|l| Some(l) != first));
+        }
+        self.said_lengths = said;
+        self.local = local;
     }
 
     /// Whether every line of part `pi`'s measure of bar `bi` that has a note is a whole bar's
@@ -3792,6 +3917,52 @@ impl Foreign {
 /// `None` when it gives neither.
 /// The jump a direction's `<sound>` plays: a D.S. or a D.C. al Coda or al Fine by what its
 /// words say (their markup left out, in any case: `<b>Da Capo al Fine.</b>`).
+/// A bar's times said as [`scoped`] says them, but the score's is the one whose length the
+/// file's bar has (`said`: its backups, its whole bar's rests, its voices with a rest
+/// stretched), where the staves are in times of different lengths: MuseScore writes a part in
+/// a time of its own with its notes at their values and the rest by the score's bar. Where
+/// nothing says, the commonest.
+fn scoped_time(stated: &Stated<Time>, said: &[Q]) -> (Option<Time>, Vec<(Scope, Time)>) {
+    let (score, own) = scoped(stated);
+    let Some(score) = score else {
+        return (None, own);
+    };
+    let all: Vec<&Time> = stated
+        .iter()
+        .flat_map(|(_, v)| v.iter())
+        .filter_map(Option::as_ref)
+        .collect();
+    let count = |t: &Time| said.iter().filter(|l| **l == t.length()).count();
+    let best = all.iter().map(|t| count(t)).max().unwrap_or(0);
+    if best == 0 || count(&score) == best {
+        return (Some(score), own);
+    }
+    let likely: Vec<&Time> = all.iter().copied().filter(|t| count(t) == best).collect();
+    let Some(score) = commonest(&likely) else {
+        return (Some(score), own);
+    };
+    let mut own = Vec::new();
+    for (id, v) in stated {
+        let differs: Vec<(u8, &Time)> = v
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| x.as_ref().map(|x| (i as u8 + 1, x)))
+            .filter(|(_, x)| **x != score)
+            .collect();
+        if differs.is_empty() {
+            continue;
+        }
+        if v.iter().all(|x| x.is_some() && *x == v[0]) {
+            own.push((Scope::Part(id.clone()), *differs[0].1));
+        } else {
+            for (st, x) in differs {
+                own.push((Scope::Staff(id.clone(), st), *x));
+            }
+        }
+    }
+    (Some(score), own)
+}
+
 fn jump_meant(s: &crate::musicxml::xml::Sound, words: Option<&str>) -> Option<Jump> {
     let mut plain = String::new();
     let mut inside = false;
@@ -4091,6 +4262,78 @@ mod tests {
         let (_, c) = read_checked(&file(&[&a, &b]));
         assert!(c.iter().any(|r| r.3 == ACCIDENTAL_AFTER_TIED), "{c:?}");
         assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+    }
+
+    /// A part in 12/8 whose whole bar's rests last 4/4 beside one in 4/4, twice: the score's
+    /// time is 4/4 (the bar's length as the file writes it), though 12/8 is commoner.
+    #[test]
+    fn the_scores_time_is_the_one_the_files_bar_lasts() {
+        let twelve =
+            "<attributes><time><beats>12</beats><beat-type>8</beat-type></time></attributes>";
+        let rest = "<note><rest measure=\"yes\"/><duration>8</duration><voice>1</voice></note>";
+        let p1 = format!("{twelve}{rest}");
+        let (s, c) = read_checked(&file_parts(&[&[&p1], &[&whole('C')], &[&p1]]));
+        assert!(c.is_empty(), "{c:?}");
+        let t = s.time.expect("a time");
+        assert_eq!((t.beats, t.beat_type), (4, 4));
+        let own: Vec<(String, u32)> = s
+            .own_times
+            .iter()
+            .map(|(sc, t)| (format!("{sc:?}"), t.beats))
+            .collect();
+        assert_eq!(own.len(), 2, "{own:?}");
+        assert!(own.iter().all(|o| o.1 == 12), "{own:?}");
+    }
+
+    /// In a bar of local times a plain rest is read at its written value and moves its voice
+    /// by it, whatever its duration (`local-time-signatures.md`, "Decided").
+    #[test]
+    fn a_stretched_rest_in_a_bar_of_local_times_is_its_written_value() {
+        let two = "<attributes><time><beats>2</beats><beat-type>4</beat-type></time></attributes>";
+        let six = "<attributes><time><beats>6</beats><beat-type>8</beat-type></time></attributes>";
+        // (a quarter rest lasting a dotted quarter, then a quarter)
+        let p1 = format!(
+            "{two}<note><rest/><duration>3</duration><voice>1</voice><type>quarter</type></note>{}",
+            note('C', 4, 2, "quarter", "")
+        );
+        let p2 = format!("{six}{}", note('E', 4, 6, "half", "<dot/>"));
+        let (s, c) = read_checked(&file_parts(&[&[&p1], &[&p2]]));
+        assert!(c.is_empty(), "{c:?}");
+        let line = &s.parts[0].measures[0].voices[&(1, 1)];
+        let notes: Vec<&NoteEv> = line
+            .iter()
+            .filter_map(|i| match i {
+                Item::Note(n) => Some(&s.notes[*n]),
+                Item::Dir(_) => None,
+            })
+            .collect();
+        assert_eq!(notes[0].kind, Kind::Rest);
+        assert_eq!((notes[0].dur, notes[0].scale), (Q::new(1, 1), None));
+        assert_eq!(notes[1].onset, Q::new(1, 1));
+        assert!(!s.bars[0].free && !s.bars[0].short);
+    }
+
+    /// A backward repeat closing an ending of two passes with no `times`: said, and written
+    /// with none.
+    #[test]
+    fn a_repeat_with_no_times_is_written_with_none() {
+        let start = "<barline location=\"left\"><ending number=\"1, 2\" type=\"start\"/></barline>";
+        let end = "<barline location=\"right\"><bar-style>light-heavy</bar-style><ending number=\"1, 2\" type=\"stop\"/><repeat direction=\"backward\"/></barline>";
+        let b1 = format!("{start}{}{end}", whole('C'));
+        let (mut s, c) = read_checked(&file(&[&whole('D'), &b1, &whole('E')]));
+        assert!(c.is_empty(), "{c:?}");
+        let g = s.parts[0].measures[1].given.as_ref().expect("given");
+        assert!(g.repeat_times_unsaid && g.repeat_times.is_none());
+        s.parts[0].measures[1].anew = true;
+        let x = splice::write(&s).expect("written");
+        assert!(x.contains("<repeat direction=\"backward\"/>"), "{x}");
+        // (the writer's own, where nothing is given)
+        s.parts[0].measures[1].given = None;
+        let x = splice::write(&s).expect("written");
+        assert!(
+            x.contains("<repeat direction=\"backward\" times=\"3\"/>"),
+            "{x}"
+        );
     }
 
     #[test]
