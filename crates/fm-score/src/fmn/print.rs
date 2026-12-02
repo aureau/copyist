@@ -44,7 +44,7 @@
 
 use crate::model::*;
 use crate::refusal::{refuse, Kind as Refused, Print, Result};
-use crate::tables::{BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
+use crate::tables::{is_dynamic, BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
 use crate::Q;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -729,7 +729,9 @@ fn alter_text(alter: i32) -> String {
 
 pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
     Ok(match &d.kind {
-        DirKind::Dynamic(t) => format!("\\{t}"),
+        DirKind::Dynamic(t) if is_dynamic(t) => format!("\\{t}"),
+        // words as a dynamic (`più f`, `dolce`)
+        DirKind::Dynamic(t) => format!("\\dyn:{}", bare_or_quoted(t)),
         DirKind::Wedge(w, k) => {
             let sign = match *w {
                 "crescendo" => "<",

@@ -33,7 +33,7 @@
 use super::*;
 use crate::model::{Blank, Given};
 use crate::musicxml::{jump_xml, time_modification, trim_float, tuplet_marks};
-use crate::tables::{is_dynamic, ARTICULATIONS, DYNAMICS, ORNAMENTS, TECHNICAL};
+use crate::tables::{ARTICULATIONS, DYNAMICS, ORNAMENTS, TECHNICAL};
 use std::ops::Range;
 
 // ---- the gaps: what the model has no word for, named as the scan of the catalogue names
@@ -246,6 +246,8 @@ struct Foreign {
     span_given: Vec<(usize, bool, SpanGiven)>,
     /// How the file draws each end of a tie: (the note, the pitch as it sounds, a start).
     tie_drawn: BTreeMap<(EventId, PitchKey, bool), SpanGiven>,
+    /// The lines of dashes open on each part's staff, as the file opens and closes them.
+    dashes_open: BTreeMap<(usize, u8), u32>,
     ottava: bool,
     seq: usize,
 }
@@ -299,6 +301,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         totals: BTreeMap::new(),
         span_given: Vec::new(),
         tie_drawn: BTreeMap::new(),
+        dashes_open: BTreeMap::new(),
         ottava: false,
         seq: 0,
     };
@@ -774,6 +777,20 @@ impl Foreign {
         if let Some(g) = Some(p.given).filter(|g| *g != MarkGiven::default()) {
             self.score.given_marks.insert(id, g);
         }
+        // a line of dashes opened while another is open on its staff goes in a line of its own
+        // (`.fmn` opens one line of dashes in a voice at a time)
+        let open = self.dashes_open.entry((pi, staff)).or_default();
+        let own_line = match p.line {
+            Some((Line::Dashes, true, _)) => {
+                *open += 1;
+                *open > 1
+            }
+            Some((Line::Dashes, false, _)) => {
+                *open = open.saturating_sub(1);
+                false
+            }
+            _ => false,
+        };
         if let Some((line, start, number)) = p.line {
             self.ends.push(FEnd {
                 end: End {
@@ -795,7 +812,11 @@ impl Foreign {
         }
         // a line of the staff with a note's boundary there: before the note that starts
         // there (after the marks already there), or at its end
-        let keys: Vec<(u8, u8)> = lines.keys().copied().filter(|k| k.0 == staff).collect();
+        let keys: Vec<(u8, u8)> = if own_line {
+            Vec::new()
+        } else {
+            lines.keys().copied().filter(|k| k.0 == staff).collect()
+        };
         for k in &keys {
             let line = &mut lines.get_mut(k).expect("a line").1;
             let mut pos = Q::ZERO;
@@ -1316,9 +1337,16 @@ impl Foreign {
                 ..
             }
         );
+        // (a rest not printed that carries a mark is a rest drawn so: `s` carries none)
+        let marked = n
+            .notations
+            .iter()
+            .flat_map(|ns| &ns.items)
+            .any(|m| !matches!(m, xml::Notation::Tuplet { .. }));
+        let rest_hidden = hidden && pitch.is_none() && marked;
         let kind = match pitch {
             Some(p) => Kind::Pitches(vec![plain_pitch(p.0, p.1, p.2)]),
-            None if hidden => Kind::Space,
+            None if hidden && !marked => Kind::Space,
             None if rest_measure => Kind::BarRest,
             None => Kind::Rest,
         };
@@ -1901,6 +1929,7 @@ impl Foreign {
         {
             given.rest_at = Some((*s, *o as i8));
         }
+        given.rest_hidden = rest_hidden;
         given.ids = vec![n.id.clone()];
         given.instruments = vec![n.instrument.clone()];
         given.naturals = vec![natural];
@@ -2176,15 +2205,15 @@ impl Foreign {
                                 xml::Dynamic::Mark(m) => {
                                     out.push((DirKind::Dynamic((*m).into()), None))
                                 }
-                                xml::Dynamic::Other(s)
-                                    if is_dynamic(s) && !DYNAMICS.contains(&s.as_str()) =>
-                                {
+                                // (words as a dynamic: `più f`, `dolce`; a line break or a
+                                // quote in them closes the measure with the texts)
+                                xml::Dynamic::Other(s) if !DYNAMICS.contains(&s.as_str()) => {
                                     out.push((DirKind::Dynamic(s.clone()), None))
                                 }
                                 xml::Dynamic::Other(_) => self.gap(
                                     pi,
                                     bi,
-                                    "dynamic fmn cannot write (words as a dynamic)",
+                                    "other-dynamics spelling a dynamic of its own element",
                                 ),
                             }
                         }
@@ -2872,6 +2901,7 @@ impl Foreign {
                 let bad = m.voices.values().flatten().any(|i| match i {
                     Item::Dir(d) => match &d.kind {
                         DirKind::Words { text, .. }
+                        | DirKind::Dynamic(text)
                         | DirKind::Tempo(text, _)
                         | DirKind::Harmony(text)
                         | DirKind::Rehearsal(text) => quoted(text),
@@ -3361,13 +3391,29 @@ impl Foreign {
     /// Whether the parser would land a plain tie (`~`) from `a` on `z`.
     fn lands_next(&self, a: &TieEnd, z: &TieEnd) -> bool {
         let end = self.end_of(a);
+        let own = self.next_in_voice(a, z.when.bar.max(end.0));
         if z.voice != a.voice {
-            return z.when.bar == end.0 && z.when.at == end.1;
+            // (onto another voice's note that starts where it ends, unless its own voice goes
+            // on with the pitch first: the parser lands it there)
+            let own_first = own.is_some_and(|(bar, n)| {
+                bar <= end.0
+                    && match &self.score.notes[n].kind {
+                        Kind::Pitches(ps) => ps
+                            .iter()
+                            .any(|p| self.score.sounding_key(n, p) == a.sounding),
+                        _ => false,
+                    }
+            });
+            return z.when.bar == end.0 && z.when.at == end.1 && !own_first;
         }
-        let Some(&(_, bi, vk, ii)) = self.notes_at.get(&a.note) else {
-            return false;
-        };
-        for bar in bi..=z.when.bar {
+        own.is_some_and(|(_, n)| n == z.note)
+    }
+
+    /// The next note of `a`'s voice after it that is not a grace note nor time with nothing
+    /// written, up to bar `last`: its bar and the note.
+    fn next_in_voice(&self, a: &TieEnd, last: usize) -> Option<(usize, EventId)> {
+        let &(_, bi, vk, ii) = self.notes_at.get(&a.note)?;
+        for bar in bi..=last.min(self.score.bars.len().saturating_sub(1)) {
             let from = if bar == bi { ii + 1 } else { 0 };
             let Some(line) = self.score.parts[a.part].measures[bar].voices.get(&vk) else {
                 continue;
@@ -3378,10 +3424,10 @@ impl Foreign {
                 if ev.grace.is_some() || ev.kind == Kind::Space {
                     continue;
                 }
-                return *n == z.note;
+                return Some((bar, *n));
             }
         }
-        false
+        None
     }
 
     /// The score derived; where deriving refuses a bar, its measures closed and its ottava
@@ -3593,7 +3639,8 @@ impl Foreign {
                 && g.extends.is_empty()
                 && g.cents.iter().all(Option::is_none)
                 && g.blanks.is_empty()
-                && !g.notations_hidden)
+                && !g.notations_hidden
+                && !g.rest_hidden)
         });
         Ok(())
     }
@@ -3715,11 +3762,13 @@ mod tests {
     }
 
     #[test]
-    fn words_in_a_dynamic_are_a_gap() {
+    fn words_in_a_dynamic_are_said_beside_it() {
         let d = "<direction placement=\"below\"><direction-type><dynamics><other-dynamics>più </other-dynamics><f/></dynamics></direction-type></direction>";
         let x = file(&[&format!("{d}{}", whole('C'))]);
-        let (_, c) = read_checked(&x);
-        assert_eq!(c[0].3, "dynamic fmn cannot write (words as a dynamic)");
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("\\dyn:\"più \" \\f"), "{text}");
     }
 
     #[test]
@@ -4248,5 +4297,154 @@ mod tests {
         assert!(text.contains("tempo \"Andante. (\" 4=66! 4=72\n"), "{text}");
         let xml = crate::musicxml::write(&again).unwrap();
         assert!(xml.contains("sempre") && xml.contains("dolce") && xml.contains(".)"));
+    }
+    #[test]
+    fn words_as_a_dynamic_are_said() {
+        let half = |c: char| note(c, 4, 4, "half", "");
+        let dynamics = |inner: &str, sound: &str| {
+            format!("<direction placement=\"below\"><direction-type><dynamics>{inner}</dynamics></direction-type>{sound}</direction>")
+        };
+        let a = dynamics(
+            "<other-dynamics>dolce</other-dynamics>",
+            "<sound dynamics=\"54.44\"/>",
+        );
+        let b = dynamics("<other-dynamics>più f</other-dynamics>", "");
+        let c = dynamics("<p/><other-dynamics>sub.</other-dynamics>", "");
+        let x = file(&[&format!("{a}{}{b}{c}{}", half('C'), half('D'))]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        for said in ["\\dyn:dolce", "\\dyn:\"più f\"", "\\p", "\\dyn:sub."] {
+            assert!(text.contains(said), "{said}\n{text}");
+        }
+        let xml = crate::musicxml::write(&s).unwrap();
+        for written in [
+            "<other-dynamics>dolce</other-dynamics>",
+            "<sound dynamics=\"54.44\"/>",
+            "<other-dynamics>più f</other-dynamics>",
+            "<dynamics><p/></dynamics>",
+            "<other-dynamics>sub.</other-dynamics>",
+        ] {
+            assert!(xml.contains(written), "{written}\n{xml}");
+        }
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(
+            xml.contains("<other-dynamics>più f</other-dynamics>"),
+            "{xml}"
+        );
+        // a dynamic MusicXML has an element for, written as words, is not said otherwise
+        let x = file(&[&format!(
+            "{}{}",
+            dynamics("<other-dynamics>mf</other-dynamics>", ""),
+            whole('C')
+        )]);
+        assert_eq!(read_checked(&x).1.len(), 1);
+    }
+    #[test]
+    fn a_rest_not_printed_keeps_its_marks() {
+        let a = note(
+            'C',
+            4,
+            4,
+            "half",
+            "<notations><slur type=\"start\" number=\"1\"/></notations>",
+        );
+        let b = "<note print-object=\"no\"><rest/><duration>4</duration><voice>1</voice><type>half</type><notations><slur type=\"stop\" number=\"1\"/><fermata type=\"upright\"/></notations></note>";
+        let x = file(&[&format!("{a}{b}")]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        // (a rest that is not printed: said as a rest, drawn so by a given hint)
+        assert!(s.given[&1].rest_hidden);
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("c4/2( r)-fermata"), "{text}");
+        assert!(crate::musicxml::write(&again)
+            .unwrap()
+            .contains("<note><rest/>"));
+        let xml = crate::musicxml::write(&s).unwrap();
+        assert!(
+            xml.contains("<note print-object=\"no\"><rest/>")
+                && xml.contains("<slur type=\"stop\"")
+                && xml.contains("<fermata"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn two_lines_of_dashes_open_at_once_on_a_staff() {
+        let dashes = |w: &str, k: u8| {
+            format!("<direction placement=\"below\"><direction-type><words>{w}</words></direction-type><direction-type><dashes type=\"start\" number=\"{k}\"/></direction-type></direction>")
+        };
+        let stop = |k: u8| {
+            format!("<direction><direction-type><dashes type=\"stop\" number=\"{k}\"/></direction-type></direction>")
+        };
+        let x = file(&[
+            &format!(
+                "{}{}{}{}",
+                dashes("dim.", 1),
+                dashes("rit.", 2),
+                whole('C'),
+                stop(1)
+            ),
+            &format!("{}{}", whole('D'), stop(2)),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, again) = printed_again(&s);
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert_eq!(
+            xml.matches("<dashes type=\"start\"").count(),
+            2,
+            "{text}\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<dashes type=\"stop\"").count(),
+            2,
+            "{text}\n{xml}"
+        );
+    }
+    #[test]
+    fn a_tie_into_another_voice_where_its_own_goes_on_with_the_pitch_later() {
+        // voice 2's A tied into bar 2 lands on voice 1's A at the bar's start, though voice 2
+        // has an A of its own later in the bar (the parser would land a plain `~` there)
+        let v = |n: String, voice: u8| {
+            n.replace("<voice>1</voice>", &format!("<voice>{voice}</voice>"))
+        };
+        let back = "<backup><duration>8</duration></backup>";
+        let hidden = "<note print-object=\"no\"><rest/><duration>4</duration><voice>2</voice><type>half</type></note>";
+        let x = file(&[
+            &format!(
+                "{}{back}{}",
+                whole('C'),
+                v(
+                    note(
+                        'A',
+                        3,
+                        8,
+                        "whole",
+                        "<tie type=\"start\"/><notations><tied type=\"start\"/></notations>"
+                    ),
+                    2
+                )
+            ),
+            &format!(
+                "{}{back}{hidden}{}",
+                note(
+                    'A',
+                    3,
+                    8,
+                    "whole",
+                    "<tie type=\"stop\"/><notations><tied type=\"stop\"/></notations>"
+                ),
+                v(note('A', 3, 4, "half", ""), 2)
+            ),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, again) = printed_again(&s);
+        let xml = crate::musicxml::write(&again).unwrap();
+        let bar = &xml[xml.find("<measure number=\"2\"").unwrap()..];
+        let first = &bar[bar.find("<note").unwrap()..];
+        let first = &first[..first.find("</note>").unwrap()];
+        assert!(first.contains("<tie type=\"stop\"/>"), "{text}\n{xml}");
     }
 }

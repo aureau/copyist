@@ -1425,6 +1425,9 @@ pub struct Given {
     /// Its marks sound but are not drawn: every `<notations>` of its elements is
     /// `print-object="no"` (a staccato or an arpeggio for playback only).
     pub notations_hidden: bool,
+    /// A rest not printed (`print-object="no"`) that carries a mark: a slur's end, a fermata
+    /// (time with nothing written, `s`, carries none).
+    pub rest_hidden: bool,
 }
 
 /// A space after a syllable's text.

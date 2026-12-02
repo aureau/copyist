@@ -860,7 +860,7 @@ pub(crate) fn write_dir(
             let mark = if DYNAMICS.contains(&dy.as_str()) {
                 format!("<{dy}/>")
             } else {
-                format!("<other-dynamics>{dy}</other-dynamics>")
+                format!("<other-dynamics>{}</other-dynamics>", esc(dy))
             };
             let _ = writeln!(
                 x,
@@ -1461,6 +1461,9 @@ pub(crate) fn write_note(
         let p = sounding.as_ref();
         let mut s = String::from("      <note>");
         if let Some(g) = given {
+            if g.rest_hidden {
+                set_attr(&mut s, "note", "print-object", "no");
+            }
             if let Some(Some(id)) = g.ids.get(k) {
                 set_attr(&mut s, "note", "id", &esc(id));
             }

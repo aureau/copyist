@@ -1057,6 +1057,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         let c = text_of(c)?;
                         harmony_xml(&c, None)?;
                         DirKind::Harmony(c)
+                    } else if let Some(m) = d.strip_prefix("dyn:") {
+                        // words as a dynamic: `\dyn:"più f"`, `\dyn:dolce`
+                        DirKind::Dynamic(text_of(m)?)
                     } else if let Some(m) = d.strip_prefix("mark:") {
                         DirKind::Rehearsal(text_of(m)?)
                     } else if let Some(m) = d.strip_prefix("tempo:") {

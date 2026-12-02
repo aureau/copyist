@@ -288,6 +288,10 @@ fn events(before: &Score, d: &mut Score, lost: &mut Vec<Lost>) {
                 lose(lost, bar, n, "rest's height");
             }
         }
+        if g.rest_hidden && !matches!(ev1.kind, Kind::Rest | Kind::BarRest) {
+            g.rest_hidden = false;
+            lose(lost, bar, n, "rest not printed");
+        }
         if !g.tuplets.is_empty() {
             let line0 = lines_was.get(&(bar, vk.clone()));
             let line1 = lines_now.get(&place);

@@ -795,6 +795,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
 | `[` `]` | after a note's duration: beam these notes as one group (otherwise beams go by the beat) |
 | `\p` `\sf` `\fp` ... | a dynamic before the next note: any run of the letters `p m f s z r n` as printed (`\pppppp`, `\n`, `\sfzp`, `\sfffz`); one MusicXML has no element for is written as `<other-dynamics>` |
+| `\dyn:dolce` `\dyn:"più f"` `\dyn:"sub."` | words printed as a dynamic (MusicXML's `<other-dynamics>`): its text, bare or in quotes; beside a dynamic in one mark, each is said (`\dyn:"più " \f`) |
 | `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
 | `^"dolce"` `_"cresc."` | words above, below |
