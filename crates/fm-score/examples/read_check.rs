@@ -6,17 +6,30 @@
 //! - R2: `splice::write_anew(s)` is `x`, and each part's measure written alone
 //!   (`write_measure`) is its piece of `x`;
 //! - every measure passes `splice::check_measure` (none is closed);
+//! - `div`: each part's measure written into a file whose divisions do not fit it is the same
+//!   music (below);
 //! - and apart, whether it is sayable: `write(parse(print(s)))` is `x`.
 //!
-//! A line a file: `PATH<TAB>ok` (all four), `PATH<TAB>unsayable <kind>: <why>` (R1, R2 and the
-//! measures hold; `<kind>` is one of `print`, `refused`, `otherwise`), `PATH<TAB>refused` (the
-//! compiler refuses the text) or `PATH<TAB>FAIL <law>: <why>`; the counts on stderr.
-//! `tools/same/read_check.py` runs it over the frozen texts.
+//! The law `div` simulates a coarser file: each part's measure is written (`write_measure`)
+//! as if the divisions in force were `D`, for `D` = 1 and for `D` = the least that fits every
+//! other measure of the part, where `D` does not fit the measure (so that it takes the path
+//! that opens with its own divisions and closes stating `D` again). The measure so written, put
+//! alone in a score of one part, is read by `xml::read` and walked with a running divisions
+//! value from `D`: every note, backup and forward must last, in quarters, what it lasts in `x`
+//! (walked from `x`'s divisions), and the value at the measure's end must be `D` again.
+//!
+//! A line a file: `PATH<TAB>ok` (all five), `PATH<TAB>unsayable <kind>: <why>` (R1, R2, the
+//! measures and `div` hold; `<kind>` is one of `print`, `refused`, `otherwise`),
+//! `PATH<TAB>refused` (the compiler refuses the text) or `PATH<TAB>FAIL <law>: <why>`; then
+//! `<TAB>div W O F`: the measures written into coarser divisions, how many of them opened and
+//! closed with their own, and how many of those closed before a trailing `<forward>`. The
+//! counts on stderr. `tools/same/read_check.py` runs it over the frozen texts.
 //!
 //! `read_check --show PATH`: for one file, what each law says, and the printed text.
 
 use fm_score::fmn;
-use fm_score::musicxml::{self, read, source::Source, splice};
+use fm_score::musicxml::{self, read, source::Source, splice, xml};
+use fm_score::{lcm, Q};
 
 /// Where two texts first differ: the line, and a little of each from there.
 fn first_difference(a: &str, b: &str) -> String {
@@ -41,19 +54,116 @@ fn first_difference(a: &str, b: &str) -> String {
     }
 }
 
+/// What the law `div` counted: measures written into coarser divisions, those that opened and
+/// closed with their own, and those of them that closed before a trailing `<forward>`.
+#[derive(Default, Clone, Copy)]
+struct Div {
+    written: usize,
+    opened: usize,
+    forward: usize,
+}
+
+/// A measure's timed elements walked with a running divisions value from `from`: what each
+/// lasts in quarters (`n` a note, `b` a backup, `f` a forward), and the value at its end.
+fn walk(m: &xml::XMeasure, from: i64) -> Result<(Vec<(char, Q)>, i64), String> {
+    let mut div = from;
+    let mut out = Vec::new();
+    for it in &m.items {
+        match &it.what {
+            xml::What::Attributes(a) => {
+                if let Some(d) = a.divisions {
+                    if d <= 0 {
+                        return Err(format!("divisions {d}"));
+                    }
+                    div = d;
+                }
+            }
+            xml::What::Note(n) => {
+                if let Some(d) = n.duration {
+                    out.push(('n', Q::new(d, div)));
+                }
+            }
+            xml::What::Backup(d) => out.push(('b', Q::new(*d, div))),
+            xml::What::Forward(f) => out.push(('f', Q::new(f.duration, div))),
+            _ => {}
+        }
+    }
+    Ok((out, div))
+}
+
+/// The law `div` on a score compiled to `x` (see the module).
+fn div_law(doc: &fm_score::model::Score, x: &str) -> Result<Div, String> {
+    const HEAD: &str = "<score-partwise version=\"4.0\">\n  <part-list>\n    <score-part id=\"P1\"><part-name>P</part-name></score-part>\n  </part-list>\n  <part id=\"P1\">\n";
+    let xs = xml::read(x).map_err(|e| format!("xml: {e}"))?;
+    let d0 = musicxml::divisions(doc);
+    let mut div = Div::default();
+    for pi in 0..doc.parts.len() {
+        let needs: Vec<i64> = (0..doc.bars.len())
+            .map(|bi| musicxml::measure_divisions(doc, pi, bi, 1))
+            .collect();
+        for bi in 0..doc.bars.len() {
+            let at = format!("part {} measure {}", pi + 1, bi + 1);
+            let others = (0..needs.len())
+                .filter(|&b| b != bi)
+                .fold(1, |a, b| lcm(a, needs[b]));
+            let (want, _) = walk(&xs.parts[pi].measures[bi], d0)?;
+            let mut tried = vec![1];
+            if others != 1 {
+                tried.push(others);
+            }
+            // (where `d` fits the measure there is nothing to open or close)
+            for d in tried.into_iter().filter(|d| d % needs[bi] != 0) {
+                let at = format!("{at} into {d}");
+                let mut m = String::new();
+                musicxml::write_measure(&mut m, doc, pi, bi, d)
+                    .map_err(|e| format!("{at}: {e}"))?;
+                div.written += 1;
+                // (alone in a score of one part: the whole file read again for each measure
+                // would take minutes)
+                let alone = format!("{HEAD}{m}  </part>\n</score-partwise>\n");
+                let read = xml::read(&alone).map_err(|e| format!("{at}: xml: {e}"))?;
+                let (got, end) = walk(&read.parts[0].measures[0], d)?;
+                if got != want {
+                    return Err(format!("{at}: lengths {got:?}, in the file {want:?}"));
+                }
+                if end != d {
+                    return Err(format!("{at}: it leaves {end} in force"));
+                }
+                let own = musicxml::measure_divisions(doc, pi, bi, d);
+                let opening = m.find(&format!("<divisions>{own}</divisions>"));
+                let closing = format!("<attributes><divisions>{d}</divisions></attributes>");
+                let (Some(o), Some(c)) = (opening, m.rfind(&closing)) else {
+                    return Err(format!(
+                        "{at}: it does not open with {own} and close with {d}"
+                    ));
+                };
+                if o > c || m.matches("<divisions>").count() != 2 {
+                    return Err(format!("{at}: its divisions are stated otherwise"));
+                }
+                div.opened += 1;
+                if m[c..].contains("<forward>") {
+                    div.forward += 1;
+                }
+            }
+        }
+    }
+    Ok(div)
+}
+
 enum Said {
     Ok,
     Refused,
     Unsayable(&'static str, String),
 }
 
-fn check(text: &str) -> Result<Said, String> {
+fn check(text: &str, div: &mut Div) -> Result<Said, String> {
     let Ok((doc, _)) = fmn::parse(text) else {
         return Ok(Said::Refused);
     };
     let Ok(x) = musicxml::write(&doc) else {
         return Ok(Said::Refused);
     };
+    *div = div_law(&doc, &x).map_err(|e| format!("div: {e}"))?;
     let mut s = read::read(&x).map_err(|e| format!("read: {e}"))?;
     let r1 = splice::write(&s).map_err(|e| format!("R1: {e}"))?;
     if r1 != x {
@@ -102,7 +212,13 @@ fn check(text: &str) -> Result<Said, String> {
 
 fn show(path: &str) {
     let text = std::fs::read_to_string(path).expect("reading a .fmn");
-    match check(&text) {
+    let mut div = Div::default();
+    let said = check(&text, &mut div);
+    println!(
+        "# div: {} written into coarser divisions, {} opened and closed, {} before a trailing forward",
+        div.written, div.opened, div.forward
+    );
+    match said {
         Ok(Said::Ok) => println!("# ok"),
         Ok(Said::Refused) => return println!("# refused by the compiler"),
         Ok(Said::Unsayable(k, why)) => println!("# unsayable {k}: {why}"),
@@ -149,10 +265,12 @@ fn main() {
     let list = args.first().expect("usage: read_check LIST | --show PATH");
     let list = std::fs::read_to_string(list).expect("reading the list");
     let (mut ok, mut unsayable, mut refused, mut failed) = (0, 0, 0, 0);
+    let mut all = Div::default();
     let mut out = String::new();
     for path in list.lines().filter(|l| !l.trim().is_empty()) {
         let text = std::fs::read_to_string(path).expect("reading a .fmn");
-        let said = match check(&text) {
+        let mut div = Div::default();
+        let said = match check(&text, &mut div) {
             Ok(Said::Ok) => {
                 ok += 1;
                 "ok".to_owned()
@@ -170,8 +288,16 @@ fn main() {
                 format!("FAIL {}", e.replace(['\n', '\r', '\t'], " "))
             }
         };
-        out.push_str(&format!("{path}\t{said}\n"));
+        let (w, o, f) = (div.written, div.opened, div.forward);
+        out.push_str(&format!("{path}\t{said}\tdiv {w} {o} {f}\n"));
+        all.written += w;
+        all.opened += o;
+        all.forward += f;
     }
     print!("{out}");
     eprintln!("{ok} ok, {unsayable} unsayable, {failed} failed, {refused} refused");
+    eprintln!(
+        "div: {} measures written into coarser divisions, {} opened and closed, {} before a trailing forward",
+        all.written, all.opened, all.forward
+    );
 }
