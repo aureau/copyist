@@ -128,8 +128,10 @@ pub fn derive_from(score: &mut Score, from: usize, until: usize) -> Result<std::
     for bi in from..score.bars.len() {
         derive_bar(score, bi, &mut carry)?;
         let same = score.carries.get(bi) == Some(&carry);
-        score.carries.truncate(bi);
-        score.carries.push(carry.clone());
+        match score.carries.get_mut(bi) {
+            Some(stored) => *stored = carry.clone(),
+            None => score.carries.push(carry.clone()),
+        }
         if same && bi >= until {
             return Ok(from..bi + 1);
         }
@@ -1246,5 +1248,108 @@ pub(crate) fn place_stems(doc: &mut Score, bi: usize) {
                 doc.derived[*n].stem = Some(if up { "up" } else { "down" });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fmn;
+
+    const HEAD: &str = "title: T\npart V \"Voice\" voice\nkey 0 major\ntime 2/4\n";
+
+    fn compiled(body: &str) -> Score {
+        let (score, _) = fmn::parse(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e:#}"));
+        score
+    }
+
+    /// The `i`th note of the voice's line in bar `bi`.
+    fn note(score: &Score, bi: usize, i: usize) -> EventId {
+        let vk: VoiceKey = ("V".into(), 1, 1);
+        let notes = score
+            .voice(bi, &vk)
+            .unwrap()
+            .iter()
+            .filter_map(|it| match it {
+                Item::Note(n) => Some(*n),
+                Item::Dir(_) => None,
+            });
+        notes.into_iter().nth(i).unwrap()
+    }
+
+    #[test]
+    fn a_tie_hides_the_accidental_of_the_note_it_lands_on_while_it_is_there() {
+        let mut score = compiled("bar 1\nV: fs4/2~\nbar 2\nV: fs4/2\n");
+        let n = note(&score, 1, 0);
+        assert_eq!(score.derived[n].accidentals, vec![None]);
+        // the tie taken away, and its bar derived again: the sharp shows
+        score.spans.retain(|s| !matches!(s.kind, SpanKind::Tie(_)));
+        assert_eq!(derive_from(&mut score, 1, 1).unwrap(), 1..2);
+        assert_eq!(score.derived[n].accidentals, vec![Some((1, false))]);
+    }
+
+    #[test]
+    fn a_key_changed_in_the_header_is_derived_through_the_bars_it_reaches() {
+        let mut score = compiled("bar 1\nV: c4/2\nbar 2\nV: fs4/2\n");
+        let n = note(&score, 1, 0);
+        assert_eq!(score.derived[n].accidentals, vec![Some((1, false))]);
+        score.key = (1, "major".into());
+        // bar 1 hands on another key, so bar 2 is derived too
+        assert_eq!(derive_from(&mut score, 0, 0).unwrap(), 0..2);
+        assert_eq!(score.derived[n].accidentals, vec![None]);
+        assert_eq!(*score.carries[1].key.of("V", 1), 1);
+    }
+
+    #[test]
+    fn deriving_stops_at_the_first_bar_that_hands_on_what_it_did() {
+        let mut score = compiled("bar 1\nV: c4/2\nbar 2\nV: d4/2\nbar 3\nV: e4/2\n");
+        let notes = score.notes.len();
+        assert_eq!(derive_from(&mut score, 0, 0).unwrap(), 0..1);
+        assert_eq!(derive_from(&mut score, 1, 1).unwrap(), 1..2);
+        // (unless told to go on)
+        assert_eq!(derive_from(&mut score, 0, 1).unwrap(), 0..2);
+        // a note changed in bar 2 says nothing bar 3 inherits
+        let n = note(&score, 1, 0);
+        if let Kind::Pitches(ps) = &mut score.notes[n].kind {
+            ps[0].alter = 1;
+        }
+        assert_eq!(derive_from(&mut score, 1, 1).unwrap(), 1..2);
+        assert_eq!(score.derived[n].accidentals, vec![Some((1, false))]);
+        assert_eq!(score.notes.len(), notes);
+        assert_eq!(score.carries.len(), 3);
+    }
+
+    #[test]
+    fn the_fill_says_what_each_voice_lasts_and_should() {
+        let mut score = compiled("bar 1\nV: c4/2\nbar 2\nV: d4/4 e4/4\n");
+        let fills = fill(&score, 1, &score.carries[0]);
+        assert_eq!(fills.len(), 1);
+        assert_eq!((fills[0].has, fills[0].wants), (Q::new(2, 1), Q::new(2, 1)));
+        // a quarter taken out of bar 2: the voice is a quarter short
+        let n = note(&score, 1, 1);
+        score.notes[n].base = 8;
+        let fills = fill(&score, 1, &score.carries[0]);
+        assert_eq!(fills[0].voice, ("V".to_string(), 1, 1));
+        assert_eq!((fills[0].has, fills[0].wants), (Q::new(3, 2), Q::new(2, 1)));
+    }
+
+    #[test]
+    fn a_score_derived_from_nothing_derived_is_the_compiled_one() {
+        // an ottava line across the bar line with a tie out of it, a syllable held, a grace
+        // note's tie that lands
+        let body = "bar 1\nV: c5/8( d5) \\8va e5/4~\nV lyrics: glo- ri- a\nbar 2\nV: e5/4 \\loco f5/8 g:a4/16~ a4/8\nV lyrics: _ men\n";
+        let score = compiled(body);
+        let out = crate::musicxml::write(&score).unwrap();
+        let mut anew = score.clone();
+        anew.derived = vec![Derived::default(); anew.notes.len()];
+        anew.derived_marks.clear();
+        anew.carries.clear();
+        for n in &mut anew.notes {
+            (n.onset, n.dur) = (Q::ZERO, Q::ZERO);
+        }
+        derive_all(&mut anew).unwrap();
+        assert_eq!(crate::musicxml::write(&anew).unwrap(), out);
+        assert_eq!(anew.carries, score.carries);
+        assert_eq!(crate::said::dump(&anew), crate::said::dump(&score));
     }
 }
