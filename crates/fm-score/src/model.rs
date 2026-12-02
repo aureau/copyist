@@ -919,6 +919,9 @@ pub struct Score {
     pub meta: Vec<(String, String)>,
     pub parts: Vec<Part>,
     pub key: (i8, String),
+    /// No key stated at the start (`key none`): a file whose first bar has no `<key>`, in C
+    /// until one is; the parts' own keys (`own_keys`) are still stated.
+    pub key_unstated: bool,
     pub time: Option<Time>,
     pub own_keys: Vec<(Scope, (i8, String))>,
     pub own_times: Vec<(Scope, Time)>,

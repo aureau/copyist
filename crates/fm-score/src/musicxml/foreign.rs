@@ -2655,6 +2655,7 @@ impl Foreign {
                     keys.iter().flat_map(|x| x.1.iter()).flatten().collect();
                 let all_times: Vec<&Time> =
                     times.iter().flat_map(|x| x.1.iter()).flatten().collect();
+                self.score.key_unstated = key.is_none() && all_keys.is_empty();
                 self.score.key = key
                     .or_else(|| commonest(&all_keys))
                     .unwrap_or((0, String::new()));
@@ -4532,5 +4533,60 @@ mod tests {
         let xml = crate::musicxml::write(&again).unwrap();
         assert_eq!(xml.matches("<tie type=").count(), 2, "{xml}");
         assert_eq!(xml.matches("<cue/>").count(), 2, "{xml}");
+    }
+    #[test]
+    fn a_slur_whose_stop_the_file_writes_before_its_start_is_said() {
+        // (the stop in voice 1, on the first staff; then, after a backup, its start earlier
+        // in time in voice 5, on the second: paired in time, from one voice to the other)
+        let mut bar = String::from("<attributes><staves>2</staves><clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>");
+        bar.push_str(&note('C', 5, 4, "half", "<staff>1</staff>"));
+        bar.push_str(&note(
+            'D',
+            5,
+            4,
+            "half",
+            "<staff>1</staff><notations><slur type=\"stop\" number=\"1\"/></notations>",
+        ));
+        bar.push_str("<backup><duration>8</duration></backup>");
+        let low = note(
+            'C',
+            3,
+            4,
+            "half",
+            "<staff>2</staff><notations><slur type=\"start\" number=\"1\"/></notations>",
+        );
+        bar.push_str(&low.replace("<voice>1</voice>", "<voice>5</voice>"));
+        let low = note('D', 3, 4, "half", "<staff>2</staff>");
+        bar.push_str(&low.replace("<voice>1</voice>", "<voice>5</voice>"));
+        let (s, c) = read_checked(&file(&[&bar]));
+        assert!(c.is_empty(), "{c:?}");
+        let slurs = |s: &Score| {
+            s.spans
+                .iter()
+                .filter(|sp| sp.kind == SpanKind::Slur)
+                .count()
+        };
+        assert_eq!(slurs(&s), 1);
+        let (text, again) = printed_again(&s);
+        assert_eq!(slurs(&again), 1, "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert_eq!(xml.matches("<slur type=").count(), 2, "{xml}");
+    }
+    #[test]
+    fn a_file_with_no_key_is_said_to_state_none() {
+        let x = file(&[&whole('C'), &whole('D')]).replace("<key><fifths>0</fifths></key>", "");
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert!(s.key_unstated);
+        let mut m = String::new();
+        crate::musicxml::write_measure(&mut m, &s, 0, 0, 2).unwrap();
+        assert!(!m.contains("<key"), "{m}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("\nkey none\n"), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(!xml.contains("<key"), "{xml}");
+        // (a key stated is still stated)
+        let (s, _) = read_checked(&file(&[&whole('C')]));
+        assert!(!s.key_unstated);
     }
 }

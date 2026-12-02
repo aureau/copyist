@@ -119,7 +119,11 @@ fn header(score: &Score) -> Result<String> {
         x.push('\n');
     }
     let (fifths, mode) = &score.key;
-    let _ = writeln!(x, "key {fifths} {mode}");
+    if score.key_unstated {
+        x.push_str("key none\n");
+    } else {
+        let _ = writeln!(x, "key {fifths} {mode}");
+    }
     for (s, (f, m)) in &score.own_keys {
         let _ = writeln!(x, "key {} {f} {m}", scope(s));
     }

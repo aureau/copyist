@@ -420,12 +420,19 @@ pub fn write_measure(
     }
     // the key and the time: the part's, or each staff's where they have their own
     let first = bi == 0;
-    let keys = stated(
-        first.then_some(&header_keys),
-        bar.key.as_ref(),
-        &bar.own_keys,
-        p,
-    );
+    // (no key stated at the start: only the parts' and staves' own, `key none`)
+    let unstated_own: Vec<(Scope, (i8, String))>;
+    let keys = if first && doc.key_unstated {
+        unstated_own = doc.own_keys.iter().chain(&bar.own_keys).cloned().collect();
+        stated(None, bar.key.as_ref(), &unstated_own, p)
+    } else {
+        stated(
+            first.then_some(&header_keys),
+            bar.key.as_ref(),
+            &bar.own_keys,
+            p,
+        )
+    };
     attrs.push_str(&per_staff(&keys, |(f, m), n| {
         hidden_sign(key_xml(*f, m, n), mg, Sign::Key, n)
     }));

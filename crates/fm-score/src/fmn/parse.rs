@@ -466,6 +466,12 @@ pub fn parse_line(
         "key" => {
             // `key P -3 major`, `key P.2 0 major`: a part's own, a staff's own
             let (scope, rest) = own_scope(rest, doc)?;
+            if scope.is_none() && bar.is_none() && rest.trim() == "none" {
+                // (`key none`: no key stated at the start, as in a file with no `<key>`)
+                doc.key = (0, String::new());
+                doc.key_unstated = true;
+                return Ok(());
+            }
             let mut w = rest.split_whitespace();
             let fifths: i8 = w
                 .next()

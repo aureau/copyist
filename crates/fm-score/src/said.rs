@@ -40,6 +40,7 @@ pub fn dump(score: &Score) -> String {
         meta: _,
         parts: _,
         key: _,
+        key_unstated: _,
         time: _,
         own_keys: _,
         own_times: _,
@@ -192,6 +193,9 @@ fn header(x: &mut String, score: &Score) {
         );
     }
     let _ = writeln!(x, "key {:?}", score.key);
+    if score.key_unstated {
+        let _ = writeln!(x, "key unstated");
+    }
     let _ = writeln!(x, "time {:?}", score.time);
     for k in &score.own_keys {
         let _ = writeln!(x, "own key {k:?}");

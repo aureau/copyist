@@ -639,6 +639,8 @@ part P "Piano" piano                  # two staves, program 1
 #   in=bf3 (a transposing part: the note that sounds where c4 is written)
 
 key -2 major                   # fifths, flats negative; major or minor
+                               # (`key none`: no key stated at the start, as a
+                               # file with no `<key>`: in C, none written)
 time 2/4                       # or `time common`, `time cut` (the signs C and cut
                                # C), `time 3+2/8`, `time none` (none printed)
 key P.2 0 major                # a part's own (`key Cl -1 major`) or a staff's
