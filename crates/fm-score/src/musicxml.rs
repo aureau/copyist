@@ -10,7 +10,7 @@ pub mod splice;
 pub mod xml;
 
 use crate::all::*;
-use anyhow::{anyhow, bail, Result};
+use crate::refusal::{refuse, Kind as Refused, Refusal, Result, Write as Writes};
 
 /// What a bar states for each staff of a part (a key, a time): at the first bar what holds
 /// there, later only what the bar's own lines say.
@@ -452,7 +452,10 @@ pub fn write_measure(
             match it {
                 Item::Dir(d) => {
                     if d.at != pos {
-                        bail!("internal: a mark out of place");
+                        return Err(Refusal::new(
+                            Refused::Internal,
+                            "internal: a mark out of place",
+                        ));
                     }
                     // (the number of the hairpin, the line of dashes or the ottava
                     // line it starts or ends)
@@ -468,7 +471,8 @@ pub fn write_measure(
             }
         }
         if pos.lt(total) {
-            bail!("internal: a voice short of its length");
+            let said = "internal: a voice short of its length";
+            return Err(Refusal::new(Refused::Internal, said));
         }
     }
     if pi == 0 {
@@ -702,6 +706,7 @@ pub(crate) fn figure_xml(g: &str) -> Result<String> {
     if g == "_" {
         return Ok("<figure><extend type=\"continue\"/></figure>".into());
     }
+    let figure = Refused::Write(Writes::Figure);
     let start = g.find(|c: char| c.is_ascii_digit()).unwrap_or(g.len());
     let end = g[start..]
         .find(|c: char| !c.is_ascii_digit())
@@ -709,18 +714,21 @@ pub(crate) fn figure_xml(g: &str) -> Result<String> {
     let (pre, num, suf) = (&g[..start], &g[start..end], &g[end..]);
     let mut out = String::from("<figure>");
     if !pre.is_empty() {
-        let p = acc(pre).ok_or_else(|| anyhow!("figure {g:?}: {pre:?} is not # b n ## bb"))?;
+        let p = acc(pre)
+            .ok_or_else(|| refuse!(figure.clone(), "figure {g:?}: {pre:?} is not # b n ## bb"))?;
         let _ = write!(out, "<prefix>{p}</prefix>");
     }
     if !num.is_empty() {
         let _ = write!(out, "<figure-number>{num}</figure-number>");
     }
     if !suf.is_empty() {
-        let s = acc(suf).ok_or_else(|| anyhow!("figure {g:?}: {suf:?} is not # b n + \\"))?;
+        let s = acc(suf)
+            .ok_or_else(|| refuse!(figure.clone(), "figure {g:?}: {suf:?} is not # b n + \\"))?;
         let _ = write!(out, "<suffix>{s}</suffix>");
     }
     if pre.is_empty() && num.is_empty() && suf.is_empty() {
-        bail!("an empty figure (figures are like 6, #6, b, 4+, _)");
+        let said = "an empty figure (figures are like 6, #6, b, 4+, _)";
+        return Err(Refusal::new(figure, said));
     }
     out.push_str("</figure>");
     Ok(out)
@@ -751,7 +759,10 @@ pub(crate) fn harmony_xml(sym: &str, staff: Option<u8>) -> Result<String> {
         ));
     }
     let bad = || {
-        anyhow!("chord {sym:?}: a chord symbol is a root and its kind, like C, Cm7, F#7b9, Bb/D")
+        refuse!(
+            Refused::Write(Writes::ChordSymbol),
+            "chord {sym:?}: a chord symbol is a root and its kind, like C, Cm7, F#7b9, Bb/D"
+        )
     };
     let step_alter = |s: &str| -> Option<(char, i8, usize)> {
         let mut cs = s.chars();
@@ -983,10 +994,19 @@ pub(crate) fn write_note(
     if let Some(on) = ev.on_staff {
         match staff {
             Some(_) if on <= max_staff => {}
-            _ => bail!(
-                "line {}: the note is drawn on staff {on}, and its part has {max_staff}",
-                doc.text.note(n)
-            ),
+            _ => {
+                let line = doc.text.note(n);
+                let kind = Refused::Write(Writes::NoSuchStaff {
+                    staff: on,
+                    staves: max_staff,
+                });
+                return Err(refuse!(
+                    kind,
+                    "line {line}: the note is drawn on staff {on}, and its part has {max_staff}"
+                )
+                .line(line)
+                .note(n));
+            }
         }
     }
     let st = ev

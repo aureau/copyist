@@ -16,6 +16,7 @@
 
 use anyhow::Result;
 use fm_score::model::Kind;
+use fm_score::refusal::Refusal;
 use fm_score::{fmn, musicxml};
 
 mod checker;
@@ -49,8 +50,8 @@ pub fn compile(text: &str) -> Result<Compiled> {
 }
 
 fn compile_text(text: &str) -> Result<Compiled> {
-    let (doc, warnings) = fmn::parse(text)?;
-    let musicxml = musicxml::write(&doc)?;
+    let (doc, warnings) = fmn::parse(text).map_err(refused)?;
+    let musicxml = musicxml::write(&doc).map_err(refused)?;
     #[cfg(test)]
     tests::keep(text, &musicxml);
     let syllables = doc
@@ -70,4 +71,16 @@ fn compile_text(text: &str) -> Result<Compiled> {
         syllables,
         warnings,
     })
+}
+
+/// A refusal as the error `compile` has always given: its sentence, with each of its contexts
+/// on top (`line 12: V: c4/4 d4/4`), so `{}` says the outermost and `{:#}` all of them. The
+/// [`Refusal`] itself (with no context: the line is its `line`) is the error's cause, and
+/// `downcast_ref::<Refusal>()` finds it.
+pub(crate) fn refused(r: Refusal) -> anyhow::Error {
+    let mut e = anyhow::Error::new(r.without_context());
+    for c in r.context() {
+        e = e.context(c.clone());
+    }
+    e
 }

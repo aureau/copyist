@@ -12,11 +12,11 @@
 //! line altered, a line that is not a bar's), it compiles the whole.
 
 use crate::compile;
-use anyhow::{Context, Result};
 use fm_score::fmn::{
     finish_place, parse_line, place_bars, strip_comment, OpenBar, PlaceState, Words,
 };
 use fm_score::model::{Part, Score};
+use fm_score::refusal::Refusal;
 
 /// What the document says outside its bars, as text: if it is the same after more lines, the
 /// bars placed under it were placed as the whole text would have placed them. (A part's
@@ -64,7 +64,7 @@ fn parse_lines(
     doc: &mut Score,
     words: &mut Words,
     bar: &mut Option<OpenBar>,
-) -> Result<()> {
+) -> Result<(), Refusal> {
     for (i, raw) in text.lines().enumerate() {
         let ln = base + i + 1;
         let line = strip_comment(raw);
@@ -73,7 +73,7 @@ fn parse_lines(
             continue;
         }
         let r = parse_line(line, ln, doc, words, bar);
-        r.with_context(|| format!("line {ln}: {}", raw.trim()))?;
+        r.map_err(|e| e.on_line(ln, raw))?;
     }
     Ok(())
 }

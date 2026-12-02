@@ -13,7 +13,7 @@
 
 use crate::all::*;
 use crate::fill::VoiceFill;
-use anyhow::{anyhow, bail, Result};
+use crate::refusal::{refuse, Kind as Refused, Ottava, Refusal, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What deriving a bar inherits from the bars before it, and hands on to the next: the times
@@ -51,9 +51,10 @@ impl Carry {
     /// refused.
     pub fn new(score: &Score) -> Result<Carry> {
         let time = Held::new(
-            score
-                .time
-                .ok_or_else(|| anyhow!("no time signature (`time 2/4` before the first bar)"))?,
+            score.time.ok_or_else(|| {
+                let said = "no time signature (`time 2/4` before the first bar)";
+                Refusal::new(Refused::NoTime, said)
+            })?,
             &score.own_times,
         );
         let key = Held::new(score.key.0, &fifths_of(&score.own_keys));
@@ -118,7 +119,8 @@ pub fn derive_from(score: &mut Score, from: usize, until: usize) -> Result<std::
     let mut carry = match from {
         0 => Carry::new(score)?,
         _ => score.carries.get(from - 1).cloned().ok_or_else(|| {
-            anyhow!(
+            refuse!(
+                Refused::Internal,
                 "no state stored for bar {} ({} stored): derive_all first",
                 from - 1,
                 score.carries.len()
@@ -573,13 +575,23 @@ pub(crate) fn ottavas(
         for it in items {
             match it {
                 Item::Dir(d) => match d.kind {
-                    DirKind::OctaveVoice(_) if state.0 != 0 && refuse => bail!(
-                        "bar {number}: an ottava opens on {}.{}/{} while the one from bar {} is open (close it with \\loco)",
-                        vk.0,
-                        vk.1,
-                        vk.2,
-                        state.1
-                    ),
+                    DirKind::OctaveVoice(_) if state.0 != 0 && refuse => {
+                        let kind = Refused::Ottava(Ottava::OpensWhileOpen {
+                            staff: (vk.0.clone(), vk.1),
+                            voice: Some(vk.2),
+                            from_bar: state.1,
+                        });
+                        return Err(refuse!(
+                            kind,
+                            "bar {number}: an ottava opens on {}.{}/{} while the one from bar {} is open (close it with \\loco)",
+                            vk.0,
+                            vk.1,
+                            vk.2,
+                            state.1
+                        )
+                        .bar(number)
+                        .voice(vk));
+                    }
                     DirKind::OctaveVoice(o) => state = (o, number),
                     DirKind::Octave(0) if state.0 != 0 => {
                         ends.insert(d.id, if state.0.abs() == 2 { 15 } else { 8 });
@@ -630,16 +642,32 @@ pub(crate) fn ottavas(
         for &(_, o) in &marks {
             match (o, state.0) {
                 (0, 0) if refuse => {
-                    bail!("bar {number}: \\loco ends no ottava on {}.{}", st.0, st.1)
+                    let kind = Refused::Ottava(Ottava::EndsNone { staff: st.clone() });
+                    let said = refuse!(
+                        kind,
+                        "bar {number}: \\loco ends no ottava on {}.{}",
+                        st.0,
+                        st.1
+                    );
+                    return Err(said.bar(number));
                 }
                 (0, _) => state = (0, number),
                 (_, 0) => state = (o, number),
-                _ if refuse => bail!(
-                    "bar {number}: an ottava opens on {}.{} while the one from bar {} is open (close it with \\loco)",
-                    st.0,
-                    st.1,
-                    state.1
-                ),
+                _ if refuse => {
+                    let kind = Refused::Ottava(Ottava::OpensWhileOpen {
+                        staff: st.clone(),
+                        voice: None,
+                        from_bar: state.1,
+                    });
+                    return Err(refuse!(
+                        kind,
+                        "bar {number}: an ottava opens on {}.{} while the one from bar {} is open (close it with \\loco)",
+                        st.0,
+                        st.1,
+                        state.1
+                    )
+                    .bar(number));
+                }
                 _ => state = (o, number),
             }
         }
@@ -673,13 +701,18 @@ pub(crate) fn ottavas(
                         let mut s = shift_at(doc.notes[*n].onset);
                         if let Some(&own) = voice_shift.get(n) {
                             if s != 0 && refuse {
-                                bail!(
-                                    "bar {number}, line {}: an ottava over {}.{}/{} and one over its staff at once",
-                                    doc.text.note(*n),
+                                let line = doc.text.note(*n);
+                                return Err(refuse!(
+                                    Refused::Ottava(Ottava::VoiceAndStaff),
+                                    "bar {number}, line {line}: an ottava over {}.{}/{} and one over its staff at once",
                                     vk.0,
                                     vk.1,
                                     vk.2
-                                );
+                                )
+                                .bar(number)
+                                .voice(vk)
+                                .line(line)
+                                .note(*n));
                             }
                             s = own;
                         }
@@ -921,7 +954,7 @@ pub(crate) type Written = (usize, VoiceKey, usize);
 pub(crate) fn numbers_for(
     doc: &Score,
     spans: &[(Written, Written)],
-    what: &str,
+    what: &'static str,
 ) -> Result<Vec<u8>> {
     // a mark's moment (bar, time in it) and its place as written (bar, voice, item)
     type Place = ((usize, Q), (usize, usize, usize));
@@ -969,10 +1002,9 @@ pub(crate) fn numbers_for(
                 .all(|&o| before(&placed[o], &placed[i]) || before(&placed[i], &placed[o]))
         };
         let k = (1..=16u8).find(|&k| free(k)).ok_or_else(|| {
-            anyhow!(
-                "bar {}: more than 16 {what} open at once",
-                doc.bars[placed[i].0 .0 .0].number
-            )
+            let number = doc.bars[placed[i].0 .0 .0].number;
+            let kind = Refused::TooManyOpen { what };
+            refuse!(kind, "bar {number}: more than 16 {what} open at once").bar(number)
         })?;
         numbers[i] = k;
         others.push(i);

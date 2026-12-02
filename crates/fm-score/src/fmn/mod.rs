@@ -18,7 +18,7 @@ use crate::model::Score;
 /// The bars are placed one after another, each wholly before the next is looked at (its fill
 /// checked, its ties, slurs and lines paired, its words given to their notes, then its
 /// accidentals, beams and stems derived), so the first refusal is the first bar's.
-pub fn parse(text: &str) -> anyhow::Result<(Score, Vec<String>)> {
+pub fn parse(text: &str) -> crate::refusal::Result<(Score, Vec<String>)> {
     let mut score = Score::new();
     let mut words = Words::default();
     parse_lines(text, &mut score, &mut words)?;

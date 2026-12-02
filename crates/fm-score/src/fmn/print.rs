@@ -43,9 +43,9 @@
 //! its syllables change to it in.
 
 use crate::model::*;
+use crate::refusal::{refuse, Kind as Refused, Print, Result};
 use crate::tables::{BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
 use crate::Q;
-use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -63,7 +63,11 @@ pub fn print(score: &Score) -> Result<String> {
 /// stand in [`print`]'s text.
 pub fn print_bar(score: &Score, bar: usize) -> Result<String> {
     if bar >= score.bars.len() {
-        bail!("no bar {bar}: the score has {}", score.bars.len());
+        return Err(refuse!(
+            Refused::Print(Print::NoBar),
+            "no bar {bar}: the score has {}",
+            score.bars.len()
+        ));
     }
     let mut bars = bars(score, bar + 1)?;
     Ok(bars.pop().expect("a text for each bar"))
@@ -161,7 +165,11 @@ fn part_line(p: &Part) -> Result<String> {
         let letter = diatonic.rem_euclid(7) as usize;
         let alter = chromatic - [0, 2, 4, 5, 7, 9, 11][letter] - 12 * (octave - 4);
         if octave < 0 {
-            bail!("part {}: its transposition has no `in=`", p.id);
+            return Err(refuse!(
+                Refused::Print(Print::Transposition),
+                "part {}: its transposition has no `in=`",
+                p.id
+            ));
         }
         let _ = write!(
             s,
@@ -193,7 +201,12 @@ fn clef_name(c: &Clef) -> Result<&'static str> {
         .iter()
         .find(|k| (k.1, k.2, k.3) == (c.sign, c.line, c.octave))
         .map(|k| k.0)
-        .ok_or_else(|| anyhow!("a clef with no name in .fmn ({c:?})"))
+        .ok_or_else(|| {
+            refuse!(
+                Refused::Print(Print::Clef),
+                "a clef with no name in .fmn ({c:?})"
+            )
+        })
 }
 
 /// A notehead's word after `-head:` (and after a drum's place).
@@ -300,8 +313,11 @@ fn bar_text(
         let mut langs = verse_langs(score, &p.id, m, &words.langs, f.number)?;
         for (&(staff, voice), items) in &m.voices {
             let who = target(score, &p.id, staff, voice);
-            let line = voice_line(score, items, slurs)
-                .map_err(|e| anyhow!("bar {}, {who}: {e}", f.number))?;
+            let line = voice_line(score, items, slurs).map_err(|e| {
+                let said = format!("bar {}, {who}: {e}", f.number);
+                let vk = (p.id.clone(), staff, voice);
+                e.said_as(said).bar(f.number).voice(vk)
+            })?;
             let _ = writeln!(x, "{}", format!("{who}: {line}").trim_end());
             let vk = (p.id.clone(), staff, voice);
             for (verse, line) in words.lines(score, &vk, items, &mut langs)? {
@@ -561,7 +577,10 @@ fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
     while i < want.len() {
         if i < got.len() {
             if got[i] != want[i] {
-                bail!("its marks {want:?} have no .fmn in that order");
+                return Err(refuse!(
+                    Refused::Print(Print::Marks),
+                    "its marks {want:?} have no .fmn in that order"
+                ));
             }
             i += 1;
             continue;
@@ -599,7 +618,12 @@ fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
                 } else {
                     match MARKS.iter().find(|m| m.1 == a) {
                         Some(m) => m.0.to_owned(),
-                        None => bail!("the mark {a:?} has no .fmn"),
+                        None => {
+                            return Err(refuse!(
+                                Refused::Print(Print::Marks),
+                                "the mark {a:?} has no .fmn"
+                            ))
+                        }
                     }
                 }
             }
@@ -612,7 +636,10 @@ fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
         }
     }
     if got.len() != want.len() {
-        bail!("its marks {want:?} have no .fmn in that order");
+        return Err(refuse!(
+            Refused::Print(Print::Marks),
+            "its marks {want:?} have no .fmn in that order"
+        ));
     }
     Ok(())
 }
@@ -740,7 +767,10 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
     let mut ending: BTreeMap<EventId, Vec<usize>> = BTreeMap::new();
     for s in score.spans.iter().filter(|s| s.kind == SpanKind::Slur) {
         let (Some(a), Some(z)) = (s.start.note(), s.end.as_ref().and_then(Anchor::note)) else {
-            bail!("a slur that does not end on a note has no .fmn");
+            return Err(refuse!(
+                Refused::Print(Print::Slur),
+                "a slur that does not end on a note has no .fmn"
+            ));
         };
         starting.entry(a).or_default().push(start_of.len());
         ending.entry(z).or_default().push(start_of.len());
@@ -776,9 +806,12 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
         }
     }
     let voice = |n: EventId| -> Result<&VoiceKey> {
-        voice_of
-            .get(&n)
-            .ok_or_else(|| anyhow!("a slur on a note in no voice's line"))
+        voice_of.get(&n).ok_or_else(|| {
+            refuse!(
+                Refused::Print(Print::Slur),
+                "a slur on a note in no voice's line"
+            )
+        })
     };
     // the plain slurs open, per voice: the note each started on and its turn
     type Stacks = BTreeMap<VoiceKey, Vec<(EventId, u64)>>;
@@ -831,7 +864,10 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
                 }
             }
             let Some((j, st)) = chosen else {
-                bail!("a slur whose start is not before its end has no .fmn");
+                return Err(refuse!(
+                    Refused::Print(Print::Slur),
+                    "a slur whose start is not before its end has no .fmn"
+                ));
             };
             stacks = st;
             for &s in &e[..j] {
@@ -862,7 +898,12 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
             if named[s] {
                 let k = (1..=9u8)
                     .find(|k| !open.contains_key(&(part.clone(), *k)))
-                    .ok_or_else(|| anyhow!("more than nine named slurs open at once in {part}"))?;
+                    .ok_or_else(|| {
+                        refuse!(
+                            Refused::Print(Print::Slur),
+                            "more than nine named slurs open at once in {part}"
+                        )
+                    })?;
                 open.insert((part.clone(), k), s);
                 name_of[s] = k;
                 m.named_starts.push(k);
@@ -902,7 +943,12 @@ fn verse_langs(
             for (&verse, syl) in &score.notes[*n].lyrics {
                 match want.get(&verse) {
                     Some(l) if *l != syl.lang => {
-                        bail!("bar {number}: verse {verse} of {part} is in two languages")
+                        let kind = Refused::Print(Print::VerseLanguage);
+                        let said = refuse!(
+                            kind,
+                            "bar {number}: verse {verse} of {part} is in two languages"
+                        );
+                        return Err(said.bar(number).note(*n));
                     }
                     _ => {
                         want.insert(verse, syl.lang.clone());
@@ -919,7 +965,12 @@ fn verse_langs(
                 out.insert(verse, l);
             }
             (None, Some(_)) => {
-                bail!("bar {number}: verse {verse} of {part} has no language after one was said")
+                let kind = Refused::Print(Print::VerseLanguage);
+                let said = refuse!(
+                    kind,
+                    "bar {number}: verse {verse} of {part} has no language after one was said"
+                );
+                return Err(said.bar(number));
             }
             _ => {}
         }
@@ -1020,7 +1071,10 @@ fn lyric_token(text: &str) -> Result<String> {
         return Ok("\\*".into());
     }
     if text.is_empty() || text == "_" {
-        bail!("the syllable {text:?} has no .fmn");
+        return Err(refuse!(
+            Refused::Print(Print::Syllable),
+            "the syllable {text:?} has no .fmn"
+        ));
     }
     let mut s = String::new();
     let last = text.chars().count() - 1;

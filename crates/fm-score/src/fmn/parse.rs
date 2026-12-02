@@ -1,5 +1,5 @@
 use crate::all::*;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::refusal::{anyhow, bail, Result, Within};
 use std::collections::BTreeMap;
 
 /// `P` or `P.2` before a key or a time: the part or the staff it is the own of.
@@ -62,11 +62,11 @@ pub(crate) fn parse_tempo(rest: &str) -> Result<Tempo> {
 /// `V`, `P.2`, `P.1/2` -> (part, staff, voice)
 pub(crate) fn parse_target(s: &str, doc: &Score) -> Result<VoiceKey> {
     let (head, voice) = match s.split_once('/') {
-        Some((h, v)) => (h, v.parse::<u8>().context("voice number")?),
+        Some((h, v)) => (h, v.parse::<u8>().within("voice number")?),
         None => (s, 1),
     };
     let (id, staff) = match head.split_once('.') {
-        Some((p, st)) => (p, st.parse::<u8>().context("staff number")?),
+        Some((p, st)) => (p, st.parse::<u8>().within("staff number")?),
         None => (head, 1),
     };
     let part = doc
@@ -155,7 +155,7 @@ pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()>
             continue;
         }
         let r = parse_line(line, ln, doc, words, &mut bar);
-        r.with_context(|| format!("line {ln}: {}", raw.trim()))?;
+        r.map_err(|e| e.on_line(ln, raw))?;
     }
     if let Some(b) = bar.take() {
         b.close(doc, words);
@@ -249,7 +249,7 @@ pub fn parse_line(
                     }
                     // a transposing part, by the note that sounds where c4 is written
                     Some(("in", p)) => {
-                        let p = parse_pitch(p).context("in= takes the note that sounds for a written c4, like in=bf3")?;
+                        let p = parse_pitch(p).within("in= takes the note that sounds for a written c4, like in=bf3")?;
                         let letter = "CDEFGAB".find(p.step).unwrap_or(0) as i32;
                         let semis = [0, 2, 4, 5, 7, 9, 11][letter as usize];
                         part.transpose = Some((
@@ -277,7 +277,7 @@ pub fn parse_line(
                 .next()
                 .ok_or_else(|| anyhow!("bar needs its number"))?
                 .parse()
-                .context("bar number")?;
+                .within("bar number")?;
             let mut b = OpenBar {
                 frame: BarFrame {
                     number,
@@ -314,7 +314,7 @@ pub fn parse_line(
                 .next()
                 .ok_or_else(|| anyhow!("key needs its fifths, e.g. `key -2 major`"))?
                 .parse()
-                .context("key fifths (-7 to 7: flats negative)")?;
+                .within("key fifths (-7 to 7: flats negative)")?;
             if !(-7..=7).contains(&fifths) {
                 bail!("key fifths run from -7 to 7");
             }
@@ -436,7 +436,7 @@ pub fn parse_line(
             let (mut lines, mut tuning) = (None, Vec::new());
             for opt in w {
                 match opt.split_once('=') {
-                    Some(("lines", n)) => lines = Some(n.parse::<u8>().context("lines=")?),
+                    Some(("lines", n)) => lines = Some(n.parse::<u8>().within("lines=")?),
                     Some(("tuning", t)) => {
                         tuning = t.split(',').map(parse_pitch).collect::<Result<_>>()?;
                     }
@@ -518,7 +518,7 @@ pub fn parse_line(
                 let verse = words.next().unwrap_or("");
                 let n: u32 = match verse.strip_prefix("lyrics") {
                     Some("") => 1,
-                    Some(n) => n.parse().context("verse number after lyrics")?,
+                    Some(n) => n.parse().within("verse number after lyrics")?,
                     None => bail!("expected `{target} lyrics:` or `{target} lyrics2:`"),
                 };
                 let (part, staff, voice) = parse_target(target, doc)?;
@@ -880,7 +880,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 "0" => BREVE,
                 "00" => LONG,
                 "000" => MAXIMA,
-                d => d.parse().context("duration after /")?,
+                d => d.parse().within("duration after /")?,
             };
             if ![1, 2, 4, 8, 16, 32, 64, 128, 256, BREVE, LONG, MAXIMA].contains(&b) {
                 bail!(
