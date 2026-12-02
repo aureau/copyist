@@ -1721,6 +1721,10 @@ pub struct MeasureGiven {
     /// The fermata over the bar's end barline (`BarFrame::fermata`) not drawn over this part's
     /// barline: the file draws it over some parts only.
     pub fermata_unwritten: bool,
+    /// Barlines drawn inside the bar (MusicXML's `<barline location="middle">`, a dotted line
+    /// between a bar's halves): where (quarters from the bar's start), on which staff (after
+    /// the note of its first voice there that ends where it stands), and its style.
+    pub middle_barlines: Vec<(Q, u8, &'static str)>,
     /// The ending's bracket not printed.
     pub ending_hidden: bool,
     /// The ending closed with a hook (`stop`, `Some(true)`) or left open (`discontinue`,

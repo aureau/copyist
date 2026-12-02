@@ -253,6 +253,39 @@ V: c5/2-turn:sharp
 }
 
 #[test]
+fn metadata_of_several_lines_is_said_a_line_at_a_time() {
+    let x = compile(
+        "title: Test
+rights: (c) 2001
+rights:+ All rights reserved
+part V \"Voice\" voice
+time 2/4
+bar 1
+V: c5/2
+",
+    )
+    .map(|c| c.musicxml)
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        x.contains(
+            "<rights>(c) 2001
+All rights reserved</rights>"
+        ),
+        "{x}"
+    );
+    // (only right after its own key's line)
+    assert!(compile(
+        "title: Test
+rights:+ All
+part V \"Voice\" voice
+bar 1
+V: c5/2
+"
+    )
+    .is_err());
+}
+
+#[test]
 fn a_bar_too_long_is_refused_with_its_number() {
     let e = err("bar 1\nV: f4/4 g4 a4\n");
     assert!(e.contains("bar 1"), "{e}");

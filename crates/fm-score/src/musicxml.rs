@@ -623,6 +623,13 @@ pub fn write_measure(
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
     let last_voice = voices.len().saturating_sub(1);
+    // (the barlines drawn inside the bar: after the note of their staff's first voice that ends
+    // where they stand)
+    let middle_xml = |s: &str| {
+        format!("      <barline location=\"middle\"><bar-style>{s}</bar-style></barline>\n")
+    };
+    let mut middle: Vec<(Q, u8, &'static str)> =
+        mg.map_or_else(Vec::new, |g| g.middle_barlines.clone());
     let mut first = true;
     let mut prev_total = Q::ZERO;
     for (vi, (vk, items)) in voices.into_iter().enumerate() {
@@ -711,6 +718,12 @@ pub fn write_measure(
                     let from = x.len();
                     write_note(x, (*n, doc), mv, staff, d, p, &drums)?;
                     pos = pos.add(ev.dur);
+                    if let Some(k) = middle
+                        .iter()
+                        .position(|m| m.0 == pos && m.1 == vk.1 && ev.grace.is_none())
+                    {
+                        x.push_str(&middle_xml(middle.remove(k).2));
+                    }
                     // (the syllables of the note it leads to the file draws on it)
                     let before =
                         |m: EventId| doc.notes[m].grace.is_some() && doc.notes[m].steal == 0;
@@ -753,6 +766,10 @@ pub fn write_measure(
             let said = "internal: a voice short of its length";
             return Err(Refusal::new(Refused::Internal, said));
         }
+    }
+    // (any no note ends at: at the bar's end)
+    for m in middle {
+        x.push_str(&middle_xml(m.2));
     }
     if pi == 0 {
         for j in bar.jumps.iter().filter(|j| !jump_starts(j)) {

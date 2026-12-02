@@ -221,6 +221,8 @@ struct PFrame {
     fermata_once: bool,
     /// No fermata over this part's barline where another part's has one.
     fermata_unwritten: bool,
+    /// Barlines inside the bar: where, on which staff, of what style.
+    middle: Vec<(Q, u8, &'static str)>,
     /// (number, printed text, hidden)
     ending_start: Option<(String, String, bool)>,
     /// (number, with a hook, hidden)
@@ -669,6 +671,26 @@ impl Foreign {
                 What::Print(p) => {
                     f.new_page |= p.new_page == Some(true);
                     f.new_system |= p.new_system == Some(true);
+                }
+                // (a barline inside the bar, of a style alone: drawn there, given)
+                What::Barline(b)
+                    if b.location == Some("middle")
+                        && b.repeat.is_none()
+                        && b.ending.is_none()
+                        && b.fermatas.is_empty()
+                        && b.segno.is_none()
+                        && b.coda.is_none() =>
+                {
+                    match b
+                        .style
+                        .and_then(|s| crate::fmn::parse::BAR_STYLES.iter().find(|x| **x == s))
+                    {
+                        Some(s) => {
+                            let staff = heads.last().map_or(1, |h| h.staff);
+                            f.middle.push((t, staff, s));
+                        }
+                        None => self.gap(pi, bi, MIDDLE_BARLINE),
+                    }
                 }
                 What::Barline(b) => self.barline(pi, bi, b, &mut f),
                 What::Attributes(a) => self.attributes(pi, bi, a, t, &mut f, &mut pend),
@@ -3477,6 +3499,7 @@ impl Foreign {
                 }
                 g.fermata_once = f.fermata_once && frame.fermata.is_some();
                 g.fermata_unwritten = f.fermata_unwritten;
+                g.middle_barlines = f.middle.clone();
                 g.repeat_start_style = f.left_style;
                 g.repeat_end_style = f.right_style;
                 g.sounds = f.sounds.clone();
@@ -6131,6 +6154,26 @@ All</rights></identification>
         let (_, closed) = read_checked(&x);
         assert_eq!(closed.len(), 1, "{closed:?}");
         assert_eq!(closed[0].3, FINGERS_ON_ONE_NOTE);
+    }
+
+    #[test]
+    fn a_barline_inside_the_bar_is_drawn_there_as_given() {
+        let mid = "<barline location=\"middle\"><bar-style>dotted</bar-style></barline>";
+        let half = |s: char| note(s, 4, 4, "half", "");
+        let x = file(&[&format!("{}{mid}{}", half('C'), half('D'))]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let g = s.parts[0].measures[0].given.clone().unwrap();
+        assert_eq!(g.middle_barlines, vec![(Q::new(2, 1), 1, "dotted")]);
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        let at = anew.find(mid).expect("written");
+        assert!(anew[..at].contains("<step>C</step>") && !anew[..at].contains("<step>D</step>"));
+        // (with a repeat: a gap)
+        let rep = "<barline location=\"middle\"><repeat direction=\"forward\"/></barline>";
+        let x = file(&[&format!("{}{rep}{}", half('C'), half('D'))]);
+        let (_, closed) = read_checked(&x);
+        assert_eq!(closed[0].3, MIDDLE_BARLINE);
     }
 
     #[test]
