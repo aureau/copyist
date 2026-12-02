@@ -791,18 +791,18 @@ pub struct Score {
     /// Where in the `.fmn` text each bar and each note was said, for what is said of them.
     pub text: TextMap,
     /// How many mark ids are given: the next is this one.
-    next_mark: u32,
+    pub(crate) next_mark: u32,
     /// The measures that may not be written anew, by (part, bar), each with why
     /// ([`Score::gaps`]). (The design has this on [`Measure`]; it is kept here until the
     /// `.fmn` parser builds its measures with `..Measure::default()`.)
-    closed: BTreeMap<(usize, usize), Closed>,
+    pub(crate) closed: BTreeMap<(usize, usize), Closed>,
     /// The file the score was read from, when it was read from one: each measure's bytes
     /// ([`crate::musicxml::splice`]). A score parsed from `.fmn` has none.
     #[cfg(feature = "read")]
-    source: Option<Box<crate::musicxml::source::Source>>,
+    pub(crate) source: Option<Box<crate::musicxml::source::Source>>,
     /// The measures, by (part, bar), that are no longer their bytes in [`Score::source`]: an
     /// edit reached them, and they are written anew. None when read.
-    anew: std::collections::BTreeSet<(usize, usize)>,
+    pub(crate) anew: std::collections::BTreeSet<(usize, usize)>,
 }
 
 /// Why a measure may not be written anew.

@@ -5,7 +5,8 @@
 //! In it: the header (meta, the parts but for their measures, the key, time, clefs, staff
 //! details, drums and tempo), every bar's frame, every measure's said lines in order with every
 //! said field of each note (pitches as written) and of each mark (its kind as written), and
-//! every span, its ends named by where they are written.
+//! every span, its ends named by where they are written (and where several of a kind start or
+//! end on one note, their order there, which is the order they are written in).
 //!
 //! Left out:
 //! - names: [`EventId`]s and [`MarkId`]s (a span's end is named by its bar, its voice and its
@@ -14,6 +15,8 @@
 //! - what placing works out: [`Derived`], [`DerivedMark`], [`Measure::implied`], a span's
 //!   number, and the onsets and lengths (`NoteEv::onset`, `NoteEv::dur`, `DirEv::at`), which
 //!   are caches of the lines' order and values;
+//! - what a score read from a file keeps of it: the file ([`Score::source`]), the measures
+//!   written anew and the closed ones ([`Score::gaps`]), and the next mark id;
 //! - the counts by which `.fmn` says slurs (`slur_starts`, `slur_stops`, the named slurs'
 //!   names): a placed score has a span for every slur they say, and the spans are in.
 //!
@@ -32,6 +35,31 @@ type At = (usize, String, u8, u8, usize);
 
 /// The said layer of `score` as text: see the module.
 pub fn dump(score: &Score) -> String {
+    // (every field named: those said are dumped below, the others left out)
+    let Score {
+        meta: _,
+        parts: _,
+        key: _,
+        time: _,
+        own_keys: _,
+        own_times: _,
+        clefs: _,
+        staff_details: _,
+        drums: _,
+        tempo: _,
+        bars: _,
+        notes: _,
+        spans: _,
+        derived: _,
+        derived_marks: _,
+        carries: _,
+        text: _,
+        next_mark: _,
+        closed: _,
+        #[cfg(feature = "read")]
+            source: _,
+        anew: _,
+    } = score;
     let mut x = String::new();
     header(&mut x, score);
     let mut notes: BTreeMap<EventId, At> = BTreeMap::new();
@@ -72,10 +100,23 @@ pub fn dump(score: &Score) -> String {
         }
         s
     };
-    let mut spans: Vec<String> = score
-        .spans
+    // (where more than one span of a kind starts or ends on a note, their order there is said:
+    // it is the order they are written in)
+    let all: Vec<&Span> = score.spans.iter().collect();
+    let rank = |i: usize, of: fn(&Span) -> Option<EventId>| -> String {
+        let (kind, note) = (all[i].kind, of(all[i]));
+        let same = |s: &Span| s.kind == kind && note.is_some() && of(s) == note;
+        let k = all[..i].iter().filter(|s| same(s)).count();
+        if all.iter().filter(|s| same(s)).count() > 1 {
+            format!(" (#{} there)", k + 1)
+        } else {
+            String::new()
+        }
+    };
+    let mut spans: Vec<String> = all
         .iter()
-        .map(|sp| {
+        .enumerate()
+        .map(|(i, sp)| {
             let Span {
                 kind,
                 start,
@@ -83,7 +124,9 @@ pub fn dump(score: &Score) -> String {
                 number: _,
             } = sp;
             let end = end.as_ref().map_or("nowhere".to_owned(), &place);
-            format!("span {kind:?} {} -> {end}", place(start))
+            let starts = rank(i, |s| s.start.note());
+            let ends = rank(i, |s| s.end.as_ref().and_then(Anchor::note));
+            format!("span {kind:?} {}{starts} -> {end}{ends}", place(start))
         })
         .collect();
     spans.sort();
@@ -327,6 +370,22 @@ mod tests {
     fn comments_spacing_and_the_order_of_a_bars_lines_say_nothing() {
         let other = "# a comment\nbar 1\nP.2: R   # the left hand rests\nV:   c5/8(  d5)   e5/4~\nP.1: \\p c4/4 \\< d4 \\!\nV lyrics: glo- ri- a\n\nbar 2\nV lyrics: a- men\nP.2: c3/2\nP.1: R\nV: e5/4 f5/8. g5/16\n";
         assert_eq!(said(other), said(BODY));
+    }
+
+    #[test]
+    fn the_order_of_the_slurs_ending_on_a_note_is_said() {
+        // two slurs end on e5, the one from c5 first or the one from d5 first: written in
+        // that order, so not the same score
+        let (a, b) = (
+            "bar 1\nV: c5/8(1 d5( e5)1) f5\nV lyrics: a b c d\nP.1: R\nP.2: R\n",
+            "bar 1\nV: c5/8( d5(1 e5))1 f5\nV lyrics: a b c d\nP.1: R\nP.2: R\n",
+        );
+        let xml = |body: &str| {
+            let (score, _) = fmn::parse(&format!("{HEAD}{body}")).unwrap();
+            crate::musicxml::write(&score).unwrap()
+        };
+        assert_ne!(xml(a), xml(b));
+        assert_ne!(said(a), said(b), "{}", said(a));
     }
 
     /// What placing may add to what a text said: the spans pairing finds (every `span` line),
