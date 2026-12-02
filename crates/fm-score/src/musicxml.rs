@@ -405,9 +405,17 @@ pub fn write_measure(
     }
     // an ending starts where the bar before is in no ending or another,
     // and ends where the bar after is
-    let ending_starts = bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending);
-    let ending_ends =
-        bar.ending.is_some() && doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending);
+    // (or where the file drew its bracket anew, the bar before in the same ending)
+    let again = |b: usize| {
+        p.measures
+            .get(b)
+            .and_then(|m| m.given.as_deref())
+            .is_some_and(|g| g.ending_again)
+    };
+    let ending_starts =
+        bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending || again(bi));
+    let ending_ends = bar.ending.is_some()
+        && (doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending) || again(bi + 1));
     let ending_hidden = if mg.is_some_and(|g| g.ending_hidden) {
         " print-object=\"no\""
     } else {

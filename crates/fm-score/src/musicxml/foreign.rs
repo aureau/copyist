@@ -61,7 +61,8 @@ const HAIRPIN_PAIRS: &str =
 const DASHES_ONE_END: &str = "line of dashes with one end missing";
 const SYLLABLE_TIED_OVER: &str =
     "syllable on a note reached only by ties (no lyric token reaches it)";
-const ENDING_AGAIN: &str = "ending started again with its number in the next bar";
+const ENDING_AGAIN: &str =
+    "ending started again with its number in the next bar, the bracket before left open";
 const INVISIBLE_BARLINE: &str = "invisible barline (bar-style none)";
 const BARLINE_FERMATA: &str = "fermata over a barline";
 const DASHED_SLUR: &str = "dashed slur or tie";
@@ -2793,15 +2794,27 @@ impl Foreign {
         // an ending the file leaves open (no stop where the next bar is in no ending or
         // another, or at the score's end): its end not drawn, on every part
         for bi in 0..bars {
-            // (an ending that starts again, of the same number, in the bar after one ends:
-            // .fmn reads the two as one)
+            // (an ending that starts again, of the same number, in the bar after its bracket
+            // ends: one ending, drawn a bracket a bar, given; where the bracket before is
+            // left open, .fmn reads the two as one)
             let again = bi > 0
                 && self.frames[0][bi].ending_start.is_some()
                 && self.score.bars[bi].ending == self.score.bars[bi - 1].ending;
             if again {
                 for pi in 0..parts {
-                    self.gap(pi, bi - 1, ENDING_AGAIN);
-                    self.gap(pi, bi, ENDING_AGAIN);
+                    let f = &self.frames[pi];
+                    match (&f[bi - 1].ending_stop, &f[bi].ending_start) {
+                        (Some(_), Some(_)) => {
+                            let m = &mut self.score.parts[pi].measures[bi];
+                            m.given.get_or_insert_with(Default::default).ending_again = true;
+                        }
+                        // (a part that draws no ending here)
+                        (None, None) if pi > 0 => {}
+                        _ => {
+                            self.gap(pi, bi - 1, ENDING_AGAIN);
+                            self.gap(pi, bi, ENDING_AGAIN);
+                        }
+                    }
                 }
             }
             let here = &self.score.bars[bi].ending;
@@ -2814,7 +2827,7 @@ impl Foreign {
             if !ends || self.frames[0][bi].ending_stop.is_some() {
                 continue;
             }
-            let starts = bi == 0 || self.score.bars[bi - 1].ending != *here;
+            let starts = bi == 0 || self.score.bars[bi - 1].ending != *here || again;
             for pi in 0..parts {
                 if starts {
                     self.gap(pi, bi, ENDING_OPEN);
@@ -4716,5 +4729,41 @@ mod tests {
         );
         // (the share is the rest's alone: the next bar's note is a whole note)
         assert_eq!(again.notes[1].scale, None);
+    }
+    #[test]
+    fn an_ending_drawn_a_bracket_a_bar_is_one_ending_given() {
+        let bracket = |b: String| {
+            format!("<barline location=\"left\"><ending number=\"1\" type=\"start\"/></barline>{b}<barline location=\"right\"><ending number=\"1\" type=\"stop\"/></barline>")
+        };
+        let x = file(&[
+            &whole('C'),
+            &bracket(whole('D')),
+            &bracket(whole('E')),
+            &whole('F'),
+        ]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.bars[1].ending.as_deref(), Some("1"));
+        assert_eq!(s.bars[2].ending.as_deref(), Some("1"));
+        let again = |bi: usize| {
+            s.parts[0].measures[bi]
+                .given
+                .as_ref()
+                .is_some_and(|g| g.ending_again)
+        };
+        assert!(!again(1) && again(2));
+        let xml = crate::musicxml::write(&s).unwrap();
+        assert_eq!(
+            xml.matches("<ending number=\"1\" type=\"start\"").count(),
+            2,
+            "{xml}"
+        );
+        assert_eq!(
+            xml.matches("<ending number=\"1\" type=\"stop\"").count(),
+            2,
+            "{xml}"
+        );
+        let (text, _) = printed_again(&s);
+        assert_eq!(text.matches("ending 1").count(), 2, "{text}");
     }
 }

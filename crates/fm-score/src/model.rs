@@ -1602,6 +1602,9 @@ pub struct MeasureGiven {
     pub ending_none: bool,
     /// The bar's jumps drawn otherwise than the writer draws them (the first part's).
     pub jumps: Vec<JumpDrawn>,
+    /// The ending's bracket drawn anew in this bar, the bar before in the same ending (its
+    /// own bracket closed there): one ending drawn a bracket a bar.
+    pub ending_again: bool,
 }
 
 /// How a file drew one of a bar's jumps (`MeasureGiven::jumps`): what it plays is the jump's.
