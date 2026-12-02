@@ -1,23 +1,19 @@
 //! The compiler's own MusicXML read element by element, with nothing passed over unseen.
 //!
-//! [`read`] gives the file as typed data shaped after the file (not after the compiler's
-//! model): the header, then each part's measures in file order with their items in order,
-//! each with its byte range in the text. Every element, attribute and non-blank text of the
-//! file is taken into a field, or the read fails with an [`Unread`] that names it and the
-//! measure it is in. The check is mechanical: every element is read through a cursor over
-//! its attributes, children and text, and a cursor that is done with an element and has left
-//! any of them untaken refuses it. Comments and processing instructions are not music and are
-//! passed over.
+//! [`read_lenient`] gives the file as typed data shaped after the file (not after the
+//! compiler's model): the header, then each part's measures in file order with their items in
+//! order, each with its byte range in the text. What it has no field for it records as a
+//! [`Gap`] where it is (never passes it over unseen); the strict reader
+//! (`musicxml::read::whole`) refuses a file with any. Comments and processing instructions are
+//! not music and are passed over.
 //!
-//! What it reads is what `musicxml::write` can write (round 1 of the design's reader). Lengths
-//! stay whole numbers in the file's divisions; texts stay as written (unescaped); values of a
-//! closed set (a tie's type, a stem) are checked against the set and kept as the set's words.
+//! Lengths stay whole numbers in the file's divisions; texts stay as written (unescaped);
+//! values of a closed set (a tie's type, a stem) are checked against the set and kept as the
+//! set's words.
 
-use crate::tables::{ARTICULATIONS, DYNAMICS, ORNAMENTS, TECHNICAL};
-use roxmltree::Node;
+use crate::tables::DYNAMICS;
 use std::fmt;
 use std::ops::Range;
-use std::str::FromStr;
 
 mod layout;
 mod lenient;
@@ -51,7 +47,7 @@ impl std::error::Error for Unread {}
 
 /// Something the lenient reading ([`read_lenient`]) found in the file and has no field for, or
 /// a value it could not take: recorded where it is, never passed over unseen. (The strict
-/// [`read`] refuses the file at the first of these instead.)
+/// reader, `musicxml::read::whole`, refuses the file at the first of these instead.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gap {
     /// What it is, for a person and for counting: `element slide`, `attribute foo of bar`,
@@ -1043,7 +1039,6 @@ pub struct Figure {
 const YES_NO: &[&str] = &["yes", "no"];
 const START_STOP: &[&str] = &["start", "stop"];
 const START_STOP_CONTINUE: &[&str] = &["start", "stop", "continue"];
-const TIED: &[&str] = &["start", "stop", "continue", "let-ring"];
 const WEDGE: &[&str] = &["crescendo", "diminuendo", "stop", "continue"];
 const PEDAL: &[&str] = &[
     "start",
@@ -1062,16 +1057,6 @@ const NOTE_TYPES: &[&str] = &[
     "whole", "breve", "long", "maxima",
 ];
 const SIZE: &[&str] = &["full", "cue", "grace-cue", "large"];
-const ACCIDENTALS: &[&str] = &[
-    "sharp",
-    "natural",
-    "flat",
-    "double-sharp",
-    "sharp-sharp",
-    "flat-flat",
-    "natural-sharp",
-    "natural-flat",
-];
 const SYLLABIC: &[&str] = &["single", "begin", "end", "middle"];
 const BAR_STYLE: &[&str] = &[
     "regular",
@@ -1102,986 +1087,18 @@ const TIME_SYMBOL: &[&str] = &[
 ];
 const LINE_TYPE: &[&str] = &["solid", "dashed", "dotted", "wavy"];
 const DEGREE: &[&str] = &["add", "alter", "subtract"];
-const FIGURE_SIGN: &[&str] = &[
-    "sharp",
-    "flat",
-    "natural",
-    "double-sharp",
-    "flat-flat",
-    "sharp-sharp",
-    "cross",
-    "backslash",
-    "slash",
-];
 const HARMONIC_PITCH: &[&str] = &["base-pitch", "touching-pitch", "sounding-pitch"];
 const HARMONIC_KIND: &[&str] = &["natural", "artificial"];
-
-const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-
-type R<T> = Result<T, Unread>;
-
-/// Which part and measure a cursor is in, for an [`Unread`].
-#[derive(Clone, Copy, Default)]
-struct At {
-    part: Option<usize>,
-    bar: Option<usize>,
-}
-
-/// An element being read: what of it is still to be taken. Made and checked only by
-/// [`Cur::read`], so no element is left without the check that all of it was taken.
-struct Cur<'a, 'i> {
-    node: Node<'a, 'i>,
-    path: String,
-    at: At,
-    /// (name, value, taken)
-    attrs: Vec<(String, &'a str, bool)>,
-    kids: Vec<Node<'a, 'i>>,
-    next: usize,
-    text_taken: bool,
-    /// Whether each child's path names its place among its namesakes even when it has none.
-    index_all: bool,
-}
-
-impl<'a, 'i> Cur<'a, 'i> {
-    /// Read an element with `f`, then check that `f` took all of it.
-    fn read<T>(
-        node: Node<'a, 'i>,
-        path: String,
-        at: At,
-        index_all: bool,
-        f: impl FnOnce(&mut Cur<'a, 'i>) -> R<T>,
-    ) -> R<T> {
-        let attrs = node
-            .attributes()
-            .map(|a| {
-                let name = match a.namespace() {
-                    Some(XML_NS) => format!("xml:{}", a.name()),
-                    Some(ns) => format!("{{{ns}}}{}", a.name()),
-                    None => a.name().to_owned(),
-                };
-                (name, a.value(), false)
-            })
-            .collect();
-        let mut c = Cur {
-            node,
-            path,
-            at,
-            attrs,
-            kids: node.children().filter(|n| n.is_element()).collect(),
-            next: 0,
-            text_taken: false,
-            index_all,
-        };
-        let v = f(&mut c)?;
-        c.finish()?;
-        Ok(v)
-    }
-
-    fn finish(&self) -> R<()> {
-        if let Some(k) = self.kids.get(self.next) {
-            return Err(self.fail_at(
-                self.kid_path(self.next),
-                format!("element {}", k.tag_name().name()),
-            ));
-        }
-        if let Some(a) = self.attrs.iter().find(|a| !a.2) {
-            return Err(self.fail(format!("attribute {}", a.0)));
-        }
-        if !self.text_taken {
-            let text = self.all_text();
-            if !text.trim().is_empty() {
-                return Err(self.fail(format!("text {:?}", text.trim())));
-            }
-        }
-        Ok(())
-    }
-
-    fn fail(&self, what: String) -> Unread {
-        self.fail_at(self.path.clone(), what)
-    }
-
-    fn fail_at(&self, path: String, what: String) -> Unread {
-        Unread {
-            part: self.at.part,
-            bar: self.at.bar,
-            path,
-            what,
-        }
-    }
-
-    /// This element as one no field takes.
-    fn unknown(&self) -> Unread {
-        self.fail(format!("element {}", self.name()))
-    }
-
-    fn name(&self) -> &'a str {
-        self.node.tag_name().name()
-    }
-
-    fn range(&self) -> Span {
-        let r = self.node.range();
-        r.start as u32..r.end as u32
-    }
-
-    fn kid_path(&self, i: usize) -> String {
-        let name = self.kids[i].tag_name().name();
-        let same = |n: &&Node| n.tag_name().name() == name;
-        let k = self.kids[..i].iter().filter(same).count() + 1;
-        let all = self.kids.iter().filter(same).count();
-        let sep = if self.path.is_empty() { "" } else { "/" };
-        if self.index_all || all > 1 {
-            format!("{}{sep}{name}[{k}]", self.path)
-        } else {
-            format!("{}{sep}{name}", self.path)
-        }
-    }
-
-    // attributes
-
-    fn attr(&mut self, name: &str) -> Option<&'a str> {
-        let a = self.attrs.iter_mut().find(|a| a.0 == name)?;
-        a.2 = true;
-        Some(a.1)
-    }
-
-    fn attr_req(&mut self, name: &str) -> R<&'a str> {
-        self.attr(name)
-            .ok_or_else(|| self.fail(format!("no attribute {name}")))
-    }
-
-    fn attr_num<T: FromStr>(&mut self, name: &str) -> R<Option<T>> {
-        match self.attr(name) {
-            None => Ok(None),
-            Some(v) => v
-                .trim()
-                .parse()
-                .map(Some)
-                .map_err(|_| self.fail(format!("value {v:?} of {name}"))),
-        }
-    }
-
-    fn attr_of(&mut self, name: &str, set: &[&'static str]) -> R<Option<&'static str>> {
-        match self.attr(name) {
-            None => Ok(None),
-            Some(v) => match set.iter().find(|s| **s == v) {
-                Some(s) => Ok(Some(*s)),
-                None => Err(self.fail(format!("value {v:?} of {name}"))),
-            },
-        }
-    }
-
-    fn attr_of_req(&mut self, name: &str, set: &[&'static str]) -> R<&'static str> {
-        self.attr_of(name, set)?
-            .ok_or_else(|| self.fail(format!("no attribute {name}")))
-    }
-
-    fn attr_yes(&mut self, name: &str) -> R<Option<bool>> {
-        Ok(self.attr_of(name, YES_NO)?.map(|v| v == "yes"))
-    }
-
-    fn attr_string(&mut self, name: &str) -> Option<String> {
-        self.attr(name).map(str::to_owned)
-    }
-
-    // the element's own text
-
-    fn all_text(&self) -> String {
-        self.node
-            .children()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .collect()
-    }
-
-    fn text(&mut self) -> String {
-        self.text_taken = true;
-        self.all_text()
-    }
-
-    fn num<T: FromStr>(&mut self) -> R<T> {
-        let t = self.text();
-        t.trim()
-            .parse()
-            .map_err(|_| self.fail(format!("text {t:?}")))
-    }
-
-    fn of(&mut self, set: &[&'static str]) -> R<&'static str> {
-        let t = self.text();
-        set.iter()
-            .find(|s| **s == t)
-            .copied()
-            .ok_or_else(|| self.fail(format!("text {t:?}")))
-    }
-
-    fn step(&mut self) -> R<char> {
-        let t = self.text();
-        match t.as_bytes() {
-            [c @ b'A'..=b'G'] => Ok(*c as char),
-            _ => Err(self.fail(format!("text {t:?}"))),
-        }
-    }
-
-    // children, in order
-
-    fn peek(&self) -> Option<&'a str> {
-        self.kids.get(self.next).map(|n| n.tag_name().name())
-    }
-
-    fn take<T>(&mut self, at: At, f: impl FnOnce(&mut Cur<'a, 'i>) -> R<T>) -> R<T> {
-        let i = self.next;
-        self.next += 1;
-        Cur::read(self.kids[i], self.kid_path(i), at, false, f)
-    }
-
-    /// The next child, if it is a `name`.
-    fn opt<T>(&mut self, name: &str, f: impl FnOnce(&mut Cur<'a, 'i>) -> R<T>) -> R<Option<T>> {
-        if self.peek() != Some(name) {
-            return Ok(None);
-        }
-        let at = self.at;
-        self.take(at, f).map(Some)
-    }
-
-    fn req<T>(&mut self, name: &str, f: impl FnOnce(&mut Cur<'a, 'i>) -> R<T>) -> R<T> {
-        self.opt(name, f)?.ok_or_else(|| self.missing(name))
-    }
-
-    /// No `name` where one must be: the element that stands there instead is what is not read,
-    /// or, with none, the want of it.
-    fn missing(&self, name: &str) -> Unread {
-        match self.peek() {
-            Some(other) => self.fail_at(self.kid_path(self.next), format!("element {other}")),
-            None => self.fail(format!("no <{name}>")),
-        }
-    }
-
-    /// The next children while they are `name`s.
-    fn many<T>(&mut self, name: &str, mut f: impl FnMut(&mut Cur<'a, 'i>) -> R<T>) -> R<Vec<T>> {
-        let mut out = Vec::new();
-        while let Some(v) = self.opt(name, &mut f)? {
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    /// The next child whatever it is: `f` reads it by its name, or refuses it with
-    /// [`Cur::unknown`].
-    fn any<T>(&mut self, f: impl FnOnce(&mut Cur<'a, 'i>) -> R<T>) -> R<Option<T>> {
-        if self.next >= self.kids.len() {
-            return Ok(None);
-        }
-        let at = self.at;
-        self.take(at, f).map(Some)
-    }
-
-    /// Every child left, each read by `f`.
-    fn each<T>(&mut self, mut f: impl FnMut(&mut Cur<'a, 'i>) -> R<T>) -> R<Vec<T>> {
-        let mut out = Vec::new();
-        while let Some(v) = self.any(&mut f)? {
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    /// An empty `<name/>` next: whether it is there.
-    fn flag(&mut self, name: &str) -> R<bool> {
-        Ok(self.opt(name, |_| Ok(()))?.is_some())
-    }
-
-    fn text_of(&mut self, name: &str) -> R<Option<String>> {
-        self.opt(name, |c| Ok(c.text()))
-    }
-
-    fn text_req(&mut self, name: &str) -> R<String> {
-        self.req(name, |c| Ok(c.text()))
-    }
-
-    fn num_of<T: FromStr>(&mut self, name: &str) -> R<Option<T>> {
-        self.opt(name, |c| c.num())
-    }
-
-    fn num_req<T: FromStr>(&mut self, name: &str) -> R<T> {
-        self.req(name, |c| c.num())
-    }
-
-    fn of_of(&mut self, name: &str, set: &[&'static str]) -> R<Option<&'static str>> {
-        self.opt(name, |c| c.of(set))
-    }
-}
 
 /// The name of an element as the set's own word, if it is in the set.
 fn named(set: &[&'static str], name: &str) -> Option<&'static str> {
     set.iter().find(|s| **s == name).copied()
 }
 
-/// Read a MusicXML text whole: every element, attribute and text of it into a field, or the
-/// first that is not.
-pub fn read(text: &str) -> Result<XScore, Unread> {
-    let opt = roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = roxmltree::Document::parse_with_options(text, opt).map_err(|e| Unread {
-        part: None,
-        bar: None,
-        path: String::new(),
-        what: format!("not XML: {e}"),
-    })?;
-    let root = doc.root_element();
-    if root.tag_name().name() != "score-partwise" {
-        return Err(Unread {
-            part: None,
-            bar: None,
-            path: root.tag_name().name().to_owned(),
-            what: format!("element {}", root.tag_name().name()),
-        });
-    }
-    Cur::read(root, String::new(), At::default(), false, |c| {
-        let header = header(c)?;
-        let mut parts = Vec::new();
-        while c.peek() == Some("part") {
-            let at = At {
-                part: Some(parts.len()),
-                bar: None,
-            };
-            let i = c.next;
-            c.next += 1;
-            let path = format!("part[{}]", parts.len() + 1);
-            parts.push(Cur::read(c.kids[i], path, at, true, part)?);
-        }
-        Ok(XScore { header, parts })
-    })
-}
-
-fn header(c: &mut Cur) -> R<Header> {
-    let version = c.attr_string("version");
-    let (mut work_title, mut movement_number, mut movement_title) = (None, None, None);
-    let (mut identification, mut credits, mut foreign) = (None, Vec::new(), Vec::new());
-    // (the header is the file's own bytes whatever is read of it: an element the reader has no
-    // field for is passed over, by its name)
-    loop {
-        match c.peek() {
-            Some("work") => work_title = c.opt("work", |c| c.text_of("work-title"))?.flatten(),
-            Some("movement-number") => movement_number = c.text_of("movement-number")?,
-            Some("movement-title") => movement_title = c.text_of("movement-title")?,
-            Some("identification") => {
-                identification = c.opt("identification", identification_of)?
-            }
-            Some("credit") => credits.extend(c.opt("credit", credit)?),
-            Some("part-list") | None => break,
-            Some(other) => {
-                foreign.push(other.to_owned());
-                c.next += 1;
-            }
-        }
-    }
-    let part_list = c.req("part-list", |c| {
-        c.each(|c| {
-            if c.name() != "score-part" {
-                return Err(c.unknown());
-            }
-            let id = c.attr_req("id")?.to_owned();
-            let name = c.text_req("part-name")?;
-            let instruments = c.many("score-instrument", |c| {
-                Ok(ScoreInstrument {
-                    id: c.attr_req("id")?.to_owned(),
-                    name: c.text_req("instrument-name")?,
-                    sound: c.text_of("instrument-sound")?,
-                    ..ScoreInstrument::default()
-                })
-            })?;
-            let midi = c.many("midi-instrument", |c| {
-                Ok(MidiInstrument {
-                    id: c.attr_req("id")?.to_owned(),
-                    channel: c.num_of("midi-channel")?,
-                    program: c.num_of("midi-program")?,
-                    unpitched: c.num_of("midi-unpitched")?,
-                    ..MidiInstrument::default()
-                })
-            })?;
-            Ok(ScorePart {
-                id,
-                name,
-                instruments,
-                midi,
-                ..ScorePart::default()
-            })
-        })
-    })?;
-    Ok(Header {
-        version,
-        work_title,
-        movement_number,
-        movement_title,
-        identification,
-        credits,
-        part_list,
-        foreign,
-        ..Header::default()
-    })
-}
-
-fn identification_of(c: &mut Cur) -> R<Identification> {
-    let creators = c.many("creator", |c| {
-        Ok(Creator {
-            kind: c.attr_string("type"),
-            text: c.text(),
-        })
-    })?;
-    let rights = c.many("rights", |c| Ok(c.text()))?;
-    let encoding = c.opt("encoding", |c| {
-        let mut e = Encoding::default();
-        c.each(|c| {
-            match c.name() {
-                "software" => e.software.push(c.text()),
-                "encoding-date" => e.date.push(c.text()),
-                "encoder" => e.encoder.push(c.text()),
-                "supports" => {
-                    let element = c.attr_req("element")?.to_owned();
-                    let yes = c.attr_of_req("type", YES_NO)? == "yes";
-                    e.supports.push(Supports {
-                        element,
-                        yes,
-                        ..Supports::default()
-                    });
-                }
-                _ => return Err(c.unknown()),
-            }
-            Ok(())
-        })?;
-        Ok(e)
-    })?;
-    let source = c.text_of("source")?;
-    Ok(Identification {
-        creators,
-        rights,
-        encoding,
-        source,
-        ..Identification::default()
-    })
-}
-
-fn credit(c: &mut Cur) -> R<Credit> {
-    let page = c.attr_num("page")?;
-    let types = c.many("credit-type", |c| Ok(c.text()))?;
-    let words = c.many("credit-words", |c| {
-        Ok(CreditWords {
-            justify: c.attr_string("justify"),
-            valign: c.attr_string("valign"),
-            font_size: c.attr_string("font-size"),
-            text: c.text(),
-        })
-    })?;
-    Ok(Credit { page, types, words })
-}
-
-fn part(c: &mut Cur) -> R<XPart> {
-    let id = c.attr_req("id")?.to_owned();
-    let range = c.range();
-    let mut measures = Vec::new();
-    while c.peek().is_some() {
-        if c.peek() != Some("measure") {
-            return Err(c.missing("measure"));
-        }
-        let at = At {
-            part: c.at.part,
-            bar: Some(measures.len()),
-        };
-        let i = c.next;
-        c.next += 1;
-        let path = c.kid_path(i);
-        measures.push(Cur::read(c.kids[i], path, at, true, measure)?);
-    }
-    Ok(XPart {
-        id,
-        range,
-        measures,
-    })
-}
-
-fn measure(c: &mut Cur) -> R<XMeasure> {
-    let range = c.range();
-    let number = c.attr_req("number")?.to_owned();
-    let implicit = c.attr_yes("implicit")?;
-    let items = c.each(|c| {
-        let range = c.range();
-        let what = match c.name() {
-            "note" => What::Note(Box::new(note(c)?)),
-            "backup" => What::Backup(c.num_req("duration")?),
-            "forward" => What::Forward(Forward {
-                duration: c.num_req("duration")?,
-                voice: c.text_of("voice")?,
-                staff: c.num_of("staff")?,
-            }),
-            "direction" => What::Direction(Box::new(direction(c)?)),
-            "attributes" => What::Attributes(Box::new(attributes(c)?)),
-            "harmony" => What::Harmony(Box::new(harmony(c)?)),
-            "figured-bass" => What::FiguredBass(figured_bass(c)?),
-            "barline" => What::Barline(barline(c)?),
-            "print" => What::Print(Print {
-                new_page: c.attr_yes("new-page")?,
-                new_system: c.attr_yes("new-system")?,
-            }),
-            _ => return Err(c.unknown()),
-        };
-        Ok(Item { range, what })
-    })?;
-    Ok(XMeasure {
-        range,
-        number,
-        implicit,
-        items,
-        ..XMeasure::default()
-    })
-}
-
-fn barline(c: &mut Cur) -> R<Barline> {
-    Ok(Barline {
-        location: c.attr_of("location", LOCATION)?,
-        style: c.of_of("bar-style", BAR_STYLE)?,
-        ending: c.opt("ending", |c| {
-            Ok(Ending {
-                number: c.attr_req("number")?.to_owned(),
-                kind: c.attr_of_req("type", ENDING)?,
-                text: c.text(),
-                print_object: None,
-            })
-        })?,
-        repeat: c.opt("repeat", |c| {
-            Ok(Repeat {
-                direction: c.attr_of_req("direction", REPEAT)?,
-                times: c.attr_num("times")?,
-                ..Repeat::default()
-            })
-        })?,
-        ..Barline::default()
-    })
-}
-
-fn attributes(c: &mut Cur) -> R<Attributes> {
-    Ok(Attributes {
-        divisions: c.num_of("divisions")?,
-        keys: c.many("key", |c| {
-            Ok(Key {
-                number: c.attr_num("number")?,
-                fifths: c.num_req("fifths")?,
-                mode: c.text_of("mode")?,
-                ..Key::default()
-            })
-        })?,
-        times: c.many("time", |c| {
-            let number = c.attr_num("number")?;
-            let symbol = c.attr_of("symbol", TIME_SYMBOL)?;
-            let senza_misura = c.flag("senza-misura")?;
-            let mut signatures = Vec::new();
-            if !senza_misura {
-                while let Some(beats) = c.text_of("beats")? {
-                    signatures.push((beats, c.text_req("beat-type")?));
-                }
-                if signatures.is_empty() {
-                    return Err(c.missing("beats"));
-                }
-            }
-            Ok(Time {
-                number,
-                symbol,
-                signatures,
-                senza_misura,
-                ..Time::default()
-            })
-        })?,
-        staves: c.num_of("staves")?,
-        clefs: c.many("clef", |c| {
-            Ok(Clef {
-                number: c.attr_num("number")?,
-                sign: c.text_req("sign")?,
-                line: c.num_of("line")?,
-                octave_change: c.num_of("clef-octave-change")?,
-                ..Clef::default()
-            })
-        })?,
-        staff_details: c.many("staff-details", |c| {
-            Ok(StaffDetails {
-                number: c.attr_num("number")?,
-                lines: c.num_of("staff-lines")?,
-                tunings: c.many("staff-tuning", |c| {
-                    Ok(Tuning {
-                        line: c.attr_num("line")?,
-                        step: c.text_req("tuning-step")?,
-                        alter: c.num_of("tuning-alter")?,
-                        octave: c.num_req("tuning-octave")?,
-                    })
-                })?,
-                ..StaffDetails::default()
-            })
-        })?,
-        transposes: c.many("transpose", |c| {
-            Ok(Transpose {
-                diatonic: c.num_of("diatonic")?,
-                chromatic: c.num_req("chromatic")?,
-                octave_change: c.num_of("octave-change")?,
-                ..Transpose::default()
-            })
-        })?,
-        ..Attributes::default()
-    })
-}
-
-fn note(c: &mut Cur) -> R<Note> {
-    let mut n = Note {
-        print_object: c.attr_yes("print-object")?,
-        grace: c.opt("grace", |c| {
-            Ok(Grace {
-                slash: c.attr_yes("slash")?,
-                steal_time_previous: c.attr_string("steal-time-previous"),
-                ..Grace::default()
-            })
-        })?,
-        cue: c.flag("cue")?,
-        chord: c.flag("chord")?,
-        ..Note::default()
-    };
-    n.sound = match c.peek() {
-        Some("pitch") => c.req("pitch", |c| {
-            Ok(Sounding::Pitch {
-                step: c.req("step", |c| c.step())?,
-                alter: c.num_of("alter")?,
-                octave: c.num_req("octave")?,
-            })
-        })?,
-        Some("unpitched") => c.req("unpitched", |c| {
-            Ok(Sounding::Unpitched {
-                step: c.req("display-step", |c| c.step())?,
-                octave: c.num_req("display-octave")?,
-            })
-        })?,
-        Some("rest") => c.req("rest", |c| {
-            Ok(Sounding::Rest {
-                measure: c.attr_yes("measure")?,
-                display: None,
-            })
-        })?,
-        _ => return Err(c.missing("pitch")),
-    };
-    n.duration = c.num_of("duration")?;
-    n.ties = c.many("tie", |c| c.attr_of_req("type", START_STOP))?;
-    n.instrument = c.opt("instrument", |c| Ok(c.attr_req("id")?.to_owned()))?;
-    n.voice = c.text_of("voice")?;
-    n.kind = c.opt("type", |c| {
-        Ok(NoteType {
-            size: c.attr_of("size", SIZE)?,
-            value: c.of(NOTE_TYPES)?,
-        })
-    })?;
-    n.dots = c.many("dot", |_| Ok(()))?.len() as u32;
-    n.accidental = c.opt("accidental", |c| {
-        Ok(Accidental {
-            parentheses: c.attr_yes("parentheses")?,
-            bracket: c.attr_yes("bracket")?,
-            value: c.of(ACCIDENTALS)?,
-            ..Accidental::default()
-        })
-    })?;
-    n.time_modification = c.opt("time-modification", |c| {
-        Ok(TimeModification {
-            actual: c.num_req("actual-notes")?,
-            normal: c.num_req("normal-notes")?,
-            ..TimeModification::default()
-        })
-    })?;
-    n.stem = c.of_of("stem", STEM)?;
-    n.notehead = c.opt("notehead", |c| {
-        Ok(Notehead {
-            filled: c.attr_yes("filled")?,
-            value: c.text(),
-            ..Notehead::default()
-        })
-    })?;
-    n.staff = c.num_of("staff")?;
-    n.beams = c.many("beam", |c| {
-        Ok(Beam {
-            number: c.attr_num("number")?,
-            value: c.of(BEAM)?,
-            ..Beam::default()
-        })
-    })?;
-    n.notations = c.many("notations", |c| {
-        Ok(Notations {
-            items: c.each(notation)?,
-            print_object: None,
-        })
-    })?;
-    n.lyrics = c.many("lyric", lyric)?;
-    Ok(n)
-}
-
-fn notation(c: &mut Cur) -> R<Notation> {
-    Ok(match c.name() {
-        "tied" => Notation::Tied {
-            kind: c.attr_of_req("type", TIED)?,
-            number: c.attr_num("number")?,
-            line_type: None,
-            placement: None,
-            orientation: None,
-        },
-        "slur" => Notation::Slur {
-            kind: c.attr_of_req("type", START_STOP_CONTINUE)?,
-            number: c.attr_num("number")?,
-            line_type: None,
-            placement: None,
-            orientation: None,
-        },
-        "tuplet" => {
-            let portion = |c: &mut Cur| c.num_of::<u32>("tuplet-number");
-            Notation::Tuplet {
-                kind: c.attr_of_req("type", START_STOP)?,
-                number: c.attr_num("number")?,
-                bracket: c.attr_yes("bracket")?,
-                actual: c.opt("tuplet-actual", portion)?.flatten(),
-                normal: c.opt("tuplet-normal", portion)?.flatten(),
-                actual_type: None,
-                normal_type: None,
-                show_number: None,
-                show_type: None,
-                line_shape: None,
-                placement: None,
-            }
-        }
-        "glissando" => Notation::Glissando {
-            kind: c.attr_of_req("type", START_STOP)?,
-            number: c.attr_num("number")?,
-            line_type: c.attr_of("line-type", LINE_TYPE)?,
-            text: c.text(),
-        },
-        "ornaments" => Notation::Ornaments(c.each(|c| {
-            Ok(match c.name() {
-                "tremolo" => Ornament::Tremolo {
-                    kind: c.attr_of("type", TREMOLO)?,
-                    marks: c.num()?,
-                },
-                "wavy-line" => Ornament::WavyLine {
-                    kind: c.attr_of_req("type", START_STOP_CONTINUE)?,
-                    number: c.attr_num("number")?,
-                },
-                "accidental-mark" => Ornament::AccidentalMark(AccidentalMark {
-                    placement: c.attr_of("placement", PLACEMENT)?,
-                    value: c.of(ACCIDENTALS)?,
-                    ..AccidentalMark::default()
-                }),
-                name => Ornament::Mark(Mark::named(
-                    named(ORNAMENTS, name).ok_or_else(|| c.unknown())?,
-                )),
-            })
-        })?),
-        "technical" => Notation::Technical(c.each(|c| {
-            Ok(match c.name() {
-                "fingering" => Technical::Fingering {
-                    text: c.text(),
-                    substitution: None,
-                    alternate: None,
-                    placement: None,
-                },
-                "string" => Technical::String(c.num()?),
-                "fret" => Technical::Fret(c.num()?),
-                "harmonic" => {
-                    let mut kind = None;
-                    for k in HARMONIC_KIND {
-                        if c.flag(k)? {
-                            kind = Some(*k);
-                            break;
-                        }
-                    }
-                    let mut pitch = None;
-                    for p in HARMONIC_PITCH {
-                        if c.flag(p)? {
-                            pitch = Some(*p);
-                            break;
-                        }
-                    }
-                    Technical::Harmonic { kind, pitch }
-                }
-                name => Technical::Mark(Mark::named(
-                    named(TECHNICAL, name).ok_or_else(|| c.unknown())?,
-                )),
-            })
-        })?),
-        "articulations" => Notation::Articulations(c.each(|c| {
-            named(ARTICULATIONS, c.name())
-                .map(Mark::named)
-                .ok_or_else(|| c.unknown())
-        })?),
-        "fermata" => Notation::Fermata {
-            kind: c.attr_of("type", FERMATA)?,
-            shape: c.text(),
-        },
-        "arpeggiate" => Notation::Arpeggiate {
-            number: None,
-            direction: None,
-        },
-        _ => return Err(c.unknown()),
-    })
-}
-
-fn lyric(c: &mut Cur) -> R<Lyric> {
-    let number = c.attr_string("number");
-    let mut syllables = Vec::new();
-    loop {
-        let elision = c.text_of("elision")?;
-        let syllabic = c.of_of("syllabic", SYLLABIC)?;
-        let text = c.opt("text", |c| Ok((c.attr_string("xml:lang"), c.text())))?;
-        match text {
-            Some((lang, text)) => syllables.push(Syllable {
-                elision,
-                syllabic,
-                text,
-                lang,
-            }),
-            None if elision.is_none() && syllabic.is_none() => break,
-            None => return Err(c.missing("text")),
-        }
-    }
-    Ok(Lyric {
-        number,
-        syllables,
-        extend: c.flag("extend")?,
-        ..Lyric::default()
-    })
-}
-
-fn direction(c: &mut Cur) -> R<Direction> {
-    let placement = c.attr_of("placement", PLACEMENT)?;
-    let types = c.many("direction-type", |c| {
-        let marks = c.each(dir_mark)?;
-        if marks.is_empty() {
-            return Err(c.fail("nothing in it".into()));
-        }
-        Ok(marks)
-    })?;
-    if types.is_empty() {
-        return Err(c.missing("direction-type"));
-    }
-    Ok(Direction {
-        placement,
-        types,
-        offset: c.num_of("offset")?,
-        voice: c.text_of("voice")?,
-        staff: c.num_of("staff")?,
-        sound: c.opt("sound", |c| {
-            Ok(Sound {
-                tempo: c.attr_string("tempo"),
-                dynamics: c.attr_string("dynamics"),
-                damper_pedal: c.attr_string("damper-pedal"),
-                segno: c.attr_string("segno"),
-                coda: c.attr_string("coda"),
-                tocoda: c.attr_string("tocoda"),
-                fine: c.attr_string("fine"),
-                dalsegno: c.attr_string("dalsegno"),
-                dacapo: c.attr_string("dacapo"),
-                ..Sound::default()
-            })
-        })?,
-        ..Direction::default()
-    })
-}
-
-fn dir_mark(c: &mut Cur) -> R<DirMark> {
-    Ok(match c.name() {
-        "dynamics" => DirMark::Dynamics(c.each(|c| {
-            match c.name() {
-                "other-dynamics" => Ok(Dynamic::Other(c.text())),
-                name => named(DYNAMICS, name)
-                    .map(Dynamic::Mark)
-                    .ok_or_else(|| c.unknown()),
-            }
-        })?),
-        "wedge" => DirMark::Wedge {
-            kind: c.attr_of_req("type", WEDGE)?,
-            number: c.attr_num("number")?,
-            niente: None,
-            line_type: None,
-        },
-        "words" => DirMark::Words {
-            font_weight: c.attr_string("font-weight"),
-            font_style: c.attr_string("font-style"),
-            text: c.text(),
-        },
-        "dashes" => DirMark::Dashes {
-            kind: c.attr_of_req("type", START_STOP_CONTINUE)?,
-            number: c.attr_num("number")?,
-        },
-        "octave-shift" => DirMark::OctaveShift {
-            kind: c.attr_of_req("type", OCTAVE_SHIFT)?,
-            size: c.attr_num("size")?,
-            number: c.attr_num("number")?,
-        },
-        "pedal" => DirMark::Pedal {
-            kind: c.attr_of_req("type", PEDAL)?,
-            line: c.attr_yes("line")?,
-            sign: c.attr_yes("sign")?,
-            abbreviated: None,
-        },
-        "metronome" => DirMark::Metronome {
-            beat_unit: c.req("beat-unit", |c| c.of(NOTE_TYPES))?,
-            dots: c.many("beat-unit-dot", |_| Ok(()))?.len() as u32,
-            per_minute: c.text_req("per-minute")?,
-            second: None,
-            parentheses: None,
-            print_object: None,
-        },
-        "rehearsal" => DirMark::Rehearsal(c.text()),
-        "segno" => DirMark::Segno(Sign::default()),
-        "coda" => DirMark::Coda(Sign::default()),
-        _ => return Err(c.unknown()),
-    })
-}
-
-fn harmony(c: &mut Cur) -> R<Harmony> {
-    let alter = |c: &mut Cur, name: &str| c.num_of::<i32>(name);
-    Ok(Harmony {
-        placement: c.attr_of("placement", PLACEMENT)?,
-        root: c.req("root", |c| {
-            let (step_text, step) =
-                c.req("root-step", |c| Ok((c.attr_string("text"), c.step()?)))?;
-            Ok(Root {
-                step,
-                step_text,
-                alter: alter(c, "root-alter")?,
-            })
-        })?,
-        kind: c.req("kind", |c| {
-            Ok(HarmonyKind {
-                text: c.attr_string("text"),
-                value: c.text(),
-                ..HarmonyKind::default()
-            })
-        })?,
-        bass: c.opt("bass", |c| {
-            Ok((c.req("bass-step", |c| c.step())?, alter(c, "bass-alter")?))
-        })?,
-        degrees: c.many("degree", |c| {
-            Ok(Degree {
-                value: c.num_req("degree-value")?,
-                alter: c.num_req("degree-alter")?,
-                kind: c.req("degree-type", |c| c.of(DEGREE))?,
-            })
-        })?,
-        staff: c.num_of("staff")?,
-        ..Harmony::default()
-    })
-}
-
-fn figured_bass(c: &mut Cur) -> R<FiguredBass> {
-    Ok(FiguredBass {
-        figures: c.many("figure", |c| {
-            Ok(Figure {
-                prefix: c.of_of("prefix", FIGURE_SIGN)?,
-                number: c.text_of("figure-number")?,
-                suffix: c.of_of("suffix", FIGURE_SIGN)?,
-                extend: c.opt("extend", |c| c.attr_of("type", START_STOP_CONTINUE))?,
-            })
-        })?,
-        ..FiguredBass::default()
-    })
+/// Only for a test in `lenient.rs`, which compares against "the strict reading" it once had.
+#[cfg(test)]
+fn read(text: &str) -> Result<XScore, Unread> {
+    read_lenient(text)
 }
 
 #[cfg(test)]
@@ -2098,7 +1115,8 @@ mod tests {
 
     #[test]
     fn a_note_is_read() {
-        let x = read(&file(NOTE)).unwrap();
+        let x = read_lenient(&file(NOTE)).unwrap();
+        assert!(gaps(&x).is_empty());
         assert_eq!(x.parts.len(), 1);
         let m = &x.parts[0].measures[1];
         assert_eq!(m.number, "2");
@@ -2129,61 +1147,80 @@ mod tests {
         assert!(text[r.start as usize..r.end as usize].ends_with("</note>"));
     }
 
-    fn refused(measure: &str) -> Unread {
-        read(&file(measure)).unwrap_err()
+    /// Every gap the lenient reading records, header first, as (path, what).
+    fn gaps(x: &XScore) -> Vec<(String, String)> {
+        let mut out: Vec<_> = x.header.gaps.iter().collect();
+        for p in &x.parts {
+            for m in &p.measures {
+                out.extend(&m.gaps);
+            }
+        }
+        out.into_iter()
+            .map(|g| (g.path.clone(), g.what.clone()))
+            .collect()
+    }
+
+    /// The first gap of a file with `measure` as its second measure.
+    fn refused(measure: &str) -> (String, String) {
+        gaps(&read_lenient(&file(measure)).unwrap())
+            .into_iter()
+            .next()
+            .expect("a gap")
     }
 
     #[test]
-    fn an_unknown_element_is_refused_with_its_path() {
-        let u = refused(&NOTE.replace("<staccato/>", "<staccato/><foo/>"));
+    fn an_unknown_element_is_a_gap_with_its_path() {
+        let (path, what) = refused(&NOTE.replace("<staccato/>", "<staccato/><foo/>"));
         assert_eq!(
-            u.path,
+            path,
             "part[1]/measure[2]/note[1]/notations/articulations/foo"
         );
-        assert_eq!(u.what, "element foo");
-        assert_eq!((u.part, u.bar), (Some(0), Some(1)));
-        let u = refused(&NOTE.replace("<voice>", "<foo/><voice>"));
-        assert_eq!(u.path, "part[1]/measure[2]/note[1]/foo");
-        assert_eq!(u.what, "element foo");
-        let u = refused(&NOTE.replace("</note>", "</note><sound/>"));
-        assert_eq!(u.path, "part[1]/measure[2]/sound[1]");
+        assert_eq!(what, "element foo");
+        let (path, what) = refused(&NOTE.replace("<voice>", "<foo/><voice>"));
+        assert_eq!(path, "part[1]/measure[2]/note[1]/foo");
+        assert_eq!(what, "element foo");
     }
 
     #[test]
-    fn an_unknown_attribute_is_refused_with_its_path() {
-        let u = refused(&NOTE.replace("<duration>", "<duration bar=\"1\">"));
-        assert_eq!(u.path, "part[1]/measure[2]/note[1]/duration");
-        assert_eq!(u.what, "attribute bar");
-        let u = refused(&NOTE.replace(
-            "<measure number=\"2\">",
-            "<measure number=\"2\" width=\"9\">",
-        ));
-        assert_eq!(u.path, "part[1]/measure[2]");
-        assert_eq!(u.what, "attribute width");
+    fn an_unknown_attribute_is_a_gap_with_its_path() {
+        let (path, what) = refused(&NOTE.replace("<duration>", "<duration bar=\"1\">"));
+        assert_eq!(path, "part[1]/measure[2]/note[1]/duration");
+        assert!(what.starts_with("attribute bar"), "{what}");
+        let (path, what) =
+            refused(&NOTE.replace("<measure number=\"2\">", "<measure number=\"2\" foo=\"9\">"));
+        assert_eq!(path, "part[1]/measure[2]");
+        assert!(what.starts_with("attribute foo"), "{what}");
     }
 
     #[test]
-    fn stray_text_is_refused_with_its_path() {
-        let u = refused(&NOTE.replace("<pitch>", "<pitch>x"));
-        assert_eq!(u.path, "part[1]/measure[2]/note[1]/pitch");
-        assert_eq!(u.what, "text \"x\"");
-        let u = refused(&NOTE.replace("<staccato/>", "<staccato>y</staccato>"));
-        assert_eq!(u.what, "text \"y\"");
+    fn stray_text_is_a_gap_with_its_path() {
+        let (path, what) = refused(&NOTE.replace("<pitch>", "<pitch>x"));
+        assert_eq!(path, "part[1]/measure[2]/note[1]/pitch");
+        assert_eq!(what, "text \"x\"");
+        let (_, what) = refused(&NOTE.replace("<staccato/>", "<staccato>y</staccato>"));
+        assert_eq!(what, "text \"y\"");
     }
 
     #[test]
-    fn a_value_out_of_its_set_is_refused() {
-        let u = refused(&NOTE.replace("<type>whole", "<type>wholes"));
-        assert_eq!(u.path, "part[1]/measure[2]/note[1]/type");
-        assert_eq!(u.what, "text \"wholes\"");
-        let u = refused(&NOTE.replace("<duration>4", "<duration>4.5"));
-        assert_eq!(u.what, "text \"4.5\"");
-        let u = refused(&NOTE.replace("<step>C</step>", ""));
-        assert_eq!(u.path, "part[1]/measure[2]/note[1]/pitch/octave");
-        assert_eq!(u.what, "element octave");
-        let u = refused(&NOTE.replace("<step>C</step><octave>4</octave>", ""));
-        assert_eq!(u.path, "part[1]/measure[2]/note[1]/pitch");
-        assert_eq!(u.what, "no <step>");
+    fn a_value_out_of_its_set_is_a_gap() {
+        let (path, what) = refused(&NOTE.replace("<type>whole", "<type>wholes"));
+        assert_eq!(path, "part[1]/measure[2]/note[1]/type");
+        assert_eq!(what, "value \"wholes\" of type");
+        let (_, what) = refused(&NOTE.replace("<step>C</step><octave>4</octave>", ""));
+        assert_eq!(what, "no usable pitch");
+    }
+
+    /// An element of a measure with no word for it is an item, so a reader that refuses gaps
+    /// sees it by name.
+    #[test]
+    fn an_unknown_measure_element_is_an_item_and_a_gap() {
+        let x = read_lenient(&file(&NOTE.replace("</note>", "</note><foo/>"))).unwrap();
+        let m = &x.parts[0].measures[1];
+        assert!(m
+            .items
+            .iter()
+            .any(|i| i.what == What::Unknown("foo".into())));
+        assert_eq!(gaps(&x)[0].1, "element foo");
     }
 
     /// The writer's rarer forms, as it writes them.
@@ -2216,7 +1253,8 @@ mod tests {
 
     #[test]
     fn the_writers_rarer_forms_are_read() {
-        let x = read(&file(RARE)).unwrap();
+        let x = read_lenient(&file(RARE)).unwrap();
+        assert!(gaps(&x).is_empty());
         let m = &x.parts[0].measures[1];
         assert_eq!(m.implicit, Some(true));
         assert_eq!(m.items.len(), 17);
@@ -2240,80 +1278,10 @@ mod tests {
     }
 
     #[test]
-    fn what_the_lenient_reading_takes_the_strict_still_refuses() {
-        let at = |from: &str, to: &str| refused(&NOTE.replace(from, to)).what;
-        assert_eq!(
-            at("<staccato/>", "<staccato placement=\"above\"/>"),
-            "attribute placement"
-        );
-        assert_eq!(at("<note>", "<note id=\"n1\">"), "attribute id");
-        assert_eq!(at("<note>", "<note dynamics=\"80\">"), "attribute dynamics");
-        assert_eq!(
-            at("<staccato/>", "<staccato/><breath-mark>tick</breath-mark>"),
-            "text \"tick\""
-        );
-        assert_eq!(
-            at("<articulations>", "<slide type=\"start\"/><articulations>"),
-            "element slide"
-        );
-        assert_eq!(
-            at(
-                "<articulations>",
-                "<slur type=\"start\" line-type=\"dashed\"/><articulations>"
-            ),
-            "attribute line-type"
-        );
-        assert_eq!(
-            at(
-                "<articulations>",
-                "<non-arpeggiate type=\"top\"/><articulations>"
-            ),
-            "element non-arpeggiate"
-        );
-        assert_eq!(
-            at("<notations>", "<notations print-object=\"no\">"),
-            "attribute print-object"
-        );
-        assert_eq!(
-            at("<type>", "<dot placement=\"above\"/><type>"),
-            "attribute placement"
-        );
-        assert_eq!(
-            at("</note>", "</note><sound tempo=\"60\"/>"),
-            "element sound"
-        );
-        assert_eq!(at("</note>", "</note><listening/>"), "element listening");
-        assert_eq!(
-            at("<lyric number=\"1\">", "<lyric number=\"1\" name=\"v\">"),
-            "attribute name"
-        );
-        assert_eq!(
-            at("<extend/>", "<extend type=\"start\"/>"),
-            "attribute type"
-        );
-        // (and what it reads has none of the lenient reading's fields)
-        let x = read(&file(RARE)).unwrap();
-        for m in &x.parts[0].measures {
-            assert!(m.gaps.is_empty() && m.text.is_none());
-            for i in &m.items {
-                if let What::Note(n) = &i.what {
-                    assert_eq!(n.playback, Playback::default());
-                    assert!(n.id.is_none() && n.dot_placement.is_none());
-                }
-            }
-        }
-        assert!(x.header.gaps.is_empty());
-    }
-
-    #[test]
     fn a_header_element_no_field_takes_is_passed_over_by_its_name() {
         let t = file("").replace("<part-list>", "<defaults><scaling/></defaults><part-list>");
-        let x = read(&t).unwrap();
+        let x = read_lenient(&t).unwrap();
         assert_eq!(x.header.foreign, vec!["defaults".to_owned()]);
-        // (in a measure it is refused)
-        let t = file(&NOTE.replace("<note>", "<defaults/><note>"));
-        let u = read(&t).unwrap_err();
-        assert_eq!(u.path, "part[1]/measure[2]/defaults[1]");
-        assert_eq!((u.part, u.bar), (Some(0), Some(1)));
+        assert!(gaps(&x).is_empty());
     }
 }

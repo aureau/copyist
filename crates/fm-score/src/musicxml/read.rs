@@ -192,9 +192,8 @@ fn read_strict(text: &str) -> R<Score> {
 /// a gap it records (in the header or in a measure) or an element of a measure it has no word
 /// for refuses the file. What else it takes that the compiler never writes (a layout attribute,
 /// a value of MusicXML's larger sets) is refused where each measure is written again
-/// ([`Reader::check`]). The typed data is what the strict layer ([`xml::read`]) gives wherever
-/// that reads the file.
-fn whole(text: &str) -> R<xml::XScore> {
+/// ([`Reader::check`]). Public so the law tools (`read_check`, `xml_check`) read as the reader does.
+pub fn whole(text: &str) -> R<xml::XScore> {
     let x = xml::read_lenient(text)?;
     let refuse = |part, bar, g: &xml::Gap| ReadError {
         part,

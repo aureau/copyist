@@ -1,15 +1,16 @@
 //! What the lenient MusicXML reading (`xml::read_lenient`) leaves as gaps in other programs'
 //! files: a measure of the typed XML layer.
 //!
-//!   xml_inventory [--strict-also] DIR_OR_FILE...
+//!   xml_inventory [--whole-also] DIR_OR_FILE...
 //!
 //! Reads every `.musicxml` and `.xml` file under the paths (UTF-8, or UTF-16 with its byte
 //! order mark) and prints: the files read and refused (with the reasons) and any that panicked;
 //! the part-measures in all, with a gap, with a fatal gap; a table of the measures' gaps by what
 //! they are (quoted texts and numbers left out), with their instances, part-measures, files and
 //! one example (`file part measure-index`), most part-measures first; then the header's gaps the
-//! same way. With `--strict-also` it also says how many files the strict `xml::read` accepts.
+//! same way. With `--whole-also` it also says how many files `read::whole` (the strict reader's gate: no gap, no unknown element) accepts.
 
+use fm_score::musicxml::read;
 use fm_score::musicxml::xml::{self, Gap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -143,26 +144,25 @@ fn table(title: &str, rows: &BTreeMap<String, Row>, with_measures: bool) {
 }
 
 fn main() {
-    let mut strict_also = false;
+    let mut whole_also = false;
     let mut files = Vec::new();
     for a in std::env::args().skip(1) {
-        if a == "--strict-also" {
-            strict_also = true;
+        if a == "--whole-also" {
+            whole_also = true;
         } else {
             files_under(Path::new(&a), &mut files);
         }
     }
     if files.is_empty() {
-        eprintln!("usage: xml_inventory [--strict-also] DIR_OR_FILE...");
+        eprintln!("usage: xml_inventory [--whole-also] DIR_OR_FILE...");
         std::process::exit(2);
     }
     let (mut read, mut refused, mut panicked) = (0, Vec::new(), Vec::new());
-    let mut differ = Vec::new();
-    let (mut total, mut gapped, mut fatal, mut strict_ok) = (0usize, 0usize, 0usize, 0usize);
+    let (mut total, mut gapped, mut fatal, mut whole_ok) = (0usize, 0usize, 0usize, 0usize);
     let mut fatal_files: BTreeMap<String, usize> = BTreeMap::new();
     let mut rows: BTreeMap<String, Row> = BTreeMap::new();
     let mut head_rows: BTreeMap<String, Row> = BTreeMap::new();
-    let (mut lenient_time, mut strict_time) = (Duration::ZERO, Duration::ZERO);
+    let (mut lenient_time, mut whole_time) = (Duration::ZERO, Duration::ZERO);
     for (fi, f) in files.iter().enumerate() {
         let name = f
             .file_name()
@@ -181,28 +181,12 @@ fn main() {
         let t0 = Instant::now();
         let r = std::panic::catch_unwind(|| xml::read_lenient(&text));
         lenient_time += t0.elapsed();
-        if strict_also {
+        if whole_also {
             let t0 = Instant::now();
-            let s = xml::read(&text);
-            strict_time += t0.elapsed();
-            if let Ok(s) = s {
-                strict_ok += 1;
-                // (what the strict reading reads, the lenient reads the same, with no gap)
-                match &r {
-                    Ok(Ok(l)) if *l == s => {}
-                    Ok(Ok(l)) => {
-                        // (where: the first line of the two readings that differs)
-                        let (a, b) = (format!("{s:#?}"), format!("{l:#?}"));
-                        let at = a
-                            .lines()
-                            .zip(b.lines())
-                            .find(|(x, y)| x != y)
-                            .map(|(x, y)| format!("{} / {}", x.trim(), y.trim()))
-                            .unwrap_or_default();
-                        differ.push(format!("{name}: {at}"));
-                    }
-                    _ => differ.push(name.clone()),
-                }
+            let w = read::whole(&text);
+            whole_time += t0.elapsed();
+            if w.is_ok() {
+                whole_ok += 1;
             }
         }
         let x = match r {
@@ -264,15 +248,11 @@ fn main() {
     for p in &panicked {
         println!("  panicked: {p}");
     }
-    if strict_also {
-        println!("strict xml::read accepts: {strict_ok} of {}", files.len());
+    if whole_also {
         println!(
-            "  of those, the lenient reading differs on: {}",
-            differ.len()
+            "read::whole (no gap, no unknown element) accepts: {whole_ok} of {}",
+            files.len()
         );
-        for d in &differ {
-            println!("    {d}");
-        }
     }
     println!("part-measures: {total}");
     println!("  with a gap: {gapped} ({:.3}%)", pct(gapped));
@@ -283,8 +263,8 @@ fn main() {
     println!(
         "time: lenient {:.2}s{}",
         lenient_time.as_secs_f64(),
-        if strict_also {
-            format!(", strict {:.2}s", strict_time.as_secs_f64())
+        if whole_also {
+            format!(", whole {:.2}s", whole_time.as_secs_f64())
         } else {
             String::new()
         }
