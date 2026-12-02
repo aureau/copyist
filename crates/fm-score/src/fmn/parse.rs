@@ -42,6 +42,18 @@ pub(crate) fn quoted(s: &str) -> Result<(String, &str)> {
     Err(refuse!(Refused::Syntax(Syntax::Quote), "unclosed quote"))
 }
 
+/// The styles a bar's end may be drawn in beside final, double and a repeat's (MusicXML's
+/// `<bar-style>`): `barline none`, an invisible one.
+pub(crate) const BAR_STYLES: &[&str] = &[
+    "none",
+    "dashed",
+    "dotted",
+    "heavy",
+    "heavy-heavy",
+    "tick",
+    "short",
+];
+
 /// The modes a key may name beside major and minor (MusicXML's `<mode>`: `key 0 dorian`, and
 /// `none`, a key of no mode).
 const OTHER_MODES: &[&str] = &[
@@ -757,6 +769,10 @@ pub fn parse_line(
                     "double" => b.frame.right = Some("double"),
                     "repeat-end" => b.frame.right = Some("repeat-end"),
                     "repeat-start" => b.frame.left = Some("repeat-start"),
+                    // (the bar's end drawn in another of MusicXML's styles: `none` invisible)
+                    w if BAR_STYLES.contains(&w) => {
+                        b.frame.right = BAR_STYLES.iter().find(|s| **s == w).copied()
+                    }
                     _ => {
                         return Err(refuse!(
                             Refused::Syntax(Syntax::Barline),

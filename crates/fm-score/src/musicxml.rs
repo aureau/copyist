@@ -715,9 +715,11 @@ pub fn write_measure(
         let inner = match r {
                 "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
                 "double" => format!("<bar-style>light-light</bar-style>{end_mark}"),
-                _ => format!(
+                "repeat-end" => format!(
                     "<bar-style>light-heavy</bar-style>{end_mark}<repeat direction=\"backward\"{times}/>"
                 ),
+                // (`barline none`, `barline dashed`: its own style)
+                other => format!("<bar-style>{other}</bar-style>{end_mark}"),
             };
         let _ = writeln!(x, "      <barline location=\"right\">{inner}</barline>");
     } else if !end_mark.is_empty() {

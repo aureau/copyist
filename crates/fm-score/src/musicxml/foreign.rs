@@ -948,6 +948,13 @@ impl Foreign {
                     (Some("light-heavy"), None) => f.right = Some("final"),
                     (Some("light-light"), None) => f.right = Some("double"),
                     (None, None) => {}
+                    // (another style: `barline none`, `barline dashed`)
+                    (Some(s), None) if crate::fmn::parse::BAR_STYLES.contains(&s) => {
+                        f.right = crate::fmn::parse::BAR_STYLES
+                            .iter()
+                            .find(|x| **x == s)
+                            .copied()
+                    }
                     (Some(s), None) => style_gap(self, s),
                     _ => self.gap(pi, bi, "repeat barline of its own style"),
                 }
@@ -3923,8 +3930,9 @@ mod tests {
 
     #[test]
     fn a_gap_closes_its_measure_by_name_and_keeps_its_bytes() {
+        // (a bar's start drawn invisible: .fmn says a style at a bar's end only)
         let bar = format!(
-            "{}<barline location=\"right\"><bar-style>none</bar-style></barline>",
+            "<barline location=\"left\"><bar-style>none</bar-style></barline>{}",
             whole('C')
         );
         let x = file(&[&bar, &whole('D')]);
@@ -4930,5 +4938,25 @@ mod tests {
         let xml = crate::musicxml::write(&s).unwrap();
         assert_eq!(xml.matches("line-type=\"dashed\"").count(), 2, "{xml}");
         assert_eq!(xml.matches("line-type=\"dotted\"").count(), 2, "{xml}");
+    }
+    #[test]
+    fn a_bars_end_drawn_invisible_or_dashed_is_said() {
+        let end = |style: &str| {
+            format!(
+                "{}<barline location=\"right\"><bar-style>{style}</bar-style></barline>",
+                whole('C')
+            )
+        };
+        let x = file(&[&end("none"), &end("dashed"), &whole('D')]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(
+            text.contains("barline none\n") && text.contains("barline dashed\n"),
+            "{text}"
+        );
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(xml.contains("<bar-style>none</bar-style>"), "{xml}");
+        assert!(xml.contains("<bar-style>dashed</bar-style>"), "{xml}");
     }
 }
