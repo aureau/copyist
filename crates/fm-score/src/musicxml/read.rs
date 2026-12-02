@@ -430,6 +430,8 @@ fn plain_pitch(step: char, alter: i8, octave: i8) -> Pitch {
         held: false,
         respelt: false,
         to_grace: false,
+        tie_open: false,
+        tie_end: false,
         drawn: PitchDrawn::default(),
     }
 }
@@ -2100,8 +2102,15 @@ impl<'t> Reader<'t> {
                     best = Some((i, end));
                 }
             }
+            // (one from no note: `~:end`)
             let Some((i, _)) = best else {
-                return fail(z.part, z.when.bar, "a tie that comes from nowhere");
+                let to = self.score.written_key(z.note, z.sounding);
+                if let Kind::Pitches(ps) = &mut self.score.notes[z.note].kind {
+                    for p in ps.iter_mut().filter(|p| p.key() == to) {
+                        p.tie_end = true;
+                    }
+                }
+                continue;
             };
             used[i] = true;
             let a = &starts[i];
@@ -2136,11 +2145,15 @@ impl<'t> Reader<'t> {
                 to_grace.push((a.note, from));
             }
         }
-        // every tie's start is said on its pitch, landing or not
-        for a in &starts {
+        // every tie's start is said on its pitch: one landing on no note, `~:open`
+        for (i, a) in starts.iter().enumerate() {
             let from = self.score.written_key(a.note, a.sounding);
             if let Kind::Pitches(ps) = &mut self.score.notes[a.note].kind {
                 for p in ps.iter_mut().filter(|p| p.key() == from) {
+                    if !used[i] {
+                        p.tie_open = true;
+                        continue;
+                    }
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
                     p.to_grace |= to_grace.contains(&(a.note, from));
@@ -2622,6 +2635,81 @@ P2.2: c3/2
         let (read, parsed, _) = both(body);
         let (r, p) = (said::dump(&read), said::dump(&parsed));
         assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    /// A tie's end alone, `~:open` from a note to none, `~:end` into one from none, a chord's
+    /// pitch's or the note's: written as a tie's start or stop, read back as itself.
+    #[test]
+    fn a_ties_end_alone_is_read_as_itself() {
+        let body = "bar 1
+P1: c5/4 e5/4~:open
+P2.1: <c4 e4>/4 <c4 g4~:open>/4
+P2.2: c3/2
+
+bar 2
+P1: e4/4~:end d5/4
+P2.1: <c4 a4~:end>/4~ <c4 a4>/4
+P2.2: c3/2~:end
+";
+        let (read, parsed, x) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+        assert_eq!(x.matches("<tie type=\"start\"/>").count(), 4, "{x}");
+        assert_eq!(x.matches("<tied type=\"stop\"/>").count(), 5, "{x}");
+        let text = fmn::print(&read).expect("printed");
+        assert!(text.contains("e5~:open"), "{text}");
+        assert!(text.contains("<c4~ a4~:end~>/4"), "{text}");
+    }
+
+    /// A tie's end alone where a reader would pair it with another of its pitch is refused:
+    /// written, nothing tells the two from a tie.
+    #[test]
+    fn a_ties_end_alone_a_reader_would_pair_is_refused() {
+        for body in [
+            "bar 1
+P1: e4/4~:open r/4
+P2.1: c4/2
+P2.2: c3/2
+
+bar 2
+P1: e4/4~:end r/4
+P2.1: c4/2
+P2.2: c3/2
+",
+            "bar 1
+P1: e4/8~~ r/8 e4/4~:end
+P2.1: c4/2
+P2.2: c3/2
+
+bar 2
+P1: e4/4 r/4
+P2.1: c4/2
+P2.2: c3/2
+",
+            "bar 1
+P1: c5/2
+P2.1: e4/8~~ r/8 r/4
+P2.1/2: e4/4~:open r/4
+P2.2: c3/2
+
+bar 2
+P1: c5/2
+P2.1: e4/4 r/4
+P2.2: c3/2
+",
+        ] {
+            let text = format!("{HEAD}{body}");
+            let e = fmn::parse(&text)
+                .err()
+                .unwrap_or_else(|| panic!("not refused: {body}"));
+            assert!(
+                matches!(
+                    e.kind,
+                    crate::refusal::Kind::Tie(crate::refusal::Tie::AloneReached { .. })
+                ),
+                "{body}: {e:#}"
+            );
+        }
     }
 
     #[test]

@@ -983,7 +983,24 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
     let mut held = false;
     let mut respelt = false;
     let mut to_grace = false;
-    for c in cs {
+    let (mut tie_open, mut tie_end) = (false, false);
+    let rest: String = cs.collect();
+    let mut at = 0;
+    while let Some(c) = rest[at..].chars().next() {
+        // (`~:end`, `~:open`: a tie's curve into it from no note, from it to none)
+        if let Some(w) = ["~:end", "~:open"]
+            .into_iter()
+            .find(|w| rest[at..].starts_with(w))
+        {
+            if w == "~:end" {
+                tie_end = true;
+            } else {
+                tie_open = true;
+            }
+            at += w.len();
+            continue;
+        }
+        at += c.len_utf8();
         match c {
             // (`~=`: the tie lands on the same sound spelt otherwise)
             '=' if tie && !held && !respelt && !to_grace => respelt = true,
@@ -1020,6 +1037,8 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
         held,
         respelt,
         to_grace,
+        tie_open,
+        tie_end,
         drawn: PitchDrawn::default(),
     })
 }
@@ -1437,7 +1456,24 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         // (a grace note before its note whose slur begins `(>`)
         let mut early = false;
         while !cs.is_empty() {
-            if let Some(r) = cs.strip_prefix('~') {
+            // (`~:end`, `~:open`: a tie's curve into it from no note, from it to none)
+            let lone = ["~:end", "~:open"].into_iter().find(|w| cs.starts_with(w));
+            if let Some(w) = lone {
+                let Kind::Pitches(ps) = &mut ev.kind else {
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: a rest cannot be tied"
+                    ));
+                };
+                for p in ps {
+                    if w == "~:end" {
+                        p.tie_end = true;
+                    } else {
+                        p.tie_open = true;
+                    }
+                }
+                cs = &cs[w.len()..];
+            } else if let Some(r) = cs.strip_prefix('~') {
                 // (`~~`: held over the notes that follow, to the part's next note of the pitch;
                 // `~=`: onto its voice's next note, the same sound spelt otherwise; `~g`: onto
                 // the grace note its voice goes on with)

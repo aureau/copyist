@@ -4489,6 +4489,9 @@ impl Foreign {
         let voices = self.file_voices.clone();
         let file_voice = |n: EventId| voices.get(&n).cloned();
         let mut done = vec![false; stops.len()];
+        // (the starts and stops paired, by index; the stops no start reaches)
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut lone_stops: Vec<usize> = Vec::new();
         let passes = [
             (true, Some(true)),
             (true, Some(false)),
@@ -4572,12 +4575,13 @@ impl Foreign {
                 }
                 let Some((i, _)) = best else {
                     if last_pass {
-                        self.gap(z.part, z.when.bar, TIE_ONE_END);
+                        lone_stops.push(zi);
                     }
                     continue;
                 };
                 done[zi] = true;
                 used[i] = true;
+                pairs.push((i, zi));
                 let a = &starts[i];
                 // (a tie onto a note with a syllable of its own is held, `~~`: the note it lands on
                 // is sung, and takes a lyric token; onto its voice's next note, the same note, where
@@ -4685,13 +4689,72 @@ impl Foreign {
                 }
             }
         }
+        // a tie's end alone, its other end missing (into a second ending, before a repeat, onto
+        // another octave): `~:end`, `~:open`, where the file draws it plain (its sound and its
+        // curve) and no other tie of its pitch could be read as reaching it or from it; else a
+        // gap
+        let alone = {
+            let plain = |t: &TieEnd| {
+                self.tie_drawn.get(&(t.note, t.sounding, t.start)) == Some(&SpanGiven::default())
+            };
+            let le = |x: (usize, Q), y: (usize, Q)| x.0 < y.0 || (x.0 == y.0 && x.1.le(y.1));
+            let on = |t: &TieEnd| (t.when.bar, t.when.at);
+            let kin = |x: &TieEnd, y: &TieEnd| x.part == y.part && x.sounding == y.sounding;
+            // (a stop: no start of its pitch ends where it is or before, still open there)
+            let stop_alone = |z: &TieEnd| {
+                plain(z)
+                    && !starts.iter().enumerate().any(|(i, a)| {
+                        kin(a, z)
+                            && le(self.end_of(a), on(z))
+                            && (!used[i]
+                                || pairs
+                                    .iter()
+                                    .any(|&(j, zj)| j == i && le(on(z), on(&stops[zj]))))
+                    })
+            };
+            // (a start: no tie of its pitch ends before it ends and lands after)
+            let start_alone = |a: &TieEnd| {
+                plain(a)
+                    && !pairs.iter().any(|&(j, zj)| {
+                        let (b, z) = (&starts[j], &stops[zj]);
+                        kin(a, b) && le(self.end_of(b), self.end_of(a)) && le(self.end_of(a), on(z))
+                    })
+            };
+            let stops_alone: Vec<(usize, bool)> = lone_stops
+                .iter()
+                .map(|&zi| (zi, stop_alone(&stops[zi])))
+                .collect();
+            let starts_alone: Vec<bool> = starts
+                .iter()
+                .enumerate()
+                .map(|(i, a)| !used[i] && start_alone(a))
+                .collect();
+            (stops_alone, starts_alone)
+        };
+        for (zi, ok) in alone.0 {
+            let z = &stops[zi];
+            if !ok {
+                self.gap(z.part, z.when.bar, TIE_ONE_END);
+                continue;
+            }
+            let to = self.score.written_key(z.note, z.sounding);
+            if let Kind::Pitches(ps) = &mut self.score.notes[z.note].kind {
+                for p in ps.iter_mut().filter(|p| p.key() == to) {
+                    p.tie_end = true;
+                }
+            }
+        }
         for (i, a) in starts.iter().enumerate() {
-            if !used[i] {
+            if !used[i] && !alone.1[i] {
                 self.gap(a.part, a.when.bar, TIE_ONE_END);
             }
             let from = self.score.written_key(a.note, a.sounding);
             if let Kind::Pitches(ps) = &mut self.score.notes[a.note].kind {
                 for p in ps.iter_mut().filter(|p| p.key() == from) {
+                    if alone.1[i] {
+                        p.tie_open = true;
+                        continue;
+                    }
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
                     p.respelt |= respelt.contains(&(a.note, from));
@@ -6110,6 +6173,38 @@ mod tests {
             .collect();
         let q = |n| Q::new(n, 1);
         assert_eq!(heard, vec![(q(0), q(1)), (q(1), q(1)), (q(2), q(1))]);
+    }
+
+    /// A tie whose other end is missing (here onto another octave) is its ends alone, `~:open`
+    /// and `~:end`, written back as the file has them; a stop a reader could pair with a start
+    /// of its pitch (here three bars on) stays a gap, the start `~:open`.
+    #[test]
+    fn a_ties_end_alone_is_read_as_one_where_nothing_would_pair_it() {
+        let start = "<tie type=\"start\"/>";
+        let stop = "<tie type=\"stop\"/>";
+        let tied = |k: &str| format!("<notations><tied type=\"{k}\"/></notations>");
+        let x = file(&[
+            &note('B', 4, 8, "whole", &format!("{start}{}", tied("start"))),
+            &note('B', 3, 8, "whole", &format!("{stop}{}", tied("stop"))),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let text = crate::fmn::print(&s).expect("printed");
+        assert!(text.contains("b4/1~:open"), "{text}");
+        assert!(text.contains("b3/1~:end"), "{text}");
+        let w = splice::write(&s).expect("written");
+        assert_eq!(w.matches(start).count(), 1, "{w}");
+        assert_eq!(w.matches("<tied type=\"stop\"/>").count(), 1, "{w}");
+        // (E4 from bar 1, E4 into bar 4: as written, a tie)
+        let x = file(&[
+            &note('E', 4, 8, "whole", &format!("{start}{}", tied("start"))),
+            &whole('C'),
+            &whole('D'),
+            &note('E', 4, 8, "whole", &format!("{stop}{}", tied("stop"))),
+        ]);
+        let (_, c) = read_checked(&x);
+        let why: Vec<(usize, &str)> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
+        assert_eq!(why, vec![(3, TIE_ONE_END)]);
     }
 
     /// A whole bar's rest of a decimal duration lasts it, exactly.

@@ -33,6 +33,15 @@ pub struct Pitch {
     pub respelt: bool,
     /// Its tie (`~g`) lands on the grace note its voice goes on with, not on the note after.
     pub to_grace: bool,
+    /// A tie's curve from it that lands on no note (`~:open`): drawn to nothing, as into a
+    /// second ending, before a repeat, or where the file's other end is missing. Not
+    /// [`Pitch::tie`]: nothing is tied into, and the note is heard as written.
+    pub tie_open: bool,
+    /// A tie's curve into it from no note (`~:end`): drawn from nothing, as at a second
+    /// ending's start. Its accidental is a tied note's (none shown where the bar's is its
+    /// own, the bar's unchanged); it is struck, the note it would hold on from being in
+    /// another pass, or none.
+    pub tie_end: bool,
     /// Its head drawn otherwise than its note's: in parentheses, or, in a chord, of its own
     /// shape, fill or size (`<c4 e4-head:x>`, `<c4 e4-cue>`).
     pub drawn: PitchDrawn,

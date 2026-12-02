@@ -401,6 +401,8 @@ mod tests {
             held: false,
             respelt: false,
             to_grace: false,
+            tie_open: false,
+            tie_end: false,
             drawn: PitchDrawn::default(),
         }
     }

@@ -666,7 +666,110 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
         });
         return Err(Refusal::new(kind, said).bar(b).voice((p, s, v)));
     }
+    lone_ties(doc)?;
     number_spans(doc)
+}
+
+/// Each tie's end alone (`~:end`, `~:open`) checked: as MusicXML has it, a tie's start and its
+/// stop, nothing tells it from a tie's, so none may be where a reader would pair it with
+/// another: a `~:end` where a tie of its pitch in its part (or a `~:open`) has ended and not
+/// yet landed, a `~:open` that ends while a tie of its pitch is between its ends.
+fn lone_ties(doc: &Score) -> Result<()> {
+    // (each pitch: its part, as it sounds, where its note starts and ends, by bar and time,
+    // a note that fills its voice's bar ending at the next bar's start)
+    type At = (usize, Q);
+    let mut at: BTreeMap<(usize, PitchKey), (usize, PitchKey, At, At)> = BTreeMap::new();
+    let (mut opens, mut ends) = (Vec::new(), Vec::new());
+    for (pi, part) in doc.parts.iter().enumerate() {
+        for (bi, m) in part.measures.iter().enumerate() {
+            for items in m.voices.values() {
+                let notes = || {
+                    items.iter().filter_map(|i| match i {
+                        Item::Note(n) => Some(*n),
+                        Item::Dir(_) => None,
+                    })
+                };
+                let total = notes()
+                    .filter(|n| doc.notes[*n].grace.is_none())
+                    .fold(Q::ZERO, |t, n| t.add(doc.notes[n].dur));
+                for n in notes() {
+                    let ev = &doc.notes[n];
+                    let Kind::Pitches(ps) = &ev.kind else {
+                        continue;
+                    };
+                    let stop = ev.onset.add(ev.dur);
+                    let end = if ev.grace.is_none() && stop == total {
+                        (bi + 1, Q::ZERO)
+                    } else {
+                        (bi, stop)
+                    };
+                    for p in ps {
+                        let w = doc.sounding_key(n, p);
+                        at.insert((n, p.key()), (pi, w, (bi, ev.onset), end));
+                        if p.tie_open {
+                            opens.push((n, p.key()));
+                        }
+                        if p.tie_end {
+                            ends.push((n, p.key()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if opens.is_empty() && ends.is_empty() {
+        return Ok(());
+    }
+    let le = |x: At, y: At| x.0 < y.0 || (x.0 == y.0 && x.1.le(y.1));
+    // (the ties: each one's part and pitch, where its start ends and where it lands)
+    let ties: Vec<(usize, PitchKey, At, At)> = doc
+        .spans
+        .iter()
+        .filter(|s| matches!(s.kind, SpanKind::Tie(_)))
+        .filter_map(|s| match (&s.start, &s.end) {
+            (Anchor::Pitch(a, ka), Some(Anchor::Pitch(z, kz))) => {
+                let (pi, w, _, end) = *at.get(&(*a, *ka))?;
+                let (_, _, on, _) = *at.get(&(*z, *kz))?;
+                Some((pi, w, end, on))
+            }
+            _ => None,
+        })
+        .collect();
+    let refused = |n: usize, w: PitchKey, said: &str| {
+        let bar = doc.bars[at[&(n, doc.written_key(n, w))].2 .0].number;
+        let kind = Refused::Tie(Tie::AloneReached { pitch: w, bar });
+        refuse!(
+            kind,
+            "bar {bar}, line {}: the tie's end {said} on {} would be read as a tie's: write the tie",
+            doc.text.note(n),
+            pitch_name(w)
+        )
+        .bar(bar)
+        .note(n)
+    };
+    for k in &ends {
+        let (pi, w, on, _) = at[k];
+        let open = opens.iter().any(|o| {
+            let (pj, wj, _, end) = at[o];
+            (pj, wj) == (pi, w) && le(end, on)
+        });
+        let tied = ties
+            .iter()
+            .any(|&(pj, wj, end, lands)| (pj, wj) == (pi, w) && le(end, on) && le(on, lands));
+        if open || tied {
+            return Err(refused(k.0, w, "`~:end`"));
+        }
+    }
+    for k in &opens {
+        let (pi, w, _, end) = at[k];
+        let tied = ties
+            .iter()
+            .any(|&(pj, wj, from, lands)| (pj, wj) == (pi, w) && le(from, end) && le(end, lands));
+        if tied {
+            return Err(refused(k.0, w, "`~:open`"));
+        }
+    }
+    Ok(())
 }
 
 /// A bar's glissandos and ottava lines as spans, given those open as it starts. A glissando
@@ -1292,6 +1395,8 @@ pub(crate) fn pitch_name(k: (char, i8, i8)) -> String {
         held: false,
         respelt: false,
         to_grace: false,
+        tie_open: false,
+        tie_end: false,
         drawn: PitchDrawn::default(),
     }
     .name()

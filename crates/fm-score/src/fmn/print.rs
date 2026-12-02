@@ -525,12 +525,22 @@ fn note_token(
     });
     // the ties: after the duration where every pitch is tied alike, else on each pitch
     let mut ties = "";
+    let mut lone = "";
     match &ev.kind {
         Kind::Pitches(ps) => {
             let first = (ps[0].tie, ps[0].held, ps[0].respelt, ps[0].to_grace);
-            let alike = ps
-                .iter()
-                .all(|p| (p.tie, p.held, p.respelt, p.to_grace) == first);
+            let ends = (ps[0].tie_end, ps[0].tie_open);
+            let alike = ps.iter().all(|p| {
+                (p.tie, p.held, p.respelt, p.to_grace) == first && (p.tie_end, p.tie_open) == ends
+            });
+            if alike {
+                lone = match ends {
+                    (true, true) => "~:end~:open",
+                    (true, false) => "~:end",
+                    (false, true) => "~:open",
+                    (false, false) => "",
+                };
+            }
             if alike && first.0 {
                 ties = match first {
                     (_, true, _, _) => "~~",
@@ -598,6 +608,7 @@ fn note_token(
             *run = Some(own);
         }
     }
+    s.push_str(lone);
     s.push_str(ties);
     for k in &slur.named_stops {
         let _ = write!(s, "){k}");
@@ -779,6 +790,12 @@ fn pitch_text(p: &Pitch, tie: bool) -> String {
         (Some(false), false) => "!",
         (None, _) => "",
     });
+    if tie && p.tie_end {
+        s.push_str("~:end");
+    }
+    if tie && p.tie_open {
+        s.push_str("~:open");
+    }
     if tie && p.tie {
         s.push_str(match (p.held, p.respelt, p.to_grace) {
             (true, _, _) => "~~",
