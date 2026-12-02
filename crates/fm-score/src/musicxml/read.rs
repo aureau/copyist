@@ -124,7 +124,22 @@ fn fail_score<T>(what: impl Into<String>) -> R<T> {
 ///
 /// What the writer never writes (meta `notes`; the parts' ids, which are `P1`, `P2` ... here) is
 /// not in the score read.
+///
+/// A file the compiler did not write is read by the general front-end (`foreign`) instead:
+/// as far as the model can say it, every measure it cannot closed (`Score::gaps`). Only a text
+/// that is not a partwise score, or whose parts have measures of different counts, is refused.
 pub fn read(text: &str) -> R<Score> {
+    match read_strict(text) {
+        Ok(score) => Ok(score),
+        Err(_) => foreign::read(text),
+    }
+}
+
+#[path = "foreign.rs"]
+mod foreign;
+
+/// The strict reader: a file the compiler wrote, or a refusal.
+fn read_strict(text: &str) -> R<Score> {
     let x = xml::read(text)?;
     let source = Source::scan(text).map_err(|e| ReadError {
         part: None,
@@ -2522,7 +2537,7 @@ P2.2: d3/4 \\loco e3\n";
     }
 
     #[test]
-    fn a_file_the_compiler_did_not_write_is_refused_naming_the_measure() {
+    fn a_file_the_compiler_did_not_write_is_refused_by_the_strict_reader_naming_the_measure() {
         let (_, _, x) = both(
             "bar 1\nP1: c5/2\nP2.1: c4/2\nP2.2: c3/2\nbar 2\nP1: d5/2\nP2.1: d4/2\nP2.2: d3/2\n",
         );
@@ -2533,7 +2548,7 @@ P2.2: d3/4 \\loco e3\n";
         let end = at + x[at..].find("</type>").unwrap() + "</type>".len();
         let mut odd = x.clone();
         odd.insert_str(end, "<stem>down</stem>");
-        let Err(e) = read(&odd) else {
+        let Err(e) = read_strict(&odd) else {
             panic!("read");
         };
         assert_eq!((e.part, e.bar), (Some(0), Some(1)), "{e}");

@@ -48,6 +48,9 @@ pub struct Source {
     divisions: Option<i64>,
     /// Each part's measures' divisions to write into, once the reader has found them.
     into: Vec<Vec<i64>>,
+    /// Where each note was read from: its `<note>` elements (a chord's, one per pitch), or the
+    /// `<forward>` or hidden rest of a space, by the note's id.
+    events: std::collections::BTreeMap<usize, Vec<Range<u32>>>,
 }
 
 fn r32(r: Range<usize>) -> Range<u32> {
@@ -172,6 +175,7 @@ impl Source {
             tail: r32(tail_start..text.len()),
             divisions: None,
             into: Vec::new(),
+            events: std::collections::BTreeMap::new(),
         })
     }
 
@@ -197,6 +201,21 @@ impl Source {
     pub(crate) fn set_divisions(&mut self, first: i64, into: Vec<Vec<i64>>) {
         self.divisions = Some(first);
         self.into = into;
+    }
+
+    /// The byte ranges of the text event `id` (a note's id in the score read from it) was read
+    /// from: its `<note>` elements (a chord's, one per pitch), or the `<forward>` or hidden rest
+    /// of a space; none for a note the reader made (a space filling a voice's time).
+    pub fn event_ranges(&self, id: usize) -> &[Range<u32>] {
+        self.events.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// What the reader found: where each note was read from.
+    pub(crate) fn set_events(
+        &mut self,
+        events: std::collections::BTreeMap<usize, Vec<Range<u32>>>,
+    ) {
+        self.events = events;
     }
 
     /// The whole text.
