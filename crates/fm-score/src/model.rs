@@ -1635,4 +1635,7 @@ pub struct SpanGiven {
     /// A tie whose curve the file leaves out at this end (`<tie>` with no `<tied>`): (at its
     /// start, at its stop).
     pub tie_undrawn: (bool, bool),
+    /// Its curve drawn otherwise than solid (`dashed`, `dotted`, `wavy`): MusicXML's
+    /// `line-type`.
+    pub line_type: Option<&'static str>,
 }

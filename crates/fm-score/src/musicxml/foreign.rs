@@ -65,7 +65,7 @@ const ENDING_AGAIN: &str =
     "ending started again with its number in the next bar, the bracket before left open";
 const INVISIBLE_BARLINE: &str = "invisible barline (bar-style none)";
 const BARLINE_FERMATA: &str = "fermata over a barline";
-const DASHED_SLUR: &str = "dashed slur or tie";
+const DASHED_SLUR: &str = "dashed slur or tie (a curve's continuation drawn dashed)";
 const TIE_ONE_END: &str =
     "tie with one end missing (into a second ending, before a repeat, onto another spelling)";
 const TIE_RESPELT: &str = "tie onto another spelling, held or into another voice";
@@ -1201,15 +1201,17 @@ impl Foreign {
                         ..
                     } = item
                     {
+                        // (a curve drawn dashed or dotted: given)
+                        let drawn = line_type.filter(|l| *l != "solid");
                         if matches!(*kind, "start" | "stop") {
                             let g = SpanGiven {
                                 side: side_of(*placement),
                                 orientation: orientation_of(*orientation),
+                                line_type: drawn,
                                 ..SpanGiven::default()
                             };
                             curves.push((kind, g));
-                        }
-                        if line_type.is_some_and(|l| l != "solid") {
+                        } else if drawn.is_some() {
                             self.gap(pi, bi, DASHED_SLUR);
                         }
                     }
@@ -1504,7 +1506,9 @@ impl Foreign {
                         placement,
                         orientation,
                     } => {
-                        if line_type.is_some_and(|l| l != "solid") {
+                        // (a curve drawn dashed or dotted: given)
+                        let drawn = line_type.filter(|l| *l != "solid");
+                        if drawn.is_some() && !matches!(*kind, "start" | "stop") {
                             self.gap(pi, bi, DASHED_SLUR);
                         }
                         if matches!(*kind, "start" | "stop") {
@@ -1514,6 +1518,7 @@ impl Foreign {
                                 number: None,
                                 side: side_of(*placement),
                                 orientation: orientation_of(*orientation),
+                                line_type: drawn,
                                 ..SpanGiven::default()
                             };
                             if sg != SpanGiven::default() {
@@ -3168,10 +3173,17 @@ impl Foreign {
                 continue;
             }
             let starts = open.entry(k).or_default();
+            // (never a slur's start on the note it ends on: .fmn has no such slur, and where
+            // one ends and another starts on a note, the one ending started before)
+            let own = |s: &FEnd| {
+                e.end.line == Line::Slur
+                    && s.end.anchor.note().is_some()
+                    && s.end.anchor.note() == e.end.anchor.note()
+            };
             let pick = starts
                 .iter()
-                .rposition(|s| s.voice == e.voice)
-                .or(starts.len().checked_sub(1));
+                .rposition(|s| s.voice == e.voice && !own(s))
+                .or_else(|| starts.iter().rposition(|s| !own(s)));
             let Some(i) = pick else {
                 let (pi, bi) = (e.end.part, e.end.when.bar);
                 match e.end.line {
@@ -3432,6 +3444,7 @@ impl Foreign {
             g.orientation = s
                 .and_then(|s| s.orientation)
                 .or(e.and_then(|e| e.orientation));
+            g.line_type = s.and_then(|s| s.line_type).or(e.and_then(|e| e.line_type));
             let ends =
                 |f: fn(&SpanGiven) -> bool| (s.as_ref().is_some_and(f), e.as_ref().is_some_and(f));
             g.tie_unsounded = ends(|g| g.tie_unsounded.0);
@@ -4887,5 +4900,35 @@ mod tests {
         assert!(xml.contains("<mode>none</mode>"), "{xml}");
         let t = text.replace("key 0 none", "key 0 dorian");
         assert_eq!(crate::fmn::parse(&t).unwrap().0.key.1, "dorian");
+    }
+    #[test]
+    fn a_dashed_slur_and_a_dotted_tie_are_drawn_as_given() {
+        let a = note(
+            'C',
+            4,
+            4,
+            "half",
+            "<tie type=\"start\"/><notations><tied type=\"start\" line-type=\"dotted\"/><slur type=\"start\" number=\"1\" line-type=\"dashed\"/></notations>",
+        );
+        let b = note(
+            'C',
+            4,
+            4,
+            "half",
+            "<tie type=\"stop\"/><notations><tied type=\"stop\"/></notations>",
+        );
+        let c = note(
+            'D',
+            4,
+            8,
+            "whole",
+            "<notations><slur type=\"stop\" number=\"1\" line-type=\"dashed\"/></notations>",
+        );
+        let x = file(&[&format!("{a}{b}"), &c]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let xml = crate::musicxml::write(&s).unwrap();
+        assert_eq!(xml.matches("line-type=\"dashed\"").count(), 2, "{xml}");
+        assert_eq!(xml.matches("line-type=\"dotted\"").count(), 2, "{xml}");
     }
 }

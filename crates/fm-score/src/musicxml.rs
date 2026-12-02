@@ -1353,6 +1353,9 @@ pub(crate) fn tuplet_marks_shown(ev: &NoteEv, shown: &[TupletShown]) -> String {
 /// A tie's end on a note (`<tied>`), its curve drawn as the file drew it (`given`).
 fn tied(ty: &str, given: Option<&SpanGiven>) -> String {
     let mut t = format!("<tied type=\"{ty}\"/>");
+    if let Some(l) = given.and_then(|g| g.line_type) {
+        set_attr(&mut t, "tied", "line-type", l);
+    }
     if let Some(o) = given.and_then(|g| g.orientation) {
         set_attr(&mut t, "tied", "orientation", o.orientation());
     }
@@ -1394,6 +1397,9 @@ fn tie_given<'a>(
 fn slur(ty: &str, sp: &Span, given: Option<&SpanGiven>) -> String {
     let number = given.and_then(|g| g.number).unwrap_or(sp.number);
     let mut t = format!("<slur type=\"{ty}\" number=\"{number}\"/>");
+    if let Some(l) = given.and_then(|g| g.line_type) {
+        set_attr(&mut t, "slur", "line-type", l);
+    }
     if let Some(o) = given.and_then(|g| g.side) {
         set_attr(&mut t, "slur", "placement", o.placement());
     }
