@@ -14,7 +14,7 @@
 //! as if the divisions in force were `D`, for `D` = 1 and for `D` = the least that fits every
 //! other measure of the part, where `D` does not fit the measure (so that it takes the path
 //! that opens with its own divisions and closes stating `D` again). The measure so written, put
-//! alone in a score of one part, is read by `xml::read` and walked with a running divisions
+//! alone in a score of one part, is read by `read::whole` (the lenient XML layer, no gap) and walked with a running divisions
 //! value from `D`: every note, backup and forward must last, in quarters, what it lasts in `x`
 //! (walked from `x`'s divisions), and the value at the measure's end must be `D` again.
 //!
@@ -94,7 +94,7 @@ fn walk(m: &xml::XMeasure, from: i64) -> Result<(Vec<(char, Q)>, i64), String> {
 /// The law `div` on a score compiled to `x` (see the module).
 fn div_law(doc: &fm_score::model::Score, x: &str) -> Result<Div, String> {
     const HEAD: &str = "<score-partwise version=\"4.0\">\n  <part-list>\n    <score-part id=\"P1\"><part-name>P</part-name></score-part>\n  </part-list>\n  <part id=\"P1\">\n";
-    let xs = xml::read(x).map_err(|e| format!("xml: {e}"))?;
+    let xs = read::whole(x).map_err(|e| format!("xml: {e}"))?;
     let d0 = musicxml::divisions(doc);
     let mut div = Div::default();
     for pi in 0..doc.parts.len() {
@@ -121,7 +121,7 @@ fn div_law(doc: &fm_score::model::Score, x: &str) -> Result<Div, String> {
                 // (alone in a score of one part: the whole file read again for each measure
                 // would take minutes)
                 let alone = format!("{HEAD}{m}  </part>\n</score-partwise>\n");
-                let read = xml::read(&alone).map_err(|e| format!("{at}: xml: {e}"))?;
+                let read = read::whole(&alone).map_err(|e| format!("{at}: xml: {e}"))?;
                 let (got, end) = walk(&read.parts[0].measures[0], d)?;
                 if got != want {
                     return Err(format!("{at}: lengths {got:?}, in the file {want:?}"));
