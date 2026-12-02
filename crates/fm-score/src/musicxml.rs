@@ -1,7 +1,11 @@
 //! A `Score` written as MusicXML.
 
 #[cfg(feature = "read")]
+pub mod read;
+#[cfg(feature = "read")]
 pub mod source;
+#[cfg(feature = "read")]
+pub mod splice;
 #[cfg(feature = "read")]
 pub mod xml;
 

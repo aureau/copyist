@@ -20,6 +20,10 @@ What is compared:
             words of a refusal, so the same reading proves the refusals on every path it takes.
   measure   the working set scored: the same score.tsv, wrong.tsv, miscounted.tsv, marks*.tsv
             and the same printed measure.
+  laws      the model's own laws on every frozen text, by the tools beside this one
+            (xml_check.py, derive_check.py, print_check.py, read_check.py, edit_check.py: those
+            that exist): the reader passes over nothing, deriving anew gives the same bytes, a
+            printed text compiles to the same bytes, a file read and written anew is the same.
 
 GOLDEN holds:
   sets.tsv            a line a set: its name, its folder (GENDIR: pdf/, back/, set.tsv), and
@@ -171,6 +175,23 @@ def read_and_score(golden, work, said):
             print(f"  measure {name}: the same", flush=True)
 
 
+def laws(golden, said):
+    """The model's own laws over the same frozen texts, each a tool beside this one that ends
+    SAME or DIFFERENT: the MusicXML reader (xml, and read once it is there), deriving as a pass of
+    its own (derive), the `.fmn` printer (print)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ["xml", "derive", "print", "read", "edit"]:
+        tool = os.path.join(here, name + "_check.py")
+        if not os.path.exists(tool):
+            continue
+        r = run([sys.executable, tool, golden], capture=True)
+        out = r.stdout.decode("utf-8", "replace").strip().splitlines()
+        if r.returncode == 0 and out and out[-1].strip() == "SAME":
+            print(f"  {name}_check: holds on every frozen text", flush=True)
+        else:
+            said.append(f"{name}_check: " + " | ".join(l.strip() for l in out[-12:]) or "it did not run")
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = set(a for a in sys.argv[1:] if a.startswith("--"))
@@ -197,6 +218,8 @@ def main():
     compiled(golden, work, freeze, said)
     if not quick:
         read_and_score(golden, work, said)
+    if not quick and not freeze:
+        laws(golden, said)
     for s in said:
         print("  " + s)
     print("DIFFERENT" if said else "SAME" + (" (quick: the frozen texts only)" if quick else ""))

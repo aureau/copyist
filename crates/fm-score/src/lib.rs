@@ -11,7 +11,9 @@ pub mod fill;
 pub mod fmn;
 pub mod model;
 pub mod musicxml;
+pub mod ops;
 mod q;
+pub mod refusal;
 pub mod said;
 mod tables;
 
