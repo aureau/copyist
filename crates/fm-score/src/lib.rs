@@ -1,9 +1,9 @@
 //! The score model (`docs/design/score-model.md`): a score as typed data, with `.fmn` text as
 //! one way to say it and MusicXML as one way to write it.
 //!
-//! It holds the types of [`model`], and now also the `.fmn` parser and the placing of each
-//! bar ([`fmn`]), what is worked out from a score ([`derive`]) and the MusicXML writer
-//! ([`musicxml`]). `fm-transcribe` is a face over them. [`said::dump`] is a score's said layer
+//! It holds the types of [`model`], and now also the `.fmn` parser and the pairing of each
+//! bar ([`fmn`]), what is worked out from a score, a bar at a time ([`derive`]), and the
+//! MusicXML writer ([`musicxml`]). `fm-transcribe` is a face over them. [`said::dump`] is a score's said layer
 //! as text, to compare two scores by.
 
 pub mod derive;

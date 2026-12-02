@@ -1,11 +1,13 @@
-//! What a score says, as the `.fmn` compiler parses it, and what placing its bars works out:
-//! for each note ([`Derived`]), for each mark ([`DerivedMark`]), and the line a staff the text
-//! left empty in a bar rests in ([`Measure::implied`]).
+//! What a score says, as the `.fmn` compiler parses it, and what deriving its bars works out
+//! ([`crate::derive`]): for each note ([`Derived`]), for each mark ([`DerivedMark`]), the line a
+//! staff the text left empty in a bar rests in ([`Measure::implied`]), and what each bar hands on
+//! to the next ([`Score::carries`]).
 //!
 //! Placing changes nothing the text said: a note keeps its pitches as written, a mark its kind
 //! as written, a measure its said lines. What it adds to the said layer is what pairing finds
 //! (the [`Spans`]) and the syllables it hands from a bar's lines of words to their notes
-//! ([`NoteEv::lyrics`]); [`crate::said::dump`] is the said layer as text.
+//! ([`NoteEv::lyrics`]); [`crate::said::dump`] is the said layer as text. Deriving adds nothing
+//! to it.
 //!
 //! A bar is a [`BarFrame`] (what it is for every part) and each part's [`Measure`] of it (its
 //! voices' lines). A note is named by its [`EventId`], a mark by its [`MarkId`]; both survive
@@ -145,8 +147,8 @@ pub struct NoteEv {
     pub manual_beam: Option<u32>,
 }
 
-/// What is worked out for a note from what the text says of it and of the notes around it
-/// (`place`): never said, and made anew whenever the notes are placed. `Score::derived[n]` is
+/// What is worked out for a note from what the score says of it and of the notes around it
+/// ([`crate::derive::derive_bar`]): never said, and made anew whenever its bar is derived. `Score::derived[n]` is
 /// `Score::notes[n]`'s.
 #[derive(Debug, Clone, Default)]
 pub struct Derived {
@@ -208,8 +210,8 @@ pub enum DirKind {
     Figures(Vec<String>),
 }
 
-/// What is worked out for a mark from what the text says of it and of the marks around it
-/// (`place`): never said, and made anew whenever the bars are placed.
+/// What is worked out for a mark from what the score says of it and of the marks around it
+/// ([`crate::derive::derive_bar`]): never said, and made anew whenever its bar is derived.
 /// `Score::derived_marks[id]` is the mark [`MarkId`] `id`'s; a mark with nothing worked out
 /// has none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -297,9 +299,9 @@ impl Part {
 pub struct Measure {
     /// The lines the text said.
     pub voices: BTreeMap<(u8, u8), Vec<Item>>,
-    /// Derived, never said: the line placing gives a staff the text gave none in the bar (its
-    /// first voice, resting the bar). Made as the bar is placed; its rest is in
-    /// [`Score::notes`] as any note.
+    /// Derived, never said: the line deriving gives a staff the text gave none in the bar (its
+    /// first voice, resting the bar). Made anew as the bar is derived (its rest keeping its
+    /// slot); its rest is in [`Score::notes`] as any note.
     pub implied: BTreeMap<(u8, u8), Vec<Item>>,
 }
 
@@ -480,7 +482,7 @@ impl Scope {
 
 /// A key or a time as it holds staff by staff: the score's, unless a part or a staff has its
 /// own.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Held<T> {
     pub score: T,
     pub own: Vec<(Scope, T)>,
@@ -667,9 +669,21 @@ impl Spans {
     pub fn of_mark(&self, id: MarkId) -> Option<&Span> {
         self.marks.get(&id).map(|&i| &self.list[i])
     }
+    /// Only the spans `keep` says, in the order they were paired (their numbers as they were).
+    pub fn retain(&mut self, mut keep: impl FnMut(&Span) -> bool) {
+        let list = std::mem::take(&mut self.list);
+        *self = Spans::default();
+        for s in list.into_iter().filter(|s| keep(s)) {
+            let number = s.number;
+            match s.end {
+                Some(end) => self.push(s.kind, s.start, end),
+                None => continue,
+            }
+            let i = self.list.len() - 1;
+            self.list[i].number = number;
+        }
+    }
 }
-/// Per verse: the note with the last syllable, and whether it goes on.
-pub type LyricState = BTreeMap<VerseKey, (Option<usize>, bool)>;
 
 /// What a bar is for every part: its number, its length's kind, where the page breaks, the
 /// keys, times, clefs and tempo it says, its barlines, jumps and ending. Its notes are the
@@ -763,12 +777,17 @@ pub struct Score {
     /// (as their lines were parsed, and the rests placing gives a staff with no line: those
     /// are derived, in a [`Measure::implied`] line).
     pub notes: Vec<NoteEv>,
-    /// What placing worked out for each of `notes` ([`Derived`]), as far as they are placed.
+    /// What deriving worked out for each of `notes` ([`Derived`]), as far as they are derived.
     pub derived: Vec<Derived>,
     /// What starts in one place and ends in another, as far as the bars are placed.
     pub spans: Spans,
-    /// What placing worked out for the marks ([`DerivedMark`]), by id, as far as they are placed.
+    /// What deriving worked out for the marks ([`DerivedMark`]), by id, as far as they are
+    /// derived.
     pub derived_marks: BTreeMap<MarkId, DerivedMark>,
+    /// What deriving inherits at each bar line: `carries[i]` is the state at the end of bar `i`
+    /// ([`crate::derive::Carry`]), as far as the bars are derived. A bar is derived anew from
+    /// the one before it ([`crate::derive::derive_from`]).
+    pub carries: Vec<crate::derive::Carry>,
     /// Where in the `.fmn` text each bar and each note was said, for what is said of them.
     pub text: TextMap,
     /// How many mark ids are given: the next is this one.
