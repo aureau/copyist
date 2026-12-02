@@ -1,0 +1,494 @@
+"""A corpus of foreign MusicXML through the reader, judged by the facts (tools/gaps/barfacts.py).
+
+  facts_check.py CORPUS_DIR OUT_DIR [--jobs N] [--scan STATS.json] [--limit N] [--names-only]
+                 [--no-build] [--selftest] [--freeze-c C_DIR | --check-c C_DIR]
+
+Every `.musicxml` / `.xml` file below CORPUS_DIR goes through the example `read_foreign` of fm-score
+(in parallel; into OUT_DIR/<name>/), then is judged:
+
+- R1: `same.musicxml` (the file written back unmarked) is the input, byte for byte;
+- R3: the facts of the input against those of `anew.musicxml` (every open measure written anew),
+  part-measure by part-measure, the closed ones skipped; OUT_DIR/r3.tsv;
+- R4: for a file with no closed measure, `printed.fmn` compiled (example `compile` of fm-transcribe)
+  against the input, bar by bar; OUT_DIR/r4.tsv; the compiler's refusals counted by sentence;
+- the closed rates: bars (a bar is closed if any part's measure of it is), part-measures, scores,
+  by why, and for `gap` a table by what with the scan's columns; with `--scan` (the gap scan's
+  `stats_catalogue.json`) the scan's own count of the category of the same name beside it.
+
+OUT_DIR/report.md holds all of it; the headline line is printed:
+
+  files F read R refused X | bars B closed: gap G (g%) misread M unreadable U | R1 fail a | R3 differing part-measures b | R4 differing c, unprintable d, refused e
+
+(a bar is counted under the first of gap, misread, unreadable that closes it). A file's R3 and R4
+differences are judged by `barfacts` strictly; those that differ only in the accidentals shown (which
+the compiler decides for itself) are counted apart in the report.
+
+`--names-only`, for a corpus that is measure-only: nothing a file says is kept or printed: the report and
+r3.tsv, r4.tsv hold counts and file names; the per-file outputs are made in a temporary folder and dropped.
+
+`--selftest`: the anew text of the first file with a pitch is changed by one step before R3 judges it, to
+show that R3 sees it (the report says which file; the tool's R3 count is then not the reader's).
+
+Corpus C (design section 3): `--freeze-c C_DIR` stores, for every file read with no closed measure whose
+printed text compiles, the printed `.fmn` (`<name>.fmn`) and the SHA-256 of the compiled MusicXML
+(`c.tsv`); `--check-c C_DIR` reads, prints and compiles those files again and says SAME or DIFFERENT with
+the names that differ.
+"""
+import argparse, collections, concurrent.futures as cf, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import xml.etree.ElementTree as ET
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(REPO, "tools", "gaps"))
+import barfacts  # noqa: E402
+
+EXE = ".exe" if os.name == "nt" else ""
+READ = os.path.join(REPO, "target", "release", "examples", "read_foreign" + EXE)
+COMPILE = os.path.join(REPO, "target", "release", "examples", "compile" + EXE)
+TIMEOUT = 600
+
+
+def build():
+    env = dict(os.environ, RUSTC_WRAPPER="", CARGO_BUILD_RUSTC_WRAPPER="")
+    for pkg, ex in (("fm-score", "read_foreign"), ("fm-transcribe", "compile")):
+        r = subprocess.run(["cargo", "build", "--release", "-p", pkg, "--example", ex], cwd=REPO, env=env)
+        if r.returncode != 0:
+            sys.exit(f"the example {ex} does not build")
+
+
+def corpus_files(root):
+    out = []
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            if f.lower().endswith((".musicxml", ".xml")):
+                out.append(os.path.join(d, f))
+    return sorted(out)
+
+
+def name_of(root, path):
+    rel = os.path.relpath(path, root).replace("\\", "/")
+    return re.sub(r"\.(musicxml|xml)$", "", rel, flags=re.I).replace("/", "__")
+
+
+def normal(s):
+    """A reason with the quoted names and the digits normalised, for counting."""
+    s = re.sub(r'"[^"]*"|\'[^\']*\'|`[^`]*`', '"_"', s)
+    return re.sub(r"\d+", "N", s).strip()
+
+
+def sentences(s):
+    out = []
+    for part in re.split(r"(?<=[.!?])\s+|\n", s):
+        part = normal(part).rstrip(".")
+        if part:
+            out.append(part)
+    return out or ["(no words)"]
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def root_of_bytes(b):
+    try:
+        r = ET.fromstring(b)
+    except Exception:  # noqa
+        return None
+    return r if r.tag == "score-partwise" else None
+
+
+def read_closed(path):
+    rows = []
+    for l in (read_text(path) or "").splitlines():
+        p = l.split("\t", 3)
+        if len(p) == 4 and p[0].isdigit() and p[1].isdigit():
+            rows.append((int(p[0]), int(p[1]), p[2], p[3]))
+    return rows
+
+
+def fact_diff(ra, rb, skip):
+    """[(part, bar, only_a, only_b, loose_differs)] where the facts differ, strictly; and whether they would
+    with the accidentals shown left out."""
+    out = []
+    loose = {(p, b) for p, b, _, _ in barfacts.compare(ra, rb, skip, True)}
+    for p, b, oa, ob in barfacts.compare(ra, rb, skip, False):
+        out.append((p, b, oa, ob, (p, b) in loose))
+    return out
+
+
+def few(fs, n=3):
+    s = " | ".join(barfacts.fmt(f) for f in fs[:n])
+    return s + (f" | (+{len(fs) - n})" if len(fs) > n else "")
+
+
+def run_compile(fmn, out):
+    """(None, sha256 hex) or (sentences, None) where the compiler refuses."""
+    try:
+        r = subprocess.run([COMPILE, fmn, out], capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return ["timeout"], None
+    said = r.stdout.decode("utf-8", "replace").strip()
+    if r.returncode != 0:
+        said = re.sub(r"^does not compile:\s*", "", said)
+        return sentences(said or r.stderr.decode("utf-8", "replace")), None
+    with open(out, "rb") as f:
+        return None, hashlib.sha256(f.read()).hexdigest()
+
+
+def work(task):
+    """One file through the reader and the judge: a dict of what it showed."""
+    path, name, outdir, names_only, perturb, c_dir = task
+    res = {"name": name, "status": "read"}
+    t0 = time.time()
+    os.makedirs(outdir, exist_ok=True)
+    try:
+        r = subprocess.run([READ, path, outdir], capture_output=True, timeout=TIMEOUT)
+        code, said = r.returncode, r.stdout.decode("utf-8", "replace").strip()
+    except subprocess.TimeoutExpired:
+        code, said = 3, ""
+        with open(os.path.join(outdir, "refused.txt"), "w", encoding="utf-8") as f:
+            f.write("panic: timeout")
+    if code != 0 or not said.startswith("bars "):
+        why = read_text(os.path.join(outdir, "refused.txt")) or f"the example fails (exit {code})"
+        res.update(status="panic" if code == 3 else "refused", why=sentences(why)[0] if code != 3 else normal(why))
+        res["secs"] = time.time() - t0
+        return res
+    w = said.split()
+    res.update(bars=int(w[1]), pms=int(w[3]), r1=(w[11] == "ok"), printed=(w[13] == "yes"))
+    closed = read_closed(os.path.join(outdir, "closed.tsv"))
+    res["closed"] = len(closed)
+    # closed, by bar and by what
+    by_bar = collections.defaultdict(list)
+    for p, b, why, what in closed:
+        by_bar[b].append((why, what))
+    res["bars_closed"] = len(by_bar)
+    res["bar_why"] = collections.Counter(
+        "gap" if any(w_ == "gap" for w_, _ in v) else "misread" if any(w_ == "misread" for w_, _ in v) else "unreadable"
+        for v in by_bar.values())
+    res["pm_why"] = collections.Counter(why for _, _, why, _ in closed)
+    cats = {}
+    ex = {}
+    for p, b, why, what in closed:
+        key = (why, what if why == "gap" else normal(what.split(":")[0]))
+        c = cats.setdefault(key, {"inst": 0, "bars": set()})
+        c["inst"] += 1
+        c["bars"].add(b)
+        ex.setdefault(key, (p, b))
+    for key, c in cats.items():
+        c["alone"] = sum(1 for b in c["bars"] if {(w_, k_) for w_, k_ in
+                         ((w2, what2 if w2 == "gap" else normal(what2.split(":")[0])) for w2, what2 in by_bar[b])} == {key})
+        c["bars"] = len(c["bars"])
+        c["example"] = ex[key]
+    res["cats"] = cats
+    skip = {(p, b) for p, b, _, _ in closed}
+    # R1
+    same = read_text(os.path.join(outdir, "same.musicxml"))
+    res["r1_ok"] = res["r1"]
+    # R3
+    res["r3"] = []
+    res["judge_error"] = None
+    try:
+        with open(path, "rb") as f:
+            ra = root_of_bytes(f.read())
+        anew_path = os.path.join(outdir, "anew.musicxml")
+        if ra is None:
+            res["judge_error"] = "the judge does not read the input (not score-partwise, or not XML)"
+        elif not os.path.exists(anew_path):
+            res["judge_error"] = "no anew.musicxml: " + normal(read_text(os.path.join(outdir, "anew_error.txt")) or "")
+        else:
+            with open(anew_path, "rb") as f:
+                b = f.read()
+            if perturb:
+                m = re.search(rb"<step>([A-G])</step>", b)
+                if m:
+                    other = b"D" if m.group(1) != b"D" else b"E"
+                    b = b[:m.start(1)] + other + b[m.end(1):]
+                    res["perturbed"] = True
+            rb = root_of_bytes(b)
+            if rb is None:
+                res["judge_error"] = "the judge does not read anew.musicxml"
+            else:
+                for p, bi, oa, ob, strict in fact_diff(ra, rb, skip):
+                    res["r3"].append((p, bi, few(oa), few(ob), strict))
+        # R4
+        res["r4"] = None
+        res["r4_refused"] = None
+        res["unprintable"] = False
+        if res["closed"] == 0:
+            fmn = os.path.join(outdir, "printed.fmn")
+            if not res["printed"]:
+                res["unprintable"] = True
+                res["unprintable_why"] = sentences(read_text(os.path.join(outdir, "unprintable.txt")) or "")[0]
+            else:
+                cx = os.path.join(outdir, "compiled.musicxml")
+                refusal, sha = run_compile(fmn, cx)
+                res["sha"] = sha
+                if refusal:
+                    res["r4_refused"] = refusal
+                elif ra is not None:
+                    with open(cx, "rb") as f:
+                        rc = root_of_bytes(f.read())
+                    if rc is None:
+                        res["r4_refused"] = ["the judge does not read the compiled file"]
+                    else:
+                        res["r4"] = [(p, bi, few(oa), few(ob), strict) for p, bi, oa, ob, strict in fact_diff(ra, rc, set())]
+                if c_dir is not None:
+                    res["fmn_text"] = read_text(fmn)
+    except Exception as e:  # noqa
+        res["judge_error"] = "the judge fails: " + normal(f"{type(e).__name__}: {e}")
+    if names_only:
+        shutil.rmtree(outdir, ignore_errors=True)
+    res["secs"] = time.time() - t0
+    return res
+
+
+def pct(a, b):
+    return f"{100.0 * a / b:.2f}%" if b else "0%"
+
+
+def table(head, rows):
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join("---" for _ in head) + "|"]
+    for r in rows:
+        out.append("| " + " | ".join(str(x).replace("|", "\\|") for x in r) + " |")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("corpus")
+    ap.add_argument("out")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
+    ap.add_argument("--scan")
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--names-only", action="store_true")
+    ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--freeze-c")
+    ap.add_argument("--check-c")
+    a = ap.parse_args()
+    t_start = time.time()
+    if not a.no_build:
+        build()
+    files = corpus_files(a.corpus)
+    check = {}
+    if a.check_c:
+        for l in (read_text(os.path.join(a.check_c, "c.tsv")) or "").splitlines():
+            p = l.split("\t")
+            if len(p) == 2:
+                check[p[0]] = p[1]
+        files = [f for f in files if name_of(a.corpus, f) in check]
+    if a.limit:
+        files = files[:a.limit]
+    os.makedirs(a.out, exist_ok=True)
+    work_root = tempfile.mkdtemp(prefix="facts_check_") if a.names_only else a.out
+    tasks = []
+    perturb_name = None
+    for f in files:
+        n = name_of(a.corpus, f)
+        tasks.append((f, n, os.path.join(work_root, n), a.names_only, False, a.freeze_c or a.check_c))
+    results = []
+    with cf.ProcessPoolExecutor(max_workers=a.jobs) as ex:
+        for i, r in enumerate(ex.map(work, tasks, chunksize=4)):
+            results.append(r)
+            if (i + 1) % 100 == 0:
+                print(f"  {i + 1} of {len(tasks)} files", file=sys.stderr, flush=True)
+    if a.selftest:
+        # the first file read with a pitch: judged again with one step changed
+        for t, r in zip(tasks, results):
+            if r["status"] != "read":
+                continue
+            r2 = work((t[0], t[1], os.path.join(work_root, t[1] + "~selftest"), a.names_only, True, None))
+            if r2.get("perturbed"):
+                perturb_name = t[1]
+                results[results.index(r)] = r2
+                break
+    if a.names_only:
+        shutil.rmtree(work_root, ignore_errors=True)
+    elapsed = time.time() - t_start
+
+    rd = [r for r in results if r["status"] == "read"]
+    refused = [r for r in results if r["status"] != "read"]
+    bars = sum(r["bars"] for r in rd)
+    pms = sum(r["pms"] for r in rd)
+    bar_why = collections.Counter()
+    pm_why = collections.Counter()
+    for r in rd:
+        bar_why.update(r["bar_why"])
+        pm_why.update(r["pm_why"])
+    closed_bars = sum(r["bars_closed"] for r in rd)
+    closed_scores = sum(1 for r in rd if r["closed"])
+    r1_fail = [r["name"] for r in rd if not r["r1_ok"]]
+    judge_err = [(r["name"], r["judge_error"]) for r in rd if r["judge_error"]]
+    r3_rows = [(r["name"], *row) for r in rd for row in r["r3"]]
+    r3_files = sorted({x[0] for x in r3_rows})
+    r3_bars = len({(x[0], x[2]) for x in r3_rows})
+    r3_strictly = sum(1 for x in r3_rows if x[5])
+    r4_rows = [(r["name"], *row) for r in rd if r["r4"] for row in r["r4"]]
+    r4_files = sorted({x[0] for x in r4_rows})
+    unprintable = [r for r in rd if r.get("unprintable")]
+    r4_refused = [r for r in rd if r.get("r4_refused")]
+    r4_compiled = sum(1 for r in rd if r["r4"] is not None)
+    head = (f"files {len(results)} read {len(rd)} refused {len(refused)} | bars {bars} closed: "
+            f"gap {bar_why['gap']} ({pct(bar_why['gap'], bars)}) misread {bar_why['misread']} unreadable {bar_why['unreadable']} | "
+            f"R1 fail {len(r1_fail)} | R3 differing part-measures {len(r3_rows)} | "
+            f"R4 differing {len(r4_files)}, unprintable {len(unprintable)}, refused {len(r4_refused)}")
+
+    # tsv
+    with open(os.path.join(a.out, "r3.tsv"), "w", encoding="utf-8", newline="\n") as f:
+        if a.names_only:
+            f.write("file\tdiffering part-measures\n")
+            for n in r3_files:
+                f.write(f"{n}\t{sum(1 for x in r3_rows if x[0] == n)}\n")
+        else:
+            f.write("file\tpart\tbar\tonly-in-original\tonly-in-anew\n")
+            for n, p, b, oa, ob, _ in r3_rows:
+                f.write(f"{n}\t{p}\t{b}\t{oa}\t{ob}\n")
+    with open(os.path.join(a.out, "r4.tsv"), "w", encoding="utf-8", newline="\n") as f:
+        if a.names_only:
+            f.write("file\tdiffering part-measures\n")
+            for n in r4_files:
+                f.write(f"{n}\t{sum(1 for x in r4_rows if x[0] == n)}\n")
+        else:
+            f.write("file\tpart\tbar\tonly-in-original\tonly-in-compiled\n")
+            for n, p, b, oa, ob, _ in r4_rows:
+                f.write(f"{n}\t{p}\t{b}\t{oa}\t{ob}\n")
+
+    # the gap table
+    gap = {}
+    for r in rd:
+        for (why, what), c in r["cats"].items():
+            if why != "gap":
+                continue
+            g = gap.setdefault(what, {"inst": 0, "bars": 0, "scores": 0, "alone": 0, "example": None})
+            g["inst"] += c["inst"]
+            g["bars"] += c["bars"]
+            g["alone"] += c["alone"]
+            g["scores"] += 1
+            if g["example"] is None:
+                g["example"] = (r["name"], *c["example"])
+    scan = {}
+    if a.scan:
+        with open(a.scan, encoding="utf-8") as f:
+            for k, v in json.load(f)["categories"].items():
+                if k.startswith("G:"):
+                    scan[k[2:]] = v
+    L = []
+    L.append("# The reader over a corpus, judged by the facts\n")
+    L.append(f"`{head}`\n")
+    L.append(f"{len(results)} files, {len(rd)} read, {len(refused)} refused whole; {bars} bars, {pms} part-measures. "
+             f"Run time {elapsed:.0f} s on {a.jobs} jobs ({100 * elapsed / max(1, len(results)):.1f} s per 100 files).\n")
+    if a.names_only:
+        L.append("Names only: no fact, no reason's content and no path inside a file is in this report.\n")
+    if perturb_name:
+        L.append(f"**Selftest**: one pitch of `{perturb_name}`'s anew text was changed before R3 judged it; "
+                 "the R3 numbers below include that difference.\n")
+    L.append("## The laws\n")
+    L.append(table(["law", "result"], [
+        ["R1 the file written back is the file", f"{len(rd) - len(r1_fail)} of {len(rd)} files hold; failing: {', '.join(r1_fail[:30]) or 'none'}"],
+        ["R3 anew facts = the file's, closed measures skipped", f"{len(r3_rows)} differing part-measures in {r3_bars} bars of {len(r3_files)} files "
+         f"({len(r3_rows) - r3_strictly} of the part-measures differ only in accidentals shown); the judge could not judge {len(judge_err)} files"],
+        ["R4 printed and compiled facts = the file's", f"{r4_compiled} files compiled and compared, {len(r4_files)} differ ({len(r4_rows)} part-measures); "
+         f"{len(unprintable)} unprintable, {len(r4_refused)} refused by the compiler"],
+    ]))
+    if r1_fail or r3_files or r4_files or judge_err:
+        L.append("Files failing: " + "; ".join(filter(None, [
+            f"R3: {', '.join(r3_files[:30])}" if r3_files else "", f"R4: {', '.join(r4_files[:30])}" if r4_files else "",
+            f"judge: {', '.join(n for n, _ in judge_err[:30])}" if judge_err else ""])) + "\n")
+    if judge_err and not a.names_only:
+        cnt = collections.Counter(e for _, e in judge_err)
+        L.append(table(["the judge could not judge", "files"], cnt.most_common(10)))
+    L.append("## Closed\n")
+    L.append(table(["", "bars", "% of bars", "part-measures", "% of part-measures", "scores", "% of scores"], [
+        ["closed (any)", closed_bars, pct(closed_bars, bars), sum(pm_why.values()), pct(sum(pm_why.values()), pms), closed_scores, pct(closed_scores, len(rd))],
+        *[[f"closed {w} (bar counted under the first of gap, misread, unreadable)", bar_why[w], pct(bar_why[w], bars), pm_why[w], pct(pm_why[w], pms),
+           sum(1 for r in rd if r["pm_why"][w]), pct(sum(1 for r in rd if r["pm_why"][w]), len(rd))] for w in ("gap", "misread", "unreadable")],
+    ]))
+    L.append("## Closed for a gap, by what\n")
+    L.append("Instances are the lines of closed.tsv (one a closed part-measure, so equal to part-measures). "
+             "Percentages are of the bars and scores read. Examples are `file Pn bN`, positions from 1. "
+             + ("The scan's bars are its own count for the category of the same name.\n" if scan else "\n"))
+    rows = []
+    for what, g in sorted(gap.items(), key=lambda kv: (-kv[1]["bars"], kv[0])):
+        ex_ = g["example"]
+        row = [what, g["inst"], g["inst"], g["bars"], pct(g["bars"], bars), g["scores"], pct(g["scores"], len(rd)), g["alone"],
+               "" if a.names_only else f"{ex_[0]} P{ex_[1] + 1} b{ex_[2] + 1}"]
+        if scan:
+            row.insert(4, scan[what]["bars"] if what in scan else "-")
+        rows.append(row)
+    heads = ["what", "instances", "part-measures", "bars", "% bars", "scores", "% scores", "bars it alone closes", "example"]
+    if scan:
+        heads.insert(4, "scan's bars")
+    L.append(table(heads, rows) if rows else "none\n")
+    if scan:
+        only_scan = [(k, v["bars"]) for k, v in scan.items() if k not in gap]
+        only_ours = [(k, g["bars"]) for k, g in gap.items() if k not in scan]
+        L.append("### Categories only one side has\n")
+        L.append(table(["category", "side", "bars"], [[k, "the scan only", b] for k, b in sorted(only_scan, key=lambda x: -x[1])]
+                       + [[k, "this reader only", b] for k, b in sorted(only_ours, key=lambda x: -x[1])]) if only_scan or only_ours else "none\n")
+    if not a.names_only:
+        for why in ("misread", "unreadable"):
+            agg = collections.Counter()
+            for r in rd:
+                for (w_, what), c in r["cats"].items():
+                    if w_ == why:
+                        agg[what] += c["inst"]
+            if agg:
+                L.append(f"## Closed {why}, by what (first words, normalised)\n")
+                L.append(table(["what", "part-measures"], agg.most_common(30)))
+    L.append("## Whole files refused\n")
+    if refused:
+        cnt = collections.Counter(r["why"] for r in refused)
+        L.append(table(["reason (digits and quoted names normalised)", "files"], cnt.most_common(30)))
+        pan = [r["name"] for r in refused if r["status"] == "panic"]
+        if pan:
+            L.append(f"Panics or timeouts: {', '.join(pan[:30])}\n")
+    else:
+        L.append("none\n")
+    L.append("## R4: files unprintable and refused by the compiler\n")
+    if unprintable:
+        cnt = collections.Counter(r["unprintable_why"] for r in unprintable)
+        L.append(table(["the printer's words", "files"], cnt.most_common(30)))
+    cnt = collections.Counter(s for r in r4_refused for s in r["r4_refused"])
+    if cnt:
+        L.append(table(["the compiler's sentence (a file counts under each of its sentences)", "files"], cnt.most_common(30)))
+    if not unprintable and not cnt:
+        L.append("none\n")
+    with open(os.path.join(a.out, "report.md"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(L))
+
+    # corpus C
+    if a.freeze_c:
+        os.makedirs(a.freeze_c, exist_ok=True)
+        n = 0
+        with open(os.path.join(a.freeze_c, "c.tsv"), "w", encoding="utf-8", newline="\n") as f:
+            for r in rd:
+                if r["closed"] == 0 and r.get("sha"):
+                    with open(os.path.join(a.freeze_c, r["name"] + ".fmn"), "w", encoding="utf-8", newline="\n") as g:
+                        g.write(r["fmn_text"])
+                    f.write(f"{r['name']}\t{r['sha']}\n")
+                    n += 1
+        print(f"corpus C frozen: {n} files in {a.freeze_c}")
+    print(head)
+    if a.check_c:
+        differ = []
+        byname = {r["name"]: r for r in results}
+        for n, sha in check.items():
+            r = byname.get(n)
+            if r is None:
+                if not a.limit:
+                    differ.append(n)
+                continue
+            old = read_text(os.path.join(a.check_c, n + ".fmn"))
+            if r["status"] != "read" or r["closed"] or r.get("sha") != sha or r.get("fmn_text") != old:
+                differ.append(n)
+        print("corpus C: " + ("SAME" if not differ else "DIFFERENT") + f" ({len(check) - len(differ)} of {len(check)} files the same)")
+        for n in differ[:50]:
+            print("  differs:", n)
+        sys.exit(1 if differ else 0)
+
+
+if __name__ == "__main__":
+    main()
