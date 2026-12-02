@@ -46,6 +46,11 @@ type NonArps = (usize, usize, Vec<(usize, &'static str)>);
 /// The line a mark starts or ends: its kind, whether it starts it, its number.
 type LineMark = (Line, bool, u8);
 
+/// A SMuFL glyph's name as `.fmn` says one (`\sym:NAME`, `-sym:NAME`): letters and digits.
+fn glyph(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 const LOOSE_SYMBOL: &str =
     "loose symbol placed by hand (a SMuFL glyph on a note or as a direction)";
 const CHORD_DIFFERS: &str =
@@ -1899,6 +1904,13 @@ impl Foreign {
                     }
                     Notation::NonArpeggiate { kind, .. } => nonarp = Some(kind),
                     Notation::AccidentalMark(_) => self.gap(pi, bi, "accidental mark over a note"),
+                    // (a SMuFL glyph by its name alone, on the note: `-sym:NAME`)
+                    Notation::OtherNotation {
+                        kind: "single",
+                        number: None | Some(1),
+                        smufl: Some(g),
+                        text,
+                    } if text.is_empty() && glyph(g) => arts.push(format!("symbol:{g}")),
                     Notation::OtherNotation { .. } => self.gap(pi, bi, LOOSE_SYMBOL),
                 }
             }
@@ -2586,6 +2598,13 @@ impl Foreign {
                     DirMark::Rehearsal(r) => out.push((DirKind::Rehearsal(r.clone()), None)),
                     DirMark::Segno(_) | DirMark::Coda(_) => {
                         self.gap(pi, bi, "segno or coda sign with no jump")
+                    }
+                    // (a SMuFL glyph by its name alone: `\sym:NAME`)
+                    DirMark::OtherDirection {
+                        text,
+                        smufl: Some(g),
+                    } if text.is_empty() && glyph(g) => {
+                        out.push((DirKind::Symbol(g.clone()), None))
                     }
                     DirMark::OtherDirection { .. } | DirMark::Symbol(_) => {
                         self.gap(pi, bi, LOOSE_SYMBOL)
@@ -5075,6 +5094,33 @@ mod tests {
         )]);
         let (_, c) = read_checked(&x);
         assert_eq!(c[0].3, NON_ARPEGGIATE);
+    }
+
+    #[test]
+    fn a_symbol_placed_by_hand_is_said_by_its_glyphs_name() {
+        let on_note =
+            "<notations><other-notation type=\"single\" smufl=\"articStaccatoBelow\"/></notations>";
+        let alone = "<direction placement=\"below\"><direction-type><other-direction smufl=\"keyboardPedalDot\"/></direction-type></direction>";
+        let x = file(&[&format!("{alone}{}", note('C', 4, 8, "whole", on_note))]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains(r"\sym:keyboardPedalDot c4/1-sym:articStaccatoBelow"),
+            "{text}"
+        );
+        let xml = crate::musicxml::write(&back).unwrap();
+        assert!(
+            xml.contains("<other-direction smufl=\"keyboardPedalDot\"/>"),
+            "{xml}"
+        );
+        // (one with text, or with no glyph's name, is a gap)
+        let words = alone.replace(
+            "/></direction-type>",
+            ">Ped.</other-direction></direction-type>",
+        );
+        let (_, c) = read_checked(&file(&[&format!("{words}{}", whole('C'))]));
+        assert_eq!(c[0].3, LOOSE_SYMBOL);
     }
 
     #[test]

@@ -776,6 +776,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
 | `-nonarp` | a non-arpeggiate bracket: the chord's notes struck together, not spread (`<c4 e4 g4>/2-nonarp`); a chord's from its lowest note to its highest, or a note's (a bracket beside one note); never a rest's. MusicXML's `<non-arpeggiate type="bottom"/>` on the lowest and `type="top"` on the highest, on one note its `top` alone (as MuseScore writes it) |
+| `-sym:articStaccatoBelow` | a symbol placed by hand on the note (or rest): a SMuFL glyph by its name, letters and digits, drawn and not played. MusicXML's `<other-notation type="single" smufl="…"/>` |
 | `-fermatabelow` `-shortfermata` `-longfermata` | a fermata under the note; the angled one; the square one |
 | `-caesura` `-spiccato` `-portato` `-stress` `-unstress` `-softaccent` `-scoop` `-plop` `-doit` `-falloff` | more articulations (`-portato`: dots under a slur, MusicXML's detached-legato) |
 | `-invturn` `-delayedturn` `-shake` `-schleifer` `-haydn` | more ornaments |
@@ -815,6 +816,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\chordtext:IV` `\chordtext:"V7/V"` | a chord symbol of text alone, no root and kind (a numeral, a function): MusicXML's kind `none` with the text, on a root not printed, as MuseScore writes one. Text that is a chord symbol is refused here: it is `\chord:` |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
+| `\sym:keyboardPedalDot` | a symbol placed by hand by itself, before the next note: a SMuFL glyph by its name, letters and digits, drawn and not played. MusicXML's `<other-direction smufl="…"/>` |
 | `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both; a mark of another form as the `tempo` line has it, and the tempo played beside it after a `:` (`\tempo:"Bewegt (":4=_!:4=72`, `\tempo:(4=/4.)!:4=100`) |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |
 | `\ped:discontinue` `\ped:resume` | a pedal mark left open: it ends here with no release sign printed (`Ped.` with no star after it, a pedal line broken off); and a pedal taken up again with no new press. MusicXML's `<pedal type="discontinue">` and `type="resume"`, as MuseScore writes a pedal whose end is hidden |

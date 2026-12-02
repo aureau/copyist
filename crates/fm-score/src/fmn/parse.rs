@@ -1194,6 +1194,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         DirKind::Dynamic(text_of(m).map_err(|_| unknown())?)
                     } else if let Some(m) = d.strip_prefix("mark:") {
                         DirKind::Rehearsal(text_of(m)?)
+                    } else if let Some(g) = d.strip_prefix("sym:") {
+                        // a symbol placed by itself: a SMuFL glyph by its name
+                        DirKind::Symbol(glyph_name(g, t)?.to_owned())
                     } else if let Some(m) = d.strip_prefix("tempo:") {
                         // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
                         let (words, bpm) = if m.starts_with('"') {
@@ -1683,6 +1686,12 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 }
                 ev.articulations.push(format!("string:{d}"));
                 cs = &r[d.len()..];
+            } else if let Some(r) = cs.strip_prefix("-sym:") {
+                // a symbol on the note: a SMuFL glyph by its name (`-sym:articStaccatoBelow`)
+                let g: String = r.chars().take_while(char::is_ascii_alphanumeric).collect();
+                ev.articulations
+                    .push(format!("symbol:{}", glyph_name(&g, t)?));
+                cs = &r[g.len()..];
             } else if let Some(r) = cs
                 .strip_prefix("-fret")
                 .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
@@ -2032,4 +2041,16 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
 
 pub(crate) fn straight_apostrophes(s: &str) -> String {
     s.replace(['\u{2019}', '\u{02BC}'], "'")
+}
+
+/// A SMuFL glyph's name, as `\sym:` and `-sym:` take it: letters and digits.
+fn glyph_name<'a>(g: &'a str, t: &str) -> Result<&'a str> {
+    if !g.is_empty() && g.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Ok(g)
+    } else {
+        Err(refuse!(
+            Refused::Syntax(Syntax::Mark),
+            "{t}: a symbol is a SMuFL glyph's name, its letters and digits (\\sym:segno, -sym:articStaccatoBelow)"
+        ))
+    }
 }

@@ -1018,6 +1018,13 @@ pub(crate) fn write_dir(
             let _ = writeln!(x, "      {h}");
         }
         DirKind::Tempo(words, bpm) => x.push_str(&tempo_xml(words, *bpm, &format!("{vo}{st}"))),
+        DirKind::Symbol(g) => {
+            let _ = writeln!(
+                x,
+                "      <direction placement=\"above\"><direction-type><other-direction smufl=\"{}\"/></direction-type>{vo}{st}</direction>",
+                esc(g)
+            );
+        }
         DirKind::Rehearsal(m) => {
             let _ = writeln!(
                 x,
@@ -1992,6 +1999,15 @@ pub(crate) fn write_note(
         }
         if ev.articulations.iter().any(|a| a == "arpeggiate") && p.is_some() {
             no.push_str("<arpeggiate/>");
+        }
+        if k == 0 {
+            for g in ev
+                .articulations
+                .iter()
+                .filter_map(|a| a.strip_prefix("symbol:"))
+            {
+                let _ = write!(no, "<other-notation type=\"single\" smufl=\"{}\"/>", esc(g));
+            }
         }
         if ev.articulations.iter().any(|a| a == "non-arpeggiate") {
             if let Kind::Pitches(ps) = &ev.kind {

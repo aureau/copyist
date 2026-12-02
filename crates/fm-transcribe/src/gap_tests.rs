@@ -79,6 +79,11 @@ fn a_mark_that_cannot_be_written_is_refused_not_dropped() {
     // a non-arpeggiate bracket is a note's or a chord's
     let e = err("bar 1\nV: r/1-nonarp\n");
     assert!(e.contains("not a rest's"), "{e}");
+    // a symbol is a SMuFL glyph's name
+    for bad in ["c5/1-sym:", "\\sym:a-b c5/1"] {
+        let e = err(&format!("bar 1\nV: {bad}\n"));
+        assert!(e.contains("a symbol is a SMuFL glyph's name"), "{bad}: {e}");
+    }
 }
 
 #[test]

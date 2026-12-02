@@ -698,6 +698,8 @@ pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
                     format!("string{d}")
                 } else if let Some(d) = a.strip_prefix("fret:") {
                     format!("fret{d}")
+                } else if let Some(g) = a.strip_prefix("symbol:") {
+                    format!("sym:{g}")
                 } else {
                     match MARKS.iter().find(|m| m.1 == a) {
                         Some(m) => m.0.to_owned(),
@@ -828,6 +830,7 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         }
         DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
         DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
+        DirKind::Symbol(g) => format!("\\sym:{g}"),
         DirKind::Tempo(w, None) => format!("\\tempo:{}", quote(w)),
         DirKind::Tempo(w, Some(b)) if w.is_empty() => {
             format!("\\tempo:{}{}", bpm_text(b), played_text(b, ':'))

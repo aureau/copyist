@@ -249,6 +249,10 @@ pub enum DirKind {
     OctaveVoice(i8),
     /// Figured bass, top figure first (`6`, `#`, `b7`, `4+`).
     Figures(Vec<String>),
+    /// A symbol placed by itself: a SMuFL glyph by its name (`\sym:keyboardPedalDot`),
+    /// MusicXML's `<other-direction smufl>`. A note's is its articulation `symbol:NAME`
+    /// (`-sym:NAME`, `<other-notation type="single" smufl>`).
+    Symbol(String),
 }
 
 /// What is worked out for a mark from what the score says of it and of the marks around it
