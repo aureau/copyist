@@ -743,6 +743,18 @@ pub fn write_measure(
             .filter(|_| !unsaid))
         .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
+    // (a fermata over the barline: after its style, before its ending)
+    let end_mark = match bar.fermata {
+        Some(k) => {
+            let once = mg.is_some_and(|g| g.fermata_once);
+            let fs: String = barline_fermatas(k, if once { 1 } else { p.staves })
+                .iter()
+                .map(|k| format!("<fermata type=\"{k}\"/>"))
+                .collect();
+            format!("{fs}{end_mark}")
+        }
+        None => end_mark,
+    };
     if let Some(r) = bar.right {
         let inner = match r {
                 "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
@@ -1517,6 +1529,14 @@ pub(crate) fn chord_ends(ps: &[Pitch]) -> (usize, usize) {
         }
     }
     (low, high)
+}
+
+/// A barline's fermatas in a part of `staves` staves, as MuseScore writes them: one a staff,
+/// the plain one upright over the first staff and inverted under the second.
+pub(crate) fn barline_fermatas(kind: &'static str, staves: u8) -> Vec<&'static str> {
+    (1..=staves.max(1))
+        .map(|st| if st == 1 { kind } else { "inverted" })
+        .collect()
 }
 
 pub(crate) fn write_note(

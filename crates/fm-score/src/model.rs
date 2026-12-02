@@ -891,6 +891,10 @@ pub struct BarFrame {
     pub tempo: Option<Tempo>,
     pub left: Option<&'static str>,
     pub right: Option<&'static str>,
+    /// A fermata over the bar's end barline, in every part (`barline fermata`,
+    /// `barline fermata:inverted`): `upright` or `inverted`, over the first staff (on a
+    /// second, inverted under it).
+    pub fermata: Option<&'static str>,
     /// The jumps marked on the bar, in the order written (`jump ...`).
     pub jumps: Vec<Jump>,
     /// The ending (volta) the bar is in, as its numbers (`ending 1`, `ending 1,2`).
@@ -1639,6 +1643,9 @@ pub struct MeasureGiven {
     pub tempo_after_marks: u8,
     /// An ending's printed text, where it is not the writer's ("1.").
     pub ending_text: Option<String>,
+    /// The fermata over the bar's end barline (`BarFrame::fermata`) drawn once, over the
+    /// first staff, where the writer draws one a staff.
+    pub fermata_once: bool,
     /// The ending's bracket not printed.
     pub ending_hidden: bool,
     /// The ending closed with a hook (`stop`, `Some(true)`) or left open (`discontinue`,

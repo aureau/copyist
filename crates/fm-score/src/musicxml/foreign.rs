@@ -211,6 +211,10 @@ struct PFrame {
     new_system: bool,
     left: Option<&'static str>,
     right: Option<&'static str>,
+    /// A fermata over its end barline: `upright` or `inverted`; drawn once, though the part
+    /// has two staves.
+    fermata: Option<&'static str>,
+    fermata_once: bool,
     /// (number, printed text, hidden)
     ending_start: Option<(String, String, bool)>,
     /// (number, with a hook, hidden)
@@ -1081,8 +1085,26 @@ impl Foreign {
     }
 
     fn barline(&mut self, pi: usize, bi: usize, b: &xml::Barline, f: &mut PFrame) {
+        // (a fermata of the plain shape over the bar's end, one a staff: `barline fermata`)
+        let staves = self.score.parts[pi].staves;
+        let kinds: Vec<&'static str> = b
+            .fermatas
+            .iter()
+            .filter(|f| f.shape.is_empty())
+            .map(|f| f.kind.unwrap_or("upright"))
+            .collect();
         if !b.fermatas.is_empty() {
-            self.gap(pi, bi, BARLINE_FERMATA);
+            let said = ["upright", "inverted"].into_iter().find(|k| {
+                kinds.len() == b.fermatas.len()
+                    && (kinds == crate::musicxml::barline_fermatas(k, staves) || kinds == [*k])
+            });
+            match (b.location.unwrap_or("right"), said) {
+                ("right", Some(k)) => {
+                    f.fermata = Some(k);
+                    f.fermata_once = staves > 1 && kinds.len() == 1;
+                }
+                _ => self.gap(pi, bi, BARLINE_FERMATA),
+            }
         }
         if b.segno.is_some() || b.coda.is_some() {
             self.gap(pi, bi, "segno or coda on a barline");
@@ -2898,6 +2920,18 @@ impl Foreign {
                 right: f0.right,
                 ..BarFrame::default()
             };
+            // a fermata over the barline, every part's (one some parts draw is a gap)
+            let fermatas: Vec<Option<&'static str>> =
+                (0..parts).map(|pi| self.frames[pi][bi].fermata).collect();
+            if fermatas.iter().all(|f| *f == fermatas[0]) {
+                frame.fermata = fermatas[0];
+            } else {
+                for (pi, f) in fermatas.iter().enumerate() {
+                    if f.is_some() {
+                        self.gap(pi, bi, BARLINE_FERMATA);
+                    }
+                }
+            }
             if let Some((n, _, _)) = &f0.ending_start {
                 ending = Some(n.clone());
             }
@@ -3070,6 +3104,7 @@ impl Foreign {
                     // (none written where the writer writes one)
                     g.repeat_times_unsaid = f.repeat_times.is_none() && default.is_some();
                 }
+                g.fermata_once = f.fermata_once && frame.fermata.is_some();
                 g.sounds = f.sounds.clone();
                 g.staves = f.staves.clone();
                 if pi == 0 {
@@ -5024,6 +5059,33 @@ mod tests {
         )]);
         let (_, c) = read_checked(&x);
         assert_eq!(c[0].3, NON_ARPEGGIATE);
+    }
+
+    #[test]
+    fn a_fermata_over_a_barline_in_every_part_is_said() {
+        let bar = |f: &str| {
+            format!(
+                "{}<barline location=\"right\"><bar-style>light-heavy</bar-style>{f}</barline>",
+                whole('C')
+            )
+        };
+        let up = "<fermata type=\"upright\"/>";
+        let x = file_parts(&[&[&bar(up)], &[&bar(up)]]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("barline final fermata"), "{text}");
+        let xml = crate::musicxml::write(&back).unwrap();
+        assert_eq!(
+            xml.matches("<fermata type=\"upright\"/>").count(),
+            2,
+            "{xml}"
+        );
+        // (over one part's barline only: a gap)
+        let x = file_parts(&[&[&bar(up)], &[&bar("")]]);
+        let (_, c) = read_checked(&x);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].3, BARLINE_FERMATA);
     }
 
     #[test]

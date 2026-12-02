@@ -674,7 +674,8 @@ bar 1 system                   # system / page: the source starts one here
 key 1 major                    # key, time, clef, tempo change in a bar
 barline final                  # final double repeat-start repeat-end; the bar's
                                # end in another style: none (invisible) dashed
-                               # dotted heavy heavy-heavy tick short
+                               # dotted heavy heavy-heavy tick short; a fermata
+                               # over it in every part: fermata, fermata:inverted
 jump segno                     # segno coda (at the bar's start); to-coda fine ds
                                # ds-al-coda ds-al-fine dc dc-al-coda dc-al-fine (at its end)
 ending 1                       # the bar is in this ending (volta): `ending 1,2`

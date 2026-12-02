@@ -348,7 +348,14 @@ fn bar_text(
     if let Some(e) = &f.ending {
         let _ = writeln!(x, "ending {}", e.replace(' ', ""));
     }
-    let sides: Vec<&str> = [f.left, f.right].into_iter().flatten().collect();
+    let fermata = f.fermata.map(|k| {
+        if k == "inverted" {
+            "fermata:inverted"
+        } else {
+            "fermata"
+        }
+    });
+    let sides: Vec<&str> = [f.left, f.right, fermata].into_iter().flatten().collect();
     if !sides.is_empty() {
         let _ = writeln!(x, "barline {}", sides.join(" "));
     }

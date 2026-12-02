@@ -790,6 +790,9 @@ pub fn parse_line(
                     "double" => b.frame.right = Some("double"),
                     "repeat-end" => b.frame.right = Some("repeat-end"),
                     "repeat-start" => b.frame.left = Some("repeat-start"),
+                    // (a fermata over the bar's end barline)
+                    "fermata" => b.frame.fermata = Some("upright"),
+                    "fermata:inverted" => b.frame.fermata = Some("inverted"),
                     // (the bar's end drawn in another of MusicXML's styles: `none` invisible)
                     w if BAR_STYLES.contains(&w) => {
                         b.frame.right = BAR_STYLES.iter().find(|s| **s == w).copied()
