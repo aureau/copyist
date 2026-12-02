@@ -545,6 +545,13 @@ pub(super) fn set_grace(
 /// A note printed full size, small, or small and not played.
 pub(super) fn set_size(s: &mut Score, rec: &mut Record, ev: EventId, size: Size) -> Result<()> {
     let loc = event(s, ev)?;
+    if size != Size::Full && matches!(s.notes[ev].kind, Kind::Space | Kind::BarRest) {
+        let said = format!(
+            "{}: only a note or a rest is printed small",
+            note_words(s, &loc)
+        );
+        return Err(at_note(refused(Refused::Value, said), s, &loc, ev));
+    }
     rec.touch(s, loc.part, loc.bar)?;
     let n = &mut s.notes[ev];
     (n.cue, n.silent) = match size {

@@ -948,3 +948,83 @@ fn a_staff_replaced_ties_out_and_rests() {
     ));
     assert_eq!(said::dump(&s), said::dump(&want));
 }
+
+#[test]
+fn chords_tuplets_staves_sizes_and_lines() {
+    let text = format!(
+        "{PIANO}bar 1\nV: <c5 e5>/4 c5\nP.1: 3:2{{ c4/8 d4 e4 }} r/4\nP.2: \\< c3/4 g3 \\!\nbar 2\nV: d5/4-tr e5\nP.1: c4/4 d4\nP.2: c3/4. d3/8\n"
+    );
+    let hand = format!(
+        "{PIANO}bar 1\nV: c5/4 c5-gliss\nP.1: c4/8 d4 r/4\nP.2: \\< c3/4 g3@1\nbar 2\nV: d5/4-trstart e5-trstop\nP.1: \\8va c4/4-cue d4 \\loco\nP.2: c3/4. \\! d3/8\n"
+    );
+    oracle(
+        &text,
+        |e| {
+            let s = e.score();
+            let (chord, c5) = (note(s, 0, 0), note(s, 0, 1));
+            let (d5, e5) = (note(s, 1, 0), note(s, 1, 1));
+            e.apply(Op::RemoveNote { ev: chord, note: 1 }).unwrap();
+            let (from, to) = (Anchor::Note(c5), Anchor::Note(d5));
+            let kind = NewSpan::Glissando;
+            e.apply(Op::AddSpan { kind, from, to }).unwrap();
+            let (from, to) = (Anchor::Note(d5), Anchor::Note(e5));
+            let kind = NewSpan::TrillLine;
+            e.apply(Op::AddSpan { kind, from, to }).unwrap();
+            let s = e.score();
+            let (c4, e4) = (note_of(s, 1, 0, (1, 1), 0), note_of(s, 1, 0, (1, 1), 2));
+            e.apply(Op::Untuplet { ev: c4 }).unwrap();
+            e.apply(Op::Delete { ev: e4 }).unwrap();
+            let s = e.score();
+            let (c4, d4) = (note_of(s, 1, 1, (1, 1), 0), note_of(s, 1, 1, (1, 1), 1));
+            e.apply(Op::SetSize {
+                ev: c4,
+                size: Size::Cue,
+            })
+            .unwrap();
+            let (from, to) = (Anchor::Note(c4), Anchor::Note(d4));
+            let kind = NewSpan::Ottava(1);
+            e.apply(Op::AddSpan { kind, from, to }).unwrap();
+            let s = e.score();
+            let (g3, c3) = (note_of(s, 1, 0, (2, 1), 1), note_of(s, 1, 1, (2, 1), 0));
+            e.apply(Op::OnStaff {
+                ev: g3,
+                staff: Some(1),
+            })
+            .unwrap();
+            let span = spans(e.score(), SpanKind::Hairpin)[0];
+            let to = Anchor::Note(c3);
+            e.apply(Op::MoveEnd {
+                span,
+                which: End::Stop,
+                to,
+            })
+            .unwrap();
+        },
+        &hand,
+        &[0, 1],
+    );
+    // and refused: a space made small, a hairpin's end before its start
+    let mut s = compiled(&format!(
+        "{PIANO}bar 1\nV: c5/4 d5\nP.1: s/4 \\< c4 \\!\nP.2: R\n"
+    ));
+    let sp = note_of(&s, 1, 0, (1, 1), 0);
+    let r = refused_with(
+        &mut s,
+        Op::SetSize {
+            ev: sp,
+            size: Size::Cue,
+        },
+    );
+    assert!(matches!(edit_kind(&r), Refused::Value), "{r}");
+    let span = spans(&s, SpanKind::Hairpin)[0];
+    let to = Anchor::Note(sp);
+    let r = refused_with(
+        &mut s,
+        Op::MoveEnd {
+            span,
+            which: End::Stop,
+            to,
+        },
+    );
+    assert!(matches!(edit_kind(&r), Refused::Span), "{r}");
+}
