@@ -1243,6 +1243,61 @@ mod tests {
 
     const HEAD: &str = "title: Lied\ncomposer: Anon.\npart V \"Voice\" voice lang=de\npart P \"Piano\" piano\nkey -2 major\ntime 2/4\nclef P.2 bass\ntempo \"Andante\" 4=72\n";
 
+    /// A chord's pitch with a `-` after it that is not its drawing is refused in the words it
+    /// was refused in before chords' pitches had drawings: the PDF reader mends from them.
+    #[test]
+    fn a_chord_pitch_not_drawn_is_refused_as_before() {
+        for (pitch, said) in [
+            ("e4-x", "\"e4-x\": unexpected '-' after the pitch"),
+            (
+                "e4-head:zz",
+                "\"e4-head:zz\": unexpected '-' after the pitch",
+            ),
+            ("e4-cue-x", "\"e4-cue-x\": unexpected '-' after the pitch"),
+            ("e4~-", "\"e4~-\": unexpected '-' after the pitch"),
+            ("e-4", "\"e-4\" has no octave (c4 is middle C)"),
+            (
+                "x4-cue",
+                "\"x4-cue\" is not a pitch (a pitch is like bf4, fs5, c4)",
+            ),
+        ] {
+            let text = format!("{HEAD}\nbar 1\nV: <c4 {pitch}>/2\nP.1: R\nP.2: R\n");
+            let e = format!("{:#}", fmn::parse(&text).err().expect(pitch));
+            assert!(e.contains(said), "{pitch}: {e}");
+        }
+        parsed(&format!(
+            "{HEAD}\nbar 1\nV: <c4 e4-head:x-cue>/2\nP.1: R\nP.2: R\n"
+        ));
+    }
+
+    /// What the new forms of a metronome mark, `\chordtext:` and `\dyn:` do not take is refused
+    /// in the words it was refused in before there were any.
+    #[test]
+    fn marks_not_of_the_new_forms_are_refused_as_before() {
+        let refused = |line: &str| {
+            let text = format!("{HEAD}\nbar 1\n{line}\nP.1: R\nP.2: R\n");
+            format!("{:#}", fmn::parse(&text).err().expect(line))
+        };
+        let unknown = |d: &str| format!("unknown mark \\{d} (dynamics like \\p,");
+        for d in ["chordtext:C7", "chordtext:", "dyn:"] {
+            let e = refused(&format!("V: \\{d} c4/2"));
+            assert!(e.contains(&unknown(d)), "{d}: {e}");
+        }
+        // (a mark not printed with a tempo beside it; a played tempo beside a printed one)
+        for t in ["4=66 4=72", "4=66! 4=72!", "(4=66 4=72"] {
+            let e = refused(&format!("tempo \"A\" {t}\nV: c4/2"));
+            assert!(!e.contains("beside"), "{t}: {e}");
+            let e = refused(&format!("V: \\tempo:\"A\":{} c4/2", t.replace(' ', ":")));
+            assert!(!e.contains("beside"), "{t}: {e}");
+        }
+        // (two dots, not printed: a dotted beat as it always was)
+        parsed(&format!(
+            "{HEAD}\nbar 1\nV: \\tempo:4..=60 c4/2\nP.1: R\nP.2: R\n"
+        ));
+        let e = refused("V: \\tempo:(4=60 c4/2");
+        assert!(!e.contains("(4=72)!"), "{e}");
+    }
+
     #[test]
     fn a_text_with_most_things_in_the_normal_form() {
         let text = format!(
