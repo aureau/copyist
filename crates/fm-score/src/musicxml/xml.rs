@@ -65,6 +65,9 @@ pub struct Header {
     pub identification: Option<Identification>,
     pub credits: Vec<Credit>,
     pub part_list: Vec<ScorePart>,
+    /// The names of the header's elements no field takes, in order (`defaults`): passed over,
+    /// since the header is written back as its bytes.
+    pub foreign: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -997,56 +1000,26 @@ pub fn read(text: &str) -> Result<XScore, Unread> {
 
 fn header(c: &mut Cur) -> R<Header> {
     let version = c.attr_string("version");
-    let work_title = c.opt("work", |c| c.text_of("work-title"))?.flatten();
-    let movement_number = c.text_of("movement-number")?;
-    let movement_title = c.text_of("movement-title")?;
-    let identification = c.opt("identification", |c| {
-        let creators = c.many("creator", |c| {
-            Ok(Creator {
-                kind: c.attr_string("type"),
-                text: c.text(),
-            })
-        })?;
-        let rights = c.many("rights", |c| Ok(c.text()))?;
-        let encoding = c.opt("encoding", |c| {
-            let mut e = Encoding::default();
-            c.each(|c| {
-                match c.name() {
-                    "software" => e.software.push(c.text()),
-                    "encoding-date" => e.date.push(c.text()),
-                    "encoder" => e.encoder.push(c.text()),
-                    "supports" => {
-                        let element = c.attr_req("element")?.to_owned();
-                        let yes = c.attr_of_req("type", YES_NO)? == "yes";
-                        e.supports.push(Supports { element, yes });
-                    }
-                    _ => return Err(c.unknown()),
-                }
-                Ok(())
-            })?;
-            Ok(e)
-        })?;
-        let source = c.text_of("source")?;
-        Ok(Identification {
-            creators,
-            rights,
-            encoding,
-            source,
-        })
-    })?;
-    let credits = c.many("credit", |c| {
-        let page = c.attr_num("page")?;
-        let types = c.many("credit-type", |c| Ok(c.text()))?;
-        let words = c.many("credit-words", |c| {
-            Ok(CreditWords {
-                justify: c.attr_string("justify"),
-                valign: c.attr_string("valign"),
-                font_size: c.attr_string("font-size"),
-                text: c.text(),
-            })
-        })?;
-        Ok(Credit { page, types, words })
-    })?;
+    let (mut work_title, mut movement_number, mut movement_title) = (None, None, None);
+    let (mut identification, mut credits, mut foreign) = (None, Vec::new(), Vec::new());
+    // (the header is the file's own bytes whatever is read of it: an element the reader has no
+    // field for is passed over, by its name)
+    loop {
+        match c.peek() {
+            Some("work") => work_title = c.opt("work", |c| c.text_of("work-title"))?.flatten(),
+            Some("movement-number") => movement_number = c.text_of("movement-number")?,
+            Some("movement-title") => movement_title = c.text_of("movement-title")?,
+            Some("identification") => {
+                identification = c.opt("identification", identification_of)?
+            }
+            Some("credit") => credits.extend(c.opt("credit", credit)?),
+            Some("part-list") | None => break,
+            Some(other) => {
+                foreign.push(other.to_owned());
+                c.next += 1;
+            }
+        }
+    }
     let part_list = c.req("part-list", |c| {
         c.each(|c| {
             if c.name() != "score-part" {
@@ -1085,7 +1058,57 @@ fn header(c: &mut Cur) -> R<Header> {
         identification,
         credits,
         part_list,
+        foreign,
     })
+}
+
+fn identification_of(c: &mut Cur) -> R<Identification> {
+    let creators = c.many("creator", |c| {
+        Ok(Creator {
+            kind: c.attr_string("type"),
+            text: c.text(),
+        })
+    })?;
+    let rights = c.many("rights", |c| Ok(c.text()))?;
+    let encoding = c.opt("encoding", |c| {
+        let mut e = Encoding::default();
+        c.each(|c| {
+            match c.name() {
+                "software" => e.software.push(c.text()),
+                "encoding-date" => e.date.push(c.text()),
+                "encoder" => e.encoder.push(c.text()),
+                "supports" => {
+                    let element = c.attr_req("element")?.to_owned();
+                    let yes = c.attr_of_req("type", YES_NO)? == "yes";
+                    e.supports.push(Supports { element, yes });
+                }
+                _ => return Err(c.unknown()),
+            }
+            Ok(())
+        })?;
+        Ok(e)
+    })?;
+    let source = c.text_of("source")?;
+    Ok(Identification {
+        creators,
+        rights,
+        encoding,
+        source,
+    })
+}
+
+fn credit(c: &mut Cur) -> R<Credit> {
+    let page = c.attr_num("page")?;
+    let types = c.many("credit-type", |c| Ok(c.text()))?;
+    let words = c.many("credit-words", |c| {
+        Ok(CreditWords {
+            justify: c.attr_string("justify"),
+            valign: c.attr_string("valign"),
+            font_size: c.attr_string("font-size"),
+            text: c.text(),
+        })
+    })?;
+    Ok(Credit { page, types, words })
 }
 
 fn part(c: &mut Cur) -> R<XPart> {
@@ -1692,10 +1715,14 @@ mod tests {
     }
 
     #[test]
-    fn a_header_element_is_refused_outside_a_measure() {
-        let t = file("").replace("<part-list>", "<defaults/><part-list>");
+    fn a_header_element_no_field_takes_is_passed_over_by_its_name() {
+        let t = file("").replace("<part-list>", "<defaults><scaling/></defaults><part-list>");
+        let x = read(&t).unwrap();
+        assert_eq!(x.header.foreign, vec!["defaults".to_owned()]);
+        // (in a measure it is refused)
+        let t = file(&NOTE.replace("<note>", "<defaults/><note>"));
         let u = read(&t).unwrap_err();
-        assert_eq!(u.path, "defaults");
-        assert_eq!((u.part, u.bar), (None, None));
+        assert_eq!(u.path, "part[1]/measure[2]/defaults[1]");
+        assert_eq!((u.part, u.bar), (Some(0), Some(1)));
     }
 }

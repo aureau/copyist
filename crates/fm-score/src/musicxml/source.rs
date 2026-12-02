@@ -44,6 +44,9 @@ pub struct Source {
     header: Range<u32>,
     parts: Vec<PartSource>,
     tail: Range<u32>,
+    /// The file's `<divisions>` of a quarter note, once the reader has found them: a measure
+    /// written anew into the file is written in them.
+    divisions: Option<i64>,
 }
 
 fn r32(r: Range<usize>) -> Range<u32> {
@@ -166,7 +169,17 @@ impl Source {
             header: r32(0..header_end),
             parts,
             tail: r32(tail_start..text.len()),
+            divisions: None,
         })
+    }
+
+    /// The file's `<divisions>` of a quarter note, where the reader found them.
+    pub fn divisions(&self) -> Option<i64> {
+        self.divisions
+    }
+
+    pub(crate) fn set_divisions(&mut self, divisions: i64) {
+        self.divisions = Some(divisions);
     }
 
     /// The whole text.
