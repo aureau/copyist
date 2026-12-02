@@ -1,0 +1,14 @@
+# Accidentals the rules show, left out: after a courtesy one on a tied-over note, and one of a chord's.
+title: Accidentals left out
+part P "Piano" piano
+
+key 0 major
+time 4/4
+
+bar 1
+P.1: c4/2 fs4~
+P.2: c3/1
+
+bar 2
+P.1: fs4!/2 fs4-acc:none
+P.2: <fs3-acc:none as3>/1

@@ -41,8 +41,15 @@ use std::ops::Range;
 
 /// A span as it is linked: where it starts, its kind, its two ends and its given.
 type SpanAt = (When, SpanKind, Anchor, Option<Anchor>, Option<SpanGiven>);
+/// A chord's non-arpeggiate bracket ends: its part, its bar, (its note, `top` or `bottom`).
+type NonArps = (usize, usize, Vec<(usize, &'static str)>);
 /// The line a mark starts or ends: its kind, whether it starts it, its number.
 type LineMark = (Line, bool, u8);
+
+/// A SMuFL glyph's name as `.fmn` says one (`\sym:NAME`, `-sym:NAME`): letters and digits.
+fn glyph(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(|c| c.is_ascii_alphanumeric())
+}
 
 const LOOSE_SYMBOL: &str =
     "loose symbol placed by hand (a SMuFL glyph on a note or as a direction)";
@@ -51,11 +58,6 @@ const CHORD_DIFFERS: &str =
 const NON_ARPEGGIATE: &str = "non-arpeggiate bracket";
 const SLUR_OTHER_PART: &str = "slur from one part into another";
 const ENDING_OPEN: &str = "ending left open in a bar it starts in";
-const ACCIDENTAL_AFTER_TIED: &str =
-    "accidental left out after a courtesy one on a tied-over note (counted for the bar)";
-const ACCIDENTAL_LEFT_OUT: &str = "accidental the rules call for, left out";
-const ACCIDENTAL_ONE_OF_TWO: &str =
-    "accidental on one of two notes of a pitch at once (which takes it is .fmn's to say)";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
 const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn holds none)";
@@ -209,6 +211,10 @@ struct PFrame {
     new_system: bool,
     left: Option<&'static str>,
     right: Option<&'static str>,
+    /// A fermata over its end barline: `upright` or `inverted`; drawn once, though the part
+    /// has two staves.
+    fermata: Option<&'static str>,
+    fermata_once: bool,
     /// (number, printed text, hidden)
     ending_start: Option<(String, String, bool)>,
     /// (number, with a hook, hidden)
@@ -247,6 +253,9 @@ struct Foreign {
     frames: Vec<Vec<PFrame>>,
     closed: BTreeMap<(usize, usize), Closed>,
     files: BTreeMap<EventId, FileNote>,
+    /// Each chord's non-arpeggiate bracket ends as the file has them: (its note, `top` or
+    /// `bottom`), and where it is.
+    nonarps: BTreeMap<EventId, NonArps>,
     ends: Vec<FEnd>,
     ties: Vec<TieEnd>,
     /// Each note's `<voice>` as the file has it (a tie pairs along it across bars, whichever
@@ -255,6 +264,9 @@ struct Foreign {
     /// The measure's `<forward>`s read so far: their voices and staves (time with nothing drawn
     /// stands on its voice's own staff).
     forwards: Vec<(String, u8)>,
+    /// The measure is read in its part's own time though some of its notes' durations are not
+    /// their values: each such note lasts its value, its duration given.
+    by_values: bool,
     notes_at: BTreeMap<EventId, Place>,
     ranges: BTreeMap<EventId, Vec<Range<u32>>>,
     /// Each part's MIDI program stated or not.
@@ -326,10 +338,12 @@ pub(super) fn read(text: &str) -> R<Score> {
         frames: Vec::new(),
         closed: BTreeMap::new(),
         files: BTreeMap::new(),
+        nonarps: BTreeMap::new(),
         ends: Vec::new(),
         ties: Vec::new(),
         file_voices: BTreeMap::new(),
         forwards: Vec::new(),
+        by_values: false,
         notes_at: BTreeMap::new(),
         ranges: BTreeMap::new(),
         programs: Vec::new(),
@@ -364,6 +378,7 @@ pub(super) fn read(text: &str) -> R<Score> {
     f.drums(&x);
     f.texts();
     f.link_lines();
+    f.non_arpeggiates();
     f.written_pitches()?;
     f.link_ties();
     f.extenders();
@@ -571,6 +586,16 @@ impl Foreign {
                 _ => true,
             })
         });
+        // (or one whose every voice's values, its rests' and its notes', fill its own bar
+        // exactly, where some tuplets' notes are written at their values times the tuplet's
+        // actual notes, as MuseScore writes them there: each lasts its value, its duration
+        // given)
+        self.by_values = false;
+        let scaled = scaled.or_else(|| {
+            let (own, score) = self.scaled_in(pi, bi)?;
+            self.by_values = values_fill(xm, own, score, self.div);
+            self.by_values.then_some((own, score))
+        });
         let mut t = Q::ZERO;
         // (the file's cursor: where its durations put it. A rest stretched in a bar of local
         // times moves `t` by its written value, until the next backup)
@@ -729,6 +754,18 @@ impl Foreign {
                         home = s;
                         break;
                     }
+                }
+                // (but the staff its number names, MuseScore's and the writer's 1 to 4 on the
+                // first, 5 to 8 on the second: a voice drawn mostly or wholly on the other
+                // staff is still its own staff's)
+                let named = v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| *v >= 1)
+                    .map(|v| (v - 1) / 4 + 1)
+                    .filter(|s| *s <= staves);
+                if let Some(s) = named {
+                    home = s;
                 }
                 (home.clamp(1, staves), v, hs)
             })
@@ -1048,8 +1085,26 @@ impl Foreign {
     }
 
     fn barline(&mut self, pi: usize, bi: usize, b: &xml::Barline, f: &mut PFrame) {
+        // (a fermata of the plain shape over the bar's end, one a staff: `barline fermata`)
+        let staves = self.score.parts[pi].staves;
+        let kinds: Vec<&'static str> = b
+            .fermatas
+            .iter()
+            .filter(|f| f.shape.is_empty())
+            .map(|f| f.kind.unwrap_or("upright"))
+            .collect();
         if !b.fermatas.is_empty() {
-            self.gap(pi, bi, BARLINE_FERMATA);
+            let said = ["upright", "inverted"].into_iter().find(|k| {
+                kinds.len() == b.fermatas.len()
+                    && (kinds == crate::musicxml::barline_fermatas(k, staves) || kinds == [*k])
+            });
+            match (b.location.unwrap_or("right"), said) {
+                ("right", Some(k)) => {
+                    f.fermata = Some(k);
+                    f.fermata_once = staves > 1 && kinds.len() == 1;
+                }
+                _ => self.gap(pi, bi, BARLINE_FERMATA),
+            }
         }
         if b.segno.is_some() || b.coda.is_some() {
             self.gap(pi, bi, "segno or coda on a barline");
@@ -1475,7 +1530,10 @@ impl Foreign {
                                 self.gap(pi, bi, ARPEGGIO_ARROW);
                             }
                         }
-                        Notation::NonArpeggiate { .. } => self.gap(pi, bi, NON_ARPEGGIATE),
+                        Notation::NonArpeggiate { kind, .. } => {
+                            let e = self.nonarps.entry(head).or_insert((pi, bi, Vec::new()));
+                            e.2.push((k, kind));
+                        }
                         Notation::Technical(ts) => {
                             for tc in ts {
                                 self.chord_technical(pi, bi, head, k, tc);
@@ -1635,6 +1693,7 @@ impl Foreign {
         let mut shown_tuplets: Vec<(Option<bool>, Option<&'static str>, bool)> = Vec::new();
         let mut lines: Vec<(Line, bool, u8)> = Vec::new();
         let mut arts: Vec<String> = Vec::new();
+        let mut nonarp: Option<&'static str> = None;
         let mut span_given: Vec<(Line, bool, u8, SpanGiven)> = Vec::new();
         // (marks for playback only: every notations hidden, no tuplet among them)
         let hidden_all = n.notations.iter().all(|no| no.print_object == Some(false))
@@ -1860,8 +1919,15 @@ impl Foreign {
                         }
                         arts.push("arpeggiate".into());
                     }
-                    Notation::NonArpeggiate { .. } => self.gap(pi, bi, NON_ARPEGGIATE),
+                    Notation::NonArpeggiate { kind, .. } => nonarp = Some(kind),
                     Notation::AccidentalMark(_) => self.gap(pi, bi, "accidental mark over a note"),
+                    // (a SMuFL glyph by its name alone, on the note: `-sym:NAME`)
+                    Notation::OtherNotation {
+                        kind: "single",
+                        number: None | Some(1),
+                        smufl: Some(g),
+                        text,
+                    } if text.is_empty() && glyph(g) => arts.push(format!("symbol:{g}")),
                     Notation::OtherNotation { .. } => self.gap(pi, bi, LOOSE_SYMBOL),
                 }
             }
@@ -2022,6 +2088,10 @@ impl Foreign {
             // (a plain rest in a bar of local times: its written value, whatever its duration,
             // `local-time-signatures.md`, "Decided")
             let stretched = matches!(kind, Kind::Rest | Kind::Space) && n.kind.is_some();
+            if self.by_values && want != dur && want != Q::ZERO && (pitch.is_some() || stretched) {
+                given.duration = Some(dur);
+                dur = want;
+            }
             if stretched && self.local.get(bi) == Some(&true) && want != Q::ZERO {
                 dur = want;
             }
@@ -2159,6 +2229,9 @@ impl Foreign {
             self.score.given.insert(id, given);
         }
         self.files.insert(id, file);
+        if let Some(kind) = nonarp {
+            self.nonarps.insert(id, (pi, bi, vec![(0, kind)]));
+        }
         for (line, start, number) in lines {
             let given = span_given
                 .iter()
@@ -2543,6 +2616,13 @@ impl Foreign {
                     DirMark::Segno(_) | DirMark::Coda(_) => {
                         self.gap(pi, bi, "segno or coda sign with no jump")
                     }
+                    // (a SMuFL glyph by its name alone: `\sym:NAME`)
+                    DirMark::OtherDirection {
+                        text,
+                        smufl: Some(g),
+                    } if text.is_empty() && glyph(g) => {
+                        out.push((DirKind::Symbol(g.clone()), None))
+                    }
                     DirMark::OtherDirection { .. } | DirMark::Symbol(_) => {
                         self.gap(pi, bi, LOOSE_SYMBOL)
                     }
@@ -2840,6 +2920,18 @@ impl Foreign {
                 right: f0.right,
                 ..BarFrame::default()
             };
+            // a fermata over the barline, every part's (one some parts draw is a gap)
+            let fermatas: Vec<Option<&'static str>> =
+                (0..parts).map(|pi| self.frames[pi][bi].fermata).collect();
+            if fermatas.iter().all(|f| *f == fermatas[0]) {
+                frame.fermata = fermatas[0];
+            } else {
+                for (pi, f) in fermatas.iter().enumerate() {
+                    if f.is_some() {
+                        self.gap(pi, bi, BARLINE_FERMATA);
+                    }
+                }
+            }
             if let Some((n, _, _)) = &f0.ending_start {
                 ending = Some(n.clone());
             }
@@ -3012,6 +3104,7 @@ impl Foreign {
                     // (none written where the writer writes one)
                     g.repeat_times_unsaid = f.repeat_times.is_none() && default.is_some();
                 }
+                g.fermata_once = f.fermata_once && frame.fermata.is_some();
                 g.sounds = f.sounds.clone();
                 g.staves = f.staves.clone();
                 if pi == 0 {
@@ -3599,6 +3692,49 @@ impl Foreign {
         None
     }
 
+    /// The chords' non-arpeggiate brackets: one from the chord's lowest note on the staff
+    /// (`bottom`) to its highest (`top`) is the chord's (`-nonarp`), and a note's its `top` alone
+    /// (MuseScore's on one note); any other (its ends on two chords or staves, a third end) is
+    /// a gap.
+    fn non_arpeggiates(&mut self) {
+        for (n, (pi, bi, ends)) in std::mem::take(&mut self.nonarps) {
+            let said = match &self.score.notes[n].kind {
+                Kind::Pitches(ps) if ps.len() > 1 => {
+                    let (low, high) = crate::musicxml::chord_ends(ps);
+                    let mut ends = ends.clone();
+                    let mut want = vec![(low, "bottom"), (high, "top")];
+                    ends.sort();
+                    want.sort();
+                    ends == want
+                }
+                Kind::Pitches(ps) if ps.len() == 1 => ends == [(0, "top")],
+                _ => false,
+            };
+            if said {
+                self.score.notes[n]
+                    .articulations
+                    .push("non-arpeggiate".into());
+            } else {
+                self.gap(pi, bi, NON_ARPEGGIATE);
+            }
+        }
+    }
+
+    /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:alone`).
+    fn wedge_alone(&mut self, id: MarkId) {
+        if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
+            let item = self.score.parts[pi].measures[bi]
+                .voices
+                .get_mut(&vk)
+                .and_then(|l| l.get_mut(ii));
+            if let Some(Item::Dir(d)) = item {
+                if let DirKind::Wedge(_, k) = &mut d.kind {
+                    *k = 0;
+                }
+            }
+        }
+    }
+
     fn remove_mark(&mut self, id: MarkId) {
         if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
             if let Some(l) = self.score.parts[pi].measures[bi].voices.get_mut(&vk) {
@@ -3645,9 +3781,14 @@ impl Foreign {
                     }
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
-                    // (a hairpin's or a line of dashes' end, from nowhere: said as the file
-                    // has it; .fmn closes only what it opened)
-                    Line::Hairpin => self.gap(pi, bi, HAIRPIN_PAIRS),
+                    // (a hairpin's end, from nowhere: a close that closes none, `\!:alone`)
+                    Line::Hairpin => {
+                        if let Anchor::Mark(id) = e.end.anchor {
+                            self.wedge_alone(id);
+                        }
+                    }
+                    // (a line of dashes' end, from nowhere: said as the file has it; .fmn
+                    // closes only what it opened)
                     Line::Dashes => self.gap(pi, bi, DASHES_ONE_END),
                 }
                 continue;
@@ -3745,13 +3886,15 @@ impl Foreign {
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
                     Line::Ottava => self.gap(pi, bi, "ottava line with one end missing"),
                     Line::Hairpin | Line::Dashes => {
-                        // (.fmn closes every hairpin and line of dashes it opens)
-                        let what = if line == Line::Hairpin {
-                            HAIRPIN_PAIRS
+                        // (a hairpin never closed is `\<:open`; .fmn closes every line of
+                        // dashes it opens)
+                        if line == Line::Hairpin {
+                            if let Anchor::Mark(id) = s.end.anchor {
+                                self.wedge_alone(id);
+                            }
                         } else {
-                            DASHES_ONE_END
-                        };
-                        self.gap(pi, bi, what);
+                            self.gap(pi, bi, DASHES_ONE_END);
+                        }
                         let given = self.span_given_of(&s, &s);
                         spans.push((s.end.when, line.kind(), s.end.anchor, None, given))
                     }
@@ -3789,8 +3932,11 @@ impl Foreign {
                 for ((staff, _), items) in &m.voices {
                     for i in items {
                         if let Item::Dir(d) = i {
-                            if let DirKind::Wedge(w, _) = d.kind {
-                                marks.push((d.at, w != "stop", *staff, d.id));
+                            // (one alone pairs with nothing)
+                            if let DirKind::Wedge(w, k) = d.kind {
+                                if k > 0 {
+                                    marks.push((d.at, w != "stop", *staff, d.id));
+                                }
                             }
                         }
                     }
@@ -3842,6 +3988,39 @@ impl Foreign {
                                 (&mut d.kind, numbers.get(&d.id))
                             {
                                 *k = *n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // (at one moment, a stop said before a start that is not its own, as the staff's
+        // marks pair: `\! \>`, the one open closed before the next opens)
+        let stop_of: BTreeMap<MarkId, MarkId> = start_of.iter().map(|(b, a)| (*a, *b)).collect();
+        for part in &mut self.score.parts {
+            for m in &mut part.measures {
+                for items in m.voices.values_mut() {
+                    let mut moved = true;
+                    while moved {
+                        moved = false;
+                        for i in 1..items.len() {
+                            let (Item::Dir(a), Item::Dir(b)) = (&items[i - 1], &items[i]) else {
+                                continue;
+                            };
+                            let (DirKind::Wedge(wa, ka), DirKind::Wedge(wb, kb)) =
+                                (&a.kind, &b.kind)
+                            else {
+                                continue;
+                            };
+                            if a.at == b.at
+                                && *wa != "stop"
+                                && *wb == "stop"
+                                && *ka > 0
+                                && *kb > 0
+                                && stop_of.get(&a.id) != Some(&b.id)
+                            {
+                                items.swap(i - 1, i);
+                                moved = true;
                             }
                         }
                     }
@@ -3934,6 +4113,12 @@ impl Foreign {
                     let end = self.end_of(a);
                     if !reaches(a) {
                         continue;
+                    }
+                    // (a grace note's tie is its voice's, onto its next note of the pitch:
+                    // taken before any other start)
+                    if self.grace_lands(a, z) {
+                        best = Some((i, end));
+                        break;
                     }
                     let better = match &best {
                         None => true,
@@ -4187,6 +4372,40 @@ impl Foreign {
         None
     }
 
+    /// Whether `a` is a grace note's tie that the parser lands on `z`: its voice's next note of
+    /// its pitch (one not a grace note) is `z`.
+    fn grace_lands(&self, a: &TieEnd, z: &TieEnd) -> bool {
+        if !a.grace || a.voice != z.voice {
+            return false;
+        }
+        let Some(&(_, bi, vk, ii)) = self.notes_at.get(&a.note) else {
+            return false;
+        };
+        for bar in bi..=z.when.bar.min(self.score.bars.len().saturating_sub(1)) {
+            let from = if bar == bi { ii + 1 } else { 0 };
+            let Some(line) = self.score.parts[a.part].measures[bar].voices.get(&vk) else {
+                continue;
+            };
+            for it in &line[from.min(line.len())..] {
+                let Item::Note(n) = it else { continue };
+                let ev = &self.score.notes[*n];
+                if ev.grace.is_some() {
+                    continue;
+                }
+                let has = match &ev.kind {
+                    Kind::Pitches(ps) => ps
+                        .iter()
+                        .any(|p| self.score.sounding_key(*n, p) == a.sounding),
+                    _ => false,
+                };
+                if has {
+                    return *n == z.note;
+                }
+            }
+        }
+        false
+    }
+
     /// The next note of `a`'s voice after it that is not a grace note nor time with nothing
     /// written, up to bar `last`: its bar and the note.
     fn next_in_voice(&self, a: &TieEnd, last: usize) -> Option<(usize, EventId)> {
@@ -4287,42 +4506,6 @@ impl Foreign {
     fn differences(&mut self) -> R<()> {
         self.derive()?;
         let ids: Vec<EventId> = self.files.keys().copied().collect();
-        // two notes of one written pitch at once, the file's accidental on one only and not on
-        // the one of the first voice: .fmn gives it to the first (by its order of the voices)
-        type AtOnce = (usize, usize, (u64, u64), PitchKey);
-        type Shown = ((u8, u8), bool);
-        let mut at_once: BTreeMap<AtOnce, Vec<Shown>> = BTreeMap::new();
-        for &n in &ids {
-            let (Some((pi, bi, vk, _)), Kind::Pitches(ps)) =
-                (self.notes_at.get(&n).cloned(), &self.score.notes[n].kind)
-            else {
-                continue;
-            };
-            let ev = &self.score.notes[n];
-            if ev.grace.is_some() {
-                continue;
-            }
-            let onset = (ev.onset.n() as u64, ev.onset.d() as u64);
-            for (k, p) in ps.iter().enumerate() {
-                // (a tied-over note shows none but forced: it takes no part)
-                const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held, TieWay::FromGrace];
-                if self.score.spans.tied_into(n, p.key(), TIED) {
-                    continue;
-                }
-                let shown = self.files[&n].accidentals.get(k).copied().flatten();
-                at_once
-                    .entry((pi, bi, onset, p.key()))
-                    .or_default()
-                    .push((vk, shown.is_some()));
-            }
-        }
-        for ((pi, bi, ..), mut two) in at_once {
-            two.sort();
-            let first_only = two[0].1 && two[1..].iter().all(|t| !t.1 && t.0 != two[0].0);
-            if two.iter().any(|t| t.1) && !two.iter().all(|t| t.1) && !first_only {
-                self.gap(pi, bi, ACCIDENTAL_ONE_OF_TWO);
-            }
-        }
         let mut forced = false;
         for &n in &ids {
             let file = &self.files[&n];
@@ -4353,56 +4536,27 @@ impl Foreign {
         if forced {
             self.derive()?;
         }
-        // an accidental the rules show and the file leaves out: fmn cannot hide one (MuseScore
-        // counts a courtesy accidental on a tied-over note for the rest of its bar)
-        let mut hidden: Vec<(usize, usize, bool)> = Vec::new();
+        // an accidental the rules show and the file leaves out: said left out (`-acc:none`),
+        // as MuseScore leaves one out after a courtesy accidental on a tied-over note (counted
+        // for the rest of its bar), or on one of two notes of a pitch at once
+        let mut hidden = false;
         for &n in &ids {
             let file = &self.files[&n];
             let der = &self.score.derived[n];
-            let Kind::Pitches(ps) = &self.score.notes[n].kind else {
+            let Kind::Pitches(ps) = &mut self.score.notes[n].kind else {
                 continue;
             };
-            for (k, p) in ps.iter().enumerate() {
+            for (k, p) in ps.iter_mut().enumerate() {
                 let shown = file.accidentals.get(k).copied().flatten();
                 let rule = der.accidentals.get(k).copied().flatten();
-                if shown.is_some() || rule.is_none() {
-                    continue;
+                if shown.is_none() && rule.is_some() {
+                    p.drawn.accidental_hidden = true;
+                    hidden = true;
                 }
-                let Some(&(pi, bi, _, _)) = self.notes_at.get(&n) else {
-                    continue;
-                };
-                let onset = self.score.notes[n].onset;
-                // (a tied-over note of the same written step and octave before it in its bar,
-                // its accidental shown)
-                let after_tied = ids.iter().any(|&m| {
-                    self.notes_at
-                        .get(&m)
-                        .is_some_and(|at| (at.0, at.1) == (pi, bi))
-                        && self.score.notes[m].onset.lt(onset)
-                        && match &self.score.notes[m].kind {
-                            Kind::Pitches(qs) => qs.iter().enumerate().any(|(j, q)| {
-                                (q.step, q.octave) == (p.step, p.octave)
-                                    && self.ties.iter().any(|t| t.note == m && !t.start)
-                                    && self.files[&m]
-                                        .accidentals
-                                        .get(j)
-                                        .copied()
-                                        .flatten()
-                                        .is_some()
-                            }),
-                            _ => false,
-                        }
-                });
-                hidden.push((pi, bi, after_tied));
             }
         }
-        for (pi, bi, after_tied) in hidden {
-            let what = if after_tied {
-                ACCIDENTAL_AFTER_TIED
-            } else {
-                ACCIDENTAL_LEFT_OUT
-            };
-            self.gap(pi, bi, what);
+        if hidden {
+            self.derive()?;
         }
         for &n in &ids {
             let file = &self.files[&n];
@@ -4471,6 +4625,71 @@ impl Foreign {
 /// stretched), where the staves are in times of different lengths: MuseScore writes a part in
 /// a time of its own with its notes at their values and the rest by the score's bar. Where
 /// nothing says, the commonest.
+/// Whether every voice of measure `xm`, in a part whose own bar is `own` where the score's is
+/// `score`, fills its own bar exactly by its values (its notes', its rests', a whole bar's rest
+/// the bar, a `<forward>` by the score's bar scaled to its own), where some notes' durations are
+/// not their values and each such is MuseScore's slip under a local time: a tuplet's note
+/// written at its value times the tuplet's actual notes (a duplet's 32nd at twice it, a
+/// triplet's eighth at three times). `div` is the divisions in force at its start.
+fn values_fill(xm: &xml::XMeasure, own: Q, score: Q, mut div: i64) -> bool {
+    let mut sums: BTreeMap<Option<String>, Q> = BTreeMap::new();
+    let mut other = false;
+    for it in &xm.items {
+        match &it.what {
+            What::Attributes(a) => {
+                if let Some(d) = a.divisions.filter(|d| *d > 0) {
+                    div = d;
+                }
+            }
+            What::Forward(fw) => {
+                let d = Q::new(fw.duration, div.max(1))
+                    .mul(own)
+                    .mul(Q::new(score.d(), score.n()));
+                let sum = sums.entry(fw.voice.clone()).or_insert(Q::ZERO);
+                *sum = sum.add(d);
+            }
+            What::Note(n) if !n.chord && n.grace.is_none() => {
+                let rest = matches!(n.sound, xml::Sounding::Rest { .. });
+                let whole = matches!(
+                    n.sound,
+                    xml::Sounding::Rest {
+                        measure: Some(true),
+                        ..
+                    }
+                );
+                let want = match &n.kind {
+                    _ if whole => own,
+                    Some(k) if base_of(k.value) != 0 => {
+                        let mut w = written(base_of(k.value), n.dots);
+                        if let Some(tm) = &n.time_modification {
+                            w = w.mul(Q::new(tm.normal.max(1) as i64, tm.actual.max(1) as i64));
+                        }
+                        w
+                    }
+                    _ => return false,
+                };
+                // (each such note at its value times its tuplet's actual notes: the ratio's
+                // division left out)
+                let d = n.duration.map(|d| Q::new(d, div.max(1)));
+                if !rest && d != Some(want) {
+                    let actual = n
+                        .time_modification
+                        .as_ref()
+                        .map_or(1, |tm| tm.actual.max(1));
+                    if actual == 1 || d != Some(want.mul(Q::new(actual as i64, 1))) {
+                        return false;
+                    }
+                    other = true;
+                }
+                let sum = sums.entry(n.voice.clone()).or_insert(Q::ZERO);
+                *sum = sum.add(want);
+            }
+            _ => {}
+        }
+    }
+    other && !sums.is_empty() && sums.values().all(|s| *s == own)
+}
+
 fn scoped_time(stated: &Stated<Time>, said: &[Q]) -> (Option<Time>, Vec<(Scope, Time)>) {
     let (score, own) = scoped(stated);
     let Some(score) = score else {
@@ -4771,11 +4990,150 @@ mod tests {
     }
 
     #[test]
-    fn a_hairpin_never_closed_is_a_gap() {
-        let d = "<direction placement=\"below\"><direction-type><wedge type=\"crescendo\" number=\"1\"/></direction-type></direction>";
-        let x = file(&[&format!("{d}{}", whole('C')), &whole('D')]);
+    fn a_hairpin_never_closed_and_a_close_of_none_are_said_alone() {
+        // bar 1: a crescendo opened and opened again before its stop (the first never closed);
+        // bar 2: a diminuendo never closed; bar 3: a stop (numbered 2) with no start
+        let w = |t: &str| {
+            format!("<direction placement=\"below\"><direction-type><wedge type=\"{t}\" number=\"1\"/></direction-type></direction>")
+        };
+        let x = file(&[
+            &format!(
+                "{}{}{}{}{}",
+                w("crescendo"),
+                note('C', 4, 4, "half", ""),
+                w("crescendo"),
+                note('D', 4, 4, "half", ""),
+                w("stop")
+            ),
+            &format!("{}{}", w("diminuendo"), whole('E')),
+            &format!("{}{}", w("stop").replace("\"1\"", "\"2\""), whole('F')),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains(r"\<:open c4/2 \< d4 \!")
+                && text.contains(r"\>:open e4/1")
+                && text.contains(r"\!:alone f4/1"),
+            "{text}"
+        );
+        // (the marks and the spans read back as read: the file's key states no mode)
+        let marks = |s: &Score| -> Vec<String> {
+            crate::said::dump(s)
+                .lines()
+                .filter(|l| l.starts_with("span") || l.contains(" mark "))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(marks(&back), marks(&s), "{text}");
+        let open = s
+            .spans
+            .iter()
+            .filter(|sp| sp.kind == SpanKind::Hairpin && sp.end.is_none())
+            .count();
+        assert_eq!(open, 2);
+    }
+
+    #[test]
+    fn a_non_arpeggiate_bracket_from_a_chords_lowest_note_to_its_highest_is_said() {
+        let bracket = |t: &str| format!("<notations><non-arpeggiate type=\"{t}\"/></notations>");
+        let other = |n: String| n.replace("<note>", "<note><chord/>");
+        // written high to low: the top on the first, the bottom on the last
+        let x = file(&[&format!(
+            "{}{}{}",
+            note('G', 4, 8, "whole", &bracket("top")),
+            other(note('E', 4, 8, "whole", "")),
+            other(note('C', 4, 8, "whole", &bracket("bottom")))
+        )]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("<g4 e4 c4>/1-nonarp"), "{text}");
+        let xml = crate::musicxml::write(&back).unwrap();
+        assert_eq!(xml.matches("<non-arpeggiate").count(), 2, "{xml}");
+        // its top alone, on a note: a gap
+        let x = file(&[&format!(
+            "{}{}",
+            note('G', 4, 8, "whole", &bracket("top")),
+            other(note('C', 4, 8, "whole", ""))
+        )]);
         let (_, c) = read_checked(&x);
-        assert!(c.iter().any(|r| r.3 == HAIRPIN_PAIRS), "{c:?}");
+        assert_eq!(c[0].3, NON_ARPEGGIATE);
+    }
+
+    #[test]
+    fn a_fermata_over_a_barline_in_every_part_is_said() {
+        let bar = |f: &str| {
+            format!(
+                "{}<barline location=\"right\"><bar-style>light-heavy</bar-style>{f}</barline>",
+                whole('C')
+            )
+        };
+        let up = "<fermata type=\"upright\"/>";
+        let x = file_parts(&[&[&bar(up)], &[&bar(up)]]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("barline final fermata"), "{text}");
+        let xml = crate::musicxml::write(&back).unwrap();
+        assert_eq!(
+            xml.matches("<fermata type=\"upright\"/>").count(),
+            2,
+            "{xml}"
+        );
+        // (over one part's barline only: a gap)
+        let x = file_parts(&[&[&bar(up)], &[&bar("")]]);
+        let (_, c) = read_checked(&x);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].3, BARLINE_FERMATA);
+    }
+
+    #[test]
+    fn a_symbol_placed_by_hand_is_said_by_its_glyphs_name() {
+        let on_note =
+            "<notations><other-notation type=\"single\" smufl=\"articStaccatoBelow\"/></notations>";
+        let alone = "<direction placement=\"below\"><direction-type><other-direction smufl=\"keyboardPedalDot\"/></direction-type></direction>";
+        let x = file(&[&format!("{alone}{}", note('C', 4, 8, "whole", on_note))]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains(r"\sym:keyboardPedalDot c4/1-sym:articStaccatoBelow"),
+            "{text}"
+        );
+        let xml = crate::musicxml::write(&back).unwrap();
+        assert!(
+            xml.contains("<other-direction smufl=\"keyboardPedalDot\"/>"),
+            "{xml}"
+        );
+        // (one with text, or with no glyph's name, is a gap)
+        let words = alone.replace(
+            "/></direction-type>",
+            ">Ped.</other-direction></direction-type>",
+        );
+        let (_, c) = read_checked(&file(&[&format!("{words}{}", whole('C'))]));
+        assert_eq!(c[0].3, LOOSE_SYMBOL);
+    }
+
+    #[test]
+    fn a_hairpin_opened_where_another_closes_is_said_after_the_close() {
+        // the file writes the diminuendo (number 2) before the crescendo's stop, at one moment
+        let w = |t: &str, n: u8| {
+            format!("<direction placement=\"below\"><direction-type><wedge type=\"{t}\" number=\"{n}\"/></direction-type></direction>")
+        };
+        let x = file(&[&format!(
+            "{}{}{}{}{}{}",
+            w("crescendo", 1),
+            note('C', 4, 4, "half", ""),
+            w("diminuendo", 2),
+            w("stop", 1),
+            note('D', 4, 4, "half", ""),
+            w("stop", 2)
+        )]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, _) = printed_again(&s);
+        assert!(text.contains(r"\< c4/2 \! \> d4 \!"), "{text}");
     }
 
     #[test]
@@ -4798,7 +5156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_courtesy_accidental_on_a_tied_over_note_counted_for_the_bar_is_a_gap() {
+    fn an_accidental_left_out_after_a_courtesy_one_on_a_tied_over_note_is_said() {
         // an F# tied into a bar that shows its sharp again, then an F# the file leaves bare
         let start = "<tie type=\"start\"/><accidental>sharp</accidental><notations><tied type=\"start\"/></notations>";
         let a = format!(
@@ -4812,13 +5170,17 @@ mod tests {
             sharp(note('F', 4, 4, "half", stop)),
             sharp(note('F', 4, 4, "half", ""))
         );
-        let (_, c) = read_checked(&file(&[&a, &b]));
-        assert!(c.iter().any(|r| r.3 == ACCIDENTAL_AFTER_TIED), "{c:?}");
-        assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+        let x = file(&[&a, &b]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("fs4!/2 fs4-acc:none"), "{text}");
+        let again = crate::musicxml::write(&back).unwrap();
+        assert_eq!(again.matches("<accidental").count(), 2, "{again}");
     }
 
     #[test]
-    fn an_accidental_on_the_second_voice_of_two_notes_of_a_pitch_at_once_is_a_gap() {
+    fn an_accidental_on_the_second_voice_of_two_notes_of_a_pitch_at_once_is_said() {
         // an F# whole in each of two voices; the file shows the sharp on one of them
         let v2 = |n: String| n.replace("<voice>1</voice>", "<voice>2</voice>");
         let acc = "<accidental>sharp</accidental>";
@@ -4829,11 +5191,17 @@ mod tests {
         let first = format!("{shown}{backup}{}", v2(bare.clone()));
         let (_, c) = read_checked(&file(&[&first]));
         assert!(c.is_empty(), "{c:?}");
-        // (on the second: .fmn would give it to the first)
+        // (on the second: the first's left out, the second's forced)
         let second = format!("{bare}{backup}{}", v2(shown));
-        let (_, c) = read_checked(&file(&[&second]));
-        assert!(c.iter().any(|r| r.3 == ACCIDENTAL_ONE_OF_TWO), "{c:?}");
-        assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+        let (s, c) = read_checked(&file(&[&second]));
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains("fs4/1-acc:none") && text.contains("fs4!/1"),
+            "{text}"
+        );
+        let again = crate::musicxml::write(&back).unwrap();
+        assert_eq!(again.matches("<accidental").count(), 1, "{again}");
     }
 
     /// A part in 12/8 whose whole bar's rests last 4/4 beside one in 4/4, twice: the score's
@@ -4926,6 +5294,72 @@ mod tests {
             (Kind::BarRest, Q::new(3, 1))
         );
         assert!(!s.bars[1].free && !s.bars[1].short);
+    }
+
+    #[test]
+    fn a_tuplets_notes_written_at_their_value_times_its_actual_notes_under_a_local_time() {
+        // P2 in 6/8 under P1's 2/4; in bar 2 MuseScore writes P2's triplet eighths at a
+        // quarter each (their value times 3) while its half keeps its value, and P1 rests the
+        // bar: P2 is read in its own time, the triplet at its values, the file's durations
+        // given, and P1's rest lasts the score's bar
+        let two = "<attributes><time><beats>2</beats><beat-type>4</beat-type></time></attributes>";
+        let six = "<attributes><time><beats>6</beats><beat-type>8</beat-type></time></attributes>";
+        let tm = "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>";
+        let rest = "<note><rest measure=\"yes\"/><duration>4</duration><voice>1</voice></note>";
+        let bar2 = format!(
+            "{}{}{}{}",
+            note('C', 5, 2, "eighth", tm),
+            note('D', 5, 2, "eighth", tm),
+            note('E', 5, 2, "eighth", tm),
+            note('F', 5, 4, "half", "")
+        );
+        let x = file_parts(&[
+            &[&format!("{two}{}", note('C', 5, 4, "half", "")), rest],
+            &[
+                &format!("{six}{}", note('E', 4, 6, "half", "<dot/>")),
+                &bar2,
+            ],
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert!(!s.bars[1].free && !s.bars[1].short);
+        assert_eq!(crate::sound::bar_length(&s, 1), Q::new(2, 1));
+        let line = |s: &Score, pi: usize| -> Vec<EventId> {
+            s.parts[pi].measures[1].voices[&(1, 1)]
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Note(n) => Some(*n),
+                    Item::Dir(_) => None,
+                })
+                .collect()
+        };
+        let r = line(&s, 0)[0];
+        assert_eq!(
+            (s.notes[r].kind.clone(), s.notes[r].dur),
+            (Kind::BarRest, Q::new(2, 1))
+        );
+        let ns = line(&s, 1);
+        let lasts: Vec<(Q, Option<Q>)> = ns
+            .iter()
+            .map(|n| (s.notes[*n].dur, s.given.get(n).and_then(|g| g.duration)))
+            .collect();
+        let third = Q::new(1, 3);
+        assert_eq!(
+            lasts,
+            [
+                (third, Some(Q::new(1, 1))),
+                (third, Some(Q::new(1, 1))),
+                (third, Some(Q::new(1, 1))),
+                (Q::new(2, 1), None)
+            ]
+        );
+        // written anew, the triplet's notes are written as the file has them
+        s.set_anew(1, 1);
+        let y = splice::write(&s).expect("written");
+        assert!(
+            y.contains("<duration>6</duration><voice>1</voice><type>eighth</type>"),
+            "{y}"
+        );
     }
 
     #[test]
@@ -6288,6 +6722,24 @@ bar 1
 P.1: c5/2
 P.1/3: s/4 a3/8@2 g3/8@2
              P.2: c3/2
+",
+            // a voice drawn wholly on the other staff, going nowhere forward: its number's
+            // staff is its home
+            "part P \"Piano\" piano
+time 2/4
+bar 1
+P.1: c4/4@2 d4/4@2
+P.2: c3/2
+",
+            // a grace note's tie after its note onto its voice's next note of the pitch, beside
+            // a tie held into another voice's earlier one
+            "part P \"Piano\" piano
+time 2/4
+bar 1
+P.2: c3/4 b2/8. df3/16~~ ga:df3/16~
+bar 2
+P.2: s/4 df3/4
+P.2/2: gf2/16 df3/16 gf3/8 c3/4
 ",
         ];
         for t in texts {

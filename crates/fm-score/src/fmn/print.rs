@@ -348,7 +348,14 @@ fn bar_text(
     if let Some(e) = &f.ending {
         let _ = writeln!(x, "ending {}", e.replace(' ', ""));
     }
-    let sides: Vec<&str> = [f.left, f.right].into_iter().flatten().collect();
+    let fermata = f.fermata.map(|k| {
+        if k == "inverted" {
+            "fermata:inverted"
+        } else {
+            "fermata"
+        }
+    });
+    let sides: Vec<&str> = [f.left, f.right, fermata].into_iter().flatten().collect();
     if !sides.is_empty() {
         let _ = writeln!(x, "barline {}", sides.join(" "));
     }
@@ -534,10 +541,18 @@ fn note_token(
             } else {
                 // (a pitch's head drawn otherwise than its note's: after it)
                 let paren_all = ps.iter().all(|p| p.drawn.parentheses);
+                let hidden_all = ps.iter().all(|p| p.drawn.accidental_hidden);
                 let each: Vec<String> = each
                     .into_iter()
                     .zip(ps)
-                    .map(|(t, p)| t + &drawn_text(p.drawn, !paren_all))
+                    .map(|(t, p)| {
+                        let hidden = if p.drawn.accidental_hidden && !hidden_all {
+                            "-acc:none"
+                        } else {
+                            ""
+                        };
+                        t + &drawn_text(p.drawn, !paren_all) + hidden
+                    })
                     .collect();
                 let _ = write!(s, "<{}>", each.join(" "));
             }
@@ -629,6 +644,9 @@ fn note_token(
         if ps.iter().all(|p| p.drawn.parentheses) {
             s.push_str("-head:paren");
         }
+        if ps.iter().all(|p| p.drawn.accidental_hidden) {
+            s.push_str("-acc:none");
+        }
     }
     if ev.cue {
         s.push_str("-cue");
@@ -685,6 +703,7 @@ pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
             "mordent" => "mordent".into(),
             "inverted-mordent" => "prall".into(),
             "arpeggiate" => "arp".into(),
+            "non-arpeggiate" => "nonarp".into(),
             "breath-mark" => "breath".into(),
             "accidental-mark:below:sharp" => "turnsharp".into(),
             "accidental-mark:below:flat" => "turnflat".into(),
@@ -697,6 +716,8 @@ pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
                     format!("string{d}")
                 } else if let Some(d) = a.strip_prefix("fret:") {
                     format!("fret{d}")
+                } else if let Some(g) = a.strip_prefix("symbol:") {
+                    format!("sym:{g}")
                 } else {
                     match MARKS.iter().find(|m| m.1 == a) {
                         Some(m) => m.0.to_owned(),
@@ -798,7 +819,11 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
                 "diminuendo" => ">",
                 _ => "!",
             };
-            if *k > 1 {
+            if *k == 0 {
+                // (alone: a hairpin never closed, a close that closes none)
+                let alone = if sign == "!" { "alone" } else { "open" };
+                format!("\\{sign}:{alone}")
+            } else if *k > 1 {
                 format!("\\{sign}{k}")
             } else {
                 format!("\\{sign}")
@@ -823,6 +848,7 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         }
         DirKind::Harmony(t) => format!("\\chord:{}", bare_or_quoted(t)),
         DirKind::Rehearsal(t) => format!("\\mark:{}", bare_or_quoted(t)),
+        DirKind::Symbol(g) => format!("\\sym:{g}"),
         DirKind::Tempo(w, None) => format!("\\tempo:{}", quote(w)),
         DirKind::Tempo(w, Some(b)) if w.is_empty() => {
             format!("\\tempo:{}{}", bpm_text(b), played_text(b, ':'))

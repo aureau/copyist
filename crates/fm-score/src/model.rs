@@ -54,6 +54,10 @@ pub struct PitchDrawn {
     /// A cue note's pitch, small and not played, or not one (`-cue:silent`, `-cue:played`):
     /// against its note's `NoteEv::silent`.
     pub silent: Option<bool>,
+    /// Its accidental not shown where the rules show one (`-acc:none`): as MuseScore leaves
+    /// one out after a courtesy accidental on a tied-over note (counted for the bar), or on
+    /// one of two notes of a pitch at once.
+    pub accidental_hidden: bool,
 }
 
 impl Pitch {
@@ -213,7 +217,9 @@ pub struct Derived {
 pub enum DirKind {
     Dynamic(String),
     /// A hairpin opens (`crescendo`, `diminuendo`) or closes (`stop`); its number among the
-    /// hairpins open at once on its staff (1, unless written `\<2`).
+    /// hairpins open at once on its staff (1, unless written `\<2`). 0: alone, paired with
+    /// nothing: `\<:open` a hairpin never closed (its span ends nowhere), `\!:alone` a close
+    /// that closes none (a file's stop with no start).
     Wedge(&'static str, u8),
     Words {
         text: String,
@@ -247,6 +253,10 @@ pub enum DirKind {
     OctaveVoice(i8),
     /// Figured bass, top figure first (`6`, `#`, `b7`, `4+`).
     Figures(Vec<String>),
+    /// A symbol placed by itself: a SMuFL glyph by its name (`\sym:keyboardPedalDot`),
+    /// MusicXML's `<other-direction smufl>`. A note's is its articulation `symbol:NAME`
+    /// (`-sym:NAME`, `<other-notation type="single" smufl>`).
+    Symbol(String),
 }
 
 /// What is worked out for a mark from what the score says of it and of the marks around it
@@ -687,6 +697,18 @@ impl Spans {
         self.put(id, span);
         id
     }
+    /// A span that ends nowhere made, at the end of the order: its new name.
+    pub fn push_open(&mut self, kind: SpanKind, start: Anchor) -> SpanId {
+        let id = SpanId(self.next);
+        let span = Span {
+            kind,
+            start,
+            end: None,
+            number: 1,
+        };
+        self.put(id, span);
+        id
+    }
     /// A span put at the end of the order under a name this table gave it before: a span taken
     /// away and made again keeps its name.
     pub fn push_as(&mut self, id: SpanId, span: Span) {
@@ -869,6 +891,10 @@ pub struct BarFrame {
     pub tempo: Option<Tempo>,
     pub left: Option<&'static str>,
     pub right: Option<&'static str>,
+    /// A fermata over the bar's end barline, in every part (`barline fermata`,
+    /// `barline fermata:inverted`): `upright` or `inverted`, over the first staff (on a
+    /// second, inverted under it).
+    pub fermata: Option<&'static str>,
     /// The jumps marked on the bar, in the order written (`jump ...`).
     pub jumps: Vec<Jump>,
     /// The ending (volta) the bar is in, as its numbers (`ending 1`, `ending 1,2`).
@@ -1464,6 +1490,10 @@ pub struct Given {
     /// A rest not printed (`print-object="no"`) that carries a mark: a slur's end, a fermata
     /// (time with nothing written, `s`, carries none).
     pub rest_hidden: bool,
+    /// What the file's `<duration>` writes it to last, where it lasts its value and the file
+    /// writes another: MuseScore, under a part's own time, writes a duplet's 32nds at twice
+    /// their value while its bar's other notes keep theirs. Written so; heard at its value.
+    pub duration: Option<Q>,
 }
 
 /// A space after a syllable's text.
@@ -1613,6 +1643,9 @@ pub struct MeasureGiven {
     pub tempo_after_marks: u8,
     /// An ending's printed text, where it is not the writer's ("1.").
     pub ending_text: Option<String>,
+    /// The fermata over the bar's end barline (`BarFrame::fermata`) drawn once, over the
+    /// first staff, where the writer draws one a staff.
+    pub fermata_once: bool,
     /// The ending's bracket not printed.
     pub ending_hidden: bool,
     /// The ending closed with a hook (`stop`, `Some(true)`) or left open (`discontinue`,

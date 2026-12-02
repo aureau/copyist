@@ -486,6 +486,17 @@ fn pair_bar(
         doc.spans
             .push(SpanKind::Hairpin, Anchor::Mark(from), Anchor::Mark(to));
     }
+    // a hairpin never closed (`\<:open`): its span ends nowhere
+    let open: Vec<MarkId> = marks_of(doc, bi, |_, _, d| match d.kind {
+        DirKind::Wedge(w, 0) if w != "stop" => Some(d.id),
+        _ => None,
+    })
+    .into_iter()
+    .map(|m| m.2)
+    .collect();
+    for id in open {
+        doc.spans.push_open(SpanKind::Hairpin, Anchor::Mark(id));
+    }
     pair_dashes(doc, bi, dashes, &mut pairs)?;
     for (from, to) in pairs {
         doc.spans
@@ -1000,7 +1011,8 @@ pub(crate) fn hairpins_in(
 ) -> Result<()> {
     let number = doc.bars[bi].number;
     let marks = marks_of(doc, bi, |vk, _, d| match d.kind {
-        DirKind::Wedge(w, k) => Some((vk.0.clone(), vk.1, k, w, d.id)),
+        // (one alone, `\<:open` `\!:alone`, pairs with nothing)
+        DirKind::Wedge(w, k) if k > 0 => Some((vk.0.clone(), vk.1, k, w, d.id)),
         _ => None,
     });
     let open = |m: &(String, u8, u8, &str, MarkId), state: &(Hairpins, Vec<MarkPair>)| {

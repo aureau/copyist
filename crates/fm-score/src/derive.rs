@@ -1178,7 +1178,9 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
                     .copied()
                     .unwrap_or_else(|| key_alter(fifths, p.step));
                 let tied_over = doc.spans.tied_into(n, p.key(), TIED) && !respelt[k];
-                let show = if tied_over {
+                let show = if p.drawn.accidental_hidden {
+                    false
+                } else if tied_over {
                     p.force.is_some()
                 } else {
                     p.alter != now || p.force.is_some()

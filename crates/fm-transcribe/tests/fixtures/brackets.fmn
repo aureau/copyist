@@ -1,0 +1,10 @@
+# A chord struck together under a non-arpeggiate bracket, its notes in any order, and one note.
+title: Brackets
+part P "Piano" piano
+
+key 0 major
+time 4/4
+
+bar 1
+P.1: <c4 e4 g4>/2-nonarp <g4 c5 e4>-nonarp-.
+P.2: <c3 g3>/2-nonarp c3-nonarp

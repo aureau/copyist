@@ -1,0 +1,19 @@
+# Fermatas over barlines: over a final barline, and inverted over a plain one.
+title: Barline fermatas
+part V "Voice" voice
+part P "Piano" piano
+
+key 0 major
+time 4/4
+
+bar 1
+barline fermata:inverted
+V: c5/1
+P.1: c4/1
+P.2: c3/1
+
+bar 2
+barline final fermata
+V: d5/1
+P.1: d4/1
+P.2: d3/1

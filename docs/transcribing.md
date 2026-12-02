@@ -674,7 +674,8 @@ bar 1 system                   # system / page: the source starts one here
 key 1 major                    # key, time, clef, tempo change in a bar
 barline final                  # final double repeat-start repeat-end; the bar's
                                # end in another style: none (invisible) dashed
-                               # dotted heavy heavy-heavy tick short
+                               # dotted heavy heavy-heavy tick short; a fermata
+                               # over it in every part: fermata, fermata:inverted
 jump segno                     # segno coda (at the bar's start); to-coda fine ds
                                # ds-al-coda ds-al-fine dc dc-al-coda dc-al-fine (at its end)
 ending 1                       # the bar is in this ending (volta): `ending 1,2`
@@ -775,6 +776,8 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `(2` `)2` | a slur with a name (1 to 9), for the slurs that rule would pair otherwise: `)2` ends the slur `(2` began, whichever voice or staff of the part it began in and whatever other slurs are open (two that cross: `c5/4( d5(2 e5) f5)2`; one that leaves its voice past another's: `P.1/2: e4/4(2 f4`, `P.1: c5/4( d5)2 e5)`). A name is free again once its slur has ended; plain `(` and `)` pair among themselves as before |
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
+| `-nonarp` | a non-arpeggiate bracket: the chord's notes struck together, not spread (`<c4 e4 g4>/2-nonarp`); a chord's from its lowest note to its highest, or a note's (a bracket beside one note); never a rest's. MusicXML's `<non-arpeggiate type="bottom"/>` on the lowest and `type="top"` on the highest, on one note its `top` alone (as MuseScore writes it) |
+| `-sym:articStaccatoBelow` | a symbol placed by hand on the note (or rest): a SMuFL glyph by its name, letters and digits, drawn and not played. MusicXML's `<other-notation type="single" smufl="…"/>` |
 | `-fermatabelow` `-shortfermata` `-longfermata` | a fermata under the note; the angled one; the square one |
 | `-caesura` `-spiccato` `-portato` `-stress` `-unstress` `-softaccent` `-scoop` `-plop` `-doit` `-falloff` | more articulations (`-portato`: dots under a slur, MusicXML's detached-legato) |
 | `-invturn` `-delayedturn` `-shake` `-schleifer` `-haydn` | more ornaments |
@@ -798,6 +801,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-head:x` | the notehead's shape: `x` `diamond` `triangle` `slash` `square` `cross` `circlex` |
 | `-head:none` | a note with no head (a tie's far end drawn into a second ending, an arpeggio's held notes, a rhythm's stems alone): it keeps its pitch, its time and its ties; MusicXML's `<notehead>none</notehead>`, as MuseScore writes a note whose head is hidden |
 | `-head:hollow` `-head:filled` | the head hollow or filled against its value (a hollow eighth: a note held on inside an arpeggio; a filled half); with a shape, both: `-head:diamond-head:hollow`. MusicXML's `<notehead filled="no">normal</notehead>` |
+| `-acc:none` | the accidental the rules show, left out: on the note (every pitch of a chord), or on one pitch of a chord (`<fs3-acc:none as3>`). As MuseScore leaves one out after a courtesy accidental on a tied-over note, which it counts for the rest of the bar (`fs4!/2 fs4-acc:none`), or on one of two notes of a pitch at once. It changes only what is drawn: the accidental still counts for the bar. A rest has none |
 | `-head:paren` | the head in parentheses (a note that may be left out, a ghost note): MusicXML's `<notehead parentheses="yes">` |
 | `<c4 e4-head:x g4-cue>` | a chord's pitch drawn otherwise than its note: after the pitch, inside the chord, `-head:` a shape, `normal` (where the note's is a shape), `filled`, `hollow` or `paren`, `-cue` or `-cue:no` (printed small or not, against the note's `-cue`), and `-cue:silent` or `-cue:played` (a cue note's pitch, small and not played, or not, against the note's `-cue:silent`) |
 | `c3/4@1` | a note of this staff's voice drawn on staff 1 (cross-staff; after the duration) |
@@ -806,6 +810,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\dyn:dolce` `\dyn:"più f"` `\dyn:"sub."` | words printed as a dynamic (MusicXML's `<other-dynamics>`): its text, bare or in quotes; beside a dynamic in one mark, each is said (`\dyn:"più " \f`) |
 | `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
+| `\<:open` `\>:open` `\!:alone` | a hairpin drawn alone, paired with nothing: `\<:open` (and `\>:open`) a hairpin the file never closes, `\!:alone` a close that closes none; neither takes part in the staff's pairing, so `\<:open c4/2 \< d4 \!` is one open hairpin and one closed |
 | `^"dolce"` `_"cresc."` | words above, below. In any quoted text (words, a part's name, a tempo's, a mark's) `\"` is a double quote and `\n` a line break: `^"Solo\n\"cantabile\""` |
 | `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
 | `\clef:bass` | a clef change in the bar |
@@ -813,6 +818,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\chord:Cm7` `\chord:F#7b9/C#` `\chord:N.C.` | a chord symbol over the next note |
 | `\chordtext:IV` `\chordtext:"V7/V"` | a chord symbol of text alone, no root and kind (a numeral, a function): MusicXML's kind `none` with the text, on a root not printed, as MuseScore writes one. Text that is a chord symbol is refused here: it is `\chord:` |
 | `\mark:A` `\mark:"Verse"` | a rehearsal mark |
+| `\sym:keyboardPedalDot` | a symbol placed by hand by itself, before the next note: a SMuFL glyph by its name, letters and digits, drawn and not played. MusicXML's `<other-direction smufl="…"/>` |
 | `\tempo:"Più mosso"` `\tempo:"Più mosso":4=96` `\tempo:4=96!` | a tempo mark inside the bar, before the note it holds from: its words, its number (with `!` where printed), or both; a mark of another form as the `tempo` line has it, and the tempo played beside it after a `:` (`\tempo:"Bewegt (":4=_!:4=72`, `\tempo:(4=/4.)!:4=100`) |
 | `\ped` `\ped^` `\ped*` | the pedal down, changed, up (each mark is written where it stands; none is paired with another, so any voice's line of the staff will do) |
 | `\ped:discontinue` `\ped:resume` | a pedal mark left open: it ends here with no release sign printed (`Ped.` with no star after it, a pedal line broken off); and a pedal taken up again with no new press. MusicXML's `<pedal type="discontinue">` and `type="resume"`, as MuseScore writes a pedal whose end is hidden |

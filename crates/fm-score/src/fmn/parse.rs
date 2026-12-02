@@ -790,6 +790,9 @@ pub fn parse_line(
                     "double" => b.frame.right = Some("double"),
                     "repeat-end" => b.frame.right = Some("repeat-end"),
                     "repeat-start" => b.frame.left = Some("repeat-start"),
+                    // (a fermata over the bar's end barline)
+                    "fermata" => b.frame.fermata = Some("upright"),
+                    "fermata:inverted" => b.frame.fermata = Some("inverted"),
                     // (the bar's end drawn in another of MusicXML's styles: `none` invisible)
                     w if BAR_STYLES.contains(&w) => {
                         b.frame.right = BAR_STYLES.iter().find(|s| **s == w).copied()
@@ -1039,6 +1042,7 @@ fn chord_pitch(s: &str) -> Result<Pitch> {
                 None => return Err(refused()),
             },
             None => match m {
+                "acc:none" => d.accidental_hidden = true,
                 "cue" => d.cue = Some(true),
                 "cue:no" => d.cue = Some(false),
                 "cue:silent" => d.silent = Some(true),
@@ -1128,6 +1132,11 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 "<2" | "<3" | "<4" => DirKind::Wedge("crescendo", d.as_bytes()[1] - b'0'),
                 ">2" | ">3" | ">4" => DirKind::Wedge("diminuendo", d.as_bytes()[1] - b'0'),
                 "!2" | "!3" | "!4" => DirKind::Wedge("stop", d.as_bytes()[1] - b'0'),
+                // a hairpin that is never closed, and a close that closes none: alone, paired
+                // with nothing (a file's hairpin left open, a stop with no start)
+                "<:open" => DirKind::Wedge("crescendo", 0),
+                ">:open" => DirKind::Wedge("diminuendo", 0),
+                "!:alone" => DirKind::Wedge("stop", 0),
                 "--" => DirKind::DashesStop,
                 "ped" => DirKind::Pedal("start"),
                 "ped^" => DirKind::Pedal("change"),
@@ -1189,6 +1198,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         DirKind::Dynamic(text_of(m).map_err(|_| unknown())?)
                     } else if let Some(m) = d.strip_prefix("mark:") {
                         DirKind::Rehearsal(text_of(m)?)
+                    } else if let Some(g) = d.strip_prefix("sym:") {
+                        // a symbol placed by itself: a SMuFL glyph by its name
+                        DirKind::Symbol(glyph_name(g, t)?.to_owned())
                     } else if let Some(m) = d.strip_prefix("tempo:") {
                         // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
                         let (words, bpm) = if m.starts_with('"') {
@@ -1575,6 +1587,22 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         "{t}: a rest has no tremolo"
                     ));
                 }
+            } else if let Some(r) = cs.strip_prefix("-acc:none") {
+                // its accidental not shown where the rules show one: every pitch's
+                match &mut ev.kind {
+                    Kind::Pitches(ps) => {
+                        for p in ps {
+                            p.drawn.accidental_hidden = true;
+                        }
+                    }
+                    _ => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Mark),
+                            "{t}: a rest has no accidental to leave out (-acc:none)"
+                        ))
+                    }
+                }
+                cs = r;
             } else if let Some(r) = cs.strip_prefix("-head:") {
                 let w: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
                 // filled or hollow against its value, whatever its shape; else the shape
@@ -1678,6 +1706,12 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 }
                 ev.articulations.push(format!("string:{d}"));
                 cs = &r[d.len()..];
+            } else if let Some(r) = cs.strip_prefix("-sym:") {
+                // a symbol on the note: a SMuFL glyph by its name (`-sym:articStaccatoBelow`)
+                let g: String = r.chars().take_while(char::is_ascii_alphanumeric).collect();
+                ev.articulations
+                    .push(format!("symbol:{}", glyph_name(&g, t)?));
+                cs = &r[g.len()..];
             } else if let Some(r) = cs
                 .strip_prefix("-fret")
                 .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
@@ -1734,6 +1768,14 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             Kind::Pitches(ps) => ps.len(),
                             _ => 0,
                         };
+                        // a bracket that says a chord is not spread: a note's or a chord's, from
+                        // its lowest note to its highest
+                        if w == "nonarp" && pitches == 0 {
+                            return Err(refuse!(
+                                Refused::Syntax(Syntax::Mark),
+                                "{t}: a non-arpeggiate bracket is a note's or a chord's, not a rest's"
+                            ));
+                        }
                         if w == "harm" && pitches == 0 {
                             return Err(refuse!(
                                 Refused::Syntax(Syntax::Mark),
@@ -1760,6 +1802,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                             "mordent" => "mordent",
                             "prall" => "inverted-mordent",
                             "arp" => "arpeggiate",
+                            "nonarp" => "non-arpeggiate",
                             "breath" => "breath-mark",
                             _ => match MARKS.iter().find(|m| m.0 == w) {
                                 Some(m) => m.1,
@@ -2018,4 +2061,16 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
 
 pub(crate) fn straight_apostrophes(s: &str) -> String {
     s.replace(['\u{2019}', '\u{02BC}'], "'")
+}
+
+/// A SMuFL glyph's name, as `\sym:` and `-sym:` take it: letters and digits.
+fn glyph_name<'a>(g: &'a str, t: &str) -> Result<&'a str> {
+    if !g.is_empty() && g.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Ok(g)
+    } else {
+        Err(refuse!(
+            Refused::Syntax(Syntax::Mark),
+            "{t}: a symbol is a SMuFL glyph's name, its letters and digits (\\sym:segno, -sym:articStaccatoBelow)"
+        ))
+    }
 }

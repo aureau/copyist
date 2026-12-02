@@ -301,14 +301,24 @@ pub fn measure_divisions(doc: &Score, pi: usize, bi: usize, divisions: i64) -> i
         return own;
     }
     // the lengths the given layer states in divisions: a direction's offset, a grace note's
-    // time of its own
+    // time of its own, a duration written at another than the note's value
     doc.parts[pi]
         .voices_placed(bi)
         .flat_map(|(_, items)| items)
-        .filter_map(|i| match i {
-            Item::Note(n) => doc.given.get(n)?.grace?.make_time,
-            Item::Dir(d) => doc.given_marks.get(&d.id)?.offset.map(|o| o.0),
+        .flat_map(|i| match i {
+            Item::Note(n) => doc
+                .given
+                .get(n)
+                .map(|g| [g.grace.and_then(|g| g.make_time), g.duration])
+                .unwrap_or_default(),
+            Item::Dir(d) => [
+                doc.given_marks
+                    .get(&d.id)
+                    .and_then(|g| g.offset.map(|o| o.0)),
+                None,
+            ],
         })
+        .flatten()
         .fold(own, |a, q| lcm(a, q.d()))
 }
 
@@ -655,13 +665,16 @@ pub fn write_measure(
                     // line it starts or ends)
                     let span = doc.spans.of_mark(d.id);
                     let derived = doc.derived_marks.get(&d.id).copied().unwrap_or_default();
-                    let number = span.map(|s| {
-                        let given = doc
-                            .spans
-                            .on_mark(d.id)
-                            .and_then(|id| doc.given_spans.get(&id));
-                        given.and_then(|g| g.number).unwrap_or(s.number)
-                    });
+                    let given_number = doc
+                        .spans
+                        .on_mark(d.id)
+                        .and_then(|id| doc.given_spans.get(&id))
+                        .and_then(|g| g.number);
+                    let number = match d.kind {
+                        // (a hairpin alone: the file's number, else one nothing pairs it by)
+                        DirKind::Wedge(_, 0) => given_number,
+                        _ => span.map(|s| given_number.unwrap_or(s.number)),
+                    };
                     match doc.given_marks.get(&d.id) {
                         None => write_dir(x, d, derived, mv, staff, number),
                         Some(g) => {
@@ -730,6 +743,18 @@ pub fn write_measure(
             .filter(|_| !unsaid))
         .map(|times| format!(" times=\"{times}\""))
         .unwrap_or_default();
+    // (a fermata over the barline: after its style, before its ending)
+    let end_mark = match bar.fermata {
+        Some(k) => {
+            let once = mg.is_some_and(|g| g.fermata_once);
+            let fs: String = barline_fermatas(k, if once { 1 } else { p.staves })
+                .iter()
+                .map(|k| format!("<fermata type=\"{k}\"/>"))
+                .collect();
+            format!("{fs}{end_mark}")
+        }
+        None => end_mark,
+    };
     if let Some(r) = bar.right {
         let inner = match r {
                 "final" => format!("<bar-style>light-heavy</bar-style>{end_mark}"),
@@ -949,7 +974,10 @@ pub(crate) fn write_dir(
             );
         }
         DirKind::Wedge(w, k) => {
-            let k = number.unwrap_or(*k);
+            // (one alone, `\<:open` `\!:alone`, numbered apart from every pair and from each
+            // other: an open one 16, a close of none 15, so no reader pairs them)
+            let alone = if *w == "stop" { 15 } else { 16 };
+            let k = number.unwrap_or(if *k == 0 { alone } else { *k });
             let number = if k > 1 {
                 format!(" number=\"{k}\"")
             } else {
@@ -1002,6 +1030,13 @@ pub(crate) fn write_dir(
             let _ = writeln!(x, "      {h}");
         }
         DirKind::Tempo(words, bpm) => x.push_str(&tempo_xml(words, *bpm, &format!("{vo}{st}"))),
+        DirKind::Symbol(g) => {
+            let _ = writeln!(
+                x,
+                "      <direction placement=\"above\"><direction-type><other-direction smufl=\"{}\"/></direction-type>{vo}{st}</direction>",
+                esc(g)
+            );
+        }
         DirKind::Rehearsal(m) => {
             let _ = writeln!(
                 x,
@@ -1478,6 +1513,32 @@ fn last_number<'a>(doc: &Score, spans: impl Iterator<Item = (SpanId, &'a Span)>)
     })
 }
 
+/// A chord's lowest note on the staff and its highest (the first of the lowest, the last of
+/// the highest): where a non-arpeggiate bracket's `bottom` and `top` are written.
+pub(crate) fn chord_ends(ps: &[Pitch]) -> (usize, usize) {
+    let place =
+        |p: &Pitch| i32::from(p.octave) * 7 + "CDEFGAB".find(p.step).map_or(0, |i| i as i32);
+    let mut low = 0;
+    let mut high = 0;
+    for (k, p) in ps.iter().enumerate() {
+        if place(p) < place(&ps[low]) {
+            low = k;
+        }
+        if place(p) >= place(&ps[high]) {
+            high = k;
+        }
+    }
+    (low, high)
+}
+
+/// A barline's fermatas in a part of `staves` staves, as MuseScore writes them: one a staff,
+/// the plain one upright over the first staff and inverted under the second.
+pub(crate) fn barline_fermatas(kind: &'static str, staves: u8) -> Vec<&'static str> {
+    (1..=staves.max(1))
+        .map(|st| if st == 1 { kind } else { "inverted" })
+        .collect()
+}
+
 pub(crate) fn write_note(
     x: &mut String,
     (n, doc): (usize, &Score),
@@ -1637,7 +1698,11 @@ pub(crate) fn write_note(
             }
         }
         if ev.grace.is_none() {
-            let _ = write!(s, "<duration>{}</duration>", dur(ev.dur));
+            let _ = write!(
+                s,
+                "<duration>{}</duration>",
+                dur(given.and_then(|g| g.duration).unwrap_or(ev.dur))
+            );
         }
         let (tie_start, tie_stop) = match written {
             Some(p) => (
@@ -1954,6 +2019,27 @@ pub(crate) fn write_note(
         }
         if ev.articulations.iter().any(|a| a == "arpeggiate") && p.is_some() {
             no.push_str("<arpeggiate/>");
+        }
+        if k == 0 {
+            for g in ev
+                .articulations
+                .iter()
+                .filter_map(|a| a.strip_prefix("symbol:"))
+            {
+                let _ = write!(no, "<other-notation type=\"single\" smufl=\"{}\"/>", esc(g));
+            }
+        }
+        if ev.articulations.iter().any(|a| a == "non-arpeggiate") {
+            if let Kind::Pitches(ps) = &ev.kind {
+                let (low, high) = chord_ends(ps);
+                // (on one note, its top alone, as MuseScore writes it)
+                if k == low && ps.len() > 1 {
+                    no.push_str("<non-arpeggiate type=\"bottom\"/>");
+                }
+                if k == high {
+                    no.push_str("<non-arpeggiate type=\"top\"/>");
+                }
+            }
         }
         if !no.is_empty() {
             if given.is_some_and(|g| g.notations_hidden) {

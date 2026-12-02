@@ -1,0 +1,10 @@
+# Symbols placed by hand: SMuFL glyphs by their names, by themselves and on a note or a rest.
+title: Symbols
+part P "Piano" piano
+
+key 0 major
+time 4/4
+
+bar 1
+P.1: \sym:keyboardPedalDot c4/2-sym:articStaccatoBelow r/2-sym:segno
+P.2: c3/2 \sym:accdnCombDot <c3 g3>/2-sym:luteItalianFret3-nonarp
