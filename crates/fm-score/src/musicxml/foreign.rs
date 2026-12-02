@@ -2110,7 +2110,25 @@ impl Foreign {
             if only_words && !marks.is_empty() {
                 match self.tempo(d) {
                     Ok((tempo, more)) => {
-                        // (the texts after the first: words beside it)
+                        // (the frame's tempo is written before the bar's marks: words after
+                        // it join it where no mark of the staff stands before them)
+                        let mut joined = true;
+                        let seq = self.next_seq();
+                        if pi == 0 && t == Q::ZERO && staff == 1 && f.tempo.is_none() {
+                            f.tempo = Some(tempo);
+                            joined = !pend.iter().any(|p| p.at == t && p.staff == staff);
+                        } else {
+                            given.side = side_of(d.placement).filter(|s| *s != Side::Above);
+                            pend.push(Pending {
+                                kind: DirKind::Tempo(tempo.0, tempo.1),
+                                given,
+                                line: None,
+                                at: t,
+                                staff,
+                                seq,
+                            });
+                        }
+                        // (the texts after the first: words beside it, in its direction)
                         for text in more {
                             let seq = self.next_seq();
                             pend.push(Pending {
@@ -2119,21 +2137,10 @@ impl Foreign {
                                     above: d.placement == Some("above"),
                                     dashes: false,
                                 },
-                                given: MarkGiven::default(),
-                                line: None,
-                                at: t,
-                                staff,
-                                seq,
-                            });
-                        }
-                        let seq = self.next_seq();
-                        if pi == 0 && t == Q::ZERO && staff == 1 && f.tempo.is_none() {
-                            f.tempo = Some(tempo);
-                        } else {
-                            given.side = side_of(d.placement).filter(|s| *s != Side::Above);
-                            pend.push(Pending {
-                                kind: DirKind::Tempo(tempo.0, tempo.1),
-                                given,
+                                given: MarkGiven {
+                                    joined,
+                                    ..MarkGiven::default()
+                                },
                                 line: None,
                                 at: t,
                                 staff,
@@ -2309,8 +2316,10 @@ impl Foreign {
             .iter()
             .filter(|o| matches!(o.0, DirKind::Dynamic(_)))
             .count();
-        for (kind, line) in out {
+        for (i, (kind, line)) in out.into_iter().enumerate() {
             let mut g = given.clone();
+            // (the marks after the first: in its direction)
+            g.joined = i > 0;
             // the writer's side for each mark
             let writer = match &kind {
                 DirKind::Words { above, .. } => {
@@ -4190,5 +4199,54 @@ mod tests {
         );
         let again = crate::fmn::print(&s).unwrap();
         assert!(again.contains("tempo \"Andante\" 4=66! 4=72\n"), "{again}");
+    }
+    #[test]
+    fn the_marks_of_one_direction_are_written_in_one() {
+        let half = |c: char| note(c, 4, 4, "half", "");
+        let words = |w: &str| format!("<direction-type><words>{w}</words></direction-type>");
+        let one = format!(
+            "<direction placement=\"below\">{}<direction-type><dynamics><p/></dynamics></direction-type>{}</direction>",
+            words("sempre"),
+            words("dolce")
+        );
+        let tempo = format!(
+            "<direction placement=\"above\">{}<direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>66</per-minute></metronome></direction-type>{}<sound tempo=\"72\"/></direction>",
+            words("Andante. ("),
+            words(".)")
+        );
+        let x = file(&[
+            &format!("{tempo}{}", whole('C')),
+            &format!("{}{one}{}", half('C'), half('D')),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let xml = crate::musicxml::write(&s).unwrap();
+        let directions: Vec<&str> = xml
+            .split("<direction ")
+            .skip(1)
+            .map(|d| &d[..d.find("</direction>").unwrap()])
+            .collect();
+        assert_eq!(directions.len(), 2, "{xml}");
+        let [a, b] = [directions[0], directions[1]];
+        assert!(
+            a.contains("Andante. (")
+                && a.contains("<per-minute>66</per-minute>")
+                && a.contains(".)</words>")
+                && a.contains("<sound tempo=\"72\"/>"),
+            "{a}"
+        );
+        assert!(
+            a.find("<metronome").unwrap() < a.find(".)</words>").unwrap(),
+            "{a}"
+        );
+        assert!(
+            b.contains("sempre") && b.contains("<p/>") && b.contains("dolce"),
+            "{b}"
+        );
+        // and the printed text says the same marks (the grouping is a drawing choice)
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("tempo \"Andante. (\" 4=66! 4=72\n"), "{text}");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(xml.contains("sempre") && xml.contains("dolce") && xml.contains(".)"));
     }
 }

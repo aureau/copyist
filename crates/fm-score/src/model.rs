@@ -1497,6 +1497,9 @@ pub struct MarkGiven {
     pub sound_tempo: Option<f64>,
     /// The file's `<voice>` text, where it is not the writer's.
     pub voice: Option<String>,
+    /// Written in one `<direction>` with the mark written just before it, as the file has
+    /// them (`Andante (` ♩ `= 72)` and words after it; several words in one direction).
+    pub joined: bool,
 }
 
 /// A key, a time or a clef: which of a measure's signs a hint is for.

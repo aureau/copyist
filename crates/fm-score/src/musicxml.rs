@@ -622,7 +622,10 @@ pub fn write_measure(
                         Some(g) => {
                             let mut one = String::new();
                             write_dir(&mut one, d, derived, mv, staff, number);
-                            x.push_str(&given_dir(one, g, mv, &dur));
+                            let one = given_dir(one, g, mv, &dur);
+                            if !(g.joined && join_direction(x, &one)) {
+                                x.push_str(&one);
+                            }
                         }
                     }
                 }
@@ -759,6 +762,48 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
         }
     }
     s
+}
+
+/// `one` (a direction) written into the direction `x` ends with, after its marks: its
+/// `<direction-type>`s, and its `<sound>` where that has none. False where `x` does not end
+/// with a direction or both have a sound: `one` is then written apart.
+fn join_direction(x: &mut String, one: &str) -> bool {
+    let Some(body) = x.strip_suffix("</direction>\n") else {
+        return false;
+    };
+    let start = body
+        .match_indices("<direction")
+        .map(|(i, _)| i)
+        .filter(|i| matches!(body.as_bytes().get(i + 10), Some(b' ' | b'>')))
+        .last();
+    let (Some(start), Some(first), Some(last)) = (
+        start,
+        one.find("<direction-type>"),
+        one.rfind("</direction-type>"),
+    ) else {
+        return false;
+    };
+    if one.matches("</direction>").count() != 1 || !one.trim_start().starts_with("<direction") {
+        return false;
+    }
+    let types = &one[first..last + "</direction-type>".len()];
+    let sound = one
+        .find("<sound")
+        .and_then(|s| one[s..].find("/>").map(|e| one[s..s + e + 2].to_owned()));
+    let target = &body[start..];
+    if sound.is_some() && target.contains("<sound") {
+        return false;
+    }
+    let Some(at) = target.rfind("</direction-type>") else {
+        return false;
+    };
+    let at = start + at + "</direction-type>".len();
+    let end = body.len();
+    if let Some(sound) = sound {
+        x.insert_str(end, &sound);
+    }
+    x.insert_str(at, types);
+    true
 }
 
 pub(crate) fn trim_float(v: f64) -> String {
