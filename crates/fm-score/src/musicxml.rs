@@ -665,13 +665,16 @@ pub fn write_measure(
                     // line it starts or ends)
                     let span = doc.spans.of_mark(d.id);
                     let derived = doc.derived_marks.get(&d.id).copied().unwrap_or_default();
-                    let number = span.map(|s| {
-                        let given = doc
-                            .spans
-                            .on_mark(d.id)
-                            .and_then(|id| doc.given_spans.get(&id));
-                        given.and_then(|g| g.number).unwrap_or(s.number)
-                    });
+                    let given_number = doc
+                        .spans
+                        .on_mark(d.id)
+                        .and_then(|id| doc.given_spans.get(&id))
+                        .and_then(|g| g.number);
+                    let number = match d.kind {
+                        // (a hairpin alone: the file's number, else one nothing pairs it by)
+                        DirKind::Wedge(_, 0) => given_number,
+                        _ => span.map(|s| given_number.unwrap_or(s.number)),
+                    };
                     match doc.given_marks.get(&d.id) {
                         None => write_dir(x, d, derived, mv, staff, number),
                         Some(g) => {
@@ -959,7 +962,10 @@ pub(crate) fn write_dir(
             );
         }
         DirKind::Wedge(w, k) => {
-            let k = number.unwrap_or(*k);
+            // (one alone, `\<:open` `\!:alone`, numbered apart from every pair and from each
+            // other: an open one 16, a close of none 15, so no reader pairs them)
+            let alone = if *w == "stop" { 15 } else { 16 };
+            let k = number.unwrap_or(if *k == 0 { alone } else { *k });
             let number = if k > 1 {
                 format!(" number=\"{k}\"")
             } else {

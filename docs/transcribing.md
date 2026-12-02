@@ -806,6 +806,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\dyn:dolce` `\dyn:"più f"` `\dyn:"sub."` | words printed as a dynamic (MusicXML's `<other-dynamics>`): its text, bare or in quotes; beside a dynamic in one mark, each is said (`\dyn:"più " \f`) |
 | `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
+| `\<:open` `\>:open` `\!:alone` | a hairpin drawn alone, paired with nothing: `\<:open` (and `\>:open`) a hairpin the file never closes, `\!:alone` a close that closes none; neither takes part in the staff's pairing, so `\<:open c4/2 \< d4 \!` is one open hairpin and one closed |
 | `^"dolce"` `_"cresc."` | words above, below. In any quoted text (words, a part's name, a tempo's, a mark's) `\"` is a double quote and `\n` a line break: `^"Solo\n\"cantabile\""` |
 | `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins) |
 | `\clef:bass` | a clef change in the bar |

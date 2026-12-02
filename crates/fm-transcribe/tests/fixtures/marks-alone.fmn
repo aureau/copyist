@@ -1,0 +1,14 @@
+# Marks a file draws alone, paired with nothing: a hairpin never closed, a close that closes none.
+title: Marks alone
+part P "Piano" piano
+
+key 0 major
+time 4/4
+
+bar 1
+P.1: \<:open c4/2 \< d4 \!
+P.2: c3/1
+
+bar 2
+P.1: \>:open e4/1
+P.2: \!:alone c3/1

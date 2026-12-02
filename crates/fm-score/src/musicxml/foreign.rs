@@ -3629,6 +3629,21 @@ impl Foreign {
         None
     }
 
+    /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:alone`).
+    fn wedge_alone(&mut self, id: MarkId) {
+        if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
+            let item = self.score.parts[pi].measures[bi]
+                .voices
+                .get_mut(&vk)
+                .and_then(|l| l.get_mut(ii));
+            if let Some(Item::Dir(d)) = item {
+                if let DirKind::Wedge(_, k) = &mut d.kind {
+                    *k = 0;
+                }
+            }
+        }
+    }
+
     fn remove_mark(&mut self, id: MarkId) {
         if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
             if let Some(l) = self.score.parts[pi].measures[bi].voices.get_mut(&vk) {
@@ -3675,9 +3690,14 @@ impl Foreign {
                     }
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
-                    // (a hairpin's or a line of dashes' end, from nowhere: said as the file
-                    // has it; .fmn closes only what it opened)
-                    Line::Hairpin => self.gap(pi, bi, HAIRPIN_PAIRS),
+                    // (a hairpin's end, from nowhere: a close that closes none, `\!:alone`)
+                    Line::Hairpin => {
+                        if let Anchor::Mark(id) = e.end.anchor {
+                            self.wedge_alone(id);
+                        }
+                    }
+                    // (a line of dashes' end, from nowhere: said as the file has it; .fmn
+                    // closes only what it opened)
                     Line::Dashes => self.gap(pi, bi, DASHES_ONE_END),
                 }
                 continue;
@@ -3775,13 +3795,15 @@ impl Foreign {
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
                     Line::Ottava => self.gap(pi, bi, "ottava line with one end missing"),
                     Line::Hairpin | Line::Dashes => {
-                        // (.fmn closes every hairpin and line of dashes it opens)
-                        let what = if line == Line::Hairpin {
-                            HAIRPIN_PAIRS
+                        // (a hairpin never closed is `\<:open`; .fmn closes every line of
+                        // dashes it opens)
+                        if line == Line::Hairpin {
+                            if let Anchor::Mark(id) = s.end.anchor {
+                                self.wedge_alone(id);
+                            }
                         } else {
-                            DASHES_ONE_END
-                        };
-                        self.gap(pi, bi, what);
+                            self.gap(pi, bi, DASHES_ONE_END);
+                        }
                         let given = self.span_given_of(&s, &s);
                         spans.push((s.end.when, line.kind(), s.end.anchor, None, given))
                     }
@@ -3819,8 +3841,11 @@ impl Foreign {
                 for ((staff, _), items) in &m.voices {
                     for i in items {
                         if let Item::Dir(d) = i {
-                            if let DirKind::Wedge(w, _) = d.kind {
-                                marks.push((d.at, w != "stop", *staff, d.id));
+                            // (one alone pairs with nothing)
+                            if let DirKind::Wedge(w, k) = d.kind {
+                                if k > 0 {
+                                    marks.push((d.at, w != "stop", *staff, d.id));
+                                }
                             }
                         }
                     }
@@ -3872,6 +3897,39 @@ impl Foreign {
                                 (&mut d.kind, numbers.get(&d.id))
                             {
                                 *k = *n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // (at one moment, a stop said before a start that is not its own, as the staff's
+        // marks pair: `\! \>`, the one open closed before the next opens)
+        let stop_of: BTreeMap<MarkId, MarkId> = start_of.iter().map(|(b, a)| (*a, *b)).collect();
+        for part in &mut self.score.parts {
+            for m in &mut part.measures {
+                for items in m.voices.values_mut() {
+                    let mut moved = true;
+                    while moved {
+                        moved = false;
+                        for i in 1..items.len() {
+                            let (Item::Dir(a), Item::Dir(b)) = (&items[i - 1], &items[i]) else {
+                                continue;
+                            };
+                            let (DirKind::Wedge(wa, ka), DirKind::Wedge(wb, kb)) =
+                                (&a.kind, &b.kind)
+                            else {
+                                continue;
+                            };
+                            if a.at == b.at
+                                && *wa != "stop"
+                                && *wb == "stop"
+                                && *ka > 0
+                                && *kb > 0
+                                && stop_of.get(&a.id) != Some(&b.id)
+                            {
+                                items.swap(i - 1, i);
+                                moved = true;
                             }
                         }
                     }
@@ -4906,11 +4964,69 @@ mod tests {
     }
 
     #[test]
-    fn a_hairpin_never_closed_is_a_gap() {
-        let d = "<direction placement=\"below\"><direction-type><wedge type=\"crescendo\" number=\"1\"/></direction-type></direction>";
-        let x = file(&[&format!("{d}{}", whole('C')), &whole('D')]);
-        let (_, c) = read_checked(&x);
-        assert!(c.iter().any(|r| r.3 == HAIRPIN_PAIRS), "{c:?}");
+    fn a_hairpin_never_closed_and_a_close_of_none_are_said_alone() {
+        // bar 1: a crescendo opened and opened again before its stop (the first never closed);
+        // bar 2: a diminuendo never closed; bar 3: a stop (numbered 2) with no start
+        let w = |t: &str| {
+            format!("<direction placement=\"below\"><direction-type><wedge type=\"{t}\" number=\"1\"/></direction-type></direction>")
+        };
+        let x = file(&[
+            &format!(
+                "{}{}{}{}{}",
+                w("crescendo"),
+                note('C', 4, 4, "half", ""),
+                w("crescendo"),
+                note('D', 4, 4, "half", ""),
+                w("stop")
+            ),
+            &format!("{}{}", w("diminuendo"), whole('E')),
+            &format!("{}{}", w("stop").replace("\"1\"", "\"2\""), whole('F')),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, back) = printed_again(&s);
+        assert!(
+            text.contains(r"\<:open c4/2 \< d4 \!")
+                && text.contains(r"\>:open e4/1")
+                && text.contains(r"\!:alone f4/1"),
+            "{text}"
+        );
+        // (the marks and the spans read back as read: the file's key states no mode)
+        let marks = |s: &Score| -> Vec<String> {
+            crate::said::dump(s)
+                .lines()
+                .filter(|l| l.starts_with("span") || l.contains(" mark "))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(marks(&back), marks(&s), "{text}");
+        let open = s
+            .spans
+            .iter()
+            .filter(|sp| sp.kind == SpanKind::Hairpin && sp.end.is_none())
+            .count();
+        assert_eq!(open, 2);
+    }
+
+    #[test]
+    fn a_hairpin_opened_where_another_closes_is_said_after_the_close() {
+        // the file writes the diminuendo (number 2) before the crescendo's stop, at one moment
+        let w = |t: &str, n: u8| {
+            format!("<direction placement=\"below\"><direction-type><wedge type=\"{t}\" number=\"{n}\"/></direction-type></direction>")
+        };
+        let x = file(&[&format!(
+            "{}{}{}{}{}{}",
+            w("crescendo", 1),
+            note('C', 4, 4, "half", ""),
+            w("diminuendo", 2),
+            w("stop", 1),
+            note('D', 4, 4, "half", ""),
+            w("stop", 2)
+        )]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (text, _) = printed_again(&s);
+        assert!(text.contains(r"\< c4/2 \! \> d4 \!"), "{text}");
     }
 
     #[test]

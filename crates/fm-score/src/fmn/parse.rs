@@ -1128,6 +1128,11 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 "<2" | "<3" | "<4" => DirKind::Wedge("crescendo", d.as_bytes()[1] - b'0'),
                 ">2" | ">3" | ">4" => DirKind::Wedge("diminuendo", d.as_bytes()[1] - b'0'),
                 "!2" | "!3" | "!4" => DirKind::Wedge("stop", d.as_bytes()[1] - b'0'),
+                // a hairpin that is never closed, and a close that closes none: alone, paired
+                // with nothing (a file's hairpin left open, a stop with no start)
+                "<:open" => DirKind::Wedge("crescendo", 0),
+                ">:open" => DirKind::Wedge("diminuendo", 0),
+                "!:alone" => DirKind::Wedge("stop", 0),
                 "--" => DirKind::DashesStop,
                 "ped" => DirKind::Pedal("start"),
                 "ped^" => DirKind::Pedal("change"),

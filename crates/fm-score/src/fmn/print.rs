@@ -798,7 +798,11 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
                 "diminuendo" => ">",
                 _ => "!",
             };
-            if *k > 1 {
+            if *k == 0 {
+                // (alone: a hairpin never closed, a close that closes none)
+                let alone = if sign == "!" { "alone" } else { "open" };
+                format!("\\{sign}:{alone}")
+            } else if *k > 1 {
                 format!("\\{sign}{k}")
             } else {
                 format!("\\{sign}")

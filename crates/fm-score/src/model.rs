@@ -213,7 +213,9 @@ pub struct Derived {
 pub enum DirKind {
     Dynamic(String),
     /// A hairpin opens (`crescendo`, `diminuendo`) or closes (`stop`); its number among the
-    /// hairpins open at once on its staff (1, unless written `\<2`).
+    /// hairpins open at once on its staff (1, unless written `\<2`). 0: alone, paired with
+    /// nothing: `\<:open` a hairpin never closed (its span ends nowhere), `\!:alone` a close
+    /// that closes none (a file's stop with no start).
     Wedge(&'static str, u8),
     Words {
         text: String,
@@ -682,6 +684,18 @@ impl Spans {
             kind,
             start,
             end: Some(end),
+            number: 1,
+        };
+        self.put(id, span);
+        id
+    }
+    /// A span that ends nowhere made, at the end of the order: its new name.
+    pub fn push_open(&mut self, kind: SpanKind, start: Anchor) -> SpanId {
+        let id = SpanId(self.next);
+        let span = Span {
+            kind,
+            start,
+            end: None,
             number: 1,
         };
         self.put(id, span);
