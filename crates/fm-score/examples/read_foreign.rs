@@ -10,7 +10,8 @@
 //!   for byte; said `R1 ok` or `R1 FAIL`);
 //! - `OUTDIR/anew.musicxml`: every open part-measure marked to be written anew, then written
 //!   (closed measures stay the file's bytes); `OUTDIR/anew_error.txt` if that fails;
-//! - with no measure closed, `OUTDIR/printed.fmn` (`OUTDIR/unprintable.txt` with the reason if
+//! - with no measure closed, `OUTDIR/printed.fmn` and `OUTDIR/bare.musicxml` (written anew
+//!   with every hint dropped) (`OUTDIR/unprintable.txt` with the reason if
 //!   the printer refuses);
 //! - one line on stdout: `bars N part-measures M closed-gap A closed-misread B
 //!   closed-unreadable C R1 ok|FAIL printed yes|no`.
@@ -93,6 +94,22 @@ fn run(text: &str, out: &Path) -> Result<String, String> {
     match splice::write(&s) {
         Ok(x) => w("anew.musicxml", &x)?,
         Err(e) => w("anew_error.txt", &e.to_string())?,
+    }
+    // where it is printed: written anew with no hint (what the .fmn says, and only that), for
+    // telling a difference of the printed text's that is a hint's alone
+    if printed {
+        let mut bare = s.clone();
+        bare.given.clear();
+        bare.given_marks.clear();
+        bare.given_spans.clear();
+        for p in &mut bare.parts {
+            for m in &mut p.measures {
+                m.given = None;
+            }
+        }
+        if let Ok(x) = splice::write(&bare) {
+            w("bare.musicxml", &x)?;
+        }
     }
     let pm: usize = s.parts.iter().map(|p| p.measures.len()).sum();
     Ok(format!(

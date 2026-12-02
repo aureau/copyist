@@ -31,7 +31,7 @@
 //!   numbers, note ids, accidentals the rule would not show, placements, ...).
 
 use super::*;
-use crate::model::Given;
+use crate::model::{Blank, Given};
 use crate::musicxml::{jump_xml, time_modification, trim_float, tuplet_marks};
 use crate::tables::{is_dynamic, ARTICULATIONS, DYNAMICS, ORNAMENTS, TECHNICAL};
 use std::ops::Range;
@@ -52,13 +52,14 @@ const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const ACCIDENTAL_AFTER_TIED: &str =
     "accidental left out after a courtesy one on a tied-over note (counted for the bar)";
 const ACCIDENTAL_LEFT_OUT: &str = "accidental the rules call for, left out";
-const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn strings hold neither)";
+const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
+const QUARTER_TONE: &str = "quarter-tone accidental";
+const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn holds none)";
 const HAIRPIN_PAIRS: &str =
     "hairpin .fmn pairs otherwise (one end missing, or its ends on two staves)";
 const DASHES_ONE_END: &str = "line of dashes with one end missing";
-const CURLY_APOSTROPHE: &str = "syllable with a curly apostrophe (.fmn makes it straight)";
-const EXTENDER: &str =
-    "extender line .fmn cannot say (after a hyphen, onto a syllable, over tied notes only)";
+const SYLLABLE_TIED_OVER: &str =
+    "syllable on a note reached only by ties (no lyric token reaches it)";
 const ENDING_AGAIN: &str = "ending started again with its number in the next bar";
 const INVISIBLE_BARLINE: &str = "invisible barline (bar-style none)";
 const BARLINE_FERMATA: &str = "fermata over a barline";
@@ -155,6 +156,8 @@ struct FileNote {
     stem: Option<Stem>,
     /// Each verse's `<syllabic>` as the file has it.
     syllabic: Vec<(u32, Option<&'static str>)>,
+    /// Each verse's `<extend>` as the file draws it: none, `Some("")` bare, else its type.
+    extends: Vec<(u32, Option<&'static str>)>,
 }
 
 /// A note (the first of a chord) or a hidden rest of a measure being read.
@@ -235,6 +238,8 @@ struct Foreign {
     ties: Vec<TieEnd>,
     notes_at: BTreeMap<EventId, Place>,
     ranges: BTreeMap<EventId, Vec<Range<u32>>>,
+    /// Each part's MIDI program stated or not.
+    programs: Vec<bool>,
     totals: BTreeMap<(usize, usize, (u8, u8)), Q>,
     /// What the file drew for a slur: (the seq of the note of its end, a start, the drawing).
     span_given: Vec<(usize, bool, SpanGiven)>,
@@ -287,6 +292,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         ties: Vec::new(),
         notes_at: BTreeMap::new(),
         ranges: BTreeMap::new(),
+        programs: Vec::new(),
         totals: BTreeMap::new(),
         span_given: Vec::new(),
         ottava: false,
@@ -316,6 +322,7 @@ pub(super) fn read(text: &str) -> R<Score> {
     let first = f.first_div.unwrap_or(1);
     source.set_divisions(first, std::mem::take(&mut f.into));
     source.set_events(std::mem::take(&mut f.ranges));
+    source.set_programs_stated(std::mem::take(&mut f.programs));
     let mut score = f.score;
     score.set_source(source);
     for ((pi, bi), c) in f.closed {
@@ -442,6 +449,8 @@ impl Foreign {
                             _ => None,
                         });
             }
+            self.programs
+                .push(midi.is_some_and(|m| m.program.is_some()));
             self.score.parts.push(Part {
                 id: format!("P{}", pi + 1),
                 name: sp.map(|s| s.name.clone()).unwrap_or_default(),
@@ -537,6 +546,9 @@ impl Foreign {
                     }
                     if let Some(v) = s.dynamics.as_ref().and_then(|v| v.parse::<f64>().ok()) {
                         f.sounds.push((t, SoundGiven::Dynamics(v)));
+                    }
+                    if let Some(g) = s.swing.as_ref().and_then(swing_given) {
+                        f.sounds.push((t, g));
                     }
                     if !s.instrument_changes.is_empty() {
                         self.gap(pi, bi, INSTRUMENT_CHANGE);
@@ -1107,6 +1119,10 @@ impl Foreign {
             xml::Sounding::Unpitched { step, octave } => Some((*step, 0, *octave as i8)),
             xml::Sounding::Rest { .. } => None,
         };
+        let cents = n.alter_micro.map(|m| {
+            self.gap(pi, bi, QUARTER_TONE);
+            (m - m.round()) * 100.0
+        });
         let accidental = match &n.accidental {
             None => None,
             Some(a) => {
@@ -1211,6 +1227,17 @@ impl Foreign {
             }
             // the chord's note's own marks: its fingering, string, fret, its arpeggio
             let mut arpeggiate = false;
+            let hidden_head = self
+                .score
+                .given
+                .get(&head)
+                .is_some_and(|g| g.notations_hidden);
+            if n.notations
+                .iter()
+                .any(|no| !no.items.is_empty() && (no.print_object == Some(false)) != hidden_head)
+            {
+                self.gap(pi, bi, NOTATIONS_HIDDEN);
+            }
             for no in &n.notations {
                 for item in &no.items {
                     match item {
@@ -1253,6 +1280,10 @@ impl Foreign {
                 g.naturals.push(None);
             }
             g.naturals.push(natural);
+            while g.cents.len() < k {
+                g.cents.push(None);
+            }
+            g.cents.push(cents);
             return;
         }
         let hidden = n.print_object == Some(false);
@@ -1355,16 +1386,24 @@ impl Foreign {
         let mut lines: Vec<(Line, bool, u8)> = Vec::new();
         let mut arts: Vec<String> = Vec::new();
         let mut span_given: Vec<(Line, bool, u8, SpanGiven)> = Vec::new();
+        // (marks for playback only: every notations hidden, no tuplet among them)
+        let hidden_all = n.notations.iter().all(|no| no.print_object == Some(false))
+            && n.notations
+                .iter()
+                .flat_map(|no| &no.items)
+                .all(|i| !matches!(i, Notation::Tuplet { .. }));
+        given.notations_hidden = hidden_all && !n.notations.is_empty();
         for no in &n.notations {
             // (MuseScore hides a tuplet's number and bracket by hiding its notations)
             let hidden = no.print_object == Some(false);
             if hidden
+                && !hidden_all
                 && !no
                     .items
                     .iter()
                     .all(|i| matches!(i, Notation::Tuplet { .. }))
             {
-                self.gap(pi, bi, "notations not printed");
+                self.gap(pi, bi, NOTATIONS_HIDDEN);
             }
             for item in &no.items {
                 match item {
@@ -1685,8 +1724,10 @@ impl Foreign {
                 );
                 match tm {
                     Some((a, nn)) if wa * nn as i64 == a as i64 * wn && wa > 0 => {
-                        given.time_modification = Some((a, nn));
+                        given.time_modification = Some(Some((a, nn)));
                     }
+                    // (a bracket over notes of their own length: the file writes no ratio)
+                    None if wa == wn && wa > 0 => given.time_modification = Some(None),
                     _ => self.gap(pi, bi, "tuplet ratio fmn cannot write"),
                 }
             }
@@ -1742,6 +1783,7 @@ impl Foreign {
             },
             beams: n.beams.iter().filter_map(|b| beam_mark(b.value)).collect(),
             syllabic: Vec::new(),
+            extends: Vec::new(),
             stem: match n.stem {
                 Some("up") => Some(Stem::Up),
                 Some("down") => Some(Stem::Down),
@@ -1780,15 +1822,45 @@ impl Foreign {
                 given.hidden_lyrics.push(verse);
             }
             file.syllabic.push((verse, first.syllabic));
+            file.extends
+                .push((verse, l.extend.then(|| l.extend_type.unwrap_or(""))));
             let text: Vec<String> = l
                 .syllables
                 .iter()
                 .map(|s| s.text.replace('_', LYRIC_UNDERSCORE))
                 .collect();
+            // (an apostrophe is `'`; one drawn curly, a given)
+            let mut k = 0u32;
+            let text: String = text
+                .join("_")
+                .chars()
+                .map(|c| {
+                    let drawn = match c {
+                        '\u{2019}' => Some(Apostrophe::Curly),
+                        '\u{02BC}' => Some(Apostrophe::Modifier),
+                        '\'' => None,
+                        _ => return c,
+                    };
+                    if let Some(a) = drawn {
+                        given.apostrophes.push((verse, k, a));
+                    }
+                    k += 1;
+                    '\''
+                })
+                .collect();
+            // (the spaces after it, which draw nothing: a given)
+            let kept = text.trim_end_matches(|c| Blank::of(c).is_some());
+            let text = if kept.len() < text.len() && !kept.trim().is_empty() {
+                let blanks = text[kept.len()..].chars().filter_map(Blank::of).collect();
+                given.blanks.push((verse, blanks));
+                kept.to_owned()
+            } else {
+                text
+            };
             ev.lyrics.insert(
                 verse,
                 Syllable {
-                    text: text.join("_"),
+                    text,
                     continues: matches!(first.syllabic, Some("begin" | "middle")),
                     extend: l.extend,
                     lang: first.lang.clone(),
@@ -1809,6 +1881,7 @@ impl Foreign {
         given.ids = vec![n.id.clone()];
         given.instruments = vec![n.instrument.clone()];
         given.naturals = vec![natural];
+        given.cents = vec![cents];
         given.dynamics = n.playback.dynamics.as_ref().and_then(|v| v.parse().ok());
         given.end_dynamics = n
             .playback
@@ -1977,6 +2050,9 @@ impl Foreign {
         }
         let staff = staff.clamp(1, self.score.parts[pi].staves);
         let sound = d.sound.as_ref();
+        if let Some(g) = sound.and_then(|s| s.swing.as_ref()).and_then(swing_given) {
+            f.sounds.push((t, g));
+        }
         if sound.is_some_and(|s| !s.instrument_changes.is_empty()) {
             self.gap(pi, bi, INSTRUMENT_CHANGE);
         }
@@ -2730,7 +2806,6 @@ impl Foreign {
         let breaks = |t: &str| t.contains(['\n', '\r']);
         let quoted = |t: &str| breaks(t) || t.contains('"');
         let mut found: Vec<(usize, usize)> = Vec::new();
-        let mut apostrophes: Vec<(usize, usize)> = Vec::new();
         for (pi, part) in self.score.parts.iter().enumerate() {
             for (bi, m) in part.measures.iter().enumerate() {
                 let bad = m.voices.values().flatten().any(|i| match i {
@@ -2750,16 +2825,6 @@ impl Foreign {
                 if bad {
                     found.push((pi, bi));
                 }
-                let curly = m.voices.values().flatten().any(|i| match i {
-                    Item::Note(n) => self.score.notes[*n]
-                        .lyrics
-                        .values()
-                        .any(|l| l.text.contains(['\u{2019}', '\u{02BC}'])),
-                    Item::Dir(_) => false,
-                });
-                if curly {
-                    apostrophes.push((pi, bi));
-                }
             }
         }
         for (bi, frame) in self.score.bars.iter().enumerate().skip(1) {
@@ -2770,14 +2835,34 @@ impl Foreign {
         for (pi, bi) in found {
             self.gap(pi, bi, TEXT_UNSAYABLE);
         }
-        for (pi, bi) in apostrophes {
-            self.gap(pi, bi, CURLY_APOSTROPHE);
+        // the header's: no measure to close
+        let mut header: Vec<String> = Vec::new();
+        for p in &self.score.parts {
+            if quoted(&p.name) {
+                header.push(format!("part {}'s name: {TEXT_UNSAYABLE}", p.id));
+            }
         }
+        for (k, v) in &self.score.meta {
+            if breaks(v) {
+                header.push(format!("{k}: {TEXT_UNSAYABLE}"));
+            }
+        }
+        if self.score.tempo.as_ref().is_some_and(|t| quoted(&t.0)) {
+            header.push(format!("the first tempo: {TEXT_UNSAYABLE}"));
+        }
+        for d in &self.score.drums {
+            if quoted(&d.3) {
+                header.push(format!("drum {}: {TEXT_UNSAYABLE}", d.3.escape_debug()));
+            }
+        }
+        self.score.header_gaps = header;
     }
 
-    /// The measures with a syllable whose extender line `.fmn` cannot say: `.fmn` draws one
-    /// where the voice's next sung note of the verse has no syllable (`_`), after a syllable
-    /// that does not go on with a hyphen.
+    /// The extender lines: a syllable is held (`Syllable::extend`) where `.fmn` can say it is (the
+    /// voice's next sung note has no syllable of the verse, and the syllable does not go on with
+    /// a hyphen); where the file draws its `<extend>` otherwise (over tied notes only, onto the
+    /// next syllable, after a hyphen, with a type), that drawing is a given. A syllable on a
+    /// note no lyric token reaches (every pitch tied into) is a gap.
     fn extenders(&mut self) {
         const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held];
         let score = &self.score;
@@ -2793,17 +2878,18 @@ impl Foreign {
                 }
         };
         let mut found: Vec<(usize, usize)> = Vec::new();
+        // (note, verse, held as .fmn says it, the file's drawing)
+        let mut held: Vec<(EventId, u32, bool, Option<&'static str>)> = Vec::new();
         for (pi, part) in score.parts.iter().enumerate() {
-            // (each voice's sung notes in order, with their bars)
-            let mut lines: BTreeMap<(u8, u8), Vec<(usize, EventId)>> = BTreeMap::new();
+            // (each voice's sung notes in order)
+            let mut lines: BTreeMap<(u8, u8), Vec<EventId>> = BTreeMap::new();
             for (bi, m) in part.measures.iter().enumerate() {
                 for (vk, items) in &m.voices {
                     for i in items {
                         if let Item::Note(n) = i {
                             if sung(*n) {
-                                lines.entry(*vk).or_default().push((bi, *n));
+                                lines.entry(*vk).or_default().push(*n);
                             } else if !score.notes[*n].lyrics.is_empty() {
-                                // (a syllable on a note no lyric token reaches)
                                 found.push((pi, bi));
                             }
                         }
@@ -2811,23 +2897,33 @@ impl Foreign {
                 }
             }
             for notes in lines.values() {
-                for (j, &(bi, n)) in notes.iter().enumerate() {
+                for (j, &n) in notes.iter().enumerate() {
                     for (verse, syl) in &score.notes[n].lyrics {
-                        if !syl.extend {
-                            continue;
-                        }
                         let next_free = notes
                             .get(j + 1)
-                            .is_some_and(|&(_, m)| !score.notes[m].lyrics.contains_key(verse));
-                        if syl.continues || !next_free {
-                            found.push((pi, bi));
-                        }
+                            .is_some_and(|&m| !score.notes[m].lyrics.contains_key(verse));
+                        let say = syl.extend && !syl.continues && next_free;
+                        let drawn = self
+                            .files
+                            .get(&n)
+                            .and_then(|f| f.extends.iter().find(|x| x.0 == *verse))
+                            .and_then(|x| x.1);
+                        held.push((n, *verse, say, drawn));
                     }
                 }
             }
         }
+        for (n, verse, say, drawn) in held {
+            if let Some(l) = self.score.notes[n].lyrics.get_mut(&verse) {
+                l.extend = say;
+            }
+            if drawn != say.then_some("") {
+                let g = self.score.given.entry(n).or_default();
+                g.extends.push((verse, drawn));
+            }
+        }
         for (pi, bi) in found {
-            self.gap(pi, bi, EXTENDER);
+            self.gap(pi, bi, SYLLABLE_TIED_OVER);
         }
     }
 
@@ -3394,10 +3490,34 @@ impl Foreign {
                 && g.grace.is_none()
                 && !g.grace_cue
                 && g.time_modification.is_none()
-                && g.syllabic.is_empty())
+                && g.syllabic.is_empty()
+                && g.apostrophes.is_empty()
+                && g.extends.is_empty()
+                && g.cents.iter().all(Option::is_none)
+                && g.blanks.is_empty()
+                && !g.notations_hidden)
         });
         Ok(())
     }
+}
+
+/// A `<swing>` as the player reads it: straight, or `first`:`second` of eighths or 16ths;
+/// `None` when it gives neither.
+fn swing_given(w: &crate::musicxml::xml::Swing) -> Option<SoundGiven> {
+    use crate::model::{Swing, SwingUnit};
+    if w.straight {
+        return Some(SoundGiven::Swing(None));
+    }
+    let (first, second) = (w.first?, w.second?);
+    let unit = match w.kind {
+        Some("16th") => SwingUnit::Sixteenth,
+        _ => SwingUnit::Eighth,
+    };
+    Some(SoundGiven::Swing(Some(Swing {
+        first,
+        second,
+        unit,
+    })))
 }
 
 #[cfg(test)]
@@ -3505,16 +3625,19 @@ mod tests {
     }
 
     #[test]
-    fn a_curly_apostrophe_in_a_syllable_is_a_gap() {
-        let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>e\u{2019}er</text></lyric>";
+    fn a_curly_apostrophe_in_a_syllable_is_a_straight_one_drawn_curly() {
+        let ly =
+            "<lyric number=\"1\"><syllabic>single</syllabic><text>e\u{2019}er o'er</text></lyric>";
         let x = file(&[&note('C', 4, 8, "whole", ly)]);
-        let (_, c) = read_checked(&x);
-        assert_eq!(c[0].3, CURLY_APOSTROPHE);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.notes[0].lyrics[&1].text, "e'er o'er");
+        assert_eq!(s.given[&0].apostrophes, vec![(1, 0, Apostrophe::Curly)]);
     }
 
     #[test]
-    fn an_extender_over_tied_notes_only_is_a_gap() {
-        let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>Ah</text><extend/></lyric>";
+    fn an_extender_over_tied_notes_only_is_drawn_as_given() {
+        let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>Ah</text><extend type=\"start\"/></lyric>";
         let tie = format!("<tie type=\"start\"/>{ly}<notations><tied type=\"start\"/></notations>");
         let a = note('C', 4, 8, "whole", &tie);
         let stop = "<tie type=\"stop\"/><notations><tied type=\"stop\"/></notations>";
@@ -3524,8 +3647,32 @@ mod tests {
             note('C', 4, 4, "half", stop),
             note('D', 4, 4, "half", so)
         );
+        let (s, c) = read_checked(&file(&[&a, &b]));
+        assert!(c.is_empty(), "{c:?}");
+        // (.fmn says it is not held: no sung note follows with no syllable)
+        assert!(!s.notes[0].lyrics[&1].extend);
+        assert_eq!(s.given[&0].extends, vec![(1, Some("start"))]);
+    }
+
+    #[test]
+    fn a_syllable_on_a_note_reached_only_by_a_tie_is_a_gap() {
+        let a = note(
+            'C',
+            4,
+            8,
+            "whole",
+            "<tie type=\"start\"/><notations><tied type=\"start\"/></notations>",
+        );
+        let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>so</text></lyric>";
+        let b = note(
+            'C',
+            4,
+            8,
+            "whole",
+            &format!("<tie type=\"stop\"/><notations><tied type=\"stop\"/></notations>{ly}"),
+        );
         let (_, c) = read_checked(&file(&[&a, &b]));
-        assert!(c.iter().any(|r| r.3 == EXTENDER), "{c:?}");
+        assert_eq!(c[0].3, SYLLABLE_TIED_OVER);
     }
 
     #[test]
@@ -3620,5 +3767,148 @@ mod tests {
         let r = s.source().unwrap().event_ranges(0);
         assert_eq!(r.len(), 2);
         assert!(x[r[1].start as usize..r[1].end as usize].contains("<chord/>"));
+    }
+
+    #[test]
+    fn each_note_element_is_traced_to_its_note_and_pitch() {
+        let chord = whole('E').replace("<note>", "<note><chord/>");
+        let rest = "<note><rest/><duration>8</duration><voice>1</voice><type>whole</type></note>";
+        let x = file(&[&format!("{}{chord}", whole('C')), rest]);
+        let s = read(&x).unwrap();
+        let src = s.source().unwrap();
+        assert_eq!(src.note_trace(0), vec![Some((0, 0)), Some((0, 1)), None]);
+        assert!(src.note_trace(1).is_empty());
+    }
+
+    #[test]
+    fn a_swing_carries_its_ratio_and_unit() {
+        use crate::model::{Swing, SwingUnit};
+        let dir = "<direction><direction-type><words>Swing</words></direction-type><sound><swing><first>2</first><second>1</second><swing-type>16th</swing-type></swing></sound></direction>";
+        let s = read(&file(&[&format!("{dir}{}", whole('C'))])).unwrap();
+        let swing = Swing {
+            first: 2,
+            second: 1,
+            unit: SwingUnit::Sixteenth,
+        };
+        assert!(s.parts[0].measures[0]
+            .given
+            .as_ref()
+            .unwrap()
+            .sounds
+            .iter()
+            .any(|(_, g)| *g == SoundGiven::Swing(Some(swing))));
+    }
+
+    #[test]
+    fn whether_the_midi_program_was_stated_is_known() {
+        let x = file(&[&whole('C')]);
+        assert!(!read(&x).unwrap().source().unwrap().program_stated(0));
+        let stated = x.replace(
+            "<part-name>Part 1</part-name>",
+            "<part-name>Part 1</part-name><midi-instrument id=\"P1-I1\"><midi-program>41</midi-program></midi-instrument>",
+        );
+        let s = read(&stated).unwrap();
+        assert!(s.source().unwrap().program_stated(0));
+        assert_eq!(s.parts[0].program, 41);
+    }
+
+    #[test]
+    fn a_quarter_tone_is_its_nearest_semitone_its_cents_given_and_a_gap() {
+        let x = file(&[&whole('C').replace("<octave>", "<alter>0.5</alter><octave>")]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.iter().any(|c| c.3 == QUARTER_TONE), "{closed:?}");
+        let Kind::Pitches(ps) = &s.notes[0].kind else {
+            panic!("not a note")
+        };
+        assert_eq!(ps[0].alter, 1);
+        assert_eq!(s.given[&0].cents, vec![Some(-50.0)]);
+    }
+
+    #[test]
+    fn a_syllable_ending_in_a_space_keeps_the_space_as_given() {
+        let lyric = "<lyric number=\"1\"><syllabic>single</syllabic><text>la\u{a0} </text></lyric>";
+        let x = file(&[&note('C', 4, 8, "whole", lyric)]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.notes[0].lyrics[&1].text, "la");
+        assert_eq!(
+            s.given[&0].blanks,
+            vec![(1, vec![Blank::NoBreak, Blank::Space])]
+        );
+        let back = crate::musicxml::write(&s).unwrap();
+        assert!(back.contains("<text>la\u{a0} </text>"), "{back}");
+    }
+
+    #[test]
+    fn a_part_name_with_a_line_break_is_a_header_gap_the_printer_refuses() {
+        let x = file(&[&whole('C')]).replace("Part 1</part-name>", "Part&#10;1</part-name>");
+        let s = read(&x).unwrap();
+        assert_eq!(s.header_gaps().len(), 1);
+        assert!(s.header_gaps()[0].starts_with("part P1's name"));
+        let Err(e) = crate::fmn::print(&s) else {
+            panic!("printed")
+        };
+        assert!(format!("{e}").contains("header gap"), "{e}");
+    }
+
+    #[test]
+    fn a_rhythm_slash_keeps_its_head_and_its_stem() {
+        let slash = |stem: &str| {
+            note('B', 4, 2, "quarter", "").replace(
+                "<type>quarter</type>",
+                &format!("<type>quarter</type><stem>{stem}</stem><notehead>slash</notehead>"),
+            )
+        };
+        let m = [slash("none"), slash("none"), slash("up"), slash("up")].concat();
+        let x = file(&[&m]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert!((0..4).all(|i| s.notes[i].notehead == Some("slash")));
+        assert_eq!(s.given[&0].stem, Some(Stem::None));
+        let back = crate::musicxml::write(&s).unwrap();
+        assert_eq!(
+            back.matches("<stem>none</stem><notehead>slash</notehead>")
+                .count(),
+            2,
+            "{back}"
+        );
+        assert_eq!(
+            back.matches("<stem>up</stem><notehead>slash</notehead>")
+                .count(),
+            2,
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn marks_for_playback_only_are_drawn_hidden_as_given() {
+        let hidden =
+            "<notations print-object=\"no\"><articulations><staccato/></articulations></notations>";
+        let x = file(&[&note('C', 4, 8, "whole", hidden)]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert!(s.notes[0].articulations.iter().any(|a| a == "staccato"));
+        assert!(s.given[&0].notations_hidden);
+        let back = crate::musicxml::write(&s).unwrap();
+        assert!(
+            back.contains("<notations print-object=\"no\"><articulations><staccato/>"),
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn a_bracket_over_notes_of_their_own_length_writes_no_ratio_as_given() {
+        let start = "<notations><tuplet type=\"start\"><tuplet-actual><tuplet-number>1</tuplet-number></tuplet-actual><tuplet-normal><tuplet-number>1</tuplet-number></tuplet-normal></tuplet></notations>";
+        let stop = "<notations><tuplet type=\"stop\"/></notations>";
+        let m = [
+            note('C', 4, 4, "half", start),
+            note('D', 4, 4, "half", stop),
+        ]
+        .concat();
+        let (s, closed) = read_checked(&file(&[&m]));
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.given[&0].time_modification, Some(None));
+        let back = crate::musicxml::write(&s).unwrap();
+        assert!(!back.contains("<time-modification>"), "{back}");
     }
 }
