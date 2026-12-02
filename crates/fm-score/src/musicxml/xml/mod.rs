@@ -19,6 +19,12 @@ use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
 
+mod layout;
+mod lenient;
+
+pub use layout::{LAYOUT_ATTRIBUTES, LAYOUT_ELEMENTS};
+pub use lenient::read_lenient;
+
 /// Something in the file the reader has no field for, or a value it cannot take: where it is
 /// and what it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +49,23 @@ impl fmt::Display for Unread {
 
 impl std::error::Error for Unread {}
 
+/// Something the lenient reading ([`read_lenient`]) found in the file and has no field for, or
+/// a value it could not take: recorded where it is, never passed over unseen. (The strict
+/// [`read`] refuses the file at the first of these instead.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gap {
+    /// What it is, for a person and for counting: `element slide`, `attribute foo of bar`,
+    /// `value "x" of type`, `text "..."`, `no <duration>`.
+    pub what: String,
+    /// Where, in the same form as [`Unread::path`].
+    pub path: String,
+    /// The measure item (index into [`XMeasure::items`]) it is in or on, when it is in one.
+    pub item: Option<usize>,
+    /// The item's core could not be read (a note with no usable duration or pitch, a backup
+    /// with no duration): the measure's timeline cannot be trusted.
+    pub fatal: bool,
+}
+
 /// A byte range in the text read.
 pub type Span = Range<u32>;
 
@@ -60,6 +83,8 @@ pub struct Header {
     pub version: Option<String>,
     /// `<work><work-title>`.
     pub work_title: Option<String>,
+    /// `<work><work-number>`.
+    pub work_number: Option<String>,
     pub movement_number: Option<String>,
     pub movement_title: Option<String>,
     pub identification: Option<Identification>,
@@ -68,6 +93,9 @@ pub struct Header {
     /// The names of the header's elements no field takes, in order (`defaults`): passed over,
     /// since the header is written back as its bytes.
     pub foreign: Vec<String>,
+    /// What the lenient reading found in the header and has no field for (these close no
+    /// measure).
+    pub gaps: Vec<Gap>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,10 +104,14 @@ pub struct Identification {
     pub rights: Vec<String>,
     pub encoding: Option<Encoding>,
     pub source: Option<String>,
+    /// `<relation>`s, as written.
+    pub relations: Vec<String>,
+    /// `<miscellaneous-field name>`: (name, text).
+    pub miscellaneous: Vec<(String, String)>,
 }
 
 /// `<creator type>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Creator {
     pub kind: Option<String>,
     pub text: String,
@@ -91,24 +123,29 @@ pub struct Encoding {
     pub date: Vec<String>,
     pub encoder: Vec<String>,
     pub supports: Vec<Supports>,
+    /// `<encoding-description>`s.
+    pub descriptions: Vec<String>,
 }
 
 /// `<supports element type>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Supports {
     pub element: String,
     pub yes: bool,
+    /// `attribute` and `value`: the element's attribute (and its value) that is supported.
+    pub attribute: Option<String>,
+    pub value: Option<String>,
 }
 
 /// `<credit page>`: its types, then its words.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Credit {
     pub page: Option<u32>,
     pub types: Vec<String>,
     pub words: Vec<CreditWords>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CreditWords {
     pub justify: Option<String>,
     pub valign: Option<String>,
@@ -117,28 +154,55 @@ pub struct CreditWords {
 }
 
 /// A `<score-part>` of the part list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScorePart {
     pub id: String,
     pub name: String,
+    /// `<part-abbreviation>`.
+    pub abbreviation: Option<String>,
     pub instruments: Vec<ScoreInstrument>,
     pub midi: Vec<MidiInstrument>,
+    /// `<midi-device>`s (given: playback).
+    pub midi_devices: Vec<MidiDevice>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScoreInstrument {
     pub id: String,
     pub name: String,
     pub sound: Option<String>,
+    /// `<instrument-abbreviation>`.
+    pub abbreviation: Option<String>,
+    /// `<solo/>`.
+    pub solo: bool,
+    /// `<ensemble>`: its size as written (empty for an ensemble of no stated size).
+    pub ensemble: Option<String>,
+    /// `<virtual-instrument>`: (`virtual-library`, `virtual-name`) (given: playback).
+    pub virtual_instrument: Option<(Option<String>, Option<String>)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MidiInstrument {
     pub id: String,
     pub channel: Option<u32>,
     pub program: Option<u32>,
     /// As the file counts it, from 1.
     pub unpitched: Option<u32>,
+    /// The rest is given (playback): `<midi-name>`, `<midi-bank>`, `<volume>`, `<pan>`,
+    /// `<elevation>`, as written.
+    pub name: Option<String>,
+    pub bank: Option<String>,
+    pub volume: Option<String>,
+    pub pan: Option<String>,
+    pub elevation: Option<String>,
+}
+
+/// `<midi-device id port>` (given: playback).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MidiDevice {
+    pub id: Option<String>,
+    pub port: Option<String>,
+    pub text: String,
 }
 
 /// A `<part>`.
@@ -151,13 +215,17 @@ pub struct XPart {
 }
 
 /// A `<measure>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct XMeasure {
     /// From `<measure` to `</measure>` (the source layer's piece adds the line around it).
     pub range: Span,
     pub number: String,
     pub implicit: Option<bool>,
+    /// `text`: the number as printed, where it is not the number (given).
+    pub text: Option<String>,
     pub items: Vec<Item>,
+    /// What the lenient reading found in the measure and has no field for.
+    pub gaps: Vec<Gap>,
 }
 
 /// One of a measure's children, with its bytes.
@@ -179,6 +247,14 @@ pub enum What {
     Direction(Box<Direction>),
     Harmony(Box<Harmony>),
     FiguredBass(FiguredBass),
+    /// A `<sound>` of its own, outside a direction.
+    Sound(Box<Sound>),
+    Listening(Listening),
+    Grouping(Grouping),
+    Link(Link),
+    Bookmark(Bookmark),
+    /// An element the lenient reading has no field for (its name), recorded as a gap too.
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -187,16 +263,35 @@ pub struct Print {
     pub new_system: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Barline {
     /// `left`, `right` or `middle`.
     pub location: Option<&'static str>,
     pub style: Option<&'static str>,
     pub ending: Option<Ending>,
     pub repeat: Option<Repeat>,
+    /// `<fermata>`s over the barline.
+    pub fermatas: Vec<Fermata>,
+    /// A `<segno>` or `<coda>` sign on the barline.
+    pub segno: Option<Sign>,
+    pub coda: Option<Sign>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// A `<fermata type>` of a barline, and its shape (`angled`; empty for the plain one).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fermata {
+    pub kind: Option<&'static str>,
+    pub shape: String,
+}
+
+/// A `<segno>` or `<coda>` sign: its `id` and its SMuFL glyph where another than the plain one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sign {
+    pub id: Option<String>,
+    pub smufl: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ending {
     /// As written: `1`, `1, 2`.
     pub number: String,
@@ -204,13 +299,19 @@ pub struct Ending {
     pub kind: &'static str,
     /// What is printed (`1.`); empty where none is.
     pub text: String,
+    /// `print-object` (given: a hidden ending bracket).
+    pub print_object: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Repeat {
     /// `forward` or `backward`.
     pub direction: &'static str,
     pub times: Option<u32>,
+    /// `winged`: `none`, `straight`, `curved`, `double-straight`, `double-curved`.
+    pub winged: Option<&'static str>,
+    /// `after-jump` (given: playback).
+    pub after_jump: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -219,48 +320,81 @@ pub struct Attributes {
     pub keys: Vec<Key>,
     pub times: Vec<Time>,
     pub staves: Option<u8>,
+    /// `<part-symbol>` (given: how a part's staves are joined).
+    pub part_symbol: Option<PartSymbol>,
+    /// `<instruments>`: how many instruments the part has.
+    pub instruments: Option<u32>,
     pub clefs: Vec<Clef>,
     pub staff_details: Vec<StaffDetails>,
     pub transposes: Vec<Transpose>,
 }
 
+/// `<part-symbol top-staff bottom-staff>`: `brace`, `bracket`, `line`, `square`, `none`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartSymbol {
+    pub value: &'static str,
+    pub top_staff: Option<u8>,
+    pub bottom_staff: Option<u8>,
+}
+
 /// `<key number>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Key {
     pub number: Option<u8>,
     pub fifths: i32,
     pub mode: Option<String>,
+    /// `<cancel location>`: the fifths of the key cancelled, and where its naturals stand
+    /// (given).
+    pub cancel: Option<(i32, Option<&'static str>)>,
+    /// `print-object` (given: a hidden key signature).
+    pub print_object: Option<bool>,
 }
 
 /// `<time number symbol>`: its beats and beat types as written (`3+2` over `8`), several
 /// where a time is a sum of times, or no time at all.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Time {
     pub number: Option<u8>,
     pub symbol: Option<&'static str>,
     pub signatures: Vec<(String, String)>,
     pub senza_misura: bool,
+    /// `separator` (given): `none`, `horizontal`, `diagonal`, `vertical`, `adjacent`.
+    pub separator: Option<&'static str>,
+    /// `print-object` (given: a hidden time signature).
+    pub print_object: Option<bool>,
 }
 
 /// `<clef number>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clef {
     pub number: Option<u8>,
     pub sign: String,
     pub line: Option<u8>,
     pub octave_change: Option<i32>,
+    /// `after-barline`: a clef change at a bar's start drawn after its barline.
+    pub after_barline: Option<bool>,
+    /// `additional`: a clef said again beside another.
+    pub additional: Option<bool>,
+    /// `print-object` (given: a hidden clef).
+    pub print_object: Option<bool>,
 }
 
 /// `<staff-details number>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StaffDetails {
     pub number: Option<u8>,
+    /// `<staff-type>`: `ossia`, `editorial`, `cue`, `alternate`, `regular`.
+    pub staff_type: Option<&'static str>,
     pub lines: Option<u8>,
     pub tunings: Vec<Tuning>,
+    /// `<capo>`.
+    pub capo: Option<u32>,
+    /// `show-frets` (given): `numbers` or `letters`.
+    pub show_frets: Option<&'static str>,
 }
 
 /// `<staff-tuning line>`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tuning {
     pub line: Option<u8>,
     pub step: String,
@@ -268,14 +402,18 @@ pub struct Tuning {
     pub octave: i32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transpose {
+    /// `number`: the staff it is for.
+    pub number: Option<u8>,
     pub diatonic: Option<i32>,
     pub chromatic: i32,
     pub octave_change: Option<i32>,
+    /// `<double/>`: played an octave below as well.
+    pub double: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Forward {
     pub duration: i64,
     pub voice: Option<String>,
@@ -306,6 +444,47 @@ pub struct Note {
     pub beams: Vec<Beam>,
     pub notations: Vec<Notations>,
     pub lyrics: Vec<Lyric>,
+    /// The note's `id` (given).
+    pub id: Option<String>,
+    /// The first `<dot placement>` (given).
+    pub dot_placement: Option<&'static str>,
+    /// `print-dot` and `print-lyric` (given).
+    pub print_dot: Option<bool>,
+    pub print_lyric: Option<bool>,
+    /// How it is played (given), as written: `dynamics`, `end-dynamics`, `attack`, `release`,
+    /// `pizzicato`, `time-only`, `<play>`.
+    pub playback: Playback,
+}
+
+/// A note's playback attributes and `<play>` (given), as written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Playback {
+    pub dynamics: Option<String>,
+    pub end_dynamics: Option<String>,
+    pub attack: Option<String>,
+    pub release: Option<String>,
+    pub pizzicato: Option<bool>,
+    pub time_only: Option<String>,
+    pub play: Option<Play>,
+}
+
+/// `<play id>`: how something is to be played (given).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Play {
+    pub id: Option<String>,
+    pub items: Vec<PlayItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayItem {
+    Ipa(String),
+    Mute(String),
+    SemiPitched(String),
+    /// `<other-play type>`.
+    Other {
+        kind: Option<String>,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -313,6 +492,9 @@ pub struct Grace {
     pub slash: Option<bool>,
     /// A percentage, as written.
     pub steal_time_previous: Option<String>,
+    pub steal_time_following: Option<String>,
+    /// `make-time`, in divisions as written.
+    pub make_time: Option<String>,
 }
 
 /// What a note is: a pitch, a place on a percussion staff, or a rest.
@@ -329,52 +511,75 @@ pub enum Sounding {
     },
     Rest {
         measure: Option<bool>,
+        /// `<display-step>` and `<display-octave>`: the height it is drawn at (given).
+        display: Option<(char, i32)>,
     },
 }
 
 impl Default for Sounding {
     fn default() -> Self {
-        Sounding::Rest { measure: None }
+        Sounding::Rest {
+            measure: None,
+            display: None,
+        }
     }
 }
 
 /// `<type size>`: `quarter`, `16th`, `breve`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NoteType {
     pub value: &'static str,
     pub size: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Accidental {
     pub value: &'static str,
     pub parentheses: Option<bool>,
     pub bracket: Option<bool>,
+    /// `cautionary` and `editorial` (given).
+    pub cautionary: Option<bool>,
+    pub editorial: Option<bool>,
+    /// `smufl`: the glyph of an `other-accidental`, or another than the plain one.
+    pub smufl: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TimeModification {
     pub actual: u32,
     pub normal: u32,
+    /// `<normal-type>` and its `<normal-dot>`s.
+    pub normal_type: Option<&'static str>,
+    pub normal_dots: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notehead {
     pub value: String,
     pub filled: Option<bool>,
+    /// `parentheses`: the head drawn in parentheses.
+    pub parentheses: Option<bool>,
+    /// `smufl`: the glyph of an `other` head, or another than the plain one.
+    pub smufl: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Beam {
     pub number: Option<u8>,
     /// `begin`, `continue`, `end`, `forward hook`, `backward hook`.
     pub value: &'static str,
+    /// `fan` (given: a feathered beam): `accel`, `rit`, `none`.
+    pub fan: Option<&'static str>,
+    /// `repeater` (given).
+    pub repeater: Option<bool>,
 }
 
 /// One `<notations>`: its marks in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notations {
     pub items: Vec<Notation>,
+    /// `print-object` (given: a tuplet's number and bracket hidden).
+    pub print_object: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -382,10 +587,18 @@ pub enum Notation {
     Tied {
         kind: &'static str,
         number: Option<u8>,
+        /// `line-type`: `solid`, `dashed`, `dotted`, `wavy`.
+        line_type: Option<&'static str>,
+        /// `placement` and `orientation` (given).
+        placement: Option<&'static str>,
+        orientation: Option<&'static str>,
     },
     Slur {
         kind: &'static str,
         number: Option<u8>,
+        line_type: Option<&'static str>,
+        placement: Option<&'static str>,
+        orientation: Option<&'static str>,
     },
     /// The numbers of its `<tuplet-actual>` and `<tuplet-normal>` where they are written.
     Tuplet {
@@ -394,6 +607,16 @@ pub enum Notation {
         bracket: Option<bool>,
         actual: Option<u32>,
         normal: Option<u32>,
+        /// The note value and dots of its `<tuplet-actual>` and `<tuplet-normal>`
+        /// (`<tuplet-type>`, `<tuplet-dot>`), where written.
+        actual_type: Option<(&'static str, u32)>,
+        normal_type: Option<(&'static str, u32)>,
+        /// `show-number`, `show-type` (`actual`, `both`, `none`), `line-shape`, `placement`
+        /// (given).
+        show_number: Option<&'static str>,
+        show_type: Option<&'static str>,
+        line_shape: Option<&'static str>,
+        placement: Option<&'static str>,
     },
     Glissando {
         kind: &'static str,
@@ -401,22 +624,76 @@ pub enum Notation {
         line_type: Option<&'static str>,
         text: String,
     },
+    /// `<slide>`: a portamento line.
+    Slide {
+        kind: &'static str,
+        number: Option<u8>,
+        line_type: Option<&'static str>,
+        text: String,
+    },
     Ornaments(Vec<Ornament>),
     Technical(Vec<Technical>),
-    /// The elements' names, in order (`staccato`, `breath-mark`).
-    Articulations(Vec<&'static str>),
+    /// The marks in order (`staccato`, `breath-mark`).
+    Articulations(Vec<Mark>),
+    /// A `<dynamics>` among a note's notations.
+    Dynamics(Vec<Dynamic>),
     /// `<fermata type>` and its shape (`angled`; empty for the plain one).
     Fermata {
         kind: Option<&'static str>,
         shape: String,
     },
-    Arpeggiate,
+    /// `<arpeggiate number direction>`: `direction` is `up` or `down` (an arrow).
+    Arpeggiate {
+        number: Option<u8>,
+        direction: Option<&'static str>,
+    },
+    /// `<non-arpeggiate type number>`: the bracket's `top` or `bottom`.
+    NonArpeggiate {
+        kind: &'static str,
+        number: Option<u8>,
+    },
+    /// An `<accidental-mark>` of the notations themselves (outside `<ornaments>`).
+    AccidentalMark(AccidentalMark),
+    /// `<other-notation type number smufl>` and its text.
+    OtherNotation {
+        kind: &'static str,
+        number: Option<u8>,
+        smufl: Option<String>,
+        text: String,
+    },
+}
+
+/// A mark by its element's name (an articulation, an ornament, a technical mark), with what
+/// the element says besides.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mark {
+    /// The element's name: `staccato`, `trill-mark`, `up-bow`, `other-articulation`.
+    pub name: &'static str,
+    /// `placement` (given).
+    pub placement: Option<&'static str>,
+    /// `type`: a strong accent's `up` or `down` (given).
+    pub kind: Option<&'static str>,
+    /// The element's text: a breath mark's or caesura's shape (given), an `other-*` mark's
+    /// text; empty where none.
+    pub text: String,
+    /// `smufl`: the glyph, where named.
+    pub smufl: Option<String>,
+}
+
+impl Mark {
+    /// A mark of nothing but its name.
+    pub fn named(name: &'static str) -> Mark {
+        Mark {
+            name,
+            ..Mark::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ornament {
-    /// An empty element by its name: `trill-mark`, `turn`, `mordent`.
-    Mark(&'static str),
+    /// An element by its name: `trill-mark`, `turn`, `mordent`, `other-ornament`.
+    Mark(Mark),
     Tremolo {
         kind: Option<&'static str>,
         marks: u8,
@@ -425,17 +702,35 @@ pub enum Ornament {
         kind: &'static str,
         number: Option<u8>,
     },
-    AccidentalMark {
-        placement: Option<&'static str>,
-        value: &'static str,
-    },
+    AccidentalMark(AccidentalMark),
+}
+
+/// `<accidental-mark>`: an accidental over or under a mark.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccidentalMark {
+    pub placement: Option<&'static str>,
+    pub value: &'static str,
+    pub parentheses: Option<bool>,
+    pub bracket: Option<bool>,
+    /// `cautionary` and `editorial` (given).
+    pub cautionary: Option<bool>,
+    pub editorial: Option<bool>,
+    /// `smufl`: the glyph of an `other-accidental`.
+    pub smufl: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Technical {
-    /// An empty element by its name: `up-bow`, `open-string`.
-    Mark(&'static str),
-    Fingering(String),
+    /// An element by its name: `up-bow`, `open-string`.
+    Mark(Mark),
+    Fingering {
+        text: String,
+        /// `substitution`, `alternate` (given: drawn in parentheses or after a dash).
+        substitution: Option<bool>,
+        alternate: Option<bool>,
+        /// `placement` (given).
+        placement: Option<&'static str>,
+    },
     /// `<harmonic>`: `natural` or `artificial`, then which of the chord's pitches the note is
     /// (`base-pitch`, `touching-pitch`, `sounding-pitch`), where written.
     Harmonic {
@@ -444,18 +739,45 @@ pub enum Technical {
     },
     String(u32),
     Fret(u32),
+    /// A mark with a text: `pluck`, `tap`, `handbell`, `other-technical` (the text as written).
+    Text {
+        name: &'static str,
+        text: String,
+        smufl: Option<String>,
+    },
+    /// `<hammer-on>` or `<pull-off>`: (name, type, number, text).
+    Legato {
+        name: &'static str,
+        kind: &'static str,
+        number: Option<u8>,
+        text: String,
+    },
 }
 
 /// `<lyric number>`: its syllables (more than one where `<elision>` joins them) and its
 /// extender.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lyric {
     pub number: Option<String>,
     pub syllables: Vec<Syllable>,
     pub extend: bool,
+    /// `name`: the verse's name (`chorus`).
+    pub name: Option<String>,
+    /// `<extend type>`: `start`, `stop`, `continue`.
+    pub extend_type: Option<&'static str>,
+    /// `<laughing/>`, `<humming/>`, `<end-line/>`, `<end-paragraph/>`.
+    pub laughing: bool,
+    pub humming: bool,
+    pub end_line: bool,
+    pub end_paragraph: bool,
+    /// `xml:lang` on the lyric.
+    pub lang: Option<String>,
+    /// `placement` and `print-object` (given: a hidden lyric).
+    pub placement: Option<&'static str>,
+    pub print_object: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Syllable {
     /// The `<elision>` before it (none before the first).
     pub elision: Option<String>,
@@ -475,6 +797,12 @@ pub struct Direction {
     pub voice: Option<String>,
     pub staff: Option<u8>,
     pub sound: Option<Sound>,
+    /// `directive` (given: drawn as a tempo is, at the system's start).
+    pub directive: Option<bool>,
+    /// The `<offset sound>`: whether the offset moves the playing too (given).
+    pub offset_sound: Option<bool>,
+    /// `<listening>` in the direction.
+    pub listening: Option<Listening>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -483,6 +811,9 @@ pub enum DirMark {
     Wedge {
         kind: &'static str,
         number: Option<u8>,
+        /// `niente`: a hairpin from or to nothing.
+        niente: Option<bool>,
+        line_type: Option<&'static str>,
     },
     Words {
         text: String,
@@ -493,6 +824,13 @@ pub enum DirMark {
         kind: &'static str,
         number: Option<u8>,
     },
+    /// `<bracket type number line-end line-type>`: a text line's bracket.
+    Bracket {
+        kind: &'static str,
+        number: Option<u8>,
+        line_end: Option<&'static str>,
+        line_type: Option<&'static str>,
+    },
     OctaveShift {
         kind: &'static str,
         size: Option<u8>,
@@ -502,16 +840,35 @@ pub enum DirMark {
         kind: &'static str,
         line: Option<bool>,
         sign: Option<bool>,
+        /// `abbreviated` (given).
+        abbreviated: Option<bool>,
     },
+    /// A metronome mark: `beat_unit` = `per_minute`, or `beat_unit` = `second` (a note
+    /// equal to a note, with `per_minute` empty).
     Metronome {
         beat_unit: &'static str,
         dots: u32,
-        /// As written: `120`, `92.5`.
+        /// As written: `120`, `92.5`, `c. 72`.
         per_minute: String,
+        /// The second beat unit and its dots, where one note equals another.
+        second: Option<(&'static str, u32)>,
+        /// `parentheses`.
+        parentheses: Option<bool>,
+        /// `print-object` (given).
+        print_object: Option<bool>,
     },
     Rehearsal(String),
-    Segno,
-    Coda,
+    Segno(Sign),
+    Coda(Sign),
+    /// `<other-direction smufl>` and its text.
+    OtherDirection {
+        text: String,
+        smufl: Option<String>,
+    },
+    /// `<symbol>`: a SMuFL glyph by its name.
+    Symbol(String),
+    /// `<string-mute type>`: `on` or `off`.
+    StringMute(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -521,7 +878,7 @@ pub enum Dynamic {
     Other(String),
 }
 
-/// `<sound>`: its attributes as written.
+/// `<sound>`: its attributes as written, and what it holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sound {
     pub tempo: Option<String>,
@@ -533,20 +890,106 @@ pub struct Sound {
     pub fine: Option<String>,
     pub dalsegno: Option<String>,
     pub dacapo: Option<String>,
+    /// Given (playback), as written: `soft-pedal`, `sostenuto-pedal`, `forward-repeat`,
+    /// `time-only`, `pizzicato`, `pan`, `elevation`, `divisions`, `id`.
+    pub soft_pedal: Option<String>,
+    pub sostenuto_pedal: Option<String>,
+    pub forward_repeat: Option<String>,
+    pub time_only: Option<String>,
+    pub pizzicato: Option<String>,
+    pub pan: Option<String>,
+    pub elevation: Option<String>,
+    pub divisions: Option<String>,
+    pub id: Option<String>,
+    /// `<instrument-change>`s: the part's instrument changes here.
+    pub instrument_changes: Vec<InstrumentChange>,
+    pub midi_devices: Vec<MidiDevice>,
+    pub midi_instruments: Vec<MidiInstrument>,
+    pub play: Option<Play>,
+    pub swing: Option<Swing>,
+    pub offset: Option<i64>,
+}
+
+/// `<instrument-change id>`: the instrument the part changes to (as `<score-instrument>` says
+/// one, inside it or in place of it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InstrumentChange {
+    pub id: Option<String>,
+    pub sound: Option<String>,
+    pub solo: bool,
+    pub ensemble: Option<String>,
+    pub virtual_instrument: Option<(Option<String>, Option<String>)>,
+    pub instruments: Vec<ScoreInstrument>,
+}
+
+/// `<swing>` (given: playback): `<straight/>`, or `first`:`second` with its type and style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Swing {
+    pub straight: bool,
+    pub first: Option<u32>,
+    pub second: Option<u32>,
+    pub kind: Option<&'static str>,
+    pub style: Option<String>,
+}
+
+/// `<listening>`: `<sync type latency>`s and `<other-listening type>`s, then its offset.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listening {
+    pub syncs: Vec<(String, Option<String>)>,
+    pub others: Vec<(String, String)>,
+    pub offset: Option<i64>,
+}
+
+/// `<grouping type number member-of>` and its `<feature type>`s.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grouping {
+    pub kind: &'static str,
+    pub number: Option<String>,
+    pub member_of: Option<String>,
+    pub features: Vec<(Option<String>, String)>,
+}
+
+/// `<link xlink:href name element position>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Link {
+    pub href: String,
+    pub name: Option<String>,
+    pub element: Option<String>,
+    pub position: Option<u32>,
+}
+
+/// `<bookmark id name element position>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bookmark {
+    pub id: String,
+    pub name: Option<String>,
+    pub element: Option<String>,
+    pub position: Option<u32>,
 }
 
 /// `<harmony>`: a chord symbol.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Harmony {
     pub placement: Option<&'static str>,
     pub root: Root,
     pub kind: HarmonyKind,
+    /// `<inversion>`.
+    pub inversion: Option<u32>,
     pub bass: Option<(char, Option<i32>)>,
     pub degrees: Vec<Degree>,
     pub staff: Option<u8>,
+    pub offset: Option<i64>,
+    /// `print-frame`, `print-object` (given).
+    pub print_frame: Option<bool>,
+    pub print_object: Option<bool>,
+    /// `type`: `explicit`, `implied`, `alternate`.
+    pub harmony_type: Option<&'static str>,
+    /// The bass's `<bass-separator>` and `arrangement` (given): how the slash is drawn.
+    pub bass_separator: Option<String>,
+    pub bass_arrangement: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Root {
     pub step: char,
     /// The `text` printed for the step (`""` for no chord).
@@ -554,14 +997,19 @@ pub struct Root {
     pub alter: Option<i32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HarmonyKind {
     /// `major`, `dominant`, `none`.
     pub value: String,
     pub text: Option<String>,
+    /// `use-symbols`, `stack-degrees`, `parentheses-degrees`, `bracket-degrees` (given).
+    pub use_symbols: Option<bool>,
+    pub stack_degrees: Option<bool>,
+    pub parentheses_degrees: Option<bool>,
+    pub bracket_degrees: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Degree {
     pub value: u32,
     pub alter: i32,
@@ -572,6 +1020,10 @@ pub struct Degree {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FiguredBass {
     pub figures: Vec<Figure>,
+    /// `<duration>`, where written.
+    pub duration: Option<i64>,
+    /// `parentheses` (given).
+    pub parentheses: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1032,6 +1484,7 @@ fn header(c: &mut Cur) -> R<Header> {
                     id: c.attr_req("id")?.to_owned(),
                     name: c.text_req("instrument-name")?,
                     sound: c.text_of("instrument-sound")?,
+                    ..ScoreInstrument::default()
                 })
             })?;
             let midi = c.many("midi-instrument", |c| {
@@ -1040,6 +1493,7 @@ fn header(c: &mut Cur) -> R<Header> {
                     channel: c.num_of("midi-channel")?,
                     program: c.num_of("midi-program")?,
                     unpitched: c.num_of("midi-unpitched")?,
+                    ..MidiInstrument::default()
                 })
             })?;
             Ok(ScorePart {
@@ -1047,6 +1501,7 @@ fn header(c: &mut Cur) -> R<Header> {
                 name,
                 instruments,
                 midi,
+                ..ScorePart::default()
             })
         })
     })?;
@@ -1059,6 +1514,7 @@ fn header(c: &mut Cur) -> R<Header> {
         credits,
         part_list,
         foreign,
+        ..Header::default()
     })
 }
 
@@ -1080,7 +1536,11 @@ fn identification_of(c: &mut Cur) -> R<Identification> {
                 "supports" => {
                     let element = c.attr_req("element")?.to_owned();
                     let yes = c.attr_of_req("type", YES_NO)? == "yes";
-                    e.supports.push(Supports { element, yes });
+                    e.supports.push(Supports {
+                        element,
+                        yes,
+                        ..Supports::default()
+                    });
                 }
                 _ => return Err(c.unknown()),
             }
@@ -1094,6 +1554,7 @@ fn identification_of(c: &mut Cur) -> R<Identification> {
         rights,
         encoding,
         source,
+        ..Identification::default()
     })
 }
 
@@ -1167,6 +1628,7 @@ fn measure(c: &mut Cur) -> R<XMeasure> {
         number,
         implicit,
         items,
+        ..XMeasure::default()
     })
 }
 
@@ -1179,14 +1641,17 @@ fn barline(c: &mut Cur) -> R<Barline> {
                 number: c.attr_req("number")?.to_owned(),
                 kind: c.attr_of_req("type", ENDING)?,
                 text: c.text(),
+                print_object: None,
             })
         })?,
         repeat: c.opt("repeat", |c| {
             Ok(Repeat {
                 direction: c.attr_of_req("direction", REPEAT)?,
                 times: c.attr_num("times")?,
+                ..Repeat::default()
             })
         })?,
+        ..Barline::default()
     })
 }
 
@@ -1198,6 +1663,7 @@ fn attributes(c: &mut Cur) -> R<Attributes> {
                 number: c.attr_num("number")?,
                 fifths: c.num_req("fifths")?,
                 mode: c.text_of("mode")?,
+                ..Key::default()
             })
         })?,
         times: c.many("time", |c| {
@@ -1218,6 +1684,7 @@ fn attributes(c: &mut Cur) -> R<Attributes> {
                 symbol,
                 signatures,
                 senza_misura,
+                ..Time::default()
             })
         })?,
         staves: c.num_of("staves")?,
@@ -1227,6 +1694,7 @@ fn attributes(c: &mut Cur) -> R<Attributes> {
                 sign: c.text_req("sign")?,
                 line: c.num_of("line")?,
                 octave_change: c.num_of("clef-octave-change")?,
+                ..Clef::default()
             })
         })?,
         staff_details: c.many("staff-details", |c| {
@@ -1241,6 +1709,7 @@ fn attributes(c: &mut Cur) -> R<Attributes> {
                         octave: c.num_req("tuning-octave")?,
                     })
                 })?,
+                ..StaffDetails::default()
             })
         })?,
         transposes: c.many("transpose", |c| {
@@ -1248,8 +1717,10 @@ fn attributes(c: &mut Cur) -> R<Attributes> {
                 diatonic: c.num_of("diatonic")?,
                 chromatic: c.num_req("chromatic")?,
                 octave_change: c.num_of("octave-change")?,
+                ..Transpose::default()
             })
         })?,
+        ..Attributes::default()
     })
 }
 
@@ -1260,6 +1731,7 @@ fn note(c: &mut Cur) -> R<Note> {
             Ok(Grace {
                 slash: c.attr_yes("slash")?,
                 steal_time_previous: c.attr_string("steal-time-previous"),
+                ..Grace::default()
             })
         })?,
         cue: c.flag("cue")?,
@@ -1283,6 +1755,7 @@ fn note(c: &mut Cur) -> R<Note> {
         Some("rest") => c.req("rest", |c| {
             Ok(Sounding::Rest {
                 measure: c.attr_yes("measure")?,
+                display: None,
             })
         })?,
         _ => return Err(c.missing("pitch")),
@@ -1303,12 +1776,14 @@ fn note(c: &mut Cur) -> R<Note> {
             parentheses: c.attr_yes("parentheses")?,
             bracket: c.attr_yes("bracket")?,
             value: c.of(ACCIDENTALS)?,
+            ..Accidental::default()
         })
     })?;
     n.time_modification = c.opt("time-modification", |c| {
         Ok(TimeModification {
             actual: c.num_req("actual-notes")?,
             normal: c.num_req("normal-notes")?,
+            ..TimeModification::default()
         })
     })?;
     n.stem = c.of_of("stem", STEM)?;
@@ -1316,6 +1791,7 @@ fn note(c: &mut Cur) -> R<Note> {
         Ok(Notehead {
             filled: c.attr_yes("filled")?,
             value: c.text(),
+            ..Notehead::default()
         })
     })?;
     n.staff = c.num_of("staff")?;
@@ -1323,11 +1799,13 @@ fn note(c: &mut Cur) -> R<Note> {
         Ok(Beam {
             number: c.attr_num("number")?,
             value: c.of(BEAM)?,
+            ..Beam::default()
         })
     })?;
     n.notations = c.many("notations", |c| {
         Ok(Notations {
             items: c.each(notation)?,
+            print_object: None,
         })
     })?;
     n.lyrics = c.many("lyric", lyric)?;
@@ -1339,10 +1817,16 @@ fn notation(c: &mut Cur) -> R<Notation> {
         "tied" => Notation::Tied {
             kind: c.attr_of_req("type", TIED)?,
             number: c.attr_num("number")?,
+            line_type: None,
+            placement: None,
+            orientation: None,
         },
         "slur" => Notation::Slur {
             kind: c.attr_of_req("type", START_STOP_CONTINUE)?,
             number: c.attr_num("number")?,
+            line_type: None,
+            placement: None,
+            orientation: None,
         },
         "tuplet" => {
             let portion = |c: &mut Cur| c.num_of::<u32>("tuplet-number");
@@ -1352,6 +1836,12 @@ fn notation(c: &mut Cur) -> R<Notation> {
                 bracket: c.attr_yes("bracket")?,
                 actual: c.opt("tuplet-actual", portion)?.flatten(),
                 normal: c.opt("tuplet-normal", portion)?.flatten(),
+                actual_type: None,
+                normal_type: None,
+                show_number: None,
+                show_type: None,
+                line_shape: None,
+                placement: None,
             }
         }
         "glissando" => Notation::Glissando {
@@ -1370,16 +1860,24 @@ fn notation(c: &mut Cur) -> R<Notation> {
                     kind: c.attr_of_req("type", START_STOP_CONTINUE)?,
                     number: c.attr_num("number")?,
                 },
-                "accidental-mark" => Ornament::AccidentalMark {
+                "accidental-mark" => Ornament::AccidentalMark(AccidentalMark {
                     placement: c.attr_of("placement", PLACEMENT)?,
                     value: c.of(ACCIDENTALS)?,
-                },
-                name => Ornament::Mark(named(ORNAMENTS, name).ok_or_else(|| c.unknown())?),
+                    ..AccidentalMark::default()
+                }),
+                name => Ornament::Mark(Mark::named(
+                    named(ORNAMENTS, name).ok_or_else(|| c.unknown())?,
+                )),
             })
         })?),
         "technical" => Notation::Technical(c.each(|c| {
             Ok(match c.name() {
-                "fingering" => Technical::Fingering(c.text()),
+                "fingering" => Technical::Fingering {
+                    text: c.text(),
+                    substitution: None,
+                    alternate: None,
+                    placement: None,
+                },
                 "string" => Technical::String(c.num()?),
                 "fret" => Technical::Fret(c.num()?),
                 "harmonic" => {
@@ -1399,17 +1897,24 @@ fn notation(c: &mut Cur) -> R<Notation> {
                     }
                     Technical::Harmonic { kind, pitch }
                 }
-                name => Technical::Mark(named(TECHNICAL, name).ok_or_else(|| c.unknown())?),
+                name => Technical::Mark(Mark::named(
+                    named(TECHNICAL, name).ok_or_else(|| c.unknown())?,
+                )),
             })
         })?),
-        "articulations" => Notation::Articulations(
-            c.each(|c| named(ARTICULATIONS, c.name()).ok_or_else(|| c.unknown()))?,
-        ),
+        "articulations" => Notation::Articulations(c.each(|c| {
+            named(ARTICULATIONS, c.name())
+                .map(Mark::named)
+                .ok_or_else(|| c.unknown())
+        })?),
         "fermata" => Notation::Fermata {
             kind: c.attr_of("type", FERMATA)?,
             shape: c.text(),
         },
-        "arpeggiate" => Notation::Arpeggiate,
+        "arpeggiate" => Notation::Arpeggiate {
+            number: None,
+            direction: None,
+        },
         _ => return Err(c.unknown()),
     })
 }
@@ -1436,6 +1941,7 @@ fn lyric(c: &mut Cur) -> R<Lyric> {
         number,
         syllables,
         extend: c.flag("extend")?,
+        ..Lyric::default()
     })
 }
 
@@ -1468,8 +1974,10 @@ fn direction(c: &mut Cur) -> R<Direction> {
                 fine: c.attr_string("fine"),
                 dalsegno: c.attr_string("dalsegno"),
                 dacapo: c.attr_string("dacapo"),
+                ..Sound::default()
             })
         })?,
+        ..Direction::default()
     })
 }
 
@@ -1486,6 +1994,8 @@ fn dir_mark(c: &mut Cur) -> R<DirMark> {
         "wedge" => DirMark::Wedge {
             kind: c.attr_of_req("type", WEDGE)?,
             number: c.attr_num("number")?,
+            niente: None,
+            line_type: None,
         },
         "words" => DirMark::Words {
             font_weight: c.attr_string("font-weight"),
@@ -1505,15 +2015,19 @@ fn dir_mark(c: &mut Cur) -> R<DirMark> {
             kind: c.attr_of_req("type", PEDAL)?,
             line: c.attr_yes("line")?,
             sign: c.attr_yes("sign")?,
+            abbreviated: None,
         },
         "metronome" => DirMark::Metronome {
             beat_unit: c.req("beat-unit", |c| c.of(NOTE_TYPES))?,
             dots: c.many("beat-unit-dot", |_| Ok(()))?.len() as u32,
             per_minute: c.text_req("per-minute")?,
+            second: None,
+            parentheses: None,
+            print_object: None,
         },
         "rehearsal" => DirMark::Rehearsal(c.text()),
-        "segno" => DirMark::Segno,
-        "coda" => DirMark::Coda,
+        "segno" => DirMark::Segno(Sign::default()),
+        "coda" => DirMark::Coda(Sign::default()),
         _ => return Err(c.unknown()),
     })
 }
@@ -1535,6 +2049,7 @@ fn harmony(c: &mut Cur) -> R<Harmony> {
             Ok(HarmonyKind {
                 text: c.attr_string("text"),
                 value: c.text(),
+                ..HarmonyKind::default()
             })
         })?,
         bass: c.opt("bass", |c| {
@@ -1548,6 +2063,7 @@ fn harmony(c: &mut Cur) -> R<Harmony> {
             })
         })?,
         staff: c.num_of("staff")?,
+        ..Harmony::default()
     })
 }
 
@@ -1561,6 +2077,7 @@ fn figured_bass(c: &mut Cur) -> R<FiguredBass> {
                 extend: c.opt("extend", |c| c.attr_of("type", START_STOP_CONTINUE))?,
             })
         })?,
+        ..FiguredBass::default()
     })
 }
 
@@ -1596,7 +2113,7 @@ mod tests {
         assert_eq!(n.duration, Some(4));
         assert_eq!(
             n.notations[0].items,
-            vec![Notation::Articulations(vec!["staccato"])]
+            vec![Notation::Articulations(vec![Mark::named("staccato")])]
         );
         let l = &n.lyrics[0];
         assert_eq!(l.syllables[0].text, "a&b");
@@ -1689,6 +2206,11 @@ mod tests {
         "    </measure>\n",
     );
 
+    /// A file of the writer's rarer forms.
+    pub(super) fn rare_file() -> String {
+        file(RARE)
+    }
+
     #[test]
     fn the_writers_rarer_forms_are_read() {
         let x = read(&file(RARE)).unwrap();
@@ -1712,6 +2234,72 @@ mod tests {
         };
         assert_eq!(b.repeat.as_ref().unwrap().times, Some(3));
         assert_eq!(b.ending.as_ref().unwrap().text, "");
+    }
+
+    #[test]
+    fn what_the_lenient_reading_takes_the_strict_still_refuses() {
+        let at = |from: &str, to: &str| refused(&NOTE.replace(from, to)).what;
+        assert_eq!(
+            at("<staccato/>", "<staccato placement=\"above\"/>"),
+            "attribute placement"
+        );
+        assert_eq!(at("<note>", "<note id=\"n1\">"), "attribute id");
+        assert_eq!(at("<note>", "<note dynamics=\"80\">"), "attribute dynamics");
+        assert_eq!(
+            at("<staccato/>", "<staccato/><breath-mark>tick</breath-mark>"),
+            "text \"tick\""
+        );
+        assert_eq!(
+            at("<articulations>", "<slide type=\"start\"/><articulations>"),
+            "element slide"
+        );
+        assert_eq!(
+            at(
+                "<articulations>",
+                "<slur type=\"start\" line-type=\"dashed\"/><articulations>"
+            ),
+            "attribute line-type"
+        );
+        assert_eq!(
+            at(
+                "<articulations>",
+                "<non-arpeggiate type=\"top\"/><articulations>"
+            ),
+            "element non-arpeggiate"
+        );
+        assert_eq!(
+            at("<notations>", "<notations print-object=\"no\">"),
+            "attribute print-object"
+        );
+        assert_eq!(
+            at("<type>", "<dot placement=\"above\"/><type>"),
+            "attribute placement"
+        );
+        assert_eq!(
+            at("</note>", "</note><sound tempo=\"60\"/>"),
+            "element sound"
+        );
+        assert_eq!(at("</note>", "</note><listening/>"), "element listening");
+        assert_eq!(
+            at("<lyric number=\"1\">", "<lyric number=\"1\" name=\"v\">"),
+            "attribute name"
+        );
+        assert_eq!(
+            at("<extend/>", "<extend type=\"start\"/>"),
+            "attribute type"
+        );
+        // (and what it reads has none of the lenient reading's fields)
+        let x = read(&file(RARE)).unwrap();
+        for m in &x.parts[0].measures {
+            assert!(m.gaps.is_empty() && m.text.is_none());
+            for i in &m.items {
+                if let What::Note(n) = &i.what {
+                    assert_eq!(n.playback, Playback::default());
+                    assert!(n.id.is_none() && n.dot_placement.is_none());
+                }
+            }
+        }
+        assert!(x.header.gaps.is_empty());
     }
 
     #[test]
