@@ -8,12 +8,17 @@ The texts are those `same.py` compiles: each set's readings (GOLDEN/NAME/out/*.f
 GOLDEN/sets.tsv) and the tests' texts (GOLDEN/A/*.fmn). The example `read_check` of fm-score
 compiles each and checks the reader's laws on it (see the example): R1 (the file spliced back is
 the file), R2 (written anew it is the file, measure by measure too) and every measure open to
-being written anew. Apart from those, whether the score read is sayable: printed as `.fmn` and
-compiled, it is the file again; a text that is not is no failure of the reader but of what
-`.fmn` can say, and is counted by kind.
+being written anew, and `div`: each measure written into a coarser file than its own (divisions
+1, and the least that fit the part's other measures) opens with its own divisions and closes
+stating the file's again, and walked with a running divisions value its notes, backups and
+forwards last what they last in the file. Apart from those, whether the score read is sayable:
+printed as `.fmn` and compiled, it is the file again; a text that is not is no failure of the
+reader but of what `.fmn` can say, and is counted by kind.
 
 Printed per set: how many hold the laws, how many of those are sayable, how many are refused by
-the compiler, and how many fail; for the working set and A the failing and the unsayable files
+the compiler, and how many fail; the measures `div` wrote into coarser divisions, how many opened
+and closed, how many of those closed before a trailing <forward>; for the working set and A the
+failing and the unsayable files
 with the reasons; for a kept-back set only the failing files' names and the unsayable counts by
 kind, never their content or reasons: reproduce a failure on the working set or in a test before
 looking at it.
@@ -56,16 +61,21 @@ def main():
         # (the example's own words may name a kept-back file's content: only its exit is said)
         sys.exit(f"the example read_check fails (exit {r.returncode})")
     said = {}
+    div = {}
     for l in r.stdout.decode("utf-8").splitlines():
-        p, what = l.split("\t", 1)
+        p, what, counts = l.split("\t", 2)
         said[os.path.normcase(os.path.abspath(p))] = what
+        div[os.path.normcase(os.path.abspath(p))] = [int(n) for n in counts.split()[1:]]
     failed_any = False
     for name, open_set, paths in sets:
         ok = refused = 0
         unsayable = []
         failed = []
+        written = [0, 0, 0]
         for p in paths:
             what = said.get(os.path.normcase(os.path.abspath(p)), "FAIL not checked")
+            for i, n in enumerate(div.get(os.path.normcase(os.path.abspath(p)), [0, 0, 0])):
+                written[i] += n
             rel = os.path.relpath(p, golden).replace("\\", "/")
             if what == "ok":
                 ok += 1
@@ -83,7 +93,9 @@ def main():
         by_kind = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items()))
         print(f"  {name}: {held} hold R1, R2 and every measure ({ok} sayable"
               + (f"; unsayable: {by_kind}" if by_kind else "")
-              + f"), {refused} refused by the compiler, {len(failed)} failed")
+              + f"), {refused} refused by the compiler, {len(failed)} failed;"
+              + f" div: {written[0]} measures written into coarser divisions, {written[1]} opened"
+              + f" and closed, {written[2]} before a trailing forward")
         for p, what in failed:
             print(f"    {p}\t{what}" if open_set else f"    {p}")
         if open_set:

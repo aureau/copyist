@@ -84,8 +84,15 @@ fn fail_score<T>(what: impl Into<String>) -> R<T> {
 }
 
 /// A MusicXML text the compiler wrote, read back into the score it was written from, as far as
-/// the file can tell: writing any measure again (`musicxml::write_measure`, in the file's
-/// divisions) gives its bytes. The score keeps the text as its source ([`Score::source`]).
+/// the file can tell: writing any measure again (`musicxml::write_measure`, into the divisions
+/// in force where it stands) gives its bytes. The score keeps the text as its source
+/// ([`Score::source`]).
+///
+/// The divisions are a running value through each part, as MusicXML has them: a measure an
+/// edit wrote in its own opens by stating them and closes by stating the file's again
+/// (`write_measure`); its lengths are read in its own up to that closing statement, and in the
+/// file's after it. What each measure is written into is kept with the source
+/// ([`Source::divisions_into`]).
 ///
 /// Where the writer writes two said forms alike, the plainest is taken:
 /// - the first bar's key, time, clefs and tempo are the header's, not the bar's;
@@ -138,9 +145,16 @@ pub fn read(text: &str) -> R<Score> {
             });
         }
         r.frames.push(Vec::new());
+        // (a part whose first measure states no divisions has the first part's)
+        r.div = r.first_div;
+        let mut into = Vec::with_capacity(p.measures.len());
         for (bi, m) in p.measures.iter().enumerate() {
+            let at_start = r.div;
             r.measure(pi, bi, m)?;
+            // (the first measure is written into what it leaves in force)
+            into.push(if bi == 0 { r.div } else { at_start });
         }
+        r.into.push(into);
     }
     r.frames()?;
     r.drums()?;
@@ -152,7 +166,7 @@ pub fn read(text: &str) -> R<Score> {
     r.check(&source)?;
     let mut score = r.score;
     let mut source = source;
-    source.set_divisions(r.div);
+    source.set_divisions(r.first_div, r.into);
     score.set_source(source);
     Ok(score)
 }
@@ -273,7 +287,12 @@ type Place = (usize, usize, (u8, u8), usize);
 /// What the reader holds while it reads.
 struct Reader<'t> {
     text: &'t str,
+    /// The divisions in force as the file is read: a running value through each part.
     div: i64,
+    /// The file's first statement of them (the first part's first measure's).
+    first_div: i64,
+    /// Each part's measures' divisions to write into ([`Source::divisions_into`]).
+    into: Vec<Vec<i64>>,
     score: Score,
     shown: BTreeMap<EventId, Shown>,
     ends: Vec<End>,
@@ -647,6 +666,8 @@ impl<'t> Reader<'t> {
         Ok(Reader {
             text,
             div,
+            first_div: div,
+            into: Vec::new(),
             score: Score::new(),
             shown: BTreeMap::new(),
             ends: Vec::new(),
@@ -847,13 +868,21 @@ impl<'t> Reader<'t> {
     }
 
     /// Whether an `<attributes>` before anything else in a measure is the bar's frame's: in the
-    /// first measure always; later where it has nothing only the first measure has.
+    /// first measure always; later where it has nothing only the first measure has (but the
+    /// divisions a measure written in its own opens with).
     fn is_frame(bi: usize, a: &xml::Attributes) -> bool {
-        bi == 0
-            || (a.divisions.is_none()
-                && a.staves.is_none()
-                && a.staff_details.is_empty()
-                && a.transposes.is_empty())
+        bi == 0 || (a.staves.is_none() && a.staff_details.is_empty() && a.transposes.is_empty())
+    }
+
+    /// Whether an `<attributes>` states the divisions and nothing else.
+    fn only_divisions(a: &xml::Attributes) -> bool {
+        a.divisions.is_some()
+            && a.keys.is_empty()
+            && a.times.is_empty()
+            && a.staves.is_none()
+            && a.clefs.is_empty()
+            && a.staff_details.is_empty()
+            && a.transposes.is_empty()
     }
 
     fn barline(&self, pi: usize, bi: usize, b: &xml::Barline, frame: &mut Frame) -> R<()> {
@@ -897,8 +926,11 @@ impl<'t> Reader<'t> {
         frame: &mut Frame,
     ) -> R<()> {
         let staves = self.score.parts[pi].staves;
-        if a.divisions.is_some_and(|d| d != self.div) {
-            return fail(pi, bi, "divisions other than the first part's");
+        if let Some(d) = a.divisions {
+            if d <= 0 {
+                return fail(pi, bi, "divisions of no length");
+            }
+            self.div = d;
         }
         let keys = per_staff(staves, a.keys.iter().map(|k| (k.number, Some(key_of(k)))));
         let times = per_staff(staves, a.times.iter().map(|t| (t.number, time_of(t))));
@@ -1004,7 +1036,18 @@ impl<'t> Reader<'t> {
                     let mark = self.direction((pi, bi, key, line.len()), d, pos)?;
                     line.push(Item::Dir(mark));
                 }
+                // the divisions a measure written in its own closes with: from here on
+                What::Attributes(a) if Self::only_divisions(a) => {
+                    let d = a.divisions.unwrap_or(0);
+                    if d <= 0 {
+                        return fail(pi, bi, "divisions of no length");
+                    }
+                    self.div = d;
+                }
                 What::Attributes(a) => {
+                    if a.divisions.is_some() {
+                        return fail(pi, bi, "divisions with other attributes inside a voice");
+                    }
                     let kind = match (a.keys.as_slice(), a.clefs.as_slice()) {
                         ([k], []) if k.number == staff && a.times.is_empty() => {
                             DirKind::Key(k.fifths as i8, k.mode.clone().unwrap_or_default())
@@ -2322,13 +2365,14 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// Every measure written again from what was read, in the file's divisions: it must be the
-    /// file's bytes.
+    /// Every measure written again from what was read, into the divisions in force where it
+    /// stands: it must be the file's bytes.
     fn check(&self, source: &Source) -> R<()> {
         for pi in 0..self.score.parts.len() {
             for bi in 0..self.score.bars.len() {
                 let mut x = String::new();
-                if let Err(e) = write_measure(&mut x, &self.score, pi, bi, self.div) {
+                let div = self.into[pi][bi];
+                if let Err(e) = write_measure(&mut x, &self.score, pi, bi, div) {
                     return fail(pi, bi, format!("written again: {e}"));
                 }
                 let file = source.measure(pi, bi).unwrap_or_default();
