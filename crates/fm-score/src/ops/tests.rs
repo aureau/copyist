@@ -27,6 +27,7 @@ fn pitch(step: char, alter: i8, octave: i8) -> Pitch {
         bracket: false,
         tie: false,
         held: false,
+        respelt: false,
     }
 }
 

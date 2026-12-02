@@ -1483,11 +1483,15 @@ pub(crate) fn write_note(
             ),
             None => (false, false),
         };
-        // (a cue note does not sound, so it has the tie's curve and not its sound)
-        if tie_stop && !ev.silent {
+        // how the file drew the ties' ends, where it drew them otherwise
+        let stop_given = tie_given(doc, n, *written, false).filter(|_| tie_stop);
+        let start_given = tie_given(doc, n, *written, true).filter(|_| tie_start);
+        // (a cue note does not sound, so it has the tie's curve and not its sound; nor a tie
+        // whose file leaves its sound out)
+        if tie_stop && !ev.silent && !stop_given.is_some_and(|g| g.tie_unsounded.1) {
             s.push_str("<tie type=\"stop\"/>");
         }
-        if tie_start && !ev.silent {
+        if tie_start && !ev.silent && !start_given.is_some_and(|g| g.tie_unsounded.0) {
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's
@@ -1588,11 +1592,11 @@ pub(crate) fn write_note(
         }
         // notations
         let mut no = String::new();
-        if tie_stop {
-            no.push_str(&tied("stop", tie_given(doc, n, *written, false)));
+        if tie_stop && !stop_given.is_some_and(|g| g.tie_undrawn.1) {
+            no.push_str(&tied("stop", stop_given));
         }
-        if tie_start {
-            no.push_str(&tied("start", tie_given(doc, n, *written, true)));
+        if tie_start && !start_given.is_some_and(|g| g.tie_undrawn.0) {
+            no.push_str(&tied("start", start_given));
         }
         // (left to ring: a tie's curve from each of its notes, landing on none)
         if p.is_some() && ev.articulations.iter().any(|a| a == "let-ring") {

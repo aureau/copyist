@@ -66,6 +66,7 @@ const BARLINE_FERMATA: &str = "fermata over a barline";
 const DASHED_SLUR: &str = "dashed slur or tie";
 const TIE_ONE_END: &str =
     "tie with one end missing (into a second ending, before a repeat, onto another spelling)";
+const TIE_RESPELT: &str = "tie onto another spelling, held or into another voice";
 const HEAD_PARENTHESES: &str = "notehead in parentheses";
 const BRACKET_LINE: &str = "bracket line over the staff (text line, not dashes)";
 const METRONOME_WORDS: &str = "metronome mark without a plain number (ca. 72, note = note)";
@@ -243,6 +244,8 @@ struct Foreign {
     totals: BTreeMap<(usize, usize, (u8, u8)), Q>,
     /// What the file drew for a slur: (the seq of the note of its end, a start, the drawing).
     span_given: Vec<(usize, bool, SpanGiven)>,
+    /// How the file draws each end of a tie: (the note, the pitch as it sounds, a start).
+    tie_drawn: BTreeMap<(EventId, PitchKey, bool), SpanGiven>,
     ottava: bool,
     seq: usize,
 }
@@ -295,6 +298,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         programs: Vec::new(),
         totals: BTreeMap::new(),
         span_given: Vec::new(),
+        tie_drawn: BTreeMap::new(),
         ottava: false,
         seq: 0,
     };
@@ -1154,35 +1158,50 @@ impl Foreign {
                 self.gap(pi, bi, HEAD_PARENTHESES);
             }
         }
-        // the ties on its pitch
+        // the ties on its pitch: its sound (`<tie>`) or its curve (`<tied>`), either alone
+        // being the tie (Dorico and Finale write a tie as its curve alone); what the file
+        // leaves out of the two, and how it draws the curve, a given
         let mut ties: Vec<(PitchKey, bool)> = Vec::new();
-        let mut tied_drawn: Vec<&str> = Vec::new();
-        for no in &n.notations {
-            for item in &no.items {
-                if let Notation::Tied {
-                    kind, line_type, ..
-                } = item
-                {
-                    if matches!(*kind, "start" | "stop") {
-                        tied_drawn.push(kind);
-                    }
-                    if line_type.is_some_and(|l| l != "solid") {
-                        self.gap(pi, bi, DASHED_SLUR);
-                    }
-                }
-            }
-        }
+        let mut tie_drawn: Vec<(PitchKey, bool, SpanGiven)> = Vec::new();
         if let Some(p) = pitch {
-            for k in &n.ties {
-                match *k {
-                    "start" => ties.push((p, true)),
-                    "stop" => ties.push((p, false)),
-                    _ => {}
+            let mut curves: Vec<(&str, SpanGiven)> = Vec::new();
+            for no in &n.notations {
+                for item in &no.items {
+                    if let Notation::Tied {
+                        kind,
+                        line_type,
+                        placement,
+                        orientation,
+                        ..
+                    } = item
+                    {
+                        if matches!(*kind, "start" | "stop") {
+                            let g = SpanGiven {
+                                side: side_of(*placement),
+                                orientation: orientation_of(*orientation),
+                                ..SpanGiven::default()
+                            };
+                            curves.push((kind, g));
+                        }
+                        if line_type.is_some_and(|l| l != "solid") {
+                            self.gap(pi, bi, DASHED_SLUR);
+                        }
+                    }
                 }
             }
-        }
-        if tied_drawn.iter().any(|k| !n.ties.contains(k)) {
-            self.gap(pi, bi, "tie drawn with no tie sounding");
+            for k in ["stop", "start"] {
+                let sound = n.ties.contains(&k);
+                let curve = curves.iter().find(|c| c.0 == k).map(|c| c.1);
+                if !sound && curve.is_none() {
+                    continue;
+                }
+                ties.push((p, k == "start"));
+                let mut g = curve.unwrap_or_default();
+                // (this end's, in the first place: the two ends are joined as they pair)
+                g.tie_unsounded = (!sound, false);
+                g.tie_undrawn = (curve.is_none(), false);
+                tie_drawn.push((p, k == "start", g));
+            }
         }
         if n.chord {
             let Some(hi) = *last else {
@@ -1200,6 +1219,9 @@ impl Foreign {
             }
             self.ranges.entry(head).or_default().push(range);
             heads[hi].ties.extend(ties);
+            for (p, start, g) in tie_drawn {
+                self.tie_drawn.insert((head, p, start), g);
+            }
             if staff != heads[hi].staff {
                 self.gap(pi, bi, CHORD_DIFFERS);
             }
@@ -1435,6 +1457,7 @@ impl Foreign {
                                 number: None,
                                 side: side_of(*placement),
                                 orientation: orientation_of(*orientation),
+                                ..SpanGiven::default()
                             };
                             if sg != SpanGiven::default() {
                                 span_given.push((Line::Slur, *kind == "start", num, sg));
@@ -1891,6 +1914,9 @@ impl Foreign {
         let id = self.score.notes.len();
         self.score.notes.push(ev);
         self.ranges.entry(id).or_default().push(range);
+        for (p, start, g) in tie_drawn {
+            self.tie_drawn.insert((id, p, start), g);
+        }
         if given != Given::default() {
             self.score.given.insert(id, given);
         }
@@ -3149,10 +3175,23 @@ impl Foreign {
         starts.sort_by(|a, b| by_time(&a.when, &b.when));
         let mut used = vec![false; starts.len()];
         let mut held: Vec<(EventId, PitchKey)> = Vec::new();
+        let mut respelt: Vec<(EventId, PitchKey)> = Vec::new();
         for z in &stops {
             let mut best: Option<(usize, (usize, Q))> = None;
+            // (a start of the pitch first; else one of the same sound spelt otherwise)
+            let same = starts.iter().enumerate().any(|(i, a)| {
+                !used[i] && a.part == z.part && a.sounding == z.sounding && a.note != z.note && {
+                    let end = self.end_of(a);
+                    end.0 < z.when.bar || (end.0 == z.when.bar && end.1.le(z.when.at))
+                }
+            });
             for (i, a) in starts.iter().enumerate() {
-                if used[i] || a.part != z.part || a.sounding != z.sounding || a.note == z.note {
+                let sound = if same {
+                    a.sounding == z.sounding
+                } else {
+                    Pitch::midi(a.sounding) == Pitch::midi(z.sounding)
+                };
+                if used[i] || a.part != z.part || !sound || a.note == z.note {
                     continue;
                 }
                 let end = self.end_of(a);
@@ -3187,12 +3226,35 @@ impl Foreign {
             };
             let from = self.score.written_key(a.note, a.sounding);
             let to = self.score.written_key(z.note, z.sounding);
+            if a.sounding != z.sounding {
+                // (onto another spelling: `~=`, onto its voice's next note only)
+                if way == TieWay::Next {
+                    respelt.push((a.note, from));
+                } else {
+                    self.gap(z.part, z.when.bar, TIE_RESPELT);
+                }
+            }
+            // how the file draws its two ends
+            let drawn = |k: (EventId, PitchKey, bool)| self.tie_drawn.get(&k).copied();
+            let (s, e) = (
+                drawn((a.note, a.sounding, true)),
+                drawn((z.note, z.sounding, false)),
+            );
+            let mut g = s.or(e).unwrap_or_default();
+            g.side = s.and_then(|s| s.side).or(e.and_then(|e| e.side));
+            g.orientation = s
+                .and_then(|s| s.orientation)
+                .or(e.and_then(|e| e.orientation));
+            let ends =
+                |f: fn(&SpanGiven) -> bool| (s.as_ref().is_some_and(f), e.as_ref().is_some_and(f));
+            g.tie_unsounded = ends(|g| g.tie_unsounded.0);
+            g.tie_undrawn = ends(|g| g.tie_undrawn.0);
             spans.push((
                 z.when,
                 SpanKind::Tie(way),
                 Anchor::Pitch(a.note, from),
                 Some(Anchor::Pitch(z.note, to)),
-                None,
+                Some(g).filter(|g| *g != SpanGiven::default()),
             ));
             if way == TieWay::Held {
                 held.push((a.note, from));
@@ -3207,6 +3269,7 @@ impl Foreign {
                 for p in ps.iter_mut().filter(|p| p.key() == from) {
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
+                    p.respelt |= respelt.contains(&(a.note, from));
                 }
             }
         }
@@ -3910,5 +3973,95 @@ mod tests {
         assert_eq!(s.given[&0].time_modification, Some(None));
         let back = crate::musicxml::write(&s).unwrap();
         assert!(!back.contains("<time-modification>"), "{back}");
+    }
+
+    /// The text printed, compiled again: the score it reads to.
+    fn printed_again(s: &Score) -> (String, Score) {
+        let text = crate::fmn::print(s).expect("printed");
+        let (back, _) = crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        (text, back)
+    }
+
+    #[test]
+    fn a_tie_drawn_alone_is_the_tie_its_sound_left_out_as_given() {
+        let a = note(
+            'C',
+            4,
+            8,
+            "whole",
+            "<notations><tied type=\"start\"/></notations>",
+        );
+        let b = note(
+            'C',
+            4,
+            8,
+            "whole",
+            "<notations><tied type=\"stop\"/></notations>",
+        );
+        let x = file(&[&a, &b]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let ties: Vec<_> = s
+            .spans
+            .iter()
+            .filter(|t| t.kind == SpanKind::Tie(TieWay::Next))
+            .collect();
+        assert_eq!(ties.len(), 1);
+        let Kind::Pitches(ps) = &s.notes[0].kind else {
+            panic!("a note")
+        };
+        assert!(ps[0].tie);
+        for pi in 0..1 {
+            for bi in 0..2 {
+                s.set_anew(pi, bi);
+            }
+        }
+        let back = splice::write(&s).unwrap();
+        assert!(!back.contains("<tie "), "{back}");
+        assert_eq!(back.matches("<tied type=").count(), 2, "{back}");
+        // (.fmn says the tie; compiled, it sounds)
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("c4/1~"), "{text}");
+        assert!(crate::musicxml::write(&again)
+            .unwrap()
+            .contains("<tie type=\"start\"/>"));
+    }
+
+    #[test]
+    fn a_tie_onto_another_spelling_is_said_and_read() {
+        let a = note('E', 4, 8, "whole", "<tie type=\"start\"/><accidental>flat</accidental><notations><tied type=\"start\"/></notations>")
+            .replace("<octave>", "<alter>-1</alter><octave>");
+        let b = sharp(note('D', 4, 8, "whole", "<tie type=\"stop\"/><accidental>sharp</accidental><notations><tied type=\"stop\"/></notations>"));
+        let x = file(&[&a, &b]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let tie = s
+            .spans
+            .iter()
+            .find(|t| matches!(t.kind, SpanKind::Tie(_)))
+            .expect("a tie");
+        assert_eq!(tie.start, Anchor::Pitch(0, ('E', -1, 4)));
+        assert_eq!(tie.end, Some(Anchor::Pitch(1, ('D', 1, 4))));
+        let (text, again) = printed_again(&s);
+        assert!(
+            text.contains(
+                "P1: ef4/1~=
+"
+            ) && text.contains(
+                "P1: ds4/1
+"
+            ),
+            "{text}"
+        );
+        let tie = again
+            .spans
+            .iter()
+            .find(|t| matches!(t.kind, SpanKind::Tie(_)))
+            .expect("a tie");
+        assert_eq!(tie.end, Some(Anchor::Pitch(1, ('D', 1, 4))));
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert!(xml.contains("<accidental>sharp</accidental>"), "{xml}");
+        // (written plainly, `~` onto another spelling is refused as ever)
+        assert!(crate::fmn::parse(&text.replace("~=", "~")).is_err());
     }
 }

@@ -793,8 +793,11 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
     let mut bracket = false;
     let mut tie = false;
     let mut held = false;
+    let mut respelt = false;
     for c in cs {
         match c {
+            // (`~=`: the tie lands on the same sound spelt otherwise)
+            '=' if tie && !held && !respelt => respelt = true,
             '!' => force = Some(false),
             // (`??`: in square brackets)
             '?' if force == Some(true) && !bracket => bracket = true,
@@ -806,7 +809,7 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
             }
             '?' => force = Some(true),
             // (`~~`: the tie is held over the notes that follow)
-            '~' if tie => held = true,
+            '~' if tie && !respelt => held = true,
             '~' => tie = true,
             _ => {
                 return Err(refuse!(
@@ -824,6 +827,7 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
         bracket,
         tie,
         held,
+        respelt,
     })
 }
 
@@ -1161,12 +1165,15 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         let mut ends_manual = false;
         while !cs.is_empty() {
             if let Some(r) = cs.strip_prefix('~') {
-                // (`~~`: held over the notes that follow, to the part's next note of the pitch)
+                // (`~~`: held over the notes that follow, to the part's next note of the pitch;
+                // `~=`: onto its voice's next note, the same sound spelt otherwise)
                 let held = r.starts_with('~');
+                let respelt = r.starts_with('=');
                 if let Kind::Pitches(ps) = &mut ev.kind {
                     for p in ps {
                         p.tie = true;
                         p.held |= held;
+                        p.respelt |= respelt;
                     }
                 } else {
                     return Err(refuse!(
@@ -1174,7 +1181,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         "{t}: a rest cannot be tied"
                     ));
                 }
-                cs = r.strip_prefix('~').unwrap_or(r);
+                cs = r
+                    .strip_prefix('~')
+                    .or_else(|| r.strip_prefix('='))
+                    .unwrap_or(r);
             } else if let Some(r) = cs.strip_prefix('(') {
                 // (`(2`: a slur with a name, ended by `)2`)
                 match r.chars().next().and_then(|c| c.to_digit(10)) {

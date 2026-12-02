@@ -490,10 +490,14 @@ fn note_token(
     let mut ties = "";
     match &ev.kind {
         Kind::Pitches(ps) => {
-            let first = (ps[0].tie, ps[0].held);
-            let alike = ps.iter().all(|p| (p.tie, p.held) == first);
+            let first = (ps[0].tie, ps[0].held, ps[0].respelt);
+            let alike = ps.iter().all(|p| (p.tie, p.held, p.respelt) == first);
             if alike && first.0 {
-                ties = if first.1 { "~~" } else { "~" };
+                ties = match first {
+                    (_, true, _) => "~~",
+                    (_, _, true) => "~=",
+                    _ => "~",
+                };
             }
             let each: Vec<String> = ps.iter().map(|p| pitch_text(p, !alike)).collect();
             if ps.len() == 1 {
@@ -684,7 +688,11 @@ fn pitch_text(p: &Pitch, tie: bool) -> String {
         (None, _) => "",
     });
     if tie && p.tie {
-        s.push_str(if p.held { "~~" } else { "~" });
+        s.push_str(match (p.held, p.respelt) {
+            (true, _) => "~~",
+            (_, true) => "~=",
+            _ => "~",
+        });
     }
     s
 }

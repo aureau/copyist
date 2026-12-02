@@ -395,6 +395,7 @@ mod tests {
             bracket: false,
             tie: false,
             held: false,
+            respelt: false,
         }
     }
 
@@ -715,6 +716,7 @@ mod tests {
                 number: Some(3),
                 side: Some(Side::Above),
                 orientation: None,
+                ..SpanGiven::default()
             },
         );
         let anew = anew(&mut s, 0);

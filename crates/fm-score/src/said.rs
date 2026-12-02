@@ -222,6 +222,7 @@ fn key_name(k: PitchKey) -> String {
         bracket: false,
         tie: false,
         held: false,
+        respelt: false,
     };
     p.name()
 }
@@ -237,6 +238,7 @@ fn pitch(p: &Pitch) -> String {
         bracket,
         tie,
         held,
+        respelt,
     } = *p;
     let mut s = key_name((step, alter, octave));
     s.push_str(match force {
@@ -251,6 +253,9 @@ fn pitch(p: &Pitch) -> String {
         s.push_str(if held { "~~" } else { "~" });
     } else if held {
         s.push_str("(held)");
+    }
+    if respelt {
+        s.push('=');
     }
     s
 }

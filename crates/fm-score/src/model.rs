@@ -29,6 +29,8 @@ pub struct Pitch {
     /// The tie is held over the notes that follow (`~~`): it lands on the part's next note of
     /// its pitch, not on its voice's next note.
     pub held: bool,
+    /// Its tie (`~=`) lands on the same sound spelt otherwise (an E flat tied to a D sharp).
+    pub respelt: bool,
 }
 
 impl Pitch {
@@ -42,6 +44,19 @@ impl Pitch {
             octave: self.octave + octaves,
             ..*self
         }
+    }
+    /// The pitch as a MIDI note number (C4 is 60): what a tie onto another spelling matches.
+    pub fn midi(key: PitchKey) -> i32 {
+        let step = match key.0.to_ascii_uppercase() {
+            'C' => 0,
+            'D' => 2,
+            'E' => 4,
+            'F' => 5,
+            'G' => 7,
+            'A' => 9,
+            _ => 11,
+        };
+        12 * (key.2 as i32 + 1) + step + key.1 as i32
     }
     pub fn name(&self) -> String {
         let acc = match self.alter {
@@ -1513,4 +1528,10 @@ pub struct SpanGiven {
     pub side: Option<Side>,
     /// Its curve's orientation (over or under).
     pub orientation: Option<Side>,
+    /// A tie whose sound the file leaves out at this end (`<tied>` with no `<tie>`, as Dorico
+    /// and Finale write a tie): (at its start, at its stop).
+    pub tie_unsounded: (bool, bool),
+    /// A tie whose curve the file leaves out at this end (`<tie>` with no `<tied>`): (at its
+    /// start, at its stop).
+    pub tie_undrawn: (bool, bool),
 }
