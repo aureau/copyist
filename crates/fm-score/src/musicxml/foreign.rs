@@ -69,6 +69,8 @@ const DASHED_SLUR: &str = "dashed slur or tie";
 const TIE_ONE_END: &str =
     "tie with one end missing (into a second ending, before a repeat, onto another spelling)";
 const TIE_RESPELT: &str = "tie onto another spelling, held or into another voice";
+const TIE_BESIDE_OWN: &str =
+    "tie into another voice where its own voice has a note of the pitch at that moment";
 const BRACKET_LINE: &str = "bracket line over the staff (text line, not dashes)";
 const METRONOME_WORDS: &str = "metronome mark without a plain number (ca. 72, note = note)";
 const ORNAMENT_ACCIDENTAL: &str = "accidental on a trill or mordent";
@@ -3368,9 +3370,43 @@ impl Foreign {
             };
             used[i] = true;
             let a = &starts[i];
+            // (a tie onto a note with a syllable of its own is held, `~~`: the note it lands on
+            // is sung, and takes a lyric token; onto its voice's next note, the same note, where
+            // no other note of the pitch starts with it)
+            // (the voices with another note of the pitch starting with the one it lands on)
+            let rivals: Vec<(u8, u8)> = {
+                let m = &self.score.parts[z.part].measures[z.when.bar];
+                let score = &self.score;
+                m.voices
+                    .iter()
+                    .filter(|(_, items)| {
+                        items.iter().any(|i| match i {
+                            Item::Note(o) if *o != z.note => {
+                                let ev = &score.notes[*o];
+                                ev.onset == z.when.at
+                                    && match &ev.kind {
+                                        Kind::Pitches(ps) => ps
+                                            .iter()
+                                            .any(|p| score.sounding_key(*o, p) == z.sounding),
+                                        _ => false,
+                                    }
+                            }
+                            _ => false,
+                        })
+                    })
+                    .map(|(vk, _)| *vk)
+                    .collect()
+            };
+            // (into another voice, where its own has a note of the pitch at that moment: .fmn
+            // lands it on its own voice's)
+            if !a.grace && a.voice != z.voice && rivals.contains(&a.voice) {
+                self.gap(a.part, a.when.bar, TIE_BESIDE_OWN);
+                self.gap(z.part, z.when.bar, TIE_BESIDE_OWN);
+            }
+            let sings = !self.score.notes[z.note].lyrics.is_empty() && rivals.is_empty();
             let way = if a.grace {
                 TieWay::FromGrace
-            } else if self.lands_next(a, z) {
+            } else if self.lands_next(a, z) && !sings {
                 TieWay::Next
             } else {
                 TieWay::Held
@@ -3925,7 +3961,7 @@ mod tests {
     }
 
     #[test]
-    fn a_syllable_on_a_note_reached_only_by_a_tie_is_a_gap() {
+    fn a_syllable_on_a_note_a_tie_lands_on_is_sung_under_a_held_tie() {
         let a = note(
             'C',
             4,
@@ -3941,7 +3977,17 @@ mod tests {
             "whole",
             &format!("<tie type=\"stop\"/><notations><tied type=\"stop\"/></notations>{ly}"),
         );
-        let (_, c) = read_checked(&file(&[&a, &b]));
+        let (s, c) = read_checked(&file(&[&a, &b]));
+        assert!(c.is_empty(), "{c:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("P1: c4/1~~\n"), "{text}");
+        assert_eq!(again.notes[1].lyrics[&1].text, "so");
+        let xml = crate::musicxml::write(&again).unwrap();
+        assert_eq!(xml.matches("<tie type=").count(), 2, "{xml}");
+        // (where another note of the pitch starts with it, the tie is not said held: a gap)
+        let other = whole('C').replace("<voice>1</voice>", "<voice>2</voice>");
+        let bar2 = format!("{b}<backup><duration>8</duration></backup>{other}");
+        let (_, c) = read_checked(&file(&[&a, &bar2]));
         assert_eq!(c[0].3, SYLLABLE_TIED_OVER);
     }
 
