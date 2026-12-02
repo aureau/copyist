@@ -54,6 +54,8 @@ const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const ACCIDENTAL_AFTER_TIED: &str =
     "accidental left out after a courtesy one on a tied-over note (counted for the bar)";
 const ACCIDENTAL_LEFT_OUT: &str = "accidental the rules call for, left out";
+const ACCIDENTAL_ONE_OF_TWO: &str =
+    "accidental on one of two notes of a pitch at once (which takes it is .fmn's to say)";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
 const TEXT_UNSAYABLE: &str = "text with a line break or a double quote (.fmn holds none)";
@@ -3862,6 +3864,7 @@ impl Foreign {
         let mut used = vec![false; starts.len()];
         let mut held: Vec<(EventId, PitchKey)> = Vec::new();
         let mut respelt: Vec<(EventId, PitchKey)> = Vec::new();
+        let mut to_grace: Vec<(EventId, PitchKey)> = Vec::new();
         // (a stop takes a start that ends where it is first, then one held over what follows;
         // each of its own voice as the file has it first, then of its line of the model, then of
         // another voice: a tie held into another voice is not taken from the voice that goes on
@@ -3996,9 +3999,14 @@ impl Foreign {
                 let whole = stops.iter().filter(|s| s.note == z.note).count() >= pitches;
                 let sings =
                     !self.score.notes[z.note].lyrics.is_empty() && rivals.is_empty() && whole;
+                // (onto the grace note its voice goes on with: `~g`)
+                let onto_grace = !a.grace
+                    && self.score.notes[z.note].grace.is_some()
+                    && a.voice == z.voice
+                    && self.next_or_grace(a, z.when.bar) == Some(z.note);
                 let way = if a.grace {
                     TieWay::FromGrace
-                } else if self.lands_next(a, z) && !sings {
+                } else if onto_grace || (self.lands_next(a, z) && !sings) {
                     TieWay::Next
                 } else {
                     TieWay::Held
@@ -4045,6 +4053,9 @@ impl Foreign {
                 if way == TieWay::Held {
                     held.push((a.note, from));
                 }
+                if onto_grace {
+                    to_grace.push((a.note, from));
+                }
             }
         }
         for (i, a) in starts.iter().enumerate() {
@@ -4057,6 +4068,7 @@ impl Foreign {
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
                     p.respelt |= respelt.contains(&(a.note, from));
+                    p.to_grace |= to_grace.contains(&(a.note, from));
                 }
             }
         }
@@ -4153,6 +4165,26 @@ impl Foreign {
             return z.when.bar == end.0 && z.when.at == end.1 && !own_first;
         }
         own.is_some_and(|(_, n)| n == z.note)
+    }
+
+    /// The next note of `a`'s voice after it, a grace note too, that is not time with nothing
+    /// written, up to bar `last`.
+    fn next_or_grace(&self, a: &TieEnd, last: usize) -> Option<EventId> {
+        let &(_, bi, vk, ii) = self.notes_at.get(&a.note)?;
+        for bar in bi..=last.min(self.score.bars.len().saturating_sub(1)) {
+            let from = if bar == bi { ii + 1 } else { 0 };
+            let Some(line) = self.score.parts[a.part].measures[bar].voices.get(&vk) else {
+                continue;
+            };
+            for it in &line[from.min(line.len())..] {
+                let Item::Note(n) = it else { continue };
+                if self.score.notes[*n].kind == Kind::Space {
+                    continue;
+                }
+                return Some(*n);
+            }
+        }
+        None
     }
 
     /// The next note of `a`'s voice after it that is not a grace note nor time with nothing
@@ -4255,6 +4287,42 @@ impl Foreign {
     fn differences(&mut self) -> R<()> {
         self.derive()?;
         let ids: Vec<EventId> = self.files.keys().copied().collect();
+        // two notes of one written pitch at once, the file's accidental on one only and not on
+        // the one of the first voice: .fmn gives it to the first (by its order of the voices)
+        type AtOnce = (usize, usize, (u64, u64), PitchKey);
+        type Shown = ((u8, u8), bool);
+        let mut at_once: BTreeMap<AtOnce, Vec<Shown>> = BTreeMap::new();
+        for &n in &ids {
+            let (Some((pi, bi, vk, _)), Kind::Pitches(ps)) =
+                (self.notes_at.get(&n).cloned(), &self.score.notes[n].kind)
+            else {
+                continue;
+            };
+            let ev = &self.score.notes[n];
+            if ev.grace.is_some() {
+                continue;
+            }
+            let onset = (ev.onset.n() as u64, ev.onset.d() as u64);
+            for (k, p) in ps.iter().enumerate() {
+                // (a tied-over note shows none but forced: it takes no part)
+                const TIED: &[TieWay] = &[TieWay::Next, TieWay::Held, TieWay::FromGrace];
+                if self.score.spans.tied_into(n, p.key(), TIED) {
+                    continue;
+                }
+                let shown = self.files[&n].accidentals.get(k).copied().flatten();
+                at_once
+                    .entry((pi, bi, onset, p.key()))
+                    .or_default()
+                    .push((vk, shown.is_some()));
+            }
+        }
+        for ((pi, bi, ..), mut two) in at_once {
+            two.sort();
+            let first_only = two[0].1 && two[1..].iter().all(|t| !t.1 && t.0 != two[0].0);
+            if two.iter().any(|t| t.1) && !two.iter().all(|t| t.1) && !first_only {
+                self.gap(pi, bi, ACCIDENTAL_ONE_OF_TWO);
+            }
+        }
         let mut forced = false;
         for &n in &ids {
             let file = &self.files[&n];
@@ -4749,6 +4817,25 @@ mod tests {
         assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
     }
 
+    #[test]
+    fn an_accidental_on_the_second_voice_of_two_notes_of_a_pitch_at_once_is_a_gap() {
+        // an F# whole in each of two voices; the file shows the sharp on one of them
+        let v2 = |n: String| n.replace("<voice>1</voice>", "<voice>2</voice>");
+        let acc = "<accidental>sharp</accidental>";
+        let bare = sharp(note('F', 4, 8, "whole", ""));
+        let shown = sharp(note('F', 4, 8, "whole", acc));
+        let backup = "<backup><duration>8</duration></backup>";
+        // (on the first voice: .fmn says it so)
+        let first = format!("{shown}{backup}{}", v2(bare.clone()));
+        let (_, c) = read_checked(&file(&[&first]));
+        assert!(c.is_empty(), "{c:?}");
+        // (on the second: .fmn would give it to the first)
+        let second = format!("{bare}{backup}{}", v2(shown));
+        let (_, c) = read_checked(&file(&[&second]));
+        assert!(c.iter().any(|r| r.3 == ACCIDENTAL_ONE_OF_TWO), "{c:?}");
+        assert!(!c.iter().any(|r| r.2 == Why::Misread), "{c:?}");
+    }
+
     /// A part in 12/8 whose whole bar's rests last 4/4 beside one in 4/4, twice: the score's
     /// time is 4/4 (the bar's length as the file writes it), though 12/8 is commoner.
     #[test]
@@ -5182,6 +5269,47 @@ mod tests {
         let text = crate::fmn::print(s).expect("printed");
         let (back, _) = crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         (text, back)
+    }
+
+    #[test]
+    fn a_tie_onto_the_grace_note_its_voice_goes_on_with_is_said() {
+        // F4 tied onto the grace note F4 its voice goes on with, then F4 untied
+        let tie = |t: &str| format!("<tie type=\"{t}\"/>");
+        let tied = |t: &str| format!("<notations><tied type=\"{t}\"/></notations>");
+        let a = note(
+            'F',
+            4,
+            2,
+            "quarter",
+            &format!("{}{}", tie("start"), tied("start")),
+        )
+        .replace(
+            "<duration>2</duration><voice>1</voice><type>quarter</type><tie type=\"start\"/>",
+            "<duration>2</duration><tie type=\"start\"/><voice>1</voice><type>quarter</type>",
+        );
+        let g = format!(
+            "<note><grace/><pitch><step>F</step><octave>4</octave></pitch><tie type=\"stop\"/><voice>1</voice><type>16th</type>{}</note>",
+            tied("stop")
+        );
+        let b = note('F', 4, 2, "quarter", "");
+        let r = "<note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>";
+        let x = file(&[&format!("{a}{g}{b}{r}")]);
+        let (s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        let (text, again) = printed_again(&s);
+        assert!(text.contains("f4/4~g g:f4/16"), "{text}");
+        let into_grace = |s: &Score| {
+            s.spans
+                .iter()
+                .filter(|sp| sp.kind == SpanKind::Tie(TieWay::Next))
+                .filter_map(|sp| match sp.end {
+                    Some(Anchor::Pitch(n, _)) => Some(s.notes[n].grace.is_some()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(into_grace(&s), vec![true]);
+        assert_eq!(into_grace(&again), vec![true], "{text}");
     }
 
     #[test]

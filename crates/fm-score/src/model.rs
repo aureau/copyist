@@ -31,6 +31,8 @@ pub struct Pitch {
     pub held: bool,
     /// Its tie (`~=`) lands on the same sound spelt otherwise (an E flat tied to a D sharp).
     pub respelt: bool,
+    /// Its tie (`~g`) lands on the grace note its voice goes on with, not on the note after.
+    pub to_grace: bool,
     /// Its head drawn otherwise than its note's: in parentheses, or, in a chord, of its own
     /// shape, fill or size (`<c4 e4-head:x>`, `<c4 e4-cue>`).
     pub drawn: PitchDrawn,

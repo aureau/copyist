@@ -969,10 +969,13 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
     let mut tie = false;
     let mut held = false;
     let mut respelt = false;
+    let mut to_grace = false;
     for c in cs {
         match c {
             // (`~=`: the tie lands on the same sound spelt otherwise)
-            '=' if tie && !held && !respelt => respelt = true,
+            '=' if tie && !held && !respelt && !to_grace => respelt = true,
+            // (`~g`: the tie lands on the grace note the voice goes on with)
+            'g' if tie && !held && !respelt && !to_grace => to_grace = true,
             '!' => force = Some(false),
             // (`??`: in square brackets)
             '?' if force == Some(true) && !bracket => bracket = true,
@@ -984,7 +987,7 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
             }
             '?' => force = Some(true),
             // (`~~`: the tie is held over the notes that follow)
-            '~' if tie && !respelt => held = true,
+            '~' if tie && !respelt && !to_grace => held = true,
             '~' => tie = true,
             _ => {
                 return Err(refuse!(
@@ -1003,6 +1006,7 @@ pub(crate) fn parse_pitch(s: &str) -> Result<Pitch> {
         tie,
         held,
         respelt,
+        to_grace,
         drawn: PitchDrawn::default(),
     })
 }
@@ -1402,14 +1406,17 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         while !cs.is_empty() {
             if let Some(r) = cs.strip_prefix('~') {
                 // (`~~`: held over the notes that follow, to the part's next note of the pitch;
-                // `~=`: onto its voice's next note, the same sound spelt otherwise)
+                // `~=`: onto its voice's next note, the same sound spelt otherwise; `~g`: onto
+                // the grace note its voice goes on with)
                 let held = r.starts_with('~');
                 let respelt = r.starts_with('=');
+                let to_grace = r.starts_with('g') && ev.grace.is_none();
                 if let Kind::Pitches(ps) = &mut ev.kind {
                     for p in ps {
                         p.tie = true;
                         p.held |= held;
                         p.respelt |= respelt;
+                        p.to_grace |= to_grace;
                     }
                 } else {
                     return Err(refuse!(
@@ -1420,6 +1427,7 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 cs = r
                     .strip_prefix('~')
                     .or_else(|| r.strip_prefix('='))
+                    .or_else(|| r.strip_prefix('g').filter(|_| to_grace))
                     .unwrap_or(r);
             } else if let Some(r) = cs
                 .strip_prefix("(>")

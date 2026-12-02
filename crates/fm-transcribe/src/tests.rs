@@ -1268,6 +1268,29 @@ fn a_grace_notes_tie_lands_on_its_note() {
     // a tie of the notes around a grace note still passes over it
     let x = ok("bar 1\nV: f4/4~ g:g4/16 f4/4\nV lyrics: Voi\n");
     assert_eq!(marks(&x, "tie"), pairs(&[("start", "1"), ("stop", "1")]));
+    // `~g`: onto the grace note the voice goes on with (after the duration, or on a pitch of a
+    // chord), in its bar or the next
+    let grace_stops = |x: &str| {
+        x.split("<note")
+            .filter(|n| n.contains("<grace") && n.contains("<tie type=\"stop\"/>"))
+            .count()
+    };
+    for body in [
+        "bar 1\nV: f4/4~g g:f4/16 f4/4\nV lyrics: Voi che\n",
+        "bar 1\nP.1: <c4 f4~g>/4 g:f4/16 <c4 f4>/4\n",
+        "bar 1\nP.1: c4/4 f4/4~g\nbar 2\nP.1: g:f4/16 f4/2\n",
+    ] {
+        let x = ok(body);
+        assert_eq!(
+            marks(&x, "tie"),
+            pairs(&[("start", "1"), ("stop", "1")]),
+            "{body}"
+        );
+        assert_eq!(grace_stops(&x), 1, "{body}");
+    }
+    // with no grace note of its pitch before the voice's next note: refused
+    assert!(err("bar 1\nV: f4/4~g f4/4\nV lyrics: Voi che\n")
+        .contains("the tie `~g` on f4 from bar 1 finds no grace note of its pitch"));
 }
 
 #[test]

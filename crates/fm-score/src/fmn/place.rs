@@ -326,6 +326,30 @@ fn pair_bar(
                 loose_grace_ties.extend(grace_ties.remove(vk).unwrap_or_default());
             }
             let ev = &doc.notes[*n];
+            let line = doc.text.note(*n);
+            // a tie `~g` lands on the grace note its voice goes on with, of its pitch
+            if let (Some(_), Some(own), Some(tied)) = (ev.grace, &sounding, ties.get_mut(vk)) {
+                let on: Vec<PitchKey> = tied
+                    .to_grace
+                    .iter()
+                    .copied()
+                    .filter(|w| own.contains(w))
+                    .collect();
+                for w in &on {
+                    let (from, to) = (doc.written_key(tied.note, *w), doc.written_key(*n, *w));
+                    doc.spans.push(
+                        SpanKind::Tie(TieWay::Next),
+                        Anchor::Pitch(tied.note, from),
+                        Anchor::Pitch(*n, to),
+                    );
+                }
+                tied.pitches.retain(|w| !on.contains(w));
+                tied.to_grace.retain(|w| !on.contains(w));
+                if tied.pitches.is_empty() {
+                    ties.remove(vk);
+                }
+            }
+            let ev = &doc.notes[*n];
             // a grace note takes no part in the ties of the notes around it, but its
             // slurs count
             let pend = if ev.grace.is_some() {
@@ -333,7 +357,6 @@ fn pair_bar(
             } else {
                 ties.remove(vk)
             };
-            let line = doc.text.note(*n);
             // the note's pitches as they sound, if it is one
             let own = sounding;
             match pend {
@@ -343,6 +366,19 @@ fn pair_bar(
                     ties.insert(vk.clone(), tied);
                 }
                 Some(tied) => {
+                    // (`~g` with no grace note of its pitch before this note)
+                    if let Some(w) = tied.to_grace.first() {
+                        let from_bar = tied.from_bar;
+                        return Err(refuse!(
+                            Refused::Tie(Tie::NoGrace { pitch: *w, from_bar }),
+                            "bar {number}, line {line}: the tie `~g` on {} from bar {from_bar} finds no grace note of its pitch before this note",
+                            pitch_name(*w)
+                        )
+                        .bar(number)
+                        .voice(vk.clone())
+                        .line(line)
+                        .note(*n));
+                    }
                     // each pitch lands on this note, or where the voice does not go on
                     // with it, on the note of another voice that starts where the tie ends
                     for w in &tied.pitches {
@@ -423,11 +459,18 @@ fn pair_bar(
                     });
                 }
                 if !out.is_empty() && ev.grace.is_none() {
+                    let to_grace: Vec<PitchKey> = ps
+                        .iter()
+                        .zip(sounds)
+                        .filter(|(p, _)| p.tie && !p.held && p.to_grace)
+                        .map(|(_, w)| *w)
+                        .collect();
                     ties.insert(
                         vk.clone(),
                         Tied {
                             note: *n,
                             pitches: out,
+                            to_grace,
                             from_bar: number,
                             ends,
                         },
@@ -458,8 +501,9 @@ fn pair_bar(
     for vk in waiting {
         let mut tied = ties.remove(&vk).expect("listed");
         let (note, ends) = (tied.note, tied.ends);
+        let to_grace = tied.to_grace.clone();
         tied.pitches
-            .retain(|w| !tie_into_another_voice(doc, &vk, note, ends, *w));
+            .retain(|w| to_grace.contains(w) || !tie_into_another_voice(doc, &vk, note, ends, *w));
         if !tied.pitches.is_empty() {
             ties.insert(vk, tied);
         }
@@ -692,6 +736,8 @@ pub(crate) struct Tied {
     /// The note it is out of.
     pub(crate) note: usize,
     pub(crate) pitches: Vec<PitchKey>,
+    /// Those of them that land on the grace note the voice goes on with (`~g`).
+    pub(crate) to_grace: Vec<PitchKey>,
     pub(crate) from_bar: i64,
     pub(crate) ends: (usize, Q),
 }
@@ -1233,6 +1279,7 @@ pub(crate) fn pitch_name(k: (char, i8, i8)) -> String {
         tie: false,
         held: false,
         respelt: false,
+        to_grace: false,
         drawn: PitchDrawn::default(),
     }
     .name()

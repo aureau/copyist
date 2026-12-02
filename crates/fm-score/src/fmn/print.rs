@@ -516,12 +516,15 @@ fn note_token(
     let mut ties = "";
     match &ev.kind {
         Kind::Pitches(ps) => {
-            let first = (ps[0].tie, ps[0].held, ps[0].respelt);
-            let alike = ps.iter().all(|p| (p.tie, p.held, p.respelt) == first);
+            let first = (ps[0].tie, ps[0].held, ps[0].respelt, ps[0].to_grace);
+            let alike = ps
+                .iter()
+                .all(|p| (p.tie, p.held, p.respelt, p.to_grace) == first);
             if alike && first.0 {
                 ties = match first {
-                    (_, true, _) => "~~",
-                    (_, _, true) => "~=",
+                    (_, true, _, _) => "~~",
+                    (_, _, true, _) => "~=",
+                    (_, _, _, true) => "~g",
                     _ => "~",
                 };
             }
@@ -739,9 +742,10 @@ fn pitch_text(p: &Pitch, tie: bool) -> String {
         (None, _) => "",
     });
     if tie && p.tie {
-        s.push_str(match (p.held, p.respelt) {
-            (true, _) => "~~",
-            (_, true) => "~=",
+        s.push_str(match (p.held, p.respelt, p.to_grace) {
+            (true, _, _) => "~~",
+            (_, true, _) => "~=",
+            (_, _, true) => "~g",
             _ => "~",
         });
     }
