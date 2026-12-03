@@ -9,13 +9,18 @@
 //! of the line `</measure>` ends (when only blanks follow it), so that one measure's piece is
 //! exactly what `write_measure` writes for it, and putting a measure written anew in its place
 //! is a plain splice.
+//!
+//! The parts are the model's, in the order of the file's `<part-list>` (as a reader puts the
+//! score's parts: [`Source::list_order`]); the pieces keep the order the `<part>` elements stand
+//! in the text ([`Source::written_order`]), so that the text is put back together as it was.
+//! A source just scanned has its parts as written, until [`Source::in_list_order`].
 
 use std::ops::Range;
 
 /// A part's pieces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartSource {
-    /// The part's `id`.
+    /// The part's `id` as the file gives it (`<part id>`): the model names its parts otherwise.
     pub id: String,
     /// From the end of the piece before (the header, or the part before) to the start of its
     /// first measure's piece: the `<part ...>` tag on its line, and what follows it there.
@@ -42,16 +47,23 @@ pub struct MeasureSource {
 pub struct Source {
     text: String,
     header: Range<u32>,
+    /// The parts' pieces, in the model's order.
     parts: Vec<PartSource>,
+    /// Each of `parts`' place among the file's `<part>` elements (from 0).
+    places: Vec<usize>,
+    /// The ids of the `<part-list>`'s `<score-part>`s, in its order.
+    list: Vec<String>,
     tail: Range<u32>,
     /// The file's first `<divisions>` of a quarter note, once the reader has found them.
     divisions: Option<i64>,
-    /// Each part's measures' divisions to write into, once the reader has found them.
+    /// Each part's measures' divisions to write into, once the reader has found them (in the
+    /// order of `parts`).
     into: Vec<Vec<i64>>,
     /// Where each note was read from: its `<note>` elements (a chord's, one per pitch), or the
     /// `<forward>` or hidden rest of a space, by the note's id.
     events: std::collections::BTreeMap<usize, Vec<Range<u32>>>,
-    /// Each part's: whether the file states its MIDI program (`<midi-program>`).
+    /// Each part's: whether the file states its MIDI program (`<midi-program>`) (in the order of
+    /// `parts`).
     programs: Vec<bool>,
     /// Each part's note trace, once asked for.
     traces: Traces,
@@ -80,6 +92,15 @@ fn r32(r: Range<usize>) -> Range<u32> {
 
 fn us(r: &Range<u32>) -> Range<usize> {
     r.start as usize..r.end as usize
+}
+
+/// `v` put in the order `order` gives (a permutation of its places), where it has a place for
+/// each (one the reader has not set yet is empty, and stays so).
+fn permute<T>(v: &mut Vec<T>, order: &[usize]) {
+    if v.len() == order.len() {
+        let mut old: Vec<Option<T>> = std::mem::take(v).into_iter().map(Some).collect();
+        *v = order.iter().filter_map(|&i| old[i].take()).collect();
+    }
 }
 
 impl Source {
@@ -127,10 +148,17 @@ impl Source {
             }
         };
         let mut parts: Vec<PartSource> = Vec::new();
+        let mut list: Vec<String> = Vec::new();
         let mut header_end = None;
         for part in root.children().filter(|n| n.is_element()) {
             if part.tag_name().name() != "part" {
                 if parts.is_empty() {
+                    if part.tag_name().name() == "part-list" {
+                        let listed = part.children().filter(|n| n.has_tag_name("score-part"));
+                        list.extend(
+                            listed.map(|n| n.attribute("id").unwrap_or_default().to_owned()),
+                        );
+                    }
                     continue;
                 }
                 return Err(format!("<{}> after the parts", part.tag_name().name()));
@@ -188,7 +216,9 @@ impl Source {
         Ok(Source {
             text: text.to_owned(),
             header: r32(0..header_end),
+            places: (0..parts.len()).collect(),
             parts,
+            list,
             tail: r32(tail_start..text.len()),
             divisions: None,
             into: Vec::new(),
@@ -205,7 +235,7 @@ impl Source {
         self.divisions
     }
 
-    /// The divisions part `part`'s measure of bar `bar` (both from 0) is written into, where the
+    /// The divisions part `part`'s (the model's) measure of bar `bar` (both from 0) is written into, where the
     /// reader found them: those in force at its start, which a reader keeps as a running value
     /// through the part, and which the measure must leave in force at its end
     /// (`musicxml::write_measure` closes a measure written in its own by stating them again).
@@ -229,17 +259,18 @@ impl Source {
         self.events.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    /// Each `<note>` element of part `part` (from 0, in file order), in document order: the
+    /// Each `<note>` element of part `part` (the model's, from 0), in document order: the
     /// note read from it and which of its pitches (in the order of `Kind::Pitches`; a chord's
     /// notes are its pitches in the order written), or `None` for a rest (a space's hidden
     /// rest too) and a `<note>` not read (in a measure the reader closed unread). Empty for a
     /// part there is not.
     pub fn note_trace(&self, part: usize) -> Vec<Option<(usize, usize)>> {
         let all = self.traces.0.get_or_init(|| self.traces_of_all());
-        all.get(part).cloned().unwrap_or_default()
+        let place = self.places.get(part);
+        place.and_then(|&w| all.get(w)).cloned().unwrap_or_default()
     }
 
-    /// Every part's [`Source::note_trace`], the text parsed once.
+    /// Every `<part>`'s [`Source::note_trace`], as written, the text parsed once.
     fn traces_of_all(&self) -> Vec<Trace> {
         let mut at: std::collections::HashMap<u32, (usize, usize)> = Default::default();
         for (&id, ranges) in &self.events {
@@ -269,7 +300,7 @@ impl Source {
             .collect()
     }
 
-    /// Whether the file states part `part`'s MIDI program (`<midi-program>`), or the part's
+    /// Whether the file states part `part`'s (the model's) MIDI program (`<midi-program>`), or the part's
     /// `program` is only the default.
     pub fn program_stated(&self, part: usize) -> bool {
         self.programs.get(part).copied().unwrap_or(false)
@@ -304,9 +335,77 @@ impl Source {
         self.header.clone()
     }
 
-    /// The parts' pieces, in file order.
+    /// The parts' pieces, in the model's order (`parts()[i]` is the score's part `i`): the
+    /// `<part-list>`'s once the reader has put them so ([`Source::in_list_order`]), else as
+    /// written.
     pub fn parts(&self) -> &[PartSource] {
         &self.parts
+    }
+
+    /// The parts (as [`Source::parts`] counts them) in the order their `<part>` elements stand
+    /// in the file.
+    pub fn written_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.places.len()).collect();
+        order.sort_by_key(|&i| self.places[i]);
+        order
+    }
+
+    /// Part `part`'s (the model's) place among the file's `<part>` elements, from 0.
+    pub fn file_place(&self, part: usize) -> Option<usize> {
+        self.places.get(part).copied()
+    }
+
+    /// The order the `<part-list>` gives the parts: for each place in it, the part (as
+    /// [`Source::parts`] counts them now) whose `<part>` its `<score-part>` names. A
+    /// `<score-part>` with no `<part>` has no place. Where the list does not name every part
+    /// once (a `<part>` whose id it does not list; an id two `<part>`s or two `<score-part>`s
+    /// give), it orders none: the parts stay in the order they have.
+    pub fn list_order(&self) -> Vec<usize> {
+        let as_they_are: Vec<usize> = (0..self.parts.len()).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        if !self.list.iter().all(|id| seen.insert(id.as_str())) {
+            return as_they_are;
+        }
+        let mut order = Vec::with_capacity(self.parts.len());
+        for id in &self.list {
+            let mut named = self.parts.iter().enumerate().filter(|(_, p)| p.id == *id);
+            match (named.next(), named.next()) {
+                (Some((i, _)), None) => order.push(i),
+                (None, _) => {}
+                (Some(_), Some(_)) => return as_they_are,
+            }
+        }
+        if order.len() != self.parts.len() {
+            return as_they_are;
+        }
+        order
+    }
+
+    /// The parts put in the order `order` gives: for each new place, the part (as
+    /// [`Source::parts`] counts them now) that goes there. Not a permutation: unchanged.
+    pub(crate) fn reorder(&mut self, order: &[usize]) {
+        let n = self.parts.len();
+        let mut seen = vec![false; n];
+        if order.len() != n
+            || !order
+                .iter()
+                .all(|&i| i < n && !std::mem::replace(&mut seen[i], true))
+        {
+            return;
+        }
+        permute(&mut self.parts, order);
+        permute(&mut self.places, order);
+        permute(&mut self.into, order);
+        permute(&mut self.programs, order);
+    }
+
+    /// The source with its parts in the `<part-list>`'s order ([`Source::list_order`]), as the
+    /// reader puts the score's: what a tool that scans a file uses to count its parts as the
+    /// score read from it does.
+    pub fn in_list_order(mut self) -> Source {
+        let order = self.list_order();
+        self.reorder(&order);
+        self
     }
 
     /// What follows the last part's piece: `</score-partwise>` and its line's end.
@@ -314,8 +413,8 @@ impl Source {
         self.text.get(us(&self.tail)).unwrap_or_default()
     }
 
-    /// The range of a part's measure (both counted from 0, by position in the file: a bar's
-    /// number may repeat).
+    /// The range of a part's measure (both counted from 0: the part as [`Source::parts`] counts
+    /// them, the measure by its position in the part: a bar's number may repeat).
     pub fn measure_range(&self, part: usize, bar: usize) -> Option<Range<u32>> {
         Some(self.parts.get(part)?.measures.get(bar)?.body.clone())
     }
@@ -331,10 +430,10 @@ impl Source {
         self.text.get(us(r)).unwrap_or_default()
     }
 
-    /// Every piece's range, in order: they tile the text.
+    /// Every piece's range, in order (the parts as written): they tile the text.
     pub fn pieces(&self) -> Vec<Range<u32>> {
         let mut out = vec![self.header.clone()];
-        for p in &self.parts {
+        for p in self.written_order().into_iter().map(|i| &self.parts[i]) {
             out.push(p.open.clone());
             for m in &p.measures {
                 out.push(m.lead.clone());
