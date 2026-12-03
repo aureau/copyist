@@ -118,6 +118,21 @@ fn two_lines_of_dashes_at_once_in_a_voice_by_a_name() {
     assert_eq!(p.matches("--1").count(), 2, "{p}");
     let p = printed("bar 1\nV: _\"a\"--2 c5/2 \\--2 d5/2\n");
     assert!(p.contains("_\"a\"-- c5/2 \\-- d5\n"), "{p}");
+    // each end on its own line's side of the staff, and of its number
+    let x = ok("bar 1\nV: ^\"rit.\"-- c5/4 _\"dim.\"--2 d5 \\-- e5 \\--2 f5\n");
+    let stops: Vec<&str> = x
+        .split("<direction ")
+        .filter(|d| d.contains("<dashes type=\"stop\""))
+        .collect();
+    assert_eq!(stops.len(), 2, "{x}");
+    assert!(
+        stops[0].contains("placement=\"above\"") && stops[0].contains("number=\"1\""),
+        "{x}"
+    );
+    assert!(
+        stops[1].contains("placement=\"below\"") && stops[1].contains("number=\"2\""),
+        "{x}"
+    );
     // (it crosses another voice's, and bars)
     ok("bar 1\nV: _\"rit.\"-- c5/2 _\"dim.\"--3 d5\nbar 2\nV: e5/2 \\--3 f5 \\--\n");
     assert!(err("bar 1\nV: _\"a\"--2 c5/1\n").contains("`--2` in V from bar 1 is never closed"));
