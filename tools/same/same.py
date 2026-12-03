@@ -35,8 +35,11 @@ What is compared:
 
 GOLDEN holds:
   sets.tsv            a line a set: its name, its folder (GENDIR: pdf/, back/, set.tsv), and
-                      `work` (the working set: it is scored) or `kept` (a kept-back set: its
-                      readings are compared by hash and never opened or scored here)
+                      `work` (the working set: it is scored), `open` (a set that may be
+                      opened and tuned on but is not scored here: its readings are compared
+                      by hash, and the laws name its failures with their reasons) or `kept`
+                      (a kept-back set: its readings are compared by hash and never opened
+                      or scored here)
   NAME/out/           the set's readings by the reader of the base commit
                       (GENDIR=.. GENOUT=GOLDEN/NAME READER=.. measure.py read)
   NAME/manifest.tsv   their hashes

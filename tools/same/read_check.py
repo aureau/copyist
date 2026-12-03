@@ -48,7 +48,7 @@ def main():
     for l in lines_of(os.path.join(golden, "sets.tsv")):
         name, _, kind = l.split("\t")
         out = os.path.join(golden, name, "out")
-        sets.append((name, kind == "work", [os.path.join(out, f) for f in sorted(os.listdir(out)) if f.endswith(".fmn")]))
+        sets.append((name, kind in ("work", "open"), [os.path.join(out, f) for f in sorted(os.listdir(out)) if f.endswith(".fmn")]))
     ga = os.path.join(golden, "A")
     if os.path.isdir(ga):
         sets.append(("A", True, [os.path.join(ga, f) for f in sorted(os.listdir(ga)) if f.endswith(".fmn")]))

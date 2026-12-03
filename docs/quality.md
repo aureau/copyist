@@ -82,10 +82,10 @@ MuseScore 4 at its default settings unless said otherwise.
 | fresh | 296 | 57,677 | picked in round 6 from songs neither had; scored three times, counts only |
 | fresh2 | 276 | 49,748 | picked in round 7 from the catalogue's last unused songs; scored twice, counts only |
 | real (all 17, as scored) | 17 | 2,539 | library PDFs with their own MusicXML beside them; scored once; every past figure of "real" is over these 17 |
-| real, kept back (from 2 Dec) | 12 | 1,798 | the remainder after `realopen` left; counts only |
-| realopen (from 2 Dec) | 5 | 741 | five of the real set's MusicXML files, open for study (below) |
+| realheld (the real set's kept-back 12, from 2 Dec) | 12 | 1,798 | the remainder after `realopen` left; counts only: compiled and measured, never tuned on |
+| realopen (from 2 Dec; PDFs too from 3 Dec) | 5 | 741 | five of the real set's files, MusicXML and PDF, open for study and tuning (below) |
 
-Nobody looks into the kept-back, fresh, fresh2 or real (remainder) sets' bars: only their counts are read.
+Nobody looks into the kept-back, fresh, fresh2 or `realheld` sets' bars: only their counts are read.
 A fault found there is described, not fixed against them. The catalogue has no unused songs left,
 so a further honest test needs songs from elsewhere.
 
@@ -113,6 +113,37 @@ The other 12 files (1,798 staves' bars) stay kept back and counts-only. Every pa
 (73.0% right, 7 whole scores, and the rest) included the five files that have moved; kept-back
 figures from now on are over the remainder of 12 and will not compare with those. `realopen`
 is never a test of the reader: it is studied, and tuned on.
+
+### 3 Dec: golden's `real` set is split into `realopen` and `realheld`
+
+The split of 2 Dec is now in the frozen golden set itself. `golden/sets.tsv` no longer has `real`:
+it has `realopen` (r00, r02, r07, r11, r14; kind `open`) and `realheld` (r01, r03, r04, r05, r06,
+r08, r09, r10, r12, r13, r15, r16; kind `kept`), each with its own folder of PDFs, MusicXML and
+`set.tsv` under `sets/`, its own readings and manifest. Nothing was read again: the 17 readings
+frozen for `real` were divided by file, 13 and 34 manifest lines, 4 and 11 compiled texts, the
+hashes unchanged. The old `golden/real` is kept beside golden as `real-before-split-2026-12-03`.
+
+- **`realopen` is open in full**: the five files' PDFs as well as their MusicXML may be opened,
+  studied and used to tune the PDF reader. `same.py` compares its readings by hash and does not
+  score it; the laws name its failures with their reasons, as for the working set (kind `open`).
+- **`realheld` is never tuned on**: its 12 files are compiled and measured only, by counts and
+  file names. No tool prints their content.
+- **Open does not mean committable.** No PDF and no MusicXML file of the real set, open or held, is
+  committed to git unless it is verified to be in the public domain. They stay in the golden folder
+  outside the repository. A fixture made for a fault found there is written anew, minimal, with
+  made-up notes and no lyric text.
+- Scores of "real" before 2 Dec were over all 17 and compare with neither set.
+
+### 3 Dec: golden re-frozen once for apostrophes; 8 more test texts
+
+A bare curly apostrophe in a lyrics line (`s’io`) now stays curly; before, the compiler wrote it
+straight unless it was escaped. This is the one change to what frozen texts compile to since golden
+was frozen: 2 texts (both tests' texts, 3 apostrophes), verified character by character against the
+old compiler's output; no reading and no score changed, because the PDF reader writes a lyric's
+apostrophe straight itself. The old lines are kept in `refreeze-apostrophe-2026-12-03` beside
+golden. Golden also gained 8 test texts additively (the loudness forms `\mf:72`, `\loud:72`): the
+tests' records went from 363 to 371 and the texts compiled from 1,429 to 1,437. The working set
+stays at 99.80% right, 103 wrong of 50,673.
 
 ### 3 Dec: golden gained 40 test texts
 

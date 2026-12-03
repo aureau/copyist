@@ -1110,6 +1110,62 @@ stage ends with the whole check identical to the frozen one: `SAME`, working set
 - **`held/0008` holds** in `foreign_check`: a compiler-written part in its own time moves by
   value.
 
+Stage 3 (2026-12-03, on `main`). Six decisions of the user's and a seventh added to them. Each
+merge was checked whole on `main`; every one ended `SAME` with the working set at 99.80% right (103
+wrong of 50,673) and every law holding. Two were not `SAME` before golden was touched, by design:
+`s3/dyn` said `DIFFERENT` for its 8 new test texts alone until they were frozen additively, and the
+apostrophe commit for the 2 texts it changes until the one re-freeze.
+
+| merge | what | check on `main` |
+| --- | --- | --- |
+| `s3/validate` (3474f61) | `tools/validate/check.py` | SAME |
+| `s3/doubt` (ed98376) | slur `continue`, doubts | SAME; doubted bars 228 |
+| `s3/dyn` (15d2e82) | loudness said | DIFFERENT (8 new texts only), SAME after the additive freeze |
+| `s3/faults` (fff7399, f5e1920) | `docs/exporter-faults.md` | SAME |
+| apostrophes (d68aebc) | a bare `’` stays | DIFFERENT (2 texts only), SAME after the re-freeze |
+| the real set split, this write-up | `realopen`, `realheld` | SAME |
+
+- **Loudness is said.** MusicXML's `<sound dynamics>` was a hint left open by exception
+  (`MarkGiven.sound_dynamics`, gone; `SoundGiven::Dynamics`, gone). Now each printed dynamic has
+  its own loudness, from one table (`tables::LOUDNESS`: MuseScore's velocity over 90 in percent to
+  two decimals, `p` 54.44, `mf` 88.89, `f` 106.67; the catalogue's commonest value where it is
+  another); a file's value equal to it is derived, neither stored nor written. Another value is
+  said on the dynamic (`\mf:72`, `\dyn:"più f":100`), and a loudness with nothing printed is a
+  mark of its own (`\loud:72`). The value is a decimal kept as written (`Loudness`), never
+  compared as a float. In a direction of several dynamics the file's one value belongs to the
+  first that has a loudness of its own. `fm_score::sound::loudness_marks` and `loudness_at` answer
+  the loudness in force on a staff. Catalogue: of 29,169 directions that state a loudness, 26,699
+  (91.5%) are derived; the bars that need the syntax went from 19,753 (every bar with the hint) to
+  2,120; none closes because a value cannot be said; the standalone form opens no catalogue bar
+  (the 176 bars of "sound with nothing printed" are all tempo or swing). Finale writes another
+  table, so its values are said. Three entries rest on few values (`pf` 100, `s` 106.67, `sfpp`
+  42.22) and `n` 0 on none.
+- **An apostrophe stays as written.** A bare `’` or `ʼ` in a lyrics line is no longer written
+  straight; `\’` is still read. Golden was re-frozen once: 2 frozen texts changed, both tests'
+  texts, 3 characters, each checked against the old compiler's output to differ in apostrophes
+  only. The estimate before was 51 texts, every frozen text holding a `’`; the other 49 hold it
+  where it already stayed (in the working set always a title), because the PDF reader writes a lyric's apostrophe straight
+  itself (`fm-vector`'s `lyrics.rs`). Whether the PDF reader should keep the printed `’` is a
+  separate decision: it would change readings.
+- **A slur never stopped ends on its last `continue`**, and **doubts**: the section "Doubts"
+  above. The reader's best reading is kept and the bar flagged, never closed. Counted (bars
+  doubted): catalogue 228 of 80,757 (0.28%; MuseScore 4.5.2 63 of 75,302, MuseScore Studio 4.6.x
+  165 of 5,455, almost all hairpins), the working set's truth files 23 of 15,725, the open real
+  files 1 of 247 (r11, Soundslice's slur), the held real files 9 of 668 (counts only). Slur
+  `continue`s are kept as a note's hint, so their measures are no longer closed as misread (open
+  real files 26 to 4, held 96 to 52). The catalogue's closed bars are unchanged: gap 952, misread
+  0, unreadable 3. What each exporter writes, by pattern, is in `docs/exporter-faults.md`.
+  Fermata does not show doubts yet.
+- **The validator agrees with the compiler** on a span's end said alone: with `--fmn`,
+  `tools/validate/check.py` accepts a lone end of any kind exactly where the `.fmn` says it (per
+  part, bar, kind and side), calls one the text does not say an error as before, and one the text
+  says that the file lacks an error too. It now pairs brackets and trill lines as well.
+- **Golden's `real` set is `realopen` and `realheld`** (`docs/quality.md`): the five open files'
+  PDFs are open too; the 12 held are compiled and measured only; a set of kind `open` is named with
+  its reasons by the laws and not scored. No file of either is committed.
+- **Fermata** (`score-reader`): `ENGRAVING_VERSION` 34 and `fm_diction::VERSION` 13, for the parts'
+  order.
+
 ### Where the code differs from this design
 
 - **Notes are in an arena, not in their voices.** `Score.notes` holds every note; a voice's line
@@ -1161,7 +1217,7 @@ stage ends with the whole check identical to the frozen one: `SAME`, working set
 - **A glissando out of a grace note** is still flagged by one rule and paired by another.
 - **The check is Python tools** over examples of `fm-transcribe` and `fm-score`.
 
-### What is still owed after stage 2
+### What is still owed after stage 3
 
 - **Content hints that still open or close bars for want of syntax:**
   - `sound_dynamics` is said now (stage 3): a dynamic's loudness equal to its own (a table,
@@ -1182,11 +1238,18 @@ stage ends with the whole check identical to the frozen one: `SAME`, working set
   - The tie-spelling proposal (`~:held`, `~:respelt`, `~:grace` beside `~~`, `~=`, `~g`) is not
     implemented.
   - `\!:alone` and the other old spellings are kept; to deprecate.
-  - `tools/validate/check.py` still calls a lone hairpin end an error.
-  - Curly apostrophes need a backslash to stay curly. An unescaped one is straightened as before,
-    so frozen texts are unchanged. Whether to re-freeze is a decision.
+  - The PDF reader writes a lyric's apostrophe straight whatever is printed; the compiler now
+    keeps what the text has. Whether the reader should keep the printed one is a decision (it
+    changes readings).
+  - The loudness table's thin entries (`pf`, `s`, `sfpp`, `n`), and whether a loudness is a
+    staff's or a part's (`loudness_at` answers by staff; MusicXML's `<sound>` is the part's).
+  - A slur's `continue` hints stay on their notes when an edit removes the slur.
+  - Whether MuseScore Studio's hairpins (duplicate stops, numbers that do not match: 3% of its
+    bars doubted) deserve a pairing rule of their own instead of a doubt.
 - **R4 on the catalogue:** 579 files differ, 517 only where a hint draws otherwise; unprintable 0,
   refused 0.
+- **Fermata shows no doubt and plays no said loudness yet**: `Score::doubts()` and
+  `sound::loudness_at` are there to wire.
 - **Delete Fermata's legacy reader** (about 5,600 lines with the side by side): it stays as the
   witness until the real set is clean.
 - **The push and the repin**: `main` is ahead of the pushed 6c882c8 and is not pushed. Push, then
