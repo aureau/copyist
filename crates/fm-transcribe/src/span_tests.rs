@@ -214,6 +214,15 @@ fn a_hairpins_end_alone_is_said_end_as_every_kind_and_alone_as_before() {
     let x = ok("bar 1\nP.1: \\!:end c4/1\n");
     let y = ok("bar 1\nP.1: \\!:alone c4/1\n");
     assert_eq!(x, y);
+    // (printed in the rule's spelling)
+    let p = printed("bar 1\nP.1: \\!:alone c4/1\n");
+    assert!(p.contains("P.1: \\!:end c4/1"), "{p}");
+}
+
+#[test]
+fn a_hairpin_alone_reads_back() {
+    reads_back(&ok("bar 1\nP.1: \\!:end c4/1\n"));
+    reads_back(&ok("bar 1\nP.1: \\<:open c4/2 \\< d4 \\!\n"));
 }
 
 /// A closed measure (one the reader could not say) prints as nothing, its staves resting the
