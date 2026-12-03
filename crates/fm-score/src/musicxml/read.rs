@@ -182,9 +182,7 @@ pub fn read_reporting(text: &str) -> R<(Score, ReadReport)> {
             (score, report)
         }
         Err(refusal) => {
-            let mut score = foreign::read(text)?;
-            // (what the foreign reader still gives as a hint and `.fmn` now says, said)
-            lift::lift(&mut score);
+            let score = foreign::read(text)?;
             let report = ReadReport {
                 reader: ReadBy::Foreign,
                 strict_refusal: Some(refusal),
@@ -225,9 +223,6 @@ fn in_list_order(score: &mut Score) {
 
 #[path = "foreign.rs"]
 mod foreign;
-
-#[path = "lift.rs"]
-mod lift;
 
 /// The strict reader: a file the compiler wrote, or a refusal.
 fn read_strict(text: &str) -> R<Score> {
