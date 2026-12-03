@@ -1048,6 +1048,139 @@ pub struct Score {
     /// What the score's header says that `.fmn` cannot (a part's name with a line break): gaps
     /// that close no measure ([`Score::header_gaps`]); the printer refuses a score with one.
     pub header_gaps: Vec<String>,
+    /// What the foreign reader read but doubts ([`Doubt`], [`Score::doubts`]): a reading kept,
+    /// for a person to confirm. Empty for a score from `.fmn` and for a file the compiler
+    /// wrote.
+    pub doubts: Vec<Doubt>,
+}
+
+/// A reading of a file the reader kept but doubts, for a person to confirm. Unlike a closed
+/// measure ([`Closed`]) a doubted bar is open: it plays, draws, prints and is written anew as
+/// any other. Only the foreign reader doubts (a file the compiler wrote says what its `.fmn`
+/// said); [`Score::doubts`] lists them with the bar each is in.
+///
+/// A doubt stays with its bar until what it names is edited: an edit that takes away its note
+/// or mark, or the end it names (the lone end no longer said there, the span gone or its ends
+/// moved), drops it ([`Doubt::holds`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doubt {
+    pub what: Doubted,
+    /// The line of the file's element the doubt is about (from 1), where it was found.
+    pub xml_line: Option<u32>,
+}
+
+/// What a [`Doubt`] doubts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doubted {
+    /// A span's end with no partner in the file: a start never stopped, a stop never started.
+    /// Well-formed MusicXML pairs every one (unless the file is an excerpt), so an exporter's
+    /// fault is likely; the reader keeps its best reading (`how`).
+    SpanEnd {
+        kind: SpanLine,
+        /// Which end the file leaves out.
+        missing: SpanSide,
+        /// How the reader read it.
+        how: ReadAs,
+        /// The end the file has: a note (a slur's, a glissando's, a trill line's), a pitch of
+        /// one (a tie's) or a mark (a hairpin's, a line of dashes', an ottava line's).
+        on: Anchor,
+    },
+}
+
+/// A kind of span, as a [`Doubted::SpanEnd`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpanLine {
+    Slur,
+    Tie,
+    Hairpin,
+    Dashes,
+    Ottava,
+    TrillLine,
+    Glissando,
+}
+
+impl SpanLine {
+    /// Its name in a table (`slur`, `tie`, `hairpin`, `dashes`, `ottava`, `trill-line`,
+    /// `glissando`).
+    pub fn name(self) -> &'static str {
+        match self {
+            SpanLine::Slur => "slur",
+            SpanLine::Tie => "tie",
+            SpanLine::Hairpin => "hairpin",
+            SpanLine::Dashes => "dashes",
+            SpanLine::Ottava => "ottava",
+            SpanLine::TrillLine => "trill-line",
+            SpanLine::Glissando => "glissando",
+        }
+    }
+}
+
+/// A span's start or its stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanSide {
+    Start,
+    Stop,
+}
+
+/// How the reader read a span's end with no partner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAs {
+    /// Ended on the last note the file marks the span as going on over (`continue`), `last`:
+    /// an ordinary span, `span` its id.
+    EndedOnContinue { span: SpanId, last: EventId },
+    /// Said alone (`(:open`, `):end`, `~:open`, `\<:open`, `\!:end`, ...).
+    Alone,
+}
+
+impl Doubt {
+    /// Whether the doubt still holds of `s`: its note or mark is still in a voice's line, and
+    /// what it names still reads as it was read (the end still said alone there, or the span
+    /// still there with the same ends).
+    pub fn holds(&self, s: &Score) -> bool {
+        let Doubted::SpanEnd {
+            kind,
+            missing,
+            how,
+            on,
+        } = &self.what;
+        if s.place_of(on).is_none() {
+            return false;
+        }
+        let start = *missing == SpanSide::Stop;
+        match how {
+            ReadAs::EndedOnContinue { span, last } => s
+                .spans
+                .get(*span)
+                .is_some_and(|sp| sp.start == *on && sp.end == Some(Anchor::Note(*last))),
+            ReadAs::Alone => match (kind, on) {
+                (SpanLine::Tie, Anchor::Pitch(n, k)) => match &s.notes[*n].kind {
+                    Kind::Pitches(ps) => ps
+                        .iter()
+                        .any(|p| p.key() == *k && if start { p.tie_open } else { p.tie_end }),
+                    _ => false,
+                },
+                (_, Anchor::Note(n)) => s.lone_notes.get(n).is_some_and(|l| match kind {
+                    SpanLine::Slur if start => l.slur_opens > 0,
+                    SpanLine::Slur => l.slur_ends > 0,
+                    SpanLine::TrillLine if start => l.trill_open,
+                    SpanLine::TrillLine => l.trill_end,
+                    SpanLine::Glissando if start => l.gliss_open,
+                    SpanLine::Glissando => l.gliss_end,
+                    _ => false,
+                }),
+                (SpanLine::Hairpin, Anchor::Mark(id)) => s.parts.iter().any(|p| {
+                    p.measures.iter().any(|m| {
+                        m.voices.values().flatten().any(|i| {
+                            matches!(i, Item::Dir(d) if d.id == *id
+                                && matches!(d.kind, DirKind::Wedge(_, 0)))
+                        })
+                    })
+                }),
+                (_, Anchor::Mark(id)) => s.lone_marks.contains(id),
+                _ => false,
+            },
+        }
+    }
 }
 
 /// Why a measure may not be written anew.
@@ -1148,6 +1281,38 @@ impl Score {
     /// The gaps of the header: what it says that `.fmn` cannot, by name. They close no measure.
     pub fn header_gaps(&self) -> &[String] {
         &self.header_gaps
+    }
+    /// Every doubt of the reading that still holds ([`Doubt`]), as (part, bar, doubt), by part
+    /// and bar: the bars a person is asked to confirm. A doubted bar is open.
+    pub fn doubts(&self) -> Vec<(usize, usize, &Doubt)> {
+        let mut all: Vec<(usize, usize, &Doubt)> = self
+            .doubts
+            .iter()
+            .filter(|d| d.holds(self))
+            .filter_map(|d| {
+                let Doubted::SpanEnd { on, .. } = &d.what;
+                let (p, b) = self.place_of(on)?;
+                Some((p, b, d))
+            })
+            .collect();
+        all.sort_by_key(|(p, b, _)| (*p, *b));
+        all
+    }
+    /// The part and bar of the measure whose voices hold an anchor's note or mark, if one does.
+    pub fn place_of(&self, a: &Anchor) -> Option<(usize, usize)> {
+        for (pi, p) in self.parts.iter().enumerate() {
+            for (bi, m) in p.measures.iter().enumerate() {
+                let here = m.voices.values().flatten().any(|i| match (i, a) {
+                    (Item::Note(n), Anchor::Note(x) | Anchor::Pitch(x, _)) => n == x,
+                    (Item::Dir(d), Anchor::Mark(id)) => d.id == *id,
+                    _ => false,
+                });
+                if here {
+                    return Some((pi, bi));
+                }
+            }
+        }
+        None
     }
     /// Every closed measure, as (part, bar, why), by part and bar.
     pub fn gaps(&self) -> Vec<(usize, usize, &Closed)> {
@@ -1548,6 +1713,12 @@ pub struct Given {
     /// Its ties' ends alone (`~:open`, `~:end`) drawn without their sound (`<tied>` and no
     /// `<tie>`), as Finale writes a curve before a repeat.
     pub lone_ties_unsounded: bool,
+    /// The slurs the file marks as going on over this note (`<slur type="continue">`, as
+    /// Soundslice writes one on every note under a slur, and Finale on a slur's ends across a
+    /// system break), by the file's number, in order: an encoding choice, drawn nothing, and
+    /// written again where the note is written anew. (A slur whose stop the file writes as a
+    /// `continue` has that one on its span, [`SpanGiven::stop_as_continue`].)
+    pub slur_continues: Vec<u8>,
     /// The glyphs of its symbols (`-sym:NAME`) the file draws as an articulation
     /// (`<other-articulation smufl>`), not a notation of its own.
     pub symbols_articulated: Vec<String>,
@@ -1882,4 +2053,8 @@ pub struct SpanGiven {
     /// The pitch of a chord (from 0, as `Kind::Pitches` has them) a slur's start and its stop
     /// are drawn from, where not the first.
     pub pitch: (u8, u8),
+    /// A slur whose stop the file writes as `<slur type="continue">` (it never writes the
+    /// stop: the slur ends on the last note the file marks it as going on over, as Soundslice
+    /// leaves one): written so.
+    pub stop_as_continue: bool,
 }

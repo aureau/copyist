@@ -68,6 +68,7 @@ pub fn dump(score: &Score) -> String {
         given_marks: _,
         given_spans: _,
         header_gaps: _,
+        doubts: _,
     } = score;
     let mut x = String::new();
     header(&mut x, score);

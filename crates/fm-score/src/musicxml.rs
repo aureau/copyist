@@ -2201,6 +2201,12 @@ pub(crate) fn write_note(
             let g = doc.given_spans.get(id);
             g.map_or(0, |g| if start { g.pitch.0 } else { g.pitch.1 }) as usize == k
         };
+        // (the slurs the file marks as going on over the note: given)
+        if k == 0 {
+            for c in given.map_or(&[][..], |g| &g.slur_continues[..]) {
+                let _ = write!(no, "<slur type=\"continue\" number=\"{c}\"/>");
+            }
+        }
         // (a slur's end said alone, `):end`, and its start, `(:open`: numbered apart)
         if k == 0 {
             for _ in 0..alone.slur_ends {
@@ -2209,7 +2215,12 @@ pub(crate) fn write_note(
         }
         for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
             if on(&id, false) {
-                no.push_str(&slur("stop", sp, doc.given_spans.get(&id)));
+                let g = doc.given_spans.get(&id);
+                let ty = match g.is_some_and(|g| g.stop_as_continue) {
+                    true => "continue",
+                    false => "stop",
+                };
+                no.push_str(&slur(ty, sp, g));
             }
         }
         for (id, sp) in spans.starting_ids(n, SpanKind::Slur) {
