@@ -4273,13 +4273,7 @@ impl Foreign {
                 header.push(format!("part {}'s name: {TEXT_UNSAYABLE}", p.id));
             }
         }
-        // (lines of metadata: each said a line, `rights:+ ...`, where it has no spaces at its ends)
-        let lines_unsayable = |t: &str| t.contains('\r') || t.split('\n').any(|l| l != l.trim());
-        for (k, v) in &self.score.meta {
-            if breaks(v) && lines_unsayable(v) {
-                header.push(format!("{k}: {TEXT_UNSAYABLE}"));
-            }
-        }
+        // (lines of metadata say any character, `\u{HEX}`: none is unsayable)
         if self.score.tempo.as_ref().is_some_and(|t| quoted(&t.0)) {
             header.push(format!("the first tempo: {TEXT_UNSAYABLE}"));
         }
@@ -7506,14 +7500,18 @@ rights:+ All rights reserved
             "{text}"
         );
         assert_eq!(back.meta, s.meta);
-        // (a line with spaces at its ends: a header gap)
+        // (a line with spaces at its ends: said by its code points, `\u{20}`, and read back)
         let x = file(&[&whole('C')]).replace(
             "<part-list>",
             "<identification><rights>(c) 2001 
 All</rights></identification>
 <part-list>",
         );
-        assert_eq!(read(&x).unwrap().header_gaps().len(), 1);
+        let s = read(&x).unwrap();
+        assert!(s.header_gaps().is_empty(), "{:?}", s.header_gaps());
+        let (text, back) = printed_again(&s);
+        assert!(text.contains(r"rights: (c) 2001\u{20}"), "{text}");
+        assert_eq!(back.meta, s.meta);
     }
 
     #[test]
