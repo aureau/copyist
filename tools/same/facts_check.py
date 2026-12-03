@@ -1,7 +1,8 @@
 """A corpus of foreign MusicXML through the reader, judged by the facts (tools/gaps/barfacts.py).
 
   facts_check.py CORPUS_DIR OUT_DIR [--jobs N] [--scan STATS.json] [--limit N] [--names-only]
-                 [--no-build] [--selftest] [--freeze-c C_DIR | --check-c C_DIR]
+                 [--no-build] [--selftest] [--hints] [--freeze-c C_DIR | --check-c C_DIR]
+  facts_check.py --law GOLDEN       the law of same.py: see `law`
 
 Every `.musicxml` / `.xml` file below CORPUS_DIR goes through the example `read_foreign` of fm-score
 (in parallel; into OUT_DIR/<name>/), then is judged:
@@ -9,8 +10,12 @@ Every `.musicxml` / `.xml` file below CORPUS_DIR goes through the example `read_
 - R1: `same.musicxml` (the file written back unmarked) is the input, byte for byte;
 - R3: the facts of the input against those of `anew.musicxml` (every open measure written anew),
   part-measure by part-measure, the closed ones skipped; OUT_DIR/r3.tsv;
-- R4: for a file with no closed measure, `printed.fmn` compiled (example `compile` of fm-transcribe)
-  against the input, bar by bar; OUT_DIR/r4.tsv; the compiler's refusals counted by sentence;
+- R4: `printed.fmn` (printed whatever the score's closed measures: what the model holds of them is
+  printed) compiled (example `compile` of fm-transcribe) against the input, part-measure by
+  part-measure, the closed ones skipped, so a score with a closed measure is judged in its open bars;
+  OUT_DIR/r4.tsv; the compiler's refusals counted by sentence; the report counts bars and says, with
+  `--hints`, which hint field draws each bar that differs only where a hint does (the example is run
+  with `--hints`: `hint-FIELD.musicxml`, the file written anew with every hint dropped but that field);
 - the closed rates: bars (a bar is closed if any part's measure of it is), part-measures, scores,
   by why, and for `gap` a table by what with the scan's columns; with `--scan` (the gap scan's
   `stats_catalogue.json`) the scan's own count of the category of the same name beside it.
@@ -25,8 +30,8 @@ file's bar is the score's), a rest's duration is not compared and a rest moves i
 value; and a part's measure the reader reads by the score's bar (MuseScore's: its notes at their values,
 its backups, forwards and whole bar's rests by the score's bar) is read so in the input, a backup going
 back d*l/g from where the voice is, as fm-score's `splice::check_measure` does (barfacts itself is
-unchanged). R4's hint-only files differ from the input only where a given hint draws otherwise: the
-file written back without its hints (`bare.musicxml`) has the compiled file's facts. A file whose
+unchanged). R4's hint-only part-measures differ from the input only where a given hint draws otherwise: the
+file written back without its hints (`bare.musicxml`) has the compiled file's facts there. A file whose
 header `.fmn` cannot hold (`Score::header_gaps`) is unprintable for `header gap`. A file's R3 and R4
 differences are judged by `barfacts` strictly; those that differ only in the accidentals shown (which
 the compiler decides for itself) are counted apart in the report.
@@ -376,12 +381,12 @@ def run_compile(fmn, out):
 
 def work(task):
     """One file through the reader and the judge: a dict of what it showed."""
-    path, name, outdir, names_only, perturb, c_dir = task
+    path, name, outdir, names_only, perturb, c_dir, hints = task
     res = {"name": name, "status": "read"}
     t0 = time.time()
     os.makedirs(outdir, exist_ok=True)
     try:
-        r = subprocess.run([READ, path, outdir], capture_output=True, timeout=TIMEOUT)
+        r = subprocess.run([READ, path, outdir] + (["--hints"] if hints else []), capture_output=True, timeout=TIMEOUT)
         code, said = r.returncode, r.stdout.decode("utf-8", "replace").strip()
     except subprocess.TimeoutExpired:
         code, said = 3, ""
@@ -449,37 +454,68 @@ def work(task):
             else:
                 for p, bi, oa, ob, strict in fact_diff(ra, rb, skip):
                     res["r3"].append((p, bi, few(oa), few(ob), strict))
-        # R4
+        # R4: the printed text, compiled, against the file, bar by bar; the closed part-measures
+        # are skipped, as in R3 (what is printed of them is what the model holds, not the file's)
         res["r4"] = None
         res["r4_refused"] = None
         res["unprintable"] = False
-        if res["closed"] == 0:
-            fmn = os.path.join(outdir, "printed.fmn")
-            if not res["printed"]:
-                res["unprintable"] = True
-                res["unprintable_why"] = sentences(read_text(os.path.join(outdir, "unprintable.txt")) or "")[0]
-            else:
-                cx = os.path.join(outdir, "compiled.musicxml")
-                refusal, sha = run_compile(fmn, cx)
-                res["sha"] = sha
-                if refusal:
-                    res["r4_refused"] = refusal
-                elif ra is not None:
-                    with open(cx, "rb") as f:
-                        rc = root_of_bytes(f.read())
-                    if rc is None:
-                        res["r4_refused"] = ["the judge does not read the compiled file"]
-                    else:
-                        res["r4"] = [(p, bi, few(oa), few(ob), strict) for p, bi, oa, ob, strict in fact_diff(ra, rc, set())]
-                        # (a difference that is a hint's alone: the compiled facts are those of the
-                        # file written anew with every hint dropped)
-                        bare = os.path.join(outdir, "bare.musicxml")
-                        if res["r4"] and os.path.exists(bare):
-                            with open(bare, "rb") as f:
-                                rbare = root_of_bytes(f.read())
-                            res["r4_hint_only"] = rbare is not None and not fact_diff(rbare, rc, set(), scaled=False)
-                if c_dir is not None:
-                    res["fmn_text"] = read_text(fmn)
+        fmn = os.path.join(outdir, "printed.fmn")
+        if not res["printed"]:
+            res["unprintable"] = True
+            res["unprintable_why"] = sentences(read_text(os.path.join(outdir, "unprintable.txt")) or "")[0]
+        else:
+            cx = os.path.join(outdir, "compiled.musicxml")
+            refusal, sha = run_compile(fmn, cx)
+            res["sha"] = sha
+            if refusal:
+                res["r4_refused"] = refusal
+            elif ra is not None:
+                with open(cx, "rb") as f:
+                    rc = root_of_bytes(f.read())
+                if rc is None:
+                    res["r4_refused"] = ["the judge does not read the compiled file"]
+                else:
+                    rows = fact_diff(ra, rc, skip)
+                    res["r4"] = [(p, bi, few(oa), few(ob), strict) for p, bi, oa, ob, strict in rows]
+                    # (bars and part-measures compared: those no part-measure of which is closed
+                    # are the open bars; a bar with a closed part-measure is compared in the others)
+                    n_parts = len(ra.findall("part"))
+                    pm_compared = [(p, b) for p in range(n_parts) for b in range(res["bars"]) if (p, b) not in skip]
+                    res["r4_pm_compared"] = len(pm_compared)
+                    res["r4_bars_compared"] = len({b for _, b in pm_compared})
+                    res["r4_bars_open"] = len({b for b in range(res["bars"]) if all((p, b) not in skip for p in range(n_parts))})
+                    res["r4_diff_pms"] = sorted({(p, bi) for p, bi, *_ in rows})
+                    # (a difference that is a hint's alone: the compiled facts are those of the
+                    # file written anew with every hint dropped, in that part-measure)
+                    bare = os.path.join(outdir, "bare.musicxml")
+                    real = None
+                    if rows and os.path.exists(bare):
+                        with open(bare, "rb") as f:
+                            rbare = root_of_bytes(f.read())
+                        if rbare is not None:
+                            real = {(p, bi) for p, bi, *_ in fact_diff(rbare, rc, skip, scaled=False)}
+                    res["r4_real_pms"] = None if real is None else sorted(real)
+                    res["r4_hint_only"] = bool(rows) and real is not None and not real
+                    # (and which hint field: the file written anew with every hint dropped but
+                    # that field differs from the compiled one in that part-measure)
+                    attr = {}
+                    if real is not None and hints:
+                        want = {(p, bi) for p, bi, *_ in rows} - real
+                        for hf in sorted(f for f in os.listdir(outdir) if f.startswith("hint-") and f.endswith(".musicxml")):
+                            if not want:
+                                break
+                            with open(os.path.join(outdir, hf), "rb") as f:
+                                rv = root_of_bytes(f.read())
+                            if rv is None:
+                                continue
+                            field = hf[len("hint-"):-len(".musicxml")]
+                            for p, bi, *_ in fact_diff(rv, rc, skip, scaled=False):
+                                if (p, bi) in want:
+                                    attr.setdefault((p, bi), []).append(field)
+                        res["r4_unlisted"] = os.path.exists(os.path.join(outdir, "hint-unlisted.txt"))
+                    res["r4_attr"] = attr
+                    if c_dir is not None and not skip:
+                        res["fmn_text"] = read_text(fmn)
     except Exception as e:  # noqa
         res["judge_error"] = "the judge fails: " + normal(f"{type(e).__name__}: {e}")
     if names_only:
@@ -499,7 +535,7 @@ def table(head, rows):
     return "\n".join(out) + "\n"
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("corpus")
     ap.add_argument("out")
@@ -511,7 +547,9 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--freeze-c")
     ap.add_argument("--check-c")
-    a = ap.parse_args()
+    ap.add_argument("--hints", action="store_true",
+                    help="say, for each bar that differs only where a hint draws otherwise, which hint field does")
+    a = ap.parse_args(argv)
     t_start = time.time()
     if not a.no_build:
         build()
@@ -531,7 +569,7 @@ def main():
     perturb_name = None
     for f in files:
         n = name_of(a.corpus, f)
-        tasks.append((f, n, os.path.join(work_root, n), a.names_only, False, a.freeze_c or a.check_c))
+        tasks.append((f, n, os.path.join(work_root, n), a.names_only, False, a.freeze_c or a.check_c, a.hints))
     results = []
     with cf.ProcessPoolExecutor(max_workers=a.jobs) as ex:
         for i, r in enumerate(ex.map(work, tasks, chunksize=4)):
@@ -543,7 +581,7 @@ def main():
         for t, r in zip(tasks, results):
             if r["status"] != "read":
                 continue
-            r2 = work((t[0], t[1], os.path.join(work_root, t[1] + "~selftest"), a.names_only, True, None))
+            r2 = work((t[0], t[1], os.path.join(work_root, t[1] + "~selftest"), a.names_only, True, None, False))
             if r2.get("perturbed"):
                 perturb_name = t[1]
                 results[results.index(r)] = r2
@@ -575,7 +613,47 @@ def main():
     r4_refused = [r for r in rd if r.get("r4_refused")]
     r4_compiled = sum(1 for r in rd if r["r4"] is not None)
     r4_hint_only = sorted(r["name"] for r in rd if r.get("r4_hint_only"))
-    corpus_c = sum(1 for r in rd if r["r4"] == [])
+    corpus_c = sum(1 for r in rd if r["r4"] == [] and not r["closed"])
+    # R4 per bar: every printed and compiled file, closed part-measures skipped
+    r4_judged = [r for r in rd if r["r4"] is not None]
+    pm_compared = sum(r["r4_pm_compared"] for r in r4_judged)
+    bars_compared = sum(r["r4_bars_compared"] for r in r4_judged)
+    bars_open_compared = sum(r["r4_bars_open"] for r in r4_judged)
+    bar_diff = {}  # (file, bar) -> {"hint": part-measures only a hint draws otherwise, "real": the others}
+    for r in r4_judged:
+        real = set(map(tuple, r["r4_real_pms"] or []))
+        for pm in r["r4_diff_pms"]:
+            d = bar_diff.setdefault((r["name"], pm[1]), {"hint": [], "real": []})
+            (d["real"] if (r["r4_real_pms"] is None or pm in real) else d["hint"]).append(pm)
+    bars_differ = len(bar_diff)
+    bars_hint_only = sum(1 for d in bar_diff.values() if not d["real"])
+    pms_differ = sum(len(r["r4_diff_pms"]) for r in r4_judged)
+    pms_hint = sum(len(d["hint"]) for d in bar_diff.values())
+    field_bars = collections.defaultdict(set)
+    field_pms = collections.Counter()
+    field_files = collections.defaultdict(set)
+    field_alone = collections.Counter()
+    unattributed = []
+    for r in r4_judged:
+        by_bar = collections.defaultdict(set)
+        for pm in r["r4_diff_pms"]:
+            fs = (r.get("r4_attr") or {}).get(tuple(pm))
+            if fs is None:
+                continue
+            for f_ in fs:
+                field_pms[f_] += 1
+                field_files[f_].add(r["name"])
+                field_bars[f_].add((r["name"], pm[1]))
+                by_bar[pm[1]].add(f_)
+        for b, fs in by_bar.items():
+            if len(fs) == 1:
+                field_alone[next(iter(fs))] += 1
+    if a.hints:
+        for (name, b), d in bar_diff.items():
+            if d["hint"] and not d["real"]:
+                attr = next(r for r in r4_judged if r["name"] == name).get("r4_attr") or {}
+                if not any(tuple(pm) in attr for pm in d["hint"]):
+                    unattributed.append((name, b))
     header_gap = [r for r in unprintable if (r.get("unprintable_why") or "").startswith("header gap")]
     head = (f"files {len(results)} read {len(rd)} refused {len(refused)} | bars {bars} closed: "
             f"gap {bar_why['gap']} ({pct(bar_why['gap'], bars)}) misread {bar_why['misread']} unreadable {bar_why['unreadable']} | "
@@ -637,9 +715,11 @@ def main():
         ["R1 the file written back is the file", f"{len(rd) - len(r1_fail)} of {len(rd)} files hold; failing: {', '.join(r1_fail[:30]) or 'none'}"],
         ["R3 anew facts = the file's, closed measures skipped", f"{len(r3_rows)} differing part-measures in {r3_bars} bars of {len(r3_files)} files "
          f"({len(r3_rows) - r3_strictly} of the part-measures differ only in accidentals shown); the judge could not judge {len(judge_err)} files"],
-        ["R4 printed and compiled facts = the file's", f"{r4_compiled} files compiled and compared, {len(r4_files)} differ ({len(r4_rows)} part-measures), "
+        ["R4 printed and compiled facts = the file's, per bar, closed part-measures skipped",
+         f"{r4_compiled} files compiled and compared, {len(r4_files)} differ ({len(r4_rows)} part-measures), "
          f"{len(r4_hint_only)} of them only where a hint draws otherwise; "
-         f"{len(unprintable)} unprintable ({len(header_gap)} for a header gap), {len(r4_refused)} refused by the compiler"],
+         f"{len(unprintable)} unprintable ({len(header_gap)} for a header gap), {len(r4_refused)} refused by the compiler; "
+         f"{bars_compared} bars compared, {bars_differ} differ ({bars_hint_only} only where a hint draws otherwise)"],
     ]))
     if r1_fail or r3_files or r4_files or judge_err:
         L.append("Files failing: " + "; ".join(filter(None, [
@@ -695,6 +775,39 @@ def main():
             L.append(f"Panics or timeouts: {', '.join(pan[:30])}\n")
     else:
         L.append("none\n")
+    L.append("## R4 per bar\n")
+    L.append("The printed text is compiled and its facts are compared with the file's part-measure by part-measure; "
+             "the closed part-measures are skipped (what is printed of them is what the model holds, not what the file says), "
+             "the others are compared, so a score with a closed measure is judged in its open bars. A bar is *open* if no "
+             "part's measure of it is closed. A bar differs if any compared part-measure of it does; it differs *only where "
+             "a hint draws otherwise* if each such part-measure has the facts of the file written anew with every hint "
+             "dropped (`bare.musicxml`).\n")
+    L.append(table(["", "files", "part-measures", "bars"], [
+        ["judged (printed, compiled)", len(r4_judged), pm_compared, bars_compared],
+        ["  of which bars open in every part", "", "", bars_open_compared],
+        ["differing", len(r4_files), pms_differ, bars_differ],
+        ["differing only where a hint draws otherwise", len(r4_hint_only), pms_hint, bars_hint_only],
+        ["differing for more", len([r for r in r4_judged if r["r4_diff_pms"] and not r.get("r4_hint_only")]),
+         pms_differ - pms_hint, bars_differ - bars_hint_only],
+    ]))
+    with_closed = [r for r in r4_judged if r["closed"]]
+    L.append(f"Scores with a closed measure judged: {len(with_closed)} of {len([r for r in rd if r['closed']])}; "
+             f"their part-measures compared: {sum(r['r4_pm_compared'] for r in with_closed)}, differing: "
+             f"{sum(len(r['r4_diff_pms']) for r in with_closed)}.\n")
+    if a.hints:
+        L.append("### Bars that differ only where a hint draws otherwise, by hint field\n")
+        L.append("A part-measure is under a field if the file written anew with every hint dropped but that field "
+                 "differs from the compiled file there (so each field is judged alone: two fields that only together "
+                 "draw a bar otherwise are under neither). `bars` are distinct (file, bar); `alone` are bars whose "
+                 "part-measures all point to that one field.\n")
+        rows_ = sorted(field_bars, key=lambda f_: (-len(field_bars[f_]), f_))
+        L.append(table(["hint field", "bars", "part-measures", "files", "bars it alone draws otherwise"],
+                       [[f_, len(field_bars[f_]), field_pms[f_], len(field_files[f_]), field_alone[f_]] for f_ in rows_]) if rows_ else "none\n")
+        L.append(f"Hint-only bars no single field draws otherwise: {len(unattributed)}"
+                 + ("" if a.names_only else (": " + ", ".join(f"{n} b{b + 1}" for n, b in unattributed[:30]))) + ".\n")
+        if any(r.get("r4_unlisted") for r in rd):
+            L.append("Some score holds a hint no listed field restores (a field added to the model and not to read_foreign.rs): "
+                     + ", ".join(r["name"] for r in rd if r.get("r4_unlisted")) + ".\n")
     L.append("## R4: files unprintable and refused by the compiler\n")
     if unprintable:
         cnt = collections.Counter(r["unprintable_why"] for r in unprintable)
@@ -720,6 +833,11 @@ def main():
                     n += 1
         print(f"corpus C frozen: {n} files in {a.freeze_c}")
     print(head)
+    summary = {"files": len(results), "read": len(rd), "refused": len(refused),
+               "panic": [r["name"] for r in refused if r["status"] == "panic"],
+               "closed": {w_: bar_why[w_] for w_ in ("gap", "misread", "unreadable")}, "r1_fail": r1_fail,
+               "r3": len(r3_rows), "judge_error": len(judge_err), "head": head,
+               "r4": (bars_compared, bars_differ, bars_hint_only, len(unprintable), len(r4_refused))}
     if a.check_c:
         differ = []
         byname = {r["name"]: r for r in results}
@@ -736,7 +854,58 @@ def main():
         for n in differ[:50]:
             print("  differs:", n)
         sys.exit(1 if differ else 0)
+    return summary
+
+
+def law(golden):
+    """`facts_check.py --law GOLDEN`: the catalogue beside GOLDEN (GOLDEN/../catalogue/xml) through the reader,
+    judged by the facts. It holds when every file reads, R1 fails 0, R3 differs 0, the judge judges every file,
+    nothing panics, and the closed bars (gap, misread, unreadable) are not above the figures of `facts` in
+    baseline.tsv. Lines starting `note: ` are for same.py to say; the last line is SAME or DIFFERENT. Where the
+    catalogue is not there, it says so and holds."""
+    corpus = os.path.join(os.path.dirname(os.path.abspath(golden)), "catalogue", "xml")
+    if not os.path.isdir(corpus) or not corpus_files(corpus):
+        print("note: facts_check: catalogue not found, skipped")
+        print("SAME")
+        return 0
+    base = {}
+    for l in (read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "baseline.tsv")) or "").splitlines():
+        f = l.split("\t")
+        if len(f) == 3 and f[0] == "facts" and f[2].isdigit():
+            base[f[1]] = int(f[2])
+    out = tempfile.mkdtemp(prefix="facts_law_")
+    t0 = time.time()
+    try:
+        summ = main([corpus, out, "--names-only"])
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+    bad = []
+    if summ["read"] != summ["files"]:
+        bad.append(f"{summ['files'] - summ['read']} files do not read")
+    if summ["panic"]:
+        bad.append(f"{len(summ['panic'])} panic or time out: {', '.join(summ['panic'][:10])}")
+    if summ["r1_fail"]:
+        bad.append(f"R1 fails on {len(summ['r1_fail'])} files: {', '.join(summ['r1_fail'][:10])}")
+    if summ["r3"]:
+        bad.append(f"R3 differs on {summ['r3']} part-measures")
+    if summ["judge_error"]:
+        bad.append(f"the judge could not judge {summ['judge_error']} files")
+    for w_ in ("gap", "misread", "unreadable"):
+        if w_ not in base:
+            bad.append(f"baseline.tsv has no `facts {w_}` figure")
+        elif summ["closed"][w_] > base[w_]:
+            bad.append(f"bars closed for {w_}: {summ['closed'][w_]}, above the recorded {base[w_]}")
+    better = [f"{w_} {summ['closed'][w_]} (recorded {base[w_]})" for w_ in base if w_ in summ["closed"] and summ["closed"][w_] < base[w_]]
+    print(f"note: facts_check ({time.time() - t0:.0f} s): {summ['head']}")
+    if better:
+        print("note: facts_check: closed bars fewer than recorded: " + ", ".join(better) + ": lower the figures in baseline.tsv")
+    for b in bad:
+        print("facts_check: " + b)
+    print("DIFFERENT" if bad else "SAME")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--law":
+        sys.exit(law(sys.argv[2]))
     main()

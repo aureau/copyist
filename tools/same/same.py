@@ -21,9 +21,15 @@ What is compared:
   measure   the working set scored: the same score.tsv, wrong.tsv, miscounted.tsv, marks*.tsv
             and the same printed measure.
   laws      the model's own laws on every frozen text, by the tools beside this one
-            (xml_check.py, derive_check.py, print_check.py, read_check.py, edit_check.py, sound_check.py: those
-            that exist): the reader passes over nothing, deriving anew gives the same bytes, a
-            printed text compiles to the same bytes, a file read and written anew is the same.
+            (xml_check.py, derive_check.py, print_check.py, read_check.py, edit_check.py, sound_check.py,
+            foreign_check.py, facts_check.py --law: those that exist): the reader passes over nothing,
+            deriving anew gives the same bytes, a printed text compiles to the same bytes, a file read and
+            written anew is the same, the general front-end hears every text as the strict reader does,
+            and the catalogue (GOLDEN/../catalogue/xml, 1,458 MusicXML files) reads with every file
+            read, R1 and R3 holding and no more bars closed than tools/same/baseline.tsv records
+            (said, and the check goes on, where there is no catalogue).
+            What the laws know and do not hold to is in tools/same/baseline.tsv, and is said on a line
+            of its own when it is used (a `known exception`): the check is SAME with it, saying so.
 
 GOLDEN holds:
   sets.tsv            a line a set: its name, its folder (GENDIR: pdf/, back/, set.tsv), and
@@ -39,7 +45,7 @@ GOLDEN holds:
 A kept-back set that differs is named, with the files that differ, and nothing more: reproduce the
 difference on the working set or in a test before looking at it.
 """
-import hashlib, os, re, shutil, subprocess, sys
+import hashlib, os, re, shutil, subprocess, sys, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = ".exe" if os.name == "nt" else ""
@@ -178,16 +184,28 @@ def read_and_score(golden, work, said):
 def laws(golden, said):
     """The model's own laws over the same frozen texts, each a tool beside this one that ends
     SAME or DIFFERENT: the MusicXML reader (xml, and read once it is there), deriving as a pass of
-    its own (derive), the `.fmn` printer (print)."""
+    its own (derive), the `.fmn` printer (print), the general front-end (foreign), and the catalogue
+    through the reader (facts: its tool is run with `--law`). A tool may say lines of `note: ...`,
+    which are printed (a known exception, a catalogue that is not there)."""
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ["xml", "derive", "print", "read", "edit", "sound"]:
+    for name in ["xml", "derive", "print", "read", "edit", "sound", "foreign", "facts"]:
         tool = os.path.join(here, name + "_check.py")
         if not os.path.exists(tool):
             continue
-        r = run([sys.executable, tool, golden], capture=True)
+        t0 = time.time()
+        r = run([sys.executable, tool] + (["--law"] if name == "facts" else []) + [golden], capture=True)
         out = r.stdout.decode("utf-8", "replace").strip().splitlines()
+        secs = f"{time.time() - t0:.0f} s"
         if r.returncode == 0 and out and out[-1].strip() == "SAME":
-            print(f"  {name}_check: holds on every frozen text", flush=True)
+            for l in out:
+                if l.startswith("note: "):
+                    print(f"  {l[6:]}", flush=True)
+                elif l.startswith("known exception: ") or l.startswith("now holds: "):
+                    print(f"  {name}_check: {l}", flush=True)
+            skipped = any(l.startswith("note: facts_check: catalogue not found") for l in out)
+            if not skipped:
+                print(f"  {name}_check: holds on every frozen text ({secs})" if name != "facts" else
+                      f"  {name}_check: holds on the catalogue ({secs})", flush=True)
         else:
             said.append(f"{name}_check: " + " | ".join(l.strip() for l in out[-12:]) or "it did not run")
 
