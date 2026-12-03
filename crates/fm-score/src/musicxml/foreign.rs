@@ -60,6 +60,10 @@ const CHORD_DIFFERS: &str =
     "chord whose notes differ otherwise than drawn (on two staves, a fill undone)";
 const NON_ARPEGGIATE: &str = "non-arpeggiate bracket";
 const SLUR_OTHER_PART: &str = "slur from one part into another";
+const SLUR_AT_ONCE: &str = "slur from a note to another voice's note at the same time";
+/// A bar whose voices last otherwise than `.fmn` lets them (parts of different lengths in a
+/// bar no time fixes, as the compiler's fill check finds them).
+const VOICES_UNEVEN: &str = "voices of different lengths in a bar";
 const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
@@ -594,7 +598,45 @@ pub(super) fn read(text: &str) -> R<Score> {
         score.close(pi, bi, c);
     }
     say(&mut score, said);
+    close_uneven(&mut score);
     Ok(score)
+}
+
+/// Each part's measure of a bar whose voices the compiler's fill check refuses
+/// ([`derive::fill`]) closed: the bar's printed text would not compile. (A staff in a time of
+/// its own padded to the bar, which the check takes, is left open.)
+fn close_uneven(score: &mut Score) {
+    let Ok(mut carry) = derive::Carry::new(score) else {
+        return;
+    };
+    let mut uneven: Vec<(usize, usize)> = Vec::new();
+    for bi in 0..score.bars.len() {
+        for f in derive::fill(score, bi, &carry) {
+            if f.has != f.wants {
+                if let Some(pi) = score.parts.iter().position(|p| p.id == f.voice.0) {
+                    uneven.push((pi, bi));
+                }
+            }
+        }
+        match score.carries.get(bi) {
+            Some(c) => carry = c.clone(),
+            None => break,
+        }
+    }
+    for (pi, bi) in uneven {
+        if score.closed(pi, bi).is_none() {
+            let what = VOICES_UNEVEN.to_owned();
+            score.close(
+                pi,
+                bi,
+                Closed {
+                    why: Why::Gap,
+                    what,
+                    at: None,
+                },
+            );
+        }
+    }
 }
 
 impl Foreign {
@@ -2880,9 +2922,12 @@ impl Foreign {
                 match self.tempo(d) {
                     Ok((tempo, more)) => {
                         // (the frame's tempo, after the marks of the bar's start the file
-                        // writes before it; the words after it join it)
+                        // writes before it; the words after it join it. One the file moves by
+                        // an `<offset>` is its voice's mark, keeping it, as in any other part:
+                        // the frame's tempo has no place for one)
                         let seq = self.next_seq();
-                        if pi == 0 && t == Q::ZERO && staff == 1 && f.tempo.is_none() {
+                        let frame = pi == 0 && t == Q::ZERO && staff == 1 && f.tempo.is_none();
+                        if frame && given.offset.is_none() {
                             f.tempo = Some(tempo);
                             let before = pend.iter().filter(|p| p.at == t && p.staff == staff);
                             f.tempo_after = before.count().min(u8::MAX as usize) as u8;
@@ -4426,10 +4471,30 @@ impl Foreign {
                     && s.end.anchor.note().is_some()
                     && s.end.anchor.note() == e.end.anchor.note()
             };
+            // (nor, from another voice, a slur's start at the stop's own time on a note that
+            // is not a grace note, where an earlier one is open: .fmn has no slur from a note
+            // to a note of another voice at once, and the file's slur of that number in the
+            // other voice began before)
+            let at_once = |s: &FEnd| {
+                e.end.line == Line::Slur
+                    && s.voice != e.voice
+                    && s.end.when.bar == e.end.when.bar
+                    && s.end.when.at == e.end.when.at
+                    && s.end
+                        .anchor
+                        .note()
+                        .is_some_and(|n| self.score.notes[n].grace.is_none())
+            };
             let pick = starts
                 .iter()
                 .rposition(|s| s.voice == e.voice && !own(s))
-                .or_else(|| starts.iter().rposition(|s| !own(s)));
+                .or_else(|| starts.iter().rposition(|s| !own(s) && !at_once(s)));
+            // (only a start at its time in another voice: a slur from a note to another
+            // voice's at once, which .fmn has no word for; the start ends in its own voice)
+            if pick.is_none() && starts.iter().any(|s| !own(s) && at_once(s)) {
+                self.gap(e.end.part, e.end.when.bar, SLUR_AT_ONCE);
+                continue;
+            }
             let Some(i) = pick else {
                 let (pi, bi) = (e.end.part, e.end.when.bar);
                 match e.end.line {
@@ -4765,13 +4830,15 @@ impl Foreign {
                 // before: a tie is from a note to one that starts where it ends, or held over what
                 // follows into the next bar at most; or onto its own voice's next note, however
                 // many bars the voice is silent between)
+                // (where the stop is: a grace note at its bar's end, the next bar's start)
+                let zat = self.stop_at(z);
                 let reaches = |a: &TieEnd| {
                     let end = self.end_of(a);
-                    let at = end.0 == z.when.bar && end.1 == z.when.at;
+                    let at = end == zat;
                     if exact {
                         return at;
                     }
-                    let before = end.0 < z.when.bar || (end.0 == z.when.bar && end.1.le(z.when.at));
+                    let before = end.0 < zat.0 || (end.0 == zat.0 && end.1.le(zat.1));
                     before
                         && (z.when.bar <= end.0 + 1
                             || (a.voice == z.voice
@@ -4959,7 +5026,7 @@ impl Foreign {
                     .is_some_and(|g| g.tie_unsounded.0)
             };
             let le = |x: (usize, Q), y: (usize, Q)| x.0 < y.0 || (x.0 == y.0 && x.1.le(y.1));
-            let on = |t: &TieEnd| (t.when.bar, t.when.at);
+            let on = |t: &TieEnd| self.stop_at(t);
             let kin = |x: &TieEnd, y: &TieEnd| x.part == y.part && x.sounding == y.sounding;
             // (a stop: no start of its pitch ends where it is or before, still open there)
             let stop_alone = |z: &TieEnd| {
@@ -5087,6 +5154,18 @@ impl Foreign {
         };
         found.pitch = (on(s.end.when.seq, true), on(e.end.when.seq, false));
         Some(found)
+    }
+
+    /// Where a tie's stop stands, as [`Foreign::end_of`] has a note's end: its bar and place,
+    /// the next bar's start for a grace note written at its voice's bar's end (after a note
+    /// that fills the bar, which ends there).
+    fn stop_at(&self, z: &TieEnd) -> (usize, Q) {
+        let total = self.totals.get(&(z.part, z.when.bar, z.voice)).copied();
+        if z.grace && Some(z.when.at) == total {
+            (z.when.bar + 1, Q::ZERO)
+        } else {
+            (z.when.bar, z.when.at)
+        }
     }
 
     /// Where a tie's note stops sounding: its bar, and its place there (the next bar's start
@@ -7184,6 +7263,31 @@ mod tests {
         assert_eq!(why, vec![(0, TIE_ONE_END), (3, TIE_ONE_END)]);
     }
 
+    /// Parts of different lengths in a bar the file does not mark (here the first part a
+    /// quarter short in 4/4): the bar's printed text would not compile, so the bar is closed
+    /// by name in the part the fill check names; a bar every part fills is open.
+    #[test]
+    fn a_bar_whose_parts_last_differently_is_closed_by_name() {
+        let three = format!(
+            "{}{}{}",
+            note('C', 4, 2, "quarter", ""),
+            note('D', 4, 2, "quarter", ""),
+            note('E', 4, 2, "quarter", "")
+        );
+        let x = file_parts(&[&[&whole('C'), &three], &[&whole('E'), &whole('F')]]);
+        let (s, c) = read_checked(&x);
+        // (read as a short bar, the second part's whole note is longer than the first's three
+        // quarters: the compiler refuses `bar 2: P2.1/1 lasts 4 quarter(s), other voices 3`)
+        let t = crate::fmn::print(&s).expect("printed");
+        assert!(crate::fmn::parse(&t).is_err(), "{t}");
+        let c: Vec<_> = c.iter().map(|c| (c.0, c.1, c.3.as_str())).collect();
+        assert_eq!(c, [(1, 1, VOICES_UNEVEN)]);
+        // every part filling the bar: open
+        let full = file_parts(&[&[&whole('C'), &whole('D')], &[&whole('E'), &whole('F')]]);
+        assert!(read_checked(&full).1.is_empty());
+        assert_eq!(splice::write(&s).unwrap(), x);
+    }
+
     /// A whole bar's rest of a decimal duration lasts it, exactly.
     #[test]
     fn a_whole_bars_rest_of_a_decimal_duration_lasts_it() {
@@ -7192,8 +7296,10 @@ mod tests {
             "<note><rest measure=\"yes\"/><duration>7.5</duration><voice>1</voice></note>",
         ])
         .replace("<divisions>2</divisions>", "<divisions>6</divisions>");
-        let (mut s, c) = read_checked(&x);
-        assert!(c.is_empty(), "{c:?}");
+        // (a bar of 5/4 in 4/4 the file does not call short: its printed text, `R/1*5/16`
+        // in a full bar, would not compile, so it is closed; what the model holds of it is
+        // still tested)
+        let mut s = read_closed_for(&x, VOICES_UNEVEN);
         let (_, items) = s.parts[0].voices_placed(1).next().expect("a voice");
         let Item::Note(r) = items[0] else {
             panic!("a rest")
@@ -7571,6 +7677,117 @@ All</rights></identification>
         let text = crate::fmn::print(s).expect("printed");
         let (back, _) = crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         (text, back)
+    }
+
+    /// A slur's stop in one voice at the time another voice's slur of its number starts: it
+    /// ends the slur its own number began before (in a third voice), not the one starting at
+    /// its time, which `.fmn` cannot say; that one ends later in its own voice.
+    #[test]
+    fn a_slurs_stop_takes_the_one_begun_before_not_one_starting_at_its_time() {
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let v = |n: String, voice: u8| {
+            n.replace("<voice>1</voice>", &format!("<voice>{voice}</voice>"))
+        };
+        let q = |step: char, octave: i8, more: &str, voice: u8| {
+            v(note(step, octave, 2, "quarter", more), voice)
+        };
+        let back = "<backup><duration>8</duration></backup>";
+        let rest = |dur: u32, kind: &str, voice: u8| {
+            format!("<note><rest/><duration>{dur}</duration><voice>{voice}</voice><type>{kind}</type></note>")
+        };
+        let m = format!(
+            "{}{}{}{}{back}{}{}{back}{}{}{}{}",
+            q('C', 5, "", 1),
+            q('D', 5, "", 1),
+            q('E', 5, &slur("start"), 1),
+            q('F', 5, &slur("stop"), 1),
+            v(note('A', 4, 4, "half", &slur("start")), 2),
+            rest(4, "half", 2),
+            q('C', 4, "", 3),
+            q('D', 4, "", 3),
+            q('E', 4, &slur("stop"), 3),
+            rest(2, "quarter", 3),
+        );
+        let x = file(&[&m]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        let step = |a: &Anchor| match a.note().map(|n| &s.notes[n].kind) {
+            Some(Kind::Pitches(ps)) => ps[0].step,
+            _ => '-',
+        };
+        let mut slurs: Vec<(char, char)> = s
+            .spans
+            .iter()
+            .filter(|sp| sp.kind == SpanKind::Slur)
+            .map(|sp| (step(&sp.start), sp.end.as_ref().map_or('-', step)))
+            .collect();
+        slurs.sort();
+        assert_eq!(slurs, [('A', 'E'), ('E', 'F')]);
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("a4/2("), "{text}");
+        // with no slur begun before it, the stop is one at the time of the start: a gap; the
+        // start still ends in its own voice
+        let alone = x.replace(&format!("half</type>{}", slur("start")), "half</type>");
+        assert_ne!(alone, x);
+        let (s, c) = read_checked(&alone);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!((c[0].1, c[0].3.as_str()), (0, SLUR_AT_ONCE));
+        assert_eq!(splice::write(&s).unwrap(), alone);
+        assert_eq!(
+            s.spans
+                .iter()
+                .filter(|sp| sp.kind == SpanKind::Slur)
+                .count(),
+            1
+        );
+        crate::fmn::print(&s).expect("printed");
+    }
+
+    /// The first part's tempo at the bar's start moved by an `<offset>`: its voice's mark with
+    /// the offset, as the same mark of another part is, not the bar's tempo without it.
+    #[test]
+    fn a_tempo_moved_by_an_offset_keeps_it_in_the_first_part_too() {
+        let tempo = "<direction placement=\"above\"><direction-type><metronome><beat-unit>eighth</beat-unit><per-minute>69</per-minute></metronome></direction-type><offset>3</offset><sound tempo=\"35\"/></direction>";
+        let x = file_parts(&[
+            &[&format!("{tempo}{}", whole('C'))],
+            &[&format!("{tempo}{}", whole('E'))],
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        assert!(s.tempo.is_none() && s.bars[0].tempo.is_none());
+        let offsets: Vec<_> = s.given_marks.values().filter_map(|g| g.offset).collect();
+        assert_eq!(offsets, [(Q::new(3, 2), false), (Q::new(3, 2), false)]);
+        let text = crate::fmn::print(&s).expect("printed");
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("\\tempo")).collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let mark = |l: &str| l.split_whitespace().nth(1).map(str::to_owned);
+        assert_eq!(mark(lines[0]), mark(lines[1]), "{text}");
+    }
+
+    /// A tie onto a grace note written at the bar's end, after a note that fills the bar
+    /// (as Sibelius writes it): one tie, `~g`, the grace note not struck again.
+    #[test]
+    fn a_tie_onto_a_grace_note_at_the_bars_end_is_one() {
+        let start = "<tie type=\"start\"/><notations><tied type=\"start\"/></notations>";
+        let a = note('C', 5, 8, "whole", start);
+        let g = "<note><grace/><pitch><step>C</step><octave>5</octave></pitch><tie type=\"stop\"/><voice>1</voice><type>eighth</type><notations><tied type=\"stop\"/></notations></note>";
+        let x = file(&[&format!("{a}{g}"), &whole('D')]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("c5/1~g g:c5/8"), "{text}");
+        assert!(!text.contains(":open") && !text.contains(":end"), "{text}");
+        let heard = crate::sound::heard(&back);
+        assert_eq!(heard.iter().filter(|h| h.midi == 72).count(), 2);
+        assert!(
+            heard
+                .iter()
+                .any(|h| h.grace.is_some() && h.tied_into.is_some()),
+            "{heard:?}"
+        );
     }
 
     #[test]

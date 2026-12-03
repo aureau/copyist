@@ -46,6 +46,9 @@ fn error(part: Option<usize>, bar: Option<usize>, what: impl Into<String>) -> Sp
 /// where they stand ([`Source::divisions_into`](super::source::Source::divisions_into)); else
 /// written anew whole ([`write_anew`]).
 ///
+/// The parts are written in the order the file writes them, whatever the order of the score's
+/// (the `<part-list>`'s: [`Source::written_order`](super::source::Source::written_order)).
+///
 /// Round 1 keeps the file's shape: the score must have the parts and bars the file has. A
 /// measure written anew whose lengths need finer divisions than the file's states its own and
 /// closes by stating the file's again (`musicxml::write_measure`), so every other measure is
@@ -59,7 +62,9 @@ pub fn write(score: &Score) -> Result<String, SpliceError> {
     }
     let mut x = String::with_capacity(src.text().len());
     x.push_str(src.header());
-    for (pi, part) in src.parts().iter().enumerate() {
+    // (the parts as the file writes them, each the score's part of its place in the model)
+    for pi in src.written_order() {
+        let part = &src.parts()[pi];
         // (a part with fewer measures than the score: those past its end are none of the
         // file's, closed, and never written)
         let past = part.measures.len()..score.bars.len();

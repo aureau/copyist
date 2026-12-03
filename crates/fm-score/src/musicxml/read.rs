@@ -172,34 +172,57 @@ pub const COMPILER_MARK: &str = "<software>fermata-cli transcribe</software>";
 /// must know when the compiler's own file was refused asks [`ReadReport::own_file_refused`].
 pub fn read_reporting(text: &str) -> R<(Score, ReadReport)> {
     let compiler_mark = text.contains(COMPILER_MARK);
-    match read_strict(text) {
+    let (mut score, report) = match read_strict(text) {
         Ok(score) => {
             let report = ReadReport {
                 reader: ReadBy::Strict,
                 strict_refusal: None,
                 compiler_mark,
             };
-            Ok((score, report))
+            (score, report)
         }
         Err(refusal) => {
-            let mut score = foreign::read(text)?;
-            // (what the foreign reader still gives as a hint and `.fmn` now says, said)
-            lift::lift(&mut score);
+            let score = foreign::read(text)?;
             let report = ReadReport {
                 reader: ReadBy::Foreign,
                 strict_refusal: Some(refusal),
                 compiler_mark,
             };
-            Ok((score, report))
+            (score, report)
         }
+    };
+    in_list_order(&mut score);
+    Ok((score, report))
+}
+
+/// The score's parts put in the order of the file's `<part-list>` ([`Source::list_order`]), as
+/// MusicXML has a score's parts shown and played (and as its part groups, its braces and
+/// brackets, are drawn: never split), where the readers read them as the `<part>` elements
+/// stand in the file. Everything kept by a part's place follows it: its measures (their
+/// frames' hints, closed or not, written anew or not) in the score; its pieces, divisions,
+/// stated program and note trace in the source, which keeps the file's own order of the
+/// `<part>`s to write the file back as it was ([`Source::written_order`]). The parts keep their
+/// ids (`P1` the first `<part>` written). The compiler's files have the two orders alike: they
+/// are unchanged.
+fn in_list_order(score: &mut Score) {
+    let Some(mut source) = score.source.take() else {
+        return;
+    };
+    let order = source.list_order();
+    let moved = order.iter().enumerate().any(|(k, &i)| k != i);
+    if moved && order.len() == score.parts.len() {
+        let mut old: Vec<Option<Part>> = std::mem::take(&mut score.parts)
+            .into_iter()
+            .map(Some)
+            .collect();
+        score.parts = order.iter().filter_map(|&i| old[i].take()).collect();
+        source.reorder(&order);
     }
+    score.source = Some(source);
 }
 
 #[path = "foreign.rs"]
 mod foreign;
-
-#[path = "lift.rs"]
-mod lift;
 
 /// The strict reader: a file the compiler wrote, or a refusal.
 fn read_strict(text: &str) -> R<Score> {
@@ -540,6 +563,14 @@ fn clef_of(c: &xml::Clef) -> Option<Clef> {
     })
 }
 
+/// The most beats, or the largest beat's type, a time may have (as the lenient reading has it,
+/// `xml::limits::TIME_NUMBER`): no time the compiler writes comes near, and past it the
+/// arithmetic of a bar's length overflows.
+const TIME_NUMBER: u32 = 1024;
+
+/// A time signature, or none where the compiler would not write it so (a number of beats or a
+/// beat's type of none or past [`TIME_NUMBER`] among them: the file goes to the foreign
+/// reader).
 fn time_of(t: &xml::Time) -> Option<Time> {
     if t.senza_misura {
         return Some(Time::plain(0, 0, Some("none")));
@@ -547,7 +578,8 @@ fn time_of(t: &xml::Time) -> Option<Time> {
     let [(beats, beat_type)] = t.signatures.as_slice() else {
         return None;
     };
-    let mut time = Time::plain(0, beat_type.parse().ok()?, None);
+    let bounded = |n: u32| (1..=TIME_NUMBER).contains(&n).then_some(n);
+    let mut time = Time::plain(0, bounded(beat_type.parse().ok()?)?, None);
     time.symbol = match t.symbol {
         Some("common") => Some("common"),
         Some("cut") => Some("cut"),
@@ -563,9 +595,9 @@ fn time_of(t: &xml::Time) -> Option<Time> {
             return None;
         }
         time.groups[..groups.len()].copy_from_slice(&groups);
-        time.beats = groups.iter().map(|g| *g as u32).sum();
+        time.beats = bounded(groups.iter().map(|g| *g as u32).sum())?;
     } else {
-        time.beats = beats.parse().ok()?;
+        time.beats = bounded(beats.parse().ok()?)?;
     }
     Some(time)
 }
@@ -2291,7 +2323,8 @@ impl<'t> Reader<'t> {
                     continue;
                 }
                 let end = self.end_of(a);
-                let reaches = end.0 < z.when.bar || (end.0 == z.when.bar && end.1.le(z.when.at));
+                let at = self.stop_at(z);
+                let reaches = end.0 < at.0 || (end.0 == at.0 && end.1.le(at.1));
                 if !reaches {
                     continue;
                 }
@@ -2392,6 +2425,21 @@ impl<'t> Reader<'t> {
             (a.when.bar + 1, Q::ZERO)
         } else {
             (a.when.bar, end)
+        }
+    }
+
+    /// Where a tie's stop stands, as [`Reader::end_of`] has a note's end: its bar and place,
+    /// the next bar's start for a grace note written at its voice's bar's end (after a note
+    /// that fills the bar, which ends there).
+    fn stop_at(&self, z: &TieEnd) -> (usize, Q) {
+        let total = self.frames[z.part][z.when.bar]
+            .totals
+            .get(&z.voice)
+            .copied();
+        if z.grace && Some(z.when.at) == total {
+            (z.when.bar + 1, Q::ZERO)
+        } else {
+            (z.when.bar, z.when.at)
         }
     }
 
@@ -2827,6 +2875,28 @@ P2.2: d3/4 \\loco e3\n";
         assert_eq!(differences(&r, &p), Vec::<String>::new());
     }
 
+    /// A tie onto a grace note written at the bar's end, after a note that fills its voice's
+    /// bar (`c5/2~g g:c5/8`): the grace note is the tie's end, not a tie's end alone.
+    #[test]
+    fn a_tie_onto_a_grace_note_at_the_bars_end_is_read_as_one() {
+        let body = "bar 1
+P1: c5/2~g g:c5/8
+P2.1: c4/2
+P2.2: c3/2
+
+bar 2
+P1: d5/2
+P2.1: c4/2
+P2.2: c3/2
+";
+        let (read, parsed, _) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+        let text = fmn::print(&read).expect("printed");
+        assert!(text.contains("c5/2~g g:c5/8"), "{text}");
+        assert!(!text.contains(":open") && !text.contains(":end"), "{text}");
+    }
+
     /// A held tie (`~~`) onto its voice's next note, which sings a syllable of its own, is read
     /// held: a plain `~` lands on a note that takes no lyric token.
     #[test]
@@ -2840,6 +2910,33 @@ P2.2: c3/2
         let (read, parsed, _) = both(body);
         let (r, p) = (said::dump(&read), said::dump(&parsed));
         assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    /// A hairpin's end alone, the compiler's numbers 16 (a start) and 15 (a stop): `\<:open`
+    /// and `\>:open` a hairpin never closed, `\!:alone` a close that closes none, each beside
+    /// a hairpin paired on its staff: read back by the strict reader as itself.
+    #[test]
+    fn a_hairpins_end_alone_is_read_as_itself() {
+        let body = r"bar 1
+P1: \<:open c5/4 \< d5/4 \!
+P2.1: c4/4 \>:open d4/4
+P2.2: \!:alone c3/4 \> d3/4 \!
+
+bar 2
+P1: e5/2
+P2.1: \!:alone c4/2
+P2.2: c3/2
+";
+        let (read, parsed, x) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+        assert!(x.contains("number=\"16\""), "{x}");
+        assert!(x.contains("number=\"15\""), "{x}");
+        let text = fmn::print(&read).expect("printed");
+        for said in [r"\<:open", r"\>:open", r"\!:alone"] {
+            assert!(text.contains(said), "{said}\n{text}");
+        }
+        assert_eq!(text.matches(r"\!:alone").count(), 2, "{text}");
     }
 
     /// A tie's end alone, `~:open` from a note to none, `~:end` into one from none, a chord's
@@ -2972,6 +3069,49 @@ P2.2: c3/2
         assert_eq!(said::dump(&read), said::dump(&parsed));
     }
 
+    /// A time of no beats, or of more beats or a larger beat's type than any time has, is
+    /// refused by the strict reader, whatever the lenient reading lets by: the file is the
+    /// foreign reader's.
+    #[test]
+    fn a_time_past_any_times_numbers_is_refused_by_the_strict_reader() {
+        let (_, _, x) = both(
+            "bar 1
+P1: c5/2
+P2.1: c4/2
+P2.2: c3/2
+",
+        );
+        let said = "<beats>2</beats><beat-type>4</beat-type>";
+        assert!(x.contains(said), "{x}");
+        for (beats, beat_type) in [
+            ("1025", "4"),
+            ("2", "1025"),
+            ("0", "4"),
+            ("2", "0"),
+            ("+2000", "4"),
+        ] {
+            let t = xml::Time {
+                signatures: vec![(beats.to_owned(), beat_type.to_owned())],
+                ..xml::Time::default()
+            };
+            assert_eq!(time_of(&t), None, "{beats}/{beat_type}");
+            let odd = x.replace(
+                said,
+                &format!("<beats>{beats}</beats><beat-type>{beat_type}</beat-type>"),
+            );
+            assert!(read_strict(&odd).is_err(), "{beats}/{beat_type}");
+            let (score, report) = read_reporting(&odd).unwrap();
+            assert_eq!(report.reader, ReadBy::Foreign);
+            let _ = crate::sound::heard(&score);
+        }
+        let t = |beats: &str| xml::Time {
+            signatures: vec![(beats.to_owned(), "1024".to_owned())],
+            ..xml::Time::default()
+        };
+        assert_eq!(time_of(&t("1024")).map(|t| t.beats), Some(1024));
+        assert_eq!(time_of(&t("3+2")).map(|t| t.beats), Some(5));
+    }
+
     #[test]
     fn a_file_the_compiler_did_not_write_is_refused_by_the_strict_reader_naming_the_measure() {
         let (_, _, x) = both(
@@ -2989,5 +3129,225 @@ P2.2: c3/2
         };
         assert_eq!((e.part, e.bar), (Some(0), Some(1)), "{e}");
         assert!(e.to_string().starts_with("part 1, measure 2: "), "{e}");
+    }
+
+    // ---- parts written out of the order of the part list ----
+
+    /// Three parts listed Flute, Oboe (the two in a bracket), Cello, and written Oboe, Cello,
+    /// Flute (a comment before the first): no file of the corpus has its parts so.
+    const OUT_OF_ORDER: &str = include_str!("testdata/parts-out-of-list-order.musicxml");
+
+    fn names(score: &Score) -> Vec<&str> {
+        score.parts.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// The MIDI notes heard in each part, in the model's order.
+    fn heard_by_part(score: &Score) -> Vec<Vec<i32>> {
+        let mut out = vec![Vec::new(); score.parts.len()];
+        for h in crate::sound::heard(score) {
+            out[h.part].push(h.midi);
+        }
+        out
+    }
+
+    #[test]
+    fn parts_written_out_of_the_lists_order_are_the_lists_in_the_model_and_in_sound() {
+        let (score, report) = read_reporting(OUT_OF_ORDER).unwrap();
+        assert_eq!(report.reader, ReadBy::Foreign);
+        assert!(score.gaps().is_empty(), "{:?}", score.gaps());
+        assert_eq!(names(&score), ["Flute", "Oboe", "Cello"]);
+        // (the parts keep the ids of their places in the file)
+        let ids: Vec<&str> = score.parts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["P3", "P1", "P2"]);
+        let programs: Vec<u8> = score.parts.iter().map(|p| p.program).collect();
+        assert_eq!(programs, [74, 69, 43]);
+        assert_eq!(
+            heard_by_part(&score),
+            [vec![84, 86, 88], vec![76, 77, 79], vec![48, 43]]
+        );
+        // the source: each part's pieces and what the reader found of it, by the model's place
+        let src = score.source().unwrap();
+        let file_ids: Vec<&str> = src.parts().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(file_ids, ["P1", "P2", "P3"]);
+        assert_eq!(src.written_order(), [1, 2, 0]);
+        assert_eq!(
+            (0..3).map(|p| src.file_place(p)).collect::<Vec<_>>(),
+            [Some(2), Some(0), Some(1)]
+        );
+        assert!((0..3).all(|p| src.program_stated(p)));
+        assert!(src.measure(0, 0).unwrap().contains("<octave>6</octave>"));
+        assert!(src.measure(2, 1).unwrap().contains("<octave>2</octave>"));
+        assert_eq!(src.divisions_into(0, 1), Some(2));
+        let traced: Vec<usize> = (0..3).map(|p| src.note_trace(p).len()).collect();
+        assert_eq!(traced, [3, 3, 2]);
+        let first = src.note_trace(0)[0].unwrap().0;
+        assert!(matches!(&score.notes[first].kind, Kind::Pitches(ps) if ps[0].octave == 6));
+        // a scan of the text counts its parts so too once put in the list's order
+        let scanned = Source::scan(OUT_OF_ORDER).unwrap();
+        assert_eq!(scanned.written_order(), [0, 1, 2]);
+        let listed = scanned.in_list_order();
+        assert_eq!(listed.measure(0, 0), src.measure(0, 0));
+        assert_eq!(listed.whole(), OUT_OF_ORDER);
+    }
+
+    #[test]
+    fn parts_written_out_of_the_lists_order_are_written_back_as_the_file_has_them() {
+        let score = read(OUT_OF_ORDER).unwrap();
+        assert_eq!(
+            super::super::splice::write(&score).unwrap(),
+            OUT_OF_ORDER,
+            "R1"
+        );
+        // every measure may be written anew: the reader read it as the file says
+        let mut checked = score.clone();
+        for pi in 0..3 {
+            for bi in 0..2 {
+                let c = super::super::splice::check_measure(&mut checked, pi, bi);
+                assert_eq!(c, Ok(()), "{pi} {bi}");
+            }
+        }
+        // written anew whole, the parts are the list's, as the compiler writes them
+        let anew = super::super::splice::write_anew(&score).unwrap();
+        let again = read(&anew).unwrap();
+        assert_eq!(names(&again), ["Flute", "Oboe", "Cello"]);
+        assert_eq!(heard_by_part(&again), heard_by_part(&score));
+    }
+
+    #[test]
+    fn an_edit_in_a_part_written_out_of_order_writes_that_measure_alone() {
+        let mut score = read(OUT_OF_ORDER).unwrap();
+        // the oboe's second bar: its first note an A
+        let oboe = 1;
+        let n = score.parts[oboe].measures[1].voices[&(1, 1)]
+            .iter()
+            .find_map(|i| match i {
+                Item::Note(n) => Some(*n),
+                Item::Dir(_) => None,
+            })
+            .unwrap();
+        if let Kind::Pitches(ps) = &mut score.notes[n].kind {
+            assert_eq!(ps[0].step, 'F');
+            ps[0].step = 'A';
+        }
+        score.set_anew(oboe, 1);
+        let out = super::super::splice::write(&score).unwrap();
+        let (before, after) = (
+            Source::scan(OUT_OF_ORDER).unwrap(),
+            Source::scan(&out).unwrap(),
+        );
+        // (as written: the oboe first)
+        for w in 0..3 {
+            assert_eq!(after.parts()[w].id, before.parts()[w].id);
+            for bi in 0..2 {
+                if (w, bi) != (0, 1) {
+                    assert_eq!(after.measure(w, bi), before.measure(w, bi), "{w} {bi}");
+                }
+            }
+        }
+        let m = after.measure(0, 1).unwrap();
+        assert!(
+            m.contains("<step>A</step>") && !m.contains("<step>F</step>"),
+            "{m}"
+        );
+        let again = read(&out).unwrap();
+        assert_eq!(names(&again), ["Flute", "Oboe", "Cello"]);
+        assert_eq!(heard_by_part(&again)[1], [76, 81, 79]);
+        assert_eq!(super::super::splice::write(&again).unwrap(), out, "R1");
+    }
+
+    #[test]
+    fn parts_written_out_of_the_lists_order_printed_and_compiled_are_the_lists() {
+        let score = read(OUT_OF_ORDER).unwrap();
+        let text = fmn::print(&score).expect("printed");
+        let flute = text.find("\"Flute\"").unwrap();
+        let (oboe, cello) = (
+            text.find("\"Oboe\"").unwrap(),
+            text.find("\"Cello\"").unwrap(),
+        );
+        assert!(flute < oboe && oboe < cello, "{text}");
+        let (parsed, _) = fmn::parse(&text).unwrap_or_else(|e| panic!("{e:#}\n{text}"));
+        let x = musicxml::write(&parsed).unwrap();
+        let compiled = read_reporting(&x).unwrap();
+        assert_eq!(compiled.1.reader, ReadBy::Strict);
+        assert_eq!(names(&compiled.0), ["Flute", "Oboe", "Cello"]);
+        assert_eq!(heard_by_part(&compiled.0), heard_by_part(&score));
+        let src = compiled.0.source().unwrap();
+        assert_eq!(src.written_order(), [0, 1, 2]);
+    }
+
+    /// `OUT_OF_ORDER` with `from` replaced by `to` (each once).
+    fn altered(edits: &[(&str, &str)]) -> String {
+        let mut x = OUT_OF_ORDER.to_owned();
+        for (from, to) in edits {
+            assert_eq!(x.matches(from).count(), 1, "{from}");
+            x = x.replace(from, to);
+        }
+        x
+    }
+
+    #[test]
+    fn where_the_list_does_not_name_each_part_once_the_parts_stay_as_written() {
+        // a <part> whose id the list does not give (the foreign reader names it by its place)
+        let x = altered(&[("<part id=\"P1\">", "<part id=\"P9\">")]);
+        let score = read(&x).unwrap();
+        assert_eq!(names(&score)[..2], ["Oboe", "Cello"]);
+        assert_eq!(heard_by_part(&score)[2], [84, 86, 88]);
+        assert_eq!(score.source().unwrap().written_order(), [0, 1, 2]);
+        assert_eq!(super::super::splice::write(&score).unwrap(), x);
+        // two <part>s of one id
+        let x = altered(&[("<part id=\"P3\">", "<part id=\"P2\">")]);
+        let score = read(&x).unwrap();
+        assert_eq!(score.parts.len(), 3);
+        assert_eq!(score.source().unwrap().written_order(), [0, 1, 2]);
+        assert_eq!(super::super::splice::write(&score).unwrap(), x);
+        // two <score-part>s of one id
+        let x = altered(&[("<score-part id=\"P3\">", "<score-part id=\"P1\">")]);
+        let score = read(&x).unwrap();
+        assert_eq!(score.source().unwrap().written_order(), [0, 1, 2]);
+        assert_eq!(super::super::splice::write(&score).unwrap(), x);
+    }
+
+    #[test]
+    fn a_listed_part_with_no_part_written_is_passed_over() {
+        // a fourth listed first, never written: the three in the list's order still
+        let x = altered(&[(
+            "  <part-list>\n",
+            "  <part-list>\n    <score-part id=\"P4\">\n      <part-name>Horn</part-name>\n    </score-part>\n",
+        )]);
+        let score = read(&x).unwrap();
+        assert_eq!(names(&score), ["Flute", "Oboe", "Cello"]);
+        assert_eq!(super::super::splice::write(&score).unwrap(), x);
+    }
+
+    #[test]
+    fn a_group_over_parts_written_apart_is_not_split() {
+        // the bracket's two parts (the flute and the oboe) are written first and last; in the
+        // model they are side by side, as listed, and the group stays the header's bytes
+        let score = read(OUT_OF_ORDER).unwrap();
+        let src = score.source().unwrap();
+        assert_eq!(src.file_place(0), Some(2));
+        assert_eq!(src.file_place(1), Some(0));
+        assert_eq!(names(&score)[..2], ["Flute", "Oboe"]);
+        assert!(src
+            .header()
+            .contains("<part-group type=\"start\" number=\"1\">"));
+        // a group started after the first part, the second listed: the order is the list's
+        let x = altered(&[
+            (
+                "    <part-group type=\"start\" number=\"1\">\n      <group-symbol>bracket</group-symbol>\n    </part-group>\n",
+                "",
+            ),
+            (
+                "    <part-group type=\"stop\" number=\"1\"/>\n",
+                "    <part-group type=\"start\" number=\"1\"><group-symbol>brace</group-symbol></part-group>\n",
+            ),
+            (
+                "  </part-list>",
+                "    <part-group type=\"stop\" number=\"1\"/>\n  </part-list>",
+            ),
+        ]);
+        let score = read(&x).unwrap();
+        assert_eq!(names(&score), ["Flute", "Oboe", "Cello"]);
+        assert_eq!(super::super::splice::write(&score).unwrap(), x);
     }
 }
