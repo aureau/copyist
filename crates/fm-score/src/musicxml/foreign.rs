@@ -2880,9 +2880,12 @@ impl Foreign {
                 match self.tempo(d) {
                     Ok((tempo, more)) => {
                         // (the frame's tempo, after the marks of the bar's start the file
-                        // writes before it; the words after it join it)
+                        // writes before it; the words after it join it. One the file moves by
+                        // an `<offset>` is its voice's mark, keeping it, as in any other part:
+                        // the frame's tempo has no place for one)
                         let seq = self.next_seq();
-                        if pi == 0 && t == Q::ZERO && staff == 1 && f.tempo.is_none() {
+                        let frame = pi == 0 && t == Q::ZERO && staff == 1 && f.tempo.is_none();
+                        if frame && given.offset.is_none() {
                             f.tempo = Some(tempo);
                             let before = pend.iter().filter(|p| p.at == t && p.staff == staff);
                             f.tempo_after = before.count().min(u8::MAX as usize) as u8;
@@ -7587,6 +7590,28 @@ All</rights></identification>
         (text, back)
     }
 
+    /// The first part's tempo at the bar's start moved by an `<offset>`: its voice's mark with
+    /// the offset, as the same mark of another part is, not the bar's tempo without it.
+    #[test]
+    fn a_tempo_moved_by_an_offset_keeps_it_in_the_first_part_too() {
+        let tempo = "<direction placement=\"above\"><direction-type><metronome><beat-unit>eighth</beat-unit><per-minute>69</per-minute></metronome></direction-type><offset>3</offset><sound tempo=\"35\"/></direction>";
+        let x = file_parts(&[
+            &[&format!("{tempo}{}", whole('C'))],
+            &[&format!("{tempo}{}", whole('E'))],
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        assert!(s.tempo.is_none() && s.bars[0].tempo.is_none());
+        let offsets: Vec<_> = s.given_marks.values().filter_map(|g| g.offset).collect();
+        assert_eq!(offsets, [(Q::new(3, 2), false), (Q::new(3, 2), false)]);
+        let text = crate::fmn::print(&s).expect("printed");
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("\\tempo")).collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let mark = |l: &str| l.split_whitespace().nth(1).map(str::to_owned);
+        assert_eq!(mark(lines[0]), mark(lines[1]), "{text}");
+    }
+
     /// A tie onto a grace note written at the bar's end, after a note that fills the bar
     /// (as Sibelius writes it): one tie, `~g`, the grace note not struck again.
     #[test]
@@ -7603,7 +7628,12 @@ All</rights></identification>
         assert!(!text.contains(":open") && !text.contains(":end"), "{text}");
         let heard = crate::sound::heard(&back);
         assert_eq!(heard.iter().filter(|h| h.midi == 72).count(), 2);
-        assert!(heard.iter().any(|h| h.grace.is_some() && h.tied_into.is_some()), "{heard:?}");
+        assert!(
+            heard
+                .iter()
+                .any(|h| h.grace.is_some() && h.tied_into.is_some()),
+            "{heard:?}"
+        );
     }
 
     #[test]
