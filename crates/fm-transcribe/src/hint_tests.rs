@@ -300,3 +300,13 @@ fn a_chord_symbol_draws_its_fretboard_diagram() {
         "{text}"
     );
 }
+
+#[test]
+fn a_syllable_with_two_apostrophes_drawn_curly_keeps_both() {
+    let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>Heav\u{2019}n's ne\u{2019}er</text></lyric>";
+    let text = read_foreign(&foreign(&note('C', 32, "whole", ly)));
+    assert!(
+        text.contains("P1 lyrics: Heav\\\u{2019}n's\\ ne\\\u{2019}er"),
+        "{text}"
+    );
+}

@@ -354,25 +354,29 @@ fn syllables(score: &mut Score) {
         let Some(ev) = score.notes.get_mut(n) else {
             continue;
         };
-        for (verse, k, a) in std::mem::take(&mut g.apostrophes) {
-            if let Some(l) = ev.lyrics.get_mut(&verse) {
-                let mut seen = 0u32;
-                l.text = l
-                    .text
-                    .chars()
-                    .map(|c| {
-                        if c != '\'' {
-                            return c;
-                        }
-                        seen += 1;
-                        if seen - 1 == k {
-                            a.glyph()
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
+        // (each verse's in one pass: `k` counts the apostrophes of the text as read)
+        let apostrophes = std::mem::take(&mut g.apostrophes);
+        for (verse, l) in ev.lyrics.iter_mut() {
+            let mine: Vec<&(u32, u32, Apostrophe)> =
+                apostrophes.iter().filter(|a| a.0 == *verse).collect();
+            if mine.is_empty() {
+                continue;
             }
+            let mut seen = 0u32;
+            l.text = l
+                .text
+                .chars()
+                .map(|c| {
+                    if c != '\'' {
+                        return c;
+                    }
+                    seen += 1;
+                    match mine.iter().find(|a| a.1 == seen - 1) {
+                        Some(a) => a.2.glyph(),
+                        None => c,
+                    }
+                })
+                .collect();
         }
         for (verse, blanks) in std::mem::take(&mut g.blanks) {
             if let Some(l) = ev.lyrics.get_mut(&verse) {
