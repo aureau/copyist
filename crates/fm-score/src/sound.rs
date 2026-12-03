@@ -760,7 +760,9 @@ fn jump_words(bar: &mut Bar, text: &str) {
 }
 
 /// The bars with their endings alone, from the frames. One ending drawn a bracket a bar
-/// ([`MeasureGiven::ending_again`]) is one ending: its bars are in the same ending.
+/// (`ending 1 again`, [`BarFrame::ending_again`]) is one ending: its bars are in the same
+/// ending, as they are where its bracket is drawn across them. (So neither the said field nor
+/// the foreign reader's hint, [`MeasureGiven::ending_again`], is read here.)
 fn endings_of(score: &Score) -> Vec<Bar> {
     score
         .bars
@@ -1412,14 +1414,28 @@ mod tests {
                 &ending("2", "start", "discontinue", ""),
             ],
         )]);
-        let again = |b: usize| {
-            s.parts[0].measures[b]
-                .given
-                .as_deref()
-                .is_some_and(|g| g.ending_again)
-        };
-        assert!(again(2) && !again(1));
+        // (said on the bar: `ending 1 again`)
+        let again = |s: &Score, b: usize| s.bars[b].ending_again;
+        assert!(again(&s, 2) && !again(&s, 1));
         assert_eq!(playing_order(&s).unwrap(), [0, 1, 2, 0, 3]);
+        // the `.fmn` that says it plays as the file it came from, its brackets drawn so
+        let text = crate::fmn::print(&s).unwrap();
+        assert_eq!(text.matches("ending 1 \"\" again").count(), 1, "{text}");
+        let (parsed, _) = crate::fmn::parse(&text).unwrap();
+        assert!(again(&parsed, 2) && !again(&parsed, 1));
+        assert!(parsed.parts[0].measures.iter().all(|m| m.given.is_none()));
+        assert_eq!(playing_order(&parsed).unwrap(), [0, 1, 2, 0, 3]);
+        let x = crate::musicxml::write(&parsed).unwrap();
+        assert_eq!(
+            x.matches("<ending number=\"1\" type=\"start\"").count(),
+            2,
+            "{x}"
+        );
+        assert_eq!(
+            x.matches("<ending number=\"1\" type=\"stop\"").count(),
+            2,
+            "{x}"
+        );
     }
 
     #[test]
