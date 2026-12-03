@@ -150,6 +150,7 @@ fn open_view(score: &Score) -> Option<Score> {
         .filter(|(_, sp)| closed(&sp.start) || sp.end.as_ref().is_some_and(closed))
         .map(|(id, sp)| (id, sp.clone()))
         .collect();
+    let mut tie_ends: Vec<(EventId, PitchKey)> = Vec::new();
     for (id, sp) in crossing {
         s.spans.remove(id);
         let open_start = (!closed(&sp.start)).then_some(&sp.start);
@@ -180,11 +181,7 @@ fn open_view(score: &Score) -> Option<Score> {
                     }
                 }
                 if let Some((n, k)) = open_end.and_then(|a| pitch(&mut s, a)) {
-                    if let Kind::Pitches(ps) = &mut s.notes[n].kind {
-                        for p in ps.iter_mut().filter(|p| p.key() == k) {
-                            p.tie_end = true;
-                        }
-                    }
+                    tie_ends.push((n, k));
                 }
             }
             SpanKind::Hairpin => {
@@ -224,7 +221,92 @@ fn open_view(score: &Score) -> Option<Score> {
             }
         }
     }
+    lone_tie_ends(&mut s, &tie_ends);
+    // (a line's mark the reader paired with none, beside a closed measure that held its other
+    // end: said alone)
+    let mut unpaired: Vec<(MarkId, bool)> = Vec::new();
+    for p in &s.parts {
+        for m in p.measures.iter().filter(|m| m.closed.is_none()) {
+            for it in m.voices.values().flatten() {
+                let Item::Dir(d) = it else { continue };
+                if s.spans.of_mark(d.id).is_some() || s.lone_marks.contains(&d.id) {
+                    continue;
+                }
+                match d.kind {
+                    DirKind::Octave(_)
+                    | DirKind::OctaveVoice(_)
+                    | DirKind::DashesStop
+                    | DirKind::Words { dashes: true, .. } => unpaired.push((d.id, true)),
+                    DirKind::Wedge(_, n) if n != 0 => unpaired.push((d.id, false)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (id, line) in unpaired {
+        if line {
+            s.lone_marks.insert(id);
+            s.dash_names.remove(&id);
+        } else {
+            set_mark(&mut s, id, |k| {
+                if let DirKind::Wedge(w, _) = k {
+                    *k = DirKind::Wedge(w, 0);
+                }
+            });
+        }
+    }
     Some(s)
+}
+
+/// The ends of ties out of a closed measure said alone (`~:end`), but for one a reader would
+/// take for the end of a tie said alone before it (`~:open`) on its pitch in its part, which
+/// MusicXML cannot tell apart (a tie has no number): that end is said not at all.
+fn lone_tie_ends(s: &mut Score, ends: &[(EventId, PitchKey)]) {
+    // where each note is: its part, and its bar and onset
+    let mut place: BTreeMap<EventId, (usize, usize, Q)> = BTreeMap::new();
+    for (pi, p) in s.parts.iter().enumerate() {
+        for (bi, m) in p.measures.iter().enumerate() {
+            for it in m.voices.values().flatten() {
+                if let Item::Note(n) = it {
+                    place.insert(*n, (pi, bi, s.notes[*n].onset));
+                }
+            }
+        }
+    }
+    let before = |a: (usize, Q), b: (usize, Q)| a.0 < b.0 || (a.0 == b.0 && a.1.lt(b.1));
+    let mut opens: Vec<(usize, PitchKey, (usize, Q))> = Vec::new();
+    for (&n, &(pi, bi, on)) in &place {
+        if let Kind::Pitches(ps) = &s.notes[n].kind {
+            for p in ps.iter().filter(|p| p.tie_open) {
+                opens.push((pi, s.sounding_key(n, p), (bi, on)));
+            }
+        }
+    }
+    for &(n, k) in ends {
+        let Some(&(pi, bi, on)) = place.get(&n) else {
+            continue;
+        };
+        let Kind::Pitches(ps) = &s.notes[n].kind else {
+            continue;
+        };
+        let Some(w) = ps
+            .iter()
+            .find(|p| p.key() == k)
+            .map(|p| s.sounding_key(n, p))
+        else {
+            continue;
+        };
+        let read_as_tie = opens
+            .iter()
+            .any(|&(pj, wj, at)| (pj, wj) == (pi, w) && before(at, (bi, on)));
+        if !read_as_tie {
+            if let Kind::Pitches(ps) = &mut s.notes[n].kind {
+                for p in ps.iter_mut().filter(|p| p.key() == k) {
+                    p.tie_end = true;
+                }
+            }
+        }
+    }
 }
 
 /// The mark `id`'s kind changed by `f`, wherever it is in a voice's line.

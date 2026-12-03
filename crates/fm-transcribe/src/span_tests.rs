@@ -226,16 +226,54 @@ fn a_hairpins_end_alone_is_said_end_as_every_kind_and_alone_as_before() {
 #[test]
 fn a_closed_measure_prints_as_rests_and_its_spans_alone() {
     let body = "bar 1\nV: c5/2 d5~(\nbar 2\nV: d5/2) e5( _\"cresc.\"--\nbar 3\nV: f5/2) \\-- g5\n";
+    let p = closed_bar_2(body);
+    assert!(p.contains("V: c5/2 d5~:open(:open\n"), "{p}");
+    assert!(p.contains("V: f5/2):end \\--:end g5\n"), "{p}");
+    assert!(!p.contains("e5"), "{p}");
+    let c = crate::compile_text(&p).unwrap_or_else(|e| panic!("{e:#}\n{p}"));
+    super::tests::keep(&p, &c.musicxml);
+}
+
+/// `body` parsed, its bar 2 closed, printed.
+fn closed_bar_2(body: &str) -> String {
     let (mut s, _) = fmn::parse(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
     s.parts[0].measures[1].closed = Some(fm_score::model::Closed {
         why: fm_score::model::Why::Gap,
         what: "a test".into(),
         at: None,
     });
+    fmn::print(&s).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+/// A tie into the closed measure and one out of it on the same pitch: the end alone would be
+/// read as the start's (a tie has no number in MusicXML), so it is said not at all.
+#[test]
+fn a_tie_out_of_a_closed_measure_a_reader_would_pair_is_not_said() {
+    let p = closed_bar_2("bar 1\nV: c5/2 d5~\nbar 2\nV: d5/1~\nbar 3\nV: d5/2 e5\n");
+    assert!(p.contains("V: c5/2 d5~:open\n"), "{p}");
+    assert!(p.contains("V: d5/2 e5\n"), "{p}");
+    crate::compile_text(&p).unwrap_or_else(|e| panic!("{e:#}\n{p}"));
+}
+
+/// A line's mark the reader paired with nothing beside a closed measure is said alone.
+#[test]
+fn a_lines_mark_paired_with_nothing_is_said_alone() {
+    let (mut s, _) = fmn::parse(&format!(
+        "{HEAD}bar 1\nV: _\"rit.\"-- c5/1\nbar 2\nV: d5/1\nbar 3\nV: e5/1 \\--\n"
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    s.parts[0].measures[1].closed = Some(fm_score::model::Closed {
+        why: fm_score::model::Why::Gap,
+        what: "a test".into(),
+        at: None,
+    });
+    // (as the foreign reader leaves a line one of whose ends it could not read)
+    let ids: Vec<_> = s.spans.with_ids().map(|(id, _)| id).collect();
+    for id in ids {
+        s.spans.remove(id);
+    }
     let p = fmn::print(&s).unwrap_or_else(|e| panic!("{e:#}"));
-    assert!(p.contains("V: c5/2 d5~:open(:open\n"), "{p}");
-    assert!(p.contains("V: f5/2):end \\--:end g5\n"), "{p}");
-    assert!(!p.contains("e5"), "{p}");
-    let c = crate::compile_text(&p).unwrap_or_else(|e| panic!("{e:#}\n{p}"));
-    super::tests::keep(&p, &c.musicxml);
+    assert!(p.contains("V: _\"rit.\"--:open c5/1\n"), "{p}");
+    assert!(p.contains("V: e5/1 \\--:end\n"), "{p}");
+    crate::compile_text(&p).unwrap_or_else(|e| panic!("{e:#}\n{p}"));
 }
