@@ -32,7 +32,9 @@
 //!   numbers, note ids, accidentals the rule would not show, placements, ...).
 
 use super::*;
-use crate::model::{Blank, BreathShape, CaesuraShape, Given};
+use crate::model::{
+    Blank, BreathShape, CaesuraShape, Doubt, Doubted, Given, ReadAs, SpanLine, SpanSide,
+};
 use crate::musicxml::{jump_xml, time_modification, trim_float, tuplet_marks};
 use crate::tables::{ARTICULATIONS, DYNAMICS, ORNAMENTS, TECHNICAL};
 use std::ops::Range;
@@ -283,6 +285,26 @@ struct EndingDrawn {
     hook: Option<bool>,
 }
 
+/// A doubt of the reading, with where in the file to find its element: the byte ranges of
+/// the items it is on, the element's name, and its `type` (none: any but `stop`).
+#[derive(Debug, Clone)]
+struct FDoubt {
+    doubt: Doubt,
+    ranges: Vec<Range<u32>>,
+    element: &'static str,
+    ty: Option<&'static str>,
+}
+
+/// A slur's `continue` on a note: the slur of its number goes on over it.
+#[derive(Debug, Clone)]
+struct Continue {
+    part: usize,
+    number: u8,
+    voice: String,
+    when: When,
+    note: EventId,
+}
+
 /// A numbered line's end, with the file's voice it is in.
 #[derive(Debug, Clone)]
 struct FEnd {
@@ -367,6 +389,18 @@ struct Foreign {
     /// `bottom`), and where it is.
     nonarps: BTreeMap<EventId, NonArps>,
     ends: Vec<FEnd>,
+    /// The slurs' `continue`s, in the order of the file.
+    continues: Vec<Continue>,
+    /// The notes (not rests, not grace notes; a chord once) by part and the file's voice, with
+    /// their seqs, in the order of the file.
+    voice_notes: Vec<(usize, String, usize)>,
+    /// The byte range of the measure's item each `seq` was given in (a note's, a
+    /// direction's), and the item being read.
+    seq_at: BTreeMap<usize, Range<u32>>,
+    item_at: Range<u32>,
+    /// What the reader read but doubts ([`crate::model::Doubt`]), with the byte range of the
+    /// item it is about and the element's name and `type` to find in it.
+    doubts: Vec<FDoubt>,
     ties: Vec<TieEnd>,
     /// Each note's `<voice>` as the file has it (a tie pairs along it across bars, whichever
     /// line of the model the voice is in each bar).
@@ -482,6 +516,11 @@ pub(super) fn read(text: &str) -> R<Score> {
         files: BTreeMap::new(),
         nonarps: BTreeMap::new(),
         ends: Vec::new(),
+        continues: Vec::new(),
+        voice_notes: Vec::new(),
+        seq_at: BTreeMap::new(),
+        item_at: 0..0,
+        doubts: Vec::new(),
         ties: Vec::new(),
         file_voices: BTreeMap::new(),
         forwards: Vec::new(),
@@ -603,9 +642,55 @@ pub(super) fn read(text: &str) -> R<Score> {
     for ((pi, bi), c) in f.closed {
         score.close(pi, bi, c);
     }
+    // (each doubt's line in the file: the lines' starts found once)
+    let breaks: Vec<usize> = match f.doubts.is_empty() {
+        true => Vec::new(),
+        false => text.match_indices('\n').map(|(i, _)| i).collect(),
+    };
+    score.doubts = f
+        .doubts
+        .into_iter()
+        .map(|f| {
+            let at = f
+                .ranges
+                .iter()
+                .find_map(|r| element_in(text, r.clone(), f.element, f.ty))
+                .or_else(|| f.ranges.first().map(|r| r.start as usize));
+            let mut d = f.doubt;
+            d.xml_line = at.map(|at| 1 + breaks.partition_point(|&b| b < at) as u32);
+            d
+        })
+        .collect();
     say(&mut score, said);
     close_uneven(&mut score);
     Ok(score)
+}
+
+/// Where in `text`'s bytes `range` (an item's: a note, a direction) holds the element
+/// `<element ... type="ty">` (with `ty` none: of any type but `stop`), the first such.
+fn element_in(text: &str, range: Range<u32>, element: &str, ty: Option<&str>) -> Option<usize> {
+    let (a, z) = (range.start as usize, (range.end as usize).min(text.len()));
+    let item = text.get(a..z)?;
+    let has = |tag: &str, ty: &str| {
+        tag.contains(&format!("type=\"{ty}\"")) || tag.contains(&format!("type='{ty}'"))
+    };
+    let open = format!("<{element}");
+    let mut from = 0;
+    while let Some(i) = item[from..].find(&open) {
+        let at = from + i;
+        let rest = &item[at + open.len()..];
+        let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
+        let bounded = rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>');
+        let fits = match ty {
+            Some(ty) => has(tag, ty),
+            None => !has(tag, "stop"),
+        };
+        if bounded && fits {
+            return Some(a + at);
+        }
+        from = at + open.len();
+    }
+    None
 }
 
 /// Each part's measure of a bar whose voices the compiler's fill check refuses
@@ -648,6 +733,7 @@ fn close_uneven(score: &mut Score) {
 impl Foreign {
     fn next_seq(&mut self) -> usize {
         self.seq += 1;
+        self.seq_at.insert(self.seq, self.item_at.clone());
         self.seq
     }
 
@@ -875,6 +961,7 @@ impl Foreign {
         let mut last: Option<usize> = None;
         let mut states: BTreeMap<String, VState> = BTreeMap::new();
         for it in &xm.items {
+            self.item_at = it.range.clone();
             match &it.what {
                 What::Print(p) => {
                     f.new_page |= p.new_page == Some(true);
@@ -2081,6 +2168,8 @@ impl Foreign {
         let mut arts: Vec<String> = Vec::new();
         let mut nonarp: Option<&'static str> = None;
         let mut span_given: Vec<(Line, bool, u8, SpanGiven)> = Vec::new();
+        // (the slurs the file marks as going on over the note, by number)
+        let mut continues: Vec<u8> = Vec::new();
         // (marks for playback only: every notations hidden, no tuplet among them)
         let hidden_all = n.notations.iter().all(|no| no.print_object == Some(false))
             && n.notations
@@ -2124,6 +2213,9 @@ impl Foreign {
                         let drawn = line_type.filter(|l| *l != "solid");
                         if drawn.is_some() && !matches!(*kind, "start" | "stop") {
                             self.gap(pi, bi, DASHED_SLUR);
+                        }
+                        if *kind == "continue" && drawn.is_none() {
+                            continues.push(number.unwrap_or(1));
                         }
                         if matches!(*kind, "start" | "stop") {
                             let num = number.unwrap_or(1);
@@ -2673,6 +2765,7 @@ impl Foreign {
         {
             given.rest_at = Some((*s, *o as i8));
         }
+        given.slur_continues = continues.clone();
         given.ids = vec![n.id.clone()];
         given.instruments = vec![n.instrument.clone()];
         given.naturals = vec![natural];
@@ -2697,6 +2790,23 @@ impl Foreign {
         }
         if rest_hidden {
             self.said.rests_hidden.push(id);
+        }
+        // (a note a slur could go on over: a `continue` of each slur open over it, or none)
+        if !grace && matches!(kind, Kind::Pitches(_)) {
+            self.voice_notes.push((pi, vtext.clone(), seq));
+        }
+        for number in continues {
+            self.continues.push(Continue {
+                part: pi,
+                number,
+                voice: vtext.clone(),
+                when: When {
+                    bar: bi,
+                    at: *t,
+                    seq,
+                },
+                note: id,
+            });
         }
         self.files.insert(id, file);
         if let Some(kind) = nonarp {
@@ -4496,18 +4606,79 @@ impl Foreign {
                     (_, true) => l.trill_open = true,
                     (_, false) => l.trill_end = true,
                 }
+                self.doubt_end(e, ReadAs::Alone);
                 true
             }
             (Line::Dashes | Line::Ottava, Anchor::Mark(id)) => {
                 self.score.lone_marks.insert(*id);
+                self.doubt_end(e, ReadAs::Alone);
                 true
             }
             _ => false,
         }
     }
 
-    /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:end`).
-    fn wedge_alone(&mut self, id: MarkId) {
+    /// A span's end with no partner in the file, read as `how`, doubted
+    /// ([`crate::model::Doubt`]): well-formed MusicXML pairs every end, so the file's exporter
+    /// likely dropped the other. Not in a file the compiler wrote, whose `.fmn` said the end
+    /// alone.
+    fn doubt_end(&mut self, e: &End, how: ReadAs) {
+        if self.compiled {
+            return;
+        }
+        let (kind, element) = match e.line {
+            Line::Slur => (SpanLine::Slur, "slur"),
+            Line::Glissando => (SpanLine::Glissando, "glissando"),
+            Line::Trill => (SpanLine::TrillLine, "wavy-line"),
+            Line::Hairpin => (SpanLine::Hairpin, "wedge"),
+            Line::Dashes => (SpanLine::Dashes, "dashes"),
+            Line::Ottava => (SpanLine::Ottava, "octave-shift"),
+        };
+        let what = Doubted::SpanEnd {
+            kind,
+            missing: if e.start {
+                SpanSide::Stop
+            } else {
+                SpanSide::Start
+            },
+            how,
+            on: e.anchor.clone(),
+        };
+        // (a hairpin's start is its `crescendo` or `diminuendo`, an ottava line's its `up` or
+        // `down`: any but a stop)
+        let ty = match (e.start, e.line) {
+            (false, _) => Some("stop"),
+            (true, Line::Hairpin | Line::Ottava) => None,
+            (true, _) => Some("start"),
+        };
+        let ranges = self.ranges_of(&e.anchor, e.when.seq);
+        let doubt = Doubt {
+            what,
+            xml_line: None,
+        };
+        self.doubts.push(FDoubt {
+            doubt,
+            ranges,
+            element,
+            ty,
+        });
+    }
+
+    /// The byte ranges of the file's items an end is on: a note's (each of a chord's notes), or
+    /// the item its `seq` was given in (a direction's).
+    fn ranges_of(&self, a: &Anchor, seq: usize) -> Vec<Range<u32>> {
+        match a.note().and_then(|n| self.ranges.get(&n)) {
+            Some(r) => r.clone(),
+            None => self.seq_at.get(&seq).cloned().into_iter().collect(),
+        }
+    }
+
+    /// The hairpin mark of `e` made one alone, paired with nothing (`\<:open`, `\!:end`).
+    fn wedge_alone(&mut self, e: &End) {
+        self.doubt_end(e, ReadAs::Alone);
+        let Anchor::Mark(id) = e.anchor else {
+            return;
+        };
         if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
             let item = self.score.parts[pi].measures[bi]
                 .voices
@@ -4592,6 +4763,79 @@ impl Foreign {
         (pairs, from_grace)
     }
 
+    /// Where the slurs the file starts and never stops end, by their starts' seqs: each on
+    /// the last note it goes on over, by the file's `continue`s (Soundslice writes one on
+    /// every note under a slur, a note under k slurs of a number k of them).
+    ///
+    /// Each (part, number, voice)'s notes are walked in the file's order from the first such
+    /// start. A note's `continue`s that the slurs the file pairs do not account for (`pairs`:
+    /// (part, number, the start's seq, the stop's); one open over the note, started before it
+    /// and stopped after it, accounts for one) are the slurs never stopped still open over it:
+    /// where they are fewer than those open, the latest started have ended (they nest, the
+    /// inner ending first). A note with none ends them all. A rest or a grace note is passed
+    /// over. `unclosed`: (part, number, the file's voice) -> the starts' seqs, sorted.
+    fn continue_ends(
+        &self,
+        pairs: &[(usize, u8, usize, usize)],
+        unclosed: &BTreeMap<(usize, u8, String), Vec<usize>>,
+    ) -> BTreeMap<usize, Continue> {
+        let mut out = BTreeMap::new();
+        // (each number's paired slurs' starts and stops, sorted: those open over a note are
+        // the starts before it less the stops at it or before)
+        let mut ends: BTreeMap<(usize, u8), (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+        for &(part, number, a, z) in pairs.iter().filter(|p| p.2 < p.3) {
+            let e = ends.entry((part, number)).or_default();
+            e.0.push(a);
+            e.1.push(z);
+        }
+        for e in ends.values_mut() {
+            e.0.sort_unstable();
+            e.1.sort_unstable();
+        }
+        for ((part, number, voice), starts) in unclosed {
+            let Some(&first) = starts.first() else {
+                continue;
+            };
+            let mut counts: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (i, c) in self.continues.iter().enumerate() {
+                if c.part == *part && c.number == *number && c.voice == *voice {
+                    counts.entry(c.when.seq).or_insert((0, i)).0 += 1;
+                }
+            }
+            if counts.is_empty() {
+                continue;
+            }
+            let (a, z) = ends
+                .get(&(*part, *number))
+                .map_or((&[][..], &[][..]), |e| (&e.0[..], &e.1[..]));
+            let mut open: Vec<usize> = Vec::new();
+            let mut next = 0;
+            let notes = self
+                .voice_notes
+                .iter()
+                .filter(|(p, v, seq)| p == part && v == voice && *seq > first);
+            for &(_, _, seq) in notes {
+                while next < starts.len() && starts[next] < seq {
+                    open.push(starts[next]);
+                    next += 1;
+                }
+                if open.is_empty() {
+                    if next == starts.len() {
+                        break;
+                    }
+                    continue;
+                }
+                let (count, i) = counts.get(&seq).copied().unwrap_or((0, 0));
+                let inside = a.partition_point(|&x| x < seq) - z.partition_point(|&x| x <= seq);
+                open.truncate(count.saturating_sub(inside));
+                for st in &open {
+                    out.insert(*st, self.continues[i].clone());
+                }
+            }
+        }
+        out
+    }
+
     /// The numbered lines' spans, paired from the file's starts and stops.
     fn link_lines(&mut self) {
         let mut spans: Vec<SpanAt> = Vec::new();
@@ -4613,6 +4857,15 @@ impl Foreign {
                 given,
             ));
         }
+        // (the slurs paired, as (part, number, its start's seq, its stop's seq): what accounts
+        // for the `continue`s over a note)
+        let mut slur_pairs: Vec<(usize, u8, usize, usize)> = from_grace
+            .iter()
+            .map(|&(stop, start)| {
+                let (s, e) = (&ends[start].end, &ends[stop].end);
+                (e.part, e.number, s.when.seq, e.when.seq)
+            })
+            .collect();
         let paired: BTreeSet<usize> = from_grace.iter().flat_map(|&(a, b)| [a, b]).collect();
         ends.retain(|e| !paired.contains(&e.order));
         ends.sort_by(|a, b| by_time(&a.end.when, &b.end.when));
@@ -4704,11 +4957,7 @@ impl Foreign {
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
                     // (a hairpin's end, from nowhere: a close that closes none, `\!:end`)
-                    Line::Hairpin => {
-                        if let Anchor::Mark(id) = e.end.anchor {
-                            self.wedge_alone(id);
-                        }
-                    }
+                    Line::Hairpin => self.wedge_alone(&e.end),
                     // (a line of dashes' end, from nowhere: said as the file has it; .fmn
                     // closes only what it opened)
                     Line::Dashes => self.gap(pi, bi, DASHES_ONE_END),
@@ -4716,6 +4965,9 @@ impl Foreign {
                 continue;
             };
             let s = starts.remove(i);
+            if e.end.line == Line::Slur {
+                slur_pairs.push((e.end.part, e.end.number, s.end.when.seq, e.end.when.seq));
+            }
             let given = self.span_given_of(&s, &e);
             spans.push((
                 e.end.when,
@@ -4811,9 +5063,46 @@ impl Foreign {
                 given,
             ));
         }
+        // (a slur never stopped whose `continue`s go on after its start: it ends on the last
+        // of them, an ordinary slur whose stop the file writes as a `continue`)
+        let mut unclosed: BTreeMap<(usize, u8, String), Vec<usize>> = BTreeMap::new();
+        for (k, v) in open.iter().filter(|(k, _)| k.1 == Line::Slur) {
+            for s in v {
+                let seqs = unclosed.entry((k.0, k.2, s.voice.clone())).or_default();
+                seqs.push(s.end.when.seq);
+                seqs.sort_unstable();
+            }
+        }
+        let mut last = match unclosed.is_empty() {
+            true => BTreeMap::new(),
+            false => self.continue_ends(&slur_pairs, &unclosed),
+        };
+        let mut ended: Vec<(End, EventId)> = Vec::new();
         for ((pi, line, _), starts) in open {
             for s in starts {
                 let bi = s.end.when.bar;
+                if line == Line::Slur {
+                    if let Some(c) = last.remove(&s.end.when.seq) {
+                        let mut given = self.span_given_of(&s, &s).unwrap_or_default();
+                        given.pitch.1 = 0;
+                        given.stop_as_continue = true;
+                        // (the `continue` it ends on is its stop, no longer one over the note)
+                        if let Some(g) = self.score.given.get_mut(&c.note) {
+                            if let Some(i) = g.slur_continues.iter().position(|&k| k == c.number) {
+                                g.slur_continues.remove(i);
+                            }
+                        }
+                        ended.push((s.end.clone(), c.note));
+                        spans.push((
+                            c.when,
+                            SpanKind::Slur,
+                            s.end.anchor,
+                            Some(Anchor::Note(c.note)),
+                            Some(given),
+                        ));
+                        continue;
+                    }
+                }
                 match line {
                     // (a line to nothing: `(:open`, `-gliss:open`, `-trstart:open`, `\8va:open`,
                     // `_"cresc."--:open`)
@@ -4830,9 +5119,7 @@ impl Foreign {
                         // (a hairpin never closed is `\<:open`; .fmn closes every line of
                         // dashes it opens)
                         if line == Line::Hairpin {
-                            if let Anchor::Mark(id) = s.end.anchor {
-                                self.wedge_alone(id);
-                            }
+                            self.wedge_alone(&s.end);
                         } else {
                             self.gap(pi, bi, DASHES_ONE_END);
                         }
@@ -4846,6 +5133,16 @@ impl Foreign {
             self.remove_mark(id);
         }
         self.push_spans(spans);
+        for (e, last) in ended {
+            let span = self.score.spans.with_ids().find(|(_, sp)| {
+                sp.kind == SpanKind::Slur
+                    && sp.start == e.anchor
+                    && sp.end == Some(Anchor::Note(last))
+            });
+            if let Some((span, _)) = span {
+                self.doubt_end(&e, ReadAs::EndedOnContinue { span, last });
+            }
+        }
         self.hairpins_by_staff();
     }
 
@@ -5290,6 +5587,7 @@ impl Foreign {
                 self.gap(z.part, z.when.bar, TIE_ONE_END);
                 continue;
             }
+            self.doubt_tie(z);
             let to = self.score.written_key(z.note, z.sounding);
             if let Kind::Pitches(ps) = &mut self.score.notes[z.note].kind {
                 for p in ps.iter_mut().filter(|p| p.key() == to) {
@@ -5300,6 +5598,9 @@ impl Foreign {
         for (i, a) in starts.iter().enumerate() {
             if !used[i] && !alone.1[i] {
                 self.gap(a.part, a.when.bar, TIE_ONE_END);
+            }
+            if alone.1[i] {
+                self.doubt_tie(a);
             }
             let from = self.score.written_key(a.note, a.sounding);
             if let Kind::Pitches(ps) = &mut self.score.notes[a.note].kind {
@@ -5360,6 +5661,80 @@ impl Foreign {
         };
         found.pitch = (on(s.end.when.seq, true), on(e.end.when.seq, false));
         Some(found)
+    }
+
+    /// A tie's end said alone (`~:open`, `~:end`) doubted, unless a convention explains it
+    /// ([`Foreign::tie_explained`]).
+    fn doubt_tie(&mut self, t: &TieEnd) {
+        if self.compiled || self.tie_explained(t) {
+            return;
+        }
+        let what = Doubted::SpanEnd {
+            kind: SpanLine::Tie,
+            missing: if t.start {
+                SpanSide::Stop
+            } else {
+                SpanSide::Start
+            },
+            how: ReadAs::Alone,
+            on: Anchor::Pitch(t.note, self.score.written_key(t.note, t.sounding)),
+        };
+        let ty = if t.start { "start" } else { "stop" };
+        let ranges = self.ranges_of(&Anchor::Note(t.note), t.when.seq);
+        let doubt = Doubt {
+            what,
+            xml_line: None,
+        };
+        self.doubts.push(FDoubt {
+            doubt,
+            ranges,
+            element: "tied",
+            ty: Some(ty),
+        });
+    }
+
+    /// Whether a tie's end alone is a convention of engraving, not a fault of the file: a tie
+    /// across a seam of the playing order (a repeat, an ending, a jump, the piece's end), from
+    /// the note that ends the bar before it or onto the note that starts the bar after it; or
+    /// a tie left to ring (laissez vibrer), a start whose voice does not go on with its pitch
+    /// (a rest, another pitch, or nothing after it). A start whose voice goes on with its pitch,
+    /// and a stop with no seam before it, are not explained: the other end was likely dropped.
+    fn tie_explained(&self, t: &TieEnd) -> bool {
+        let bars = &self.score.bars;
+        let b = t.when.bar;
+        // (a seam at bar `b`'s end: a repeat back, an ending's last bar, a jump at its end, the
+        // piece's end; or, at the next bar's start, a repeat from there, an ending, a sign)
+        let seam_after = |b: usize| -> bool {
+            let Some(f) = bars.get(b) else {
+                return false;
+            };
+            let next = bars.get(b + 1);
+            f.right == Some("repeat-end")
+                || (f.ending.is_some() && next.is_none_or(|n| n.ending != f.ending))
+                || f.jumps.iter().any(|j| !j.at_start())
+                || next.is_none_or(|n| {
+                    n.left == Some("repeat-start")
+                        || (n.ending.is_some() && n.ending != f.ending)
+                        || n.jumps.iter().any(|j| j.at_start())
+                })
+        };
+        if t.start {
+            if self.end_of(t).0 > b && seam_after(b) {
+                return true;
+            }
+            // (left to ring: the voice does not go on with the pitch)
+            match self.next_in_voice(t, b + 1) {
+                None => true,
+                Some((_, n)) => match &self.score.notes[n].kind {
+                    Kind::Pitches(ps) => !ps
+                        .iter()
+                        .any(|p| self.score.sounding_key(n, p) == t.sounding),
+                    _ => true,
+                },
+            }
+        } else {
+            b > 0 && t.when.at == Q::ZERO && seam_after(b - 1)
+        }
     }
 
     /// Where a tie's stop stands, as [`Foreign::end_of`] has a note's end: its bar and place,
@@ -5750,6 +6125,7 @@ impl Foreign {
                 && g.blanks.is_empty()
                 && g.empty_texts.is_empty()
                 && !g.lone_ties_unsounded
+                && g.slur_continues.is_empty()
                 && g.symbols_articulated.is_empty()
                 && !g.notations_hidden
                 && !g.rest_hidden
@@ -6488,6 +6864,10 @@ fn line_q_at(score: &Score, pi: usize, bi: usize, vk: (u8, u8), at: usize) -> Q 
         })
         .fold(Q::ZERO, |a, d| a + d)
 }
+
+#[cfg(test)]
+#[path = "doubt_tests.rs"]
+mod doubt_tests;
 
 #[cfg(test)]
 mod tests {
