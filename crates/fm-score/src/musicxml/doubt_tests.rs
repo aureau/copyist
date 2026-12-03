@@ -384,3 +384,47 @@ fn a_tie_alone_is_doubted_only_where_no_convention_explains_it() {
         ]
     );
 }
+
+#[test]
+fn slurs_never_stopped_end_as_they_nest_and_one_after_another() {
+    let c = |n: usize| slur("continue", 1).repeat(n);
+    // two never stopped, one in the other: the inner ends first (on the E), the outer on the G
+    let m1 = [
+        q('C', 4, &slur("start", 1)),
+        q('D', 4, &(c(1) + &slur("start", 1))),
+        q('E', 4, &c(2)),
+        q('F', 4, &c(1)),
+    ]
+    .join("\n");
+    // one after another: the first ends on the B (the C after it has none), the second on
+    // the E; a rest under a slur carries none
+    let m2 = [
+        q('G', 4, &c(1)),
+        q('A', 4, &slur("start", 1)),
+        q('B', 4, &c(1)),
+        q('C', 5, ""),
+    ]
+    .join("\n");
+    let rest = "<note><rest/><duration>2</duration><voice>1</voice><type>quarter</type></note>";
+    let m3 = [
+        q('D', 5, &slur("start", 1)),
+        rest.to_owned(),
+        q('E', 5, &c(1)),
+        q('F', 5, ""),
+    ]
+    .join("\n");
+    let x = file(&[&m1, &m2, &m3], "");
+    let s = read(&x).expect("read");
+    assert_eq!(
+        slurs(&s),
+        vec![
+            (('A', 4), Some(('B', 4))),
+            (('C', 4), Some(('G', 4))),
+            (('D', 4), Some(('E', 4))),
+            (('D', 5), Some(('E', 5))),
+        ]
+    );
+    assert_eq!(s.doubts().len(), 4);
+    assert!(s.gaps().is_empty(), "{:?}", s.gaps());
+    assert_eq!(splice::write(&s).unwrap(), x);
+}

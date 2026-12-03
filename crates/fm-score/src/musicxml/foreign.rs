@@ -388,6 +388,9 @@ struct Foreign {
     ends: Vec<FEnd>,
     /// The slurs' `continue`s, in the order of the file.
     continues: Vec<Continue>,
+    /// The notes (not rests, not grace notes; a chord once) by part and the file's voice, with
+    /// their seqs, in the order of the file.
+    voice_notes: Vec<(usize, String, usize)>,
     /// The byte range of the measure's item each `seq` was given in (a note's, a
     /// direction's), and the item being read.
     seq_at: BTreeMap<usize, Range<u32>>,
@@ -511,6 +514,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         nonarps: BTreeMap::new(),
         ends: Vec::new(),
         continues: Vec::new(),
+        voice_notes: Vec::new(),
         seq_at: BTreeMap::new(),
         item_at: 0..0,
         doubts: Vec::new(),
@@ -2781,6 +2785,10 @@ impl Foreign {
         if rest_hidden {
             self.said.rests_hidden.push(id);
         }
+        // (a note a slur could go on over: a `continue` of each slur open over it, or none)
+        if !grace && matches!(kind, Kind::Pitches(_)) {
+            self.voice_notes.push((pi, vtext.clone(), seq));
+        }
         for number in continues {
             self.continues.push(Continue {
                 part: pi,
@@ -4715,42 +4723,77 @@ impl Foreign {
         (pairs, from_grace)
     }
 
-    /// The note a slur's start `s` that the file never stops ends on: the last note after it,
-    /// in its voice, that carries a `continue` of its number which the slurs of that number
-    /// the file pairs do not account for. A note under k slurs of a number open over it
-    /// carries k `continue`s (Soundslice); those paired with a start before the note and a
-    /// stop after it account for theirs, and the rest go to the slurs never stopped open
-    /// there (`unclosed`: (part, number, the start's seq)), the latest first.
-    fn last_continue(
+    /// Where the slurs the file starts and never stops end, by their starts' seqs: each on
+    /// the last note it goes on over, by the file's `continue`s (Soundslice writes one on
+    /// every note under a slur, a note under k slurs of a number k of them).
+    ///
+    /// Each (part, number, voice)'s notes are walked in the file's order from the first such
+    /// start. A note's `continue`s that the slurs the file pairs do not account for (`pairs`:
+    /// (part, number, the start's seq, the stop's); one open over the note, started before it
+    /// and stopped after it, accounts for one) are the slurs never stopped still open over it:
+    /// where they are fewer than those open, the latest started have ended (they nest, the
+    /// inner ending first). A note with none ends them all. A rest or a grace note is passed
+    /// over. `unclosed`: (part, number, the file's voice) -> the starts' seqs, sorted.
+    fn continue_ends(
         &self,
-        s: &FEnd,
-        unclosed: &[(usize, u8, usize)],
         pairs: &[(usize, u8, usize, usize)],
-    ) -> Option<Continue> {
-        let (part, number, from) = (s.end.part, s.end.number, s.end.when.seq);
-        let mut by_note: BTreeMap<usize, (usize, &Continue)> = BTreeMap::new();
-        for c in &self.continues {
-            if c.part == part && c.number == number && c.when.seq > from {
-                by_note.entry(c.when.seq).or_insert((0, c)).0 += 1;
+        unclosed: &BTreeMap<(usize, u8, String), Vec<usize>>,
+    ) -> BTreeMap<usize, Continue> {
+        let mut out = BTreeMap::new();
+        // (each number's paired slurs' starts and stops, sorted: those open over a note are
+        // the starts before it less the stops at it or before)
+        let mut ends: BTreeMap<(usize, u8), (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+        for &(part, number, a, z) in pairs.iter().filter(|p| p.2 < p.3) {
+            let e = ends.entry((part, number)).or_default();
+            e.0.push(a);
+            e.1.push(z);
+        }
+        for e in ends.values_mut() {
+            e.0.sort_unstable();
+            e.1.sort_unstable();
+        }
+        for ((part, number, voice), starts) in unclosed {
+            let Some(&first) = starts.first() else {
+                continue;
+            };
+            let mut counts: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (i, c) in self.continues.iter().enumerate() {
+                if c.part == *part && c.number == *number && c.voice == *voice {
+                    counts.entry(c.when.seq).or_insert((0, i)).0 += 1;
+                }
+            }
+            if counts.is_empty() {
+                continue;
+            }
+            let (a, z) = ends
+                .get(&(*part, *number))
+                .map_or((&[][..], &[][..]), |e| (&e.0[..], &e.1[..]));
+            let mut open: Vec<usize> = Vec::new();
+            let mut next = 0;
+            let notes = self
+                .voice_notes
+                .iter()
+                .filter(|(p, v, seq)| p == part && v == voice && *seq > first);
+            for &(_, _, seq) in notes {
+                while next < starts.len() && starts[next] < seq {
+                    open.push(starts[next]);
+                    next += 1;
+                }
+                if open.is_empty() {
+                    if next == starts.len() {
+                        break;
+                    }
+                    continue;
+                }
+                let (count, i) = counts.get(&seq).copied().unwrap_or((0, 0));
+                let inside = a.partition_point(|&x| x < seq) - z.partition_point(|&x| x <= seq);
+                open.truncate(count.saturating_sub(inside));
+                for st in &open {
+                    out.insert(*st, self.continues[i].clone());
+                }
             }
         }
-        let mut last = None;
-        for (&seq, &(count, c)) in &by_note {
-            let inside = pairs
-                .iter()
-                .filter(|p| p.0 == part && p.1 == number && p.2 < seq && seq < p.3)
-                .count();
-            let spare = count.saturating_sub(inside);
-            // (the slurs never stopped open over the note, the latest first: this one's place)
-            let rank = unclosed
-                .iter()
-                .filter(|u| u.0 == part && u.1 == number && from < u.2 && u.2 < seq)
-                .count();
-            if rank < spare && c.voice == s.voice {
-                last = Some(c.clone());
-            }
-        }
-        last
+        out
     }
 
     /// The numbered lines' spans, paired from the file's starts and stops.
@@ -4982,17 +5025,24 @@ impl Foreign {
         }
         // (a slur never stopped whose `continue`s go on after its start: it ends on the last
         // of them, an ordinary slur whose stop the file writes as a `continue`)
-        let unclosed: Vec<(usize, u8, usize)> = open
-            .iter()
-            .filter(|(k, _)| k.1 == Line::Slur)
-            .flat_map(|(k, v)| v.iter().map(|s| (k.0, k.2, s.end.when.seq)))
-            .collect();
+        let mut unclosed: BTreeMap<(usize, u8, String), Vec<usize>> = BTreeMap::new();
+        for (k, v) in open.iter().filter(|(k, _)| k.1 == Line::Slur) {
+            for s in v {
+                let seqs = unclosed.entry((k.0, k.2, s.voice.clone())).or_default();
+                seqs.push(s.end.when.seq);
+                seqs.sort_unstable();
+            }
+        }
+        let mut last = match unclosed.is_empty() {
+            true => BTreeMap::new(),
+            false => self.continue_ends(&slur_pairs, &unclosed),
+        };
         let mut ended: Vec<(End, EventId)> = Vec::new();
         for ((pi, line, _), starts) in open {
             for s in starts {
                 let bi = s.end.when.bar;
                 if line == Line::Slur {
-                    if let Some(c) = self.last_continue(&s, &unclosed, &slur_pairs) {
+                    if let Some(c) = last.remove(&s.end.when.seq) {
                         let mut given = self.span_given_of(&s, &s).unwrap_or_default();
                         given.pitch.1 = 0;
                         given.stop_as_continue = true;
