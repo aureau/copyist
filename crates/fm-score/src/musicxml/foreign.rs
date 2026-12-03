@@ -60,6 +60,7 @@ const CHORD_DIFFERS: &str =
     "chord whose notes differ otherwise than drawn (on two staves, a fill undone)";
 const NON_ARPEGGIATE: &str = "non-arpeggiate bracket";
 const SLUR_OTHER_PART: &str = "slur from one part into another";
+const SLUR_AT_ONCE: &str = "slur from a note to another voice's note at the same time";
 const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
@@ -4429,10 +4430,30 @@ impl Foreign {
                     && s.end.anchor.note().is_some()
                     && s.end.anchor.note() == e.end.anchor.note()
             };
+            // (nor, from another voice, a slur's start at the stop's own time on a note that
+            // is not a grace note, where an earlier one is open: .fmn has no slur from a note
+            // to a note of another voice at once, and the file's slur of that number in the
+            // other voice began before)
+            let at_once = |s: &FEnd| {
+                e.end.line == Line::Slur
+                    && s.voice != e.voice
+                    && s.end.when.bar == e.end.when.bar
+                    && s.end.when.at == e.end.when.at
+                    && s.end
+                        .anchor
+                        .note()
+                        .is_some_and(|n| self.score.notes[n].grace.is_none())
+            };
             let pick = starts
                 .iter()
                 .rposition(|s| s.voice == e.voice && !own(s))
-                .or_else(|| starts.iter().rposition(|s| !own(s)));
+                .or_else(|| starts.iter().rposition(|s| !own(s) && !at_once(s)));
+            // (only a start at its time in another voice: a slur from a note to another
+            // voice's at once, which .fmn has no word for; the start ends in its own voice)
+            if pick.is_none() && starts.iter().any(|s| !own(s) && at_once(s)) {
+                self.gap(e.end.part, e.end.when.bar, SLUR_AT_ONCE);
+                continue;
+            }
             let Some(i) = pick else {
                 let (pi, bi) = (e.end.part, e.end.when.bar);
                 match e.end.line {
@@ -7588,6 +7609,71 @@ All</rights></identification>
         let text = crate::fmn::print(s).expect("printed");
         let (back, _) = crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         (text, back)
+    }
+
+    /// A slur's stop in one voice at the time another voice's slur of its number starts: it
+    /// ends the slur its own number began before (in a third voice), not the one starting at
+    /// its time, which `.fmn` cannot say; that one ends later in its own voice.
+    #[test]
+    fn a_slurs_stop_takes_the_one_begun_before_not_one_starting_at_its_time() {
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let v = |n: String, voice: u8| {
+            n.replace("<voice>1</voice>", &format!("<voice>{voice}</voice>"))
+        };
+        let q = |step: char, octave: i8, more: &str, voice: u8| {
+            v(note(step, octave, 2, "quarter", more), voice)
+        };
+        let back = "<backup><duration>8</duration></backup>";
+        let rest = |dur: u32, kind: &str, voice: u8| {
+            format!("<note><rest/><duration>{dur}</duration><voice>{voice}</voice><type>{kind}</type></note>")
+        };
+        let m = format!(
+            "{}{}{}{}{back}{}{}{back}{}{}{}{}",
+            q('C', 5, "", 1),
+            q('D', 5, "", 1),
+            q('E', 5, &slur("start"), 1),
+            q('F', 5, &slur("stop"), 1),
+            v(note('A', 4, 4, "half", &slur("start")), 2),
+            rest(4, "half", 2),
+            q('C', 4, "", 3),
+            q('D', 4, "", 3),
+            q('E', 4, &slur("stop"), 3),
+            rest(2, "quarter", 3),
+        );
+        let x = file(&[&m]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        let step = |a: &Anchor| match a.note().map(|n| &s.notes[n].kind) {
+            Some(Kind::Pitches(ps)) => ps[0].step,
+            _ => '-',
+        };
+        let mut slurs: Vec<(char, char)> = s
+            .spans
+            .iter()
+            .filter(|sp| sp.kind == SpanKind::Slur)
+            .map(|sp| (step(&sp.start), sp.end.as_ref().map_or('-', step)))
+            .collect();
+        slurs.sort();
+        assert_eq!(slurs, [('A', 'E'), ('E', 'F')]);
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("a4/2("), "{text}");
+        // with no slur begun before it, the stop is one at the time of the start: a gap; the
+        // start still ends in its own voice
+        let alone = x.replace(&format!("half</type>{}", slur("start")), "half</type>");
+        assert_ne!(alone, x);
+        let (s, c) = read_checked(&alone);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!((c[0].1, c[0].3.as_str()), (0, SLUR_AT_ONCE));
+        assert_eq!(splice::write(&s).unwrap(), alone);
+        assert_eq!(
+            s.spans
+                .iter()
+                .filter(|sp| sp.kind == SpanKind::Slur)
+                .count(),
+            1
+        );
+        crate::fmn::print(&s).expect("printed");
     }
 
     /// The first part's tempo at the bar's start moved by an `<offset>`: its voice's mark with
