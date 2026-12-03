@@ -311,6 +311,37 @@ this design writes the header anew, so nothing in it needs carrying.
 whose ends lie in a closed measure are still linked: the reader takes the starts and stops it
 finds there, so the bars around it stay open.
 
+### Doubts
+
+A doubt is a reading the foreign reader kept but a person should confirm. Unlike a gap it closes
+nothing: the bar plays, draws, prints and is written anew as any other. `Score::doubts()` lists
+them as (part, bar, `Doubt`); a `Doubt` says what (`Doubted::SpanEnd { kind, missing, how, on }`:
+the span's kind, the end the file leaves out, how it was read, the note, pitch or mark the end
+the file has is on) and the line of the file's element (`xml_line`).
+
+- **A span's end with no partner** in a file the compiler did not write is doubted: well-formed
+  MusicXML pairs every start with a stop, so the exporter likely dropped one. It is read as
+  before: said alone (`(:open`, `\!:end`, `~:open`, ...), or, for a slur whose start is followed
+  by `continue`s and never stopped (Soundslice), ended on the last note carrying a `continue`
+  of its own: an ordinary slur whose stop the file writes as a `continue`
+  (`SpanGiven::stop_as_continue`). Its voice's notes are walked in order; a note's
+  `continue`s of the number that the paired slurs open over it do not account for are the
+  slurs never stopped still open over it, the latest started ending first where they are
+  fewer (they nest), all of them where it has none (a rest is passed over). Every other
+  `continue` is a note's hint (`Given::slur_continues`), written again when its measure is
+  written anew (before, they were dropped and such measures closed as misread). A trill
+  line's, a hairpin's, a line of dashes' or an ottava line's `continue` still closes its bar
+  by name: neither the catalogue nor the open real files have one.
+- **A tie's end alone** is doubted only where no convention explains it: a tie across a seam
+  of the playing order (from the note ending the bar before a repeat back, an ending's last
+  bar, a jump or the piece's end; onto the note starting the bar after one) and a tie left to
+  ring (a start whose voice does not go on with its pitch) are not doubted.
+- A file the compiler wrote (`COMPILER_MARK`) and a score from `.fmn` have no doubts: there the
+  `.fmn` said the end alone.
+- **An edit**: a doubt stays with its bar until what it names is edited. `commit` drops a
+  doubt whose note or mark is gone, whose end is no longer said alone there, or whose span is
+  gone or has other ends (`Doubt::holds`).
+
 ## 2. Where it lives
 
 **A new crate, `fm-score`, in copyist.** Not inside `fm-transcribe`:

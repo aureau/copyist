@@ -19,11 +19,17 @@
 //!   field draws a bar otherwise. `hint-fields.txt` lists the fields set; `hint-unlisted.txt` is
 //!   written if some hint is held that no listed field restores (a field added to the model and
 //!   not to the lists below);
+//! - `OUTDIR/doubts.tsv`: a line per doubt of the reading (`Score::doubts`), `part<TAB>bar<TAB>
+//!   kind<TAB>missing<TAB>how<TAB>line` (from 0; the span's kind, the end the file leaves out,
+//!   how it was read: `alone` or `continue`, the XML line of its element, from 1);
 //! - one line on stdout: `bars N part-measures M closed-gap A closed-misread B
-//!   closed-unreadable C R1 ok|FAIL printed yes|no`.
+//!   closed-unreadable C R1 ok|FAIL printed yes|no doubted D lone-tie-ends T` (`D` the bars
+//!   doubted in some part, `T` the tie ends said alone, doubted or not).
 
 use fm_score::fmn;
-use fm_score::model::{Given, MarkGiven, MeasureGiven, Score, SpanGiven, Why};
+use fm_score::model::{
+    Doubted, Given, Kind, MarkGiven, MeasureGiven, ReadAs, Score, SpanGiven, SpanSide, Why,
+};
 use fm_score::musicxml::{read, splice};
 use std::fmt::Write as _;
 use std::fs;
@@ -44,7 +50,8 @@ fn given_fields() -> Vec<Field<Given>> {
     fields!(Given, "given."; stem, beams, ids, voice, rest_at, tuplets, sides, fermata, breath, caesura,
         instruments, dynamics, end_dynamics, naturals, hidden_lyrics, grace, grace_cue, type_unwritten,
         lyrics_on_grace, lyric_numbers, duration_unwritten, forward, time_modification, syllabic,
-        apostrophes, extends, cents, blanks, empty_texts, lone_ties_unsounded, symbols_articulated,
+        apostrophes, extends, cents, blanks, empty_texts, lone_ties_unsounded, slur_continues,
+        symbols_articulated,
         notations_hidden, rest_hidden, duration)
 }
 
@@ -61,7 +68,8 @@ fn measure_fields() -> Vec<Field<MeasureGiven>> {
 }
 
 fn span_fields() -> Vec<Field<SpanGiven>> {
-    fields!(SpanGiven, "span."; number, side, orientation, tie_unsounded, tie_undrawn, line_type, pitch)
+    fields!(SpanGiven, "span."; number, side, orientation, tie_unsounded, tie_undrawn, line_type, pitch,
+        stop_as_continue)
 }
 
 /// `s` with every hint dropped.
@@ -214,6 +222,38 @@ fn run(text: &str, out: &Path, hints: bool) -> Result<String, String> {
     }
     w("closed.tsv", &tsv)?;
 
+    // The doubts: a reading kept for a person to confirm (the bars stay open).
+    let mut tsv = String::new();
+    let mut doubted = std::collections::BTreeSet::new();
+    for (pi, bi, d) in s.doubts() {
+        let Doubted::SpanEnd {
+            kind, missing, how, ..
+        } = &d.what;
+        let missing = match missing {
+            SpanSide::Start => "start",
+            SpanSide::Stop => "stop",
+        };
+        let how = match how {
+            ReadAs::Alone => "alone",
+            ReadAs::EndedOnContinue { .. } => "continue",
+        };
+        let line = d.xml_line.map_or(String::new(), |l| l.to_string());
+        let _ = writeln!(tsv, "{pi}\t{bi}\t{}\t{missing}\t{how}\t{line}", kind.name());
+        doubted.insert(bi);
+    }
+    w("doubts.tsv", &tsv)?;
+    let lone_ties: usize = s
+        .notes
+        .iter()
+        .map(|n| match &n.kind {
+            Kind::Pitches(ps) => ps
+                .iter()
+                .map(|p| p.tie_open as usize + p.tie_end as usize)
+                .sum(),
+            _ => 0,
+        })
+        .sum();
+
     // The printed text (what the model holds of a closed measure is printed too: the judge
     // skips those part-measures).
     let mut printed = false;
@@ -272,9 +312,10 @@ fn run(text: &str, out: &Path, hints: bool) -> Result<String, String> {
     let pm: usize = s.parts.iter().map(|p| p.measures.len()).sum();
     Ok(format!(
         "bars {bars} part-measures {pm} closed-gap {gap} closed-misread {misread} \
-         closed-unreadable {unreadable} R1 {} printed {}",
+         closed-unreadable {unreadable} R1 {} printed {} doubted {} lone-tie-ends {lone_ties}",
         if r1 { "ok" } else { "FAIL" },
-        if printed { "yes" } else { "no" }
+        if printed { "yes" } else { "no" },
+        doubted.len()
     ))
 }
 

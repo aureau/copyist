@@ -491,6 +491,11 @@ impl Edit<'_> {
             d.set_anew(p, b);
             listed.insert(b);
         }
+        // (a doubt goes with what it names: an edit that takes away its note or mark, or the
+        // end it names, drops it)
+        let holding: Vec<bool> = d.doubts.iter().map(|x| x.holds(&d)).collect();
+        let mut keep = holding.into_iter();
+        d.doubts.retain(|_| keep.next().unwrap_or(false));
         *score = d;
         Ok(listed.into_iter().collect())
     }

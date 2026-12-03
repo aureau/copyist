@@ -16,13 +16,16 @@ Every `.musicxml` / `.xml` file below CORPUS_DIR goes through the example `read_
   OUT_DIR/r4.tsv; the compiler's refusals counted by sentence; the report counts bars and says, with
   `--hints`, which hint field draws each bar that differs only where a hint does (the example is run
   with `--hints`: `hint-FIELD.musicxml`, the file written anew with every hint dropped but that field);
+- the doubted bars (`doubts.tsv` of the example: span ends with no partner in the file, read as best the reader
+  can and flagged for a person to confirm; a doubted bar is open): counted by kind, by how read, and by exporter
+  (the file's first `<encoding><software>`, its version digits dropped); OUT_DIR/doubts.tsv;
 - the closed rates: bars (a bar is closed if any part's measure of it is), part-measures, scores,
   by why, and for `gap` a table by what with the scan's columns; with `--scan` (the gap scan's
   `stats_catalogue.json`) the scan's own count of the category of the same name beside it.
 
 OUT_DIR/report.md holds all of it; the headline line is printed:
 
-  files F read R refused X | bars B closed: gap G (g%) misread M unreadable U | R1 fail a | R3 differing part-measures b | R4 differing c (hint-only h), unprintable d (header gap g), refused e | C candidates k
+  files F read R refused X | bars B closed: gap G (g%) misread M unreadable U | R1 fail a | R3 differing part-measures b | R4 differing c (hint-only h), unprintable d (header gap g), refused e | C candidates k | doubted bars D
 
 (a bar is counted under the first of gap, misread, unreadable that closes it). In a bar of local times
 (staves in times of different lengths, or all in times of another length than the score's where the
@@ -37,7 +40,7 @@ differences are judged by `barfacts` strictly; those that differ only in the acc
 the compiler decides for itself) are counted apart in the report.
 
 `--names-only`, for a corpus that is measure-only: nothing a file says is kept or printed: the report and
-r3.tsv, r4.tsv hold counts and file names; the per-file outputs are made in a temporary folder and dropped.
+r3.tsv, r4.tsv, doubts.tsv hold counts and file names (no exporter: that is the file's words); the per-file outputs are made in a temporary folder and dropped.
 
 `--selftest`: the anew text of the first file with a pitch is changed by one step before R3 judges it, to
 show that R3 sees it (the report says which file; the tool's R3 count is then not the reader's).
@@ -112,6 +115,31 @@ def root_of_bytes(b):
     except Exception:  # noqa
         return None
     return r if r.tag == "score-partwise" else None
+
+
+def read_doubts(path):
+    """The example's doubts.tsv: (part, bar, kind, missing, how, line)."""
+    rows = []
+    for l in (read_text(path) or "").splitlines():
+        p = l.split("\t")
+        if len(p) == 6 and p[0].isdigit() and p[1].isdigit():
+            rows.append((int(p[0]), int(p[1]), p[2], p[3], p[4], p[5]))
+    return rows
+
+
+def exporter(path):
+    """The file's first `<encoding><software>`, its version digits dropped (`Finale v25 for Mac` -> `Finale for
+    Mac`, `MuseScore 3.6.2` -> `MuseScore`), or `(none)`."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1 << 16).decode("utf-8", "replace")
+    except OSError:
+        return "(none)"
+    m = re.search(r"<software>([^<]*)</software>", head)
+    if not m:
+        return "(none)"
+    name = re.sub(r"(?i)\bv?\d[\w.\-]*", "", m.group(1))
+    return " ".join(name.split()) or "(none)"
 
 
 def read_closed(path):
@@ -399,6 +427,11 @@ def work(task):
         return res
     w = said.split()
     res.update(bars=int(w[1]), pms=int(w[3]), r1=(w[11] == "ok"), printed=(w[13] == "yes"))
+    # the doubts: span ends with no partner, read as best the reader can, the bars open
+    res["doubts"] = read_doubts(os.path.join(outdir, "doubts.tsv"))
+    res["doubted_bars"] = len({b for _, b, *_ in res["doubts"]})
+    res["lone_ties"] = int(w[w.index("lone-tie-ends") + 1]) if "lone-tie-ends" in w else 0
+    res["software"] = None if names_only else exporter(path)
     closed = read_closed(os.path.join(outdir, "closed.tsv"))
     res["closed"] = len(closed)
     # closed, by bar and by what
@@ -655,11 +688,12 @@ def main(argv=None):
                 if not any(tuple(pm) in attr for pm in d["hint"]):
                     unattributed.append((name, b))
     header_gap = [r for r in unprintable if (r.get("unprintable_why") or "").startswith("header gap")]
+    doubted_bars = sum(r["doubted_bars"] for r in rd)
     head = (f"files {len(results)} read {len(rd)} refused {len(refused)} | bars {bars} closed: "
             f"gap {bar_why['gap']} ({pct(bar_why['gap'], bars)}) misread {bar_why['misread']} unreadable {bar_why['unreadable']} | "
             f"R1 fail {len(r1_fail)} | R3 differing part-measures {len(r3_rows)} | "
             f"R4 differing {len(r4_files)} (hint-only {len(r4_hint_only)}), unprintable {len(unprintable)} "
-            f"(header gap {len(header_gap)}), refused {len(r4_refused)} | C candidates {corpus_c}")
+            f"(header gap {len(header_gap)}), refused {len(r4_refused)} | C candidates {corpus_c} | doubted bars {doubted_bars}")
 
     # tsv
     with open(os.path.join(a.out, "r3.tsv"), "w", encoding="utf-8", newline="\n") as f:
@@ -680,6 +714,18 @@ def main(argv=None):
             f.write("file\tpart\tbar\tonly-in-original\tonly-in-compiled\n")
             for n, p, b, oa, ob, _ in r4_rows:
                 f.write(f"{n}\t{p}\t{b}\t{oa}\t{ob}\n")
+
+    with open(os.path.join(a.out, "doubts.tsv"), "w", encoding="utf-8", newline="\n") as f:
+        if a.names_only:
+            f.write("file\tdoubted bars\tdoubts\n")
+            for r in rd:
+                if r["doubts"]:
+                    f.write(f"{r['name']}\t{r['doubted_bars']}\t{len(r['doubts'])}\n")
+        else:
+            f.write("file\texporter\tpart\tbar\tkind\tmissing\thow\tline\n")
+            for r in rd:
+                for p_, b_, kind, missing, how, line in r["doubts"]:
+                    f.write(f"{r['name']}\t{r['software']}\t{p_}\t{b_}\t{kind}\t{missing}\t{how}\t{line}\n")
 
     # the gap table
     gap = {}
@@ -766,6 +812,37 @@ def main(argv=None):
             if agg:
                 L.append(f"## Closed {why}, by what (first words, normalised)\n")
                 L.append(table(["what", "part-measures"], agg.most_common(30)))
+    L.append("## Doubted\n")
+    L.append("A span's end with no partner in the file (a start never stopped, a stop never started) is read as best the "
+             "reader can (ended on the slur's last `continue`, or said alone) and its bar doubted: open, flagged for a person "
+             "to confirm. A tie's end alone is doubted only where no convention explains it (a seam of the playing order, "
+             "a tie left to ring). Bars are distinct (file, bar); a bar is counted under each kind it has.\n")
+    doubts_all = [(r["name"], *d) for r in rd for d in r["doubts"]]
+    by_kind = collections.defaultdict(lambda: [set(), 0])
+    for n, p_, b_, kind, missing, how, _ in doubts_all:
+        k_ = f"{kind}, {missing} missing, {'ended on its last continue' if how == 'continue' else 'said alone'}"
+        by_kind[k_][0].add((n, b_))
+        by_kind[k_][1] += 1
+    lone_ties = sum(r["lone_ties"] for r in rd)
+    tie_doubts = sum(1 for d in doubts_all if d[3] == "tie")
+    L.append(f"Doubted bars {doubted_bars} of {bars} ({pct(doubted_bars, bars)}) in "
+             f"{sum(1 for r in rd if r['doubts'])} files; doubts {len(doubts_all)}. Tie ends said alone {lone_ties}: "
+             f"{tie_doubts} doubted, {lone_ties - tie_doubts} explained by a convention.\n")
+    L.append(table(["kind", "bars", "doubts"], [[k_, len(v[0]), v[1]] for k_, v in
+                                                 sorted(by_kind.items(), key=lambda kv: (-len(kv[1][0]), kv[0]))]) if by_kind else "none\n")
+    if not a.names_only:
+        by_soft = collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
+        for r in rd:
+            v = by_soft[r["software"]]
+            v[0] += 1
+            v[1] += r["bars"]
+            v[2] += r["doubted_bars"]
+            for d in r["doubts"]:
+                v[3][d[2]] += 1
+        L.append("### Doubted bars by exporter\n")
+        L.append(table(["exporter", "files", "bars", "doubted bars", "% bars", "doubts by kind"],
+                       [[s_, v[0], v[1], v[2], pct(v[2], v[1]), ", ".join(f"{k_} {c}" for k_, c in v[3].most_common())]
+                        for s_, v in sorted(by_soft.items(), key=lambda kv: (-kv[1][2], kv[0]))]))
     L.append("## Whole files refused\n")
     if refused:
         cnt = collections.Counter(r["why"] for r in refused)
@@ -836,7 +913,7 @@ def main(argv=None):
     summary = {"files": len(results), "read": len(rd), "refused": len(refused),
                "panic": [r["name"] for r in refused if r["status"] == "panic"],
                "closed": {w_: bar_why[w_] for w_ in ("gap", "misread", "unreadable")}, "r1_fail": r1_fail,
-               "r3": len(r3_rows), "judge_error": len(judge_err), "head": head,
+               "r3": len(r3_rows), "judge_error": len(judge_err), "head": head, "doubted": doubted_bars,
                "r4": (bars_compared, bars_differ, bars_hint_only, len(unprintable), len(r4_refused))}
     if a.check_c:
         differ = []
