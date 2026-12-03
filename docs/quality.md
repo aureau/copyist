@@ -81,11 +81,38 @@ MuseScore 4 at its default settings unless said otherwise.
 | kept back | 197 | 32,267 | scored only to confirm a finished round |
 | fresh | 296 | 57,677 | picked in round 6 from songs neither had; scored three times, counts only |
 | fresh2 | 276 | 49,748 | picked in round 7 from the catalogue's last unused songs; scored twice, counts only |
-| real | 17 | 2,539 | library PDFs with their own MusicXML beside them; scored once |
+| real (all 17, as scored) | 17 | 2,539 | library PDFs with their own MusicXML beside them; scored once; every past figure of "real" is over these 17 |
+| real, kept back (from 2 Dec) | 12 | 1,798 | the remainder after `realopen` left; counts only |
+| realopen (from 2 Dec) | 5 | 741 | five of the real set's MusicXML files, open for study (below) |
 
-Nobody looks into the kept-back, fresh, fresh2 or real sets' bars: only their counts are read.
+Nobody looks into the kept-back, fresh, fresh2 or real (remainder) sets' bars: only their counts are read.
 A fault found there is described, not fixed against them. The catalogue has no unused songs left,
 so a further honest test needs songs from elsewhere.
+
+### 2 Dec: five of the real set's files move into the open set `realopen`
+
+The user decided that a few of the real set's files may be opened so that the rows the Fermata
+side-by-side comparison cannot explain on them (dynamics, slurs, tuplets, chord symbols, tempos)
+can be studied. Moved (their MusicXML copied, in the library's names `rNN.musicxml`): `r00`
+(Faure, Le Secret; Finale v25), `r02` (Faure, Notre Amour; Finale v25), `r07` (Les Feuilles Mortes;
+Dorico 6.2), `r11` (K-Pop Free; Soundslice export), `r14` (From the Start; Soundslice export):
+741 staves' bars of the real set's 2,539. Their unexplained rows: tempos 1 and 2 (`r00`, `r02`),
+tuplets 8 (`r07`), slurs 58 and chord symbols 2 (`r11`), dynamics 12 and chord symbols 8 (`r14`).
+
+The rule was blind to content, applied before any chosen file was opened, from file names, the
+`<software>` and `<encoding-date>` elements, sizes, bar counts and the per-field counts of the
+unexplained rows (no row's value was read): the cheapest file (fewest staves' bars) of Finale and
+of Dorico with an unexplained row; the one file with slurs; the cheapest file with both dynamics
+and chord symbols that has no twin (a twin left behind would leak its pair: `r08`/`r09`,
+`r03`/`r04`, `r05`/`r06` are one piece each); then any kind with fewer than 3 rows gets the
+cheapest file that has more (tempos, so `r02`). No file written by Sibelius is among the 17, so
+Sibelius is not covered. The two other producers present, Soundslice's exporter (eight files) and
+a capella converter (one), are covered by `r11` and `r14` only by chance of the rule.
+
+The other 12 files (1,798 staves' bars) stay kept back and counts-only. Every past score of "real"
+(73.0% right, 7 whole scores, and the rest) included the five files that have moved; kept-back
+figures from now on are over the remainder of 12 and will not compare with those. `realopen`
+is never a test of the reader: it is studied, and tuned on.
 
 ## Where it stands (round 9: pedals, slurs and ties; 1 Dec)
 
