@@ -543,7 +543,12 @@ impl Joins {
                     ev.slur_stops + ev.named_slur_stops.len() as u32,
                 )
             } else {
-                (u32::from(ev.wavy_start), u32::from(ev.wavy_stop))
+                // (a trill line's end said alone, `:open` `:end`, pairs with nothing)
+                let lone = s.lone_notes.get(&n).copied().unwrap_or_default();
+                (
+                    u32::from(ev.wavy_start && !lone.trill_open),
+                    u32::from(ev.wavy_stop && !lone.trill_end),
+                )
             }
         };
         let mut starts: BTreeMap<EventId, u32> = BTreeMap::new();
@@ -752,7 +757,9 @@ impl Joins {
                 .spans
                 .iter()
                 .any(|sp| sp.kind == SpanKind::Glissando && sp.start == Anchor::Note(n));
-            if !s.notes[n].gliss_start || made {
+            // (one said alone, `-gliss:open`, slides to no note)
+            let alone = s.lone_notes.get(&n).is_some_and(|l| l.gliss_open);
+            if !s.notes[n].gliss_start || made || alone {
                 continue;
             }
             let next =

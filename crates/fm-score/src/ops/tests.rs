@@ -1553,3 +1553,39 @@ fn a_slur_taken_from_a_hidden_rest_leaves_time_with_nothing_written() {
     e.commit().unwrap();
     assert_eq!(said::dump(&s), said::dump(&want));
 }
+
+/// A bar replaced by its own printed lines reaches nothing and loses nothing, whatever span ends
+/// it says alone (`:open`, `:end`) and with a named line of dashes.
+#[test]
+fn a_staff_with_span_ends_said_alone_replaced_by_its_own_lines_is_itself() {
+    for bars in [
+        r#"bar 1
+V: c5/4(:open d5 e5):end f5
+"#,
+        r#"bar 1
+V: _"cresc."--:open c5/4 d5 \--:end e5/2
+"#,
+        r#"bar 1
+V: \8va:open c5/2 \loco:end d5/2
+"#,
+        r#"bar 1
+V: c5/2-trstart:open d5/2-trstop:end
+"#,
+        r#"bar 1
+V: c5/2-gliss:open d5/2-gliss:end
+"#,
+        r#"bar 1
+V: c5/2~:open d5/2
+bar 2
+V: e5/2~:end f5/2
+"#,
+        r#"bar 1
+V: \<:open c5/4 \!:end d5 \< e5 \! f5
+"#,
+        r#"bar 1
+V: _"rit."-- c5/4 _"dim."--2 d5 \-- e5 \--2 f5
+"#,
+    ] {
+        replaced_by_itself(&format!("{HEAD}time 4/4\n{bars}"));
+    }
+}
