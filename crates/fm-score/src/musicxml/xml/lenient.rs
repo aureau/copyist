@@ -15,6 +15,7 @@
 //! not panic on any input.
 
 use super::layout::{is_layout_attribute, is_layout_element};
+use super::limits;
 use super::*;
 use crate::Q;
 use roxmltree::Node;
@@ -345,6 +346,25 @@ fn int<T: TryFrom<i64>>(cx: &mut Cx, n: Node, of: &str, v: &str) -> Option<T> {
     i
 }
 
+/// A whole number in `lo..=hi`: one outside is a gap, as a value out of its set is. The
+/// bounds are wider than any score's and keep the arithmetic made with the value in range
+/// (see [`super::limits`]).
+fn int_in<T: TryFrom<i64>>(cx: &mut Cx, n: Node, of: &str, v: &str, lo: i64, hi: i64) -> Option<T> {
+    let i = whole(v)
+        .filter(|i| (lo..=hi).contains(i))
+        .and_then(|i| T::try_from(i).ok());
+    if i.is_none() {
+        cx.gap(n, format!("value {v:?} of {of}"));
+    }
+    i
+}
+
+/// A leaf whose text is a whole number in `lo..=hi` ([`int_in`]).
+fn int_leaf_in<T: TryFrom<i64>>(cx: &mut Cx, n: Node, lo: i64, hi: i64) -> Option<T> {
+    let t = leaf(cx, n);
+    int_in(cx, n, n.tag_name().name(), &t, lo, hi)
+}
+
 /// A length in divisions as written (MusicXML's `positive-divisions`, a decimal): a whole
 /// number as [`whole`] takes one, or a decimal of at most six places, read exactly (`7.5` is
 /// fifteen halves).
@@ -368,10 +388,11 @@ pub(crate) fn divs(v: &str) -> Option<Q> {
     Some(Q::new(n, 10i64.pow(frac.len() as u32)))
 }
 
-/// A leaf whose text is a length in divisions ([`divs`]).
+/// A leaf whose text is a length in divisions ([`divs`]), not below 0 and not above
+/// [`limits::DURATION`].
 fn divs_leaf(cx: &mut Cx, n: Node) -> Option<Q> {
     let t = leaf(cx, n);
-    let d = divs(&t);
+    let d = divs(&t).filter(|d| !d.lt(Q::ZERO) && d.le(Q::new(limits::DURATION, 1)));
     if d.is_none() {
         cx.gap(n, format!("value {t:?} of {}", n.tag_name().name()));
     }
@@ -401,11 +422,7 @@ fn step_of(v: &str) -> Option<char> {
 /// the layout list, or into a [`Gap`]. It fails only where the text is not XML or its root is
 /// not `<score-partwise>`.
 pub fn read_lenient(text: &str) -> Result<XScore, Unread> {
-    let opt = roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = roxmltree::Document::parse_with_options(text, opt).map_err(|e| Unread {
+    let doc = super::parse(text).map_err(|e| Unread {
         part: None,
         bar: None,
         path: String::new(),
@@ -710,11 +727,11 @@ fn midi_instrument(cx: &mut Cx, n: Node) -> MidiInstrument {
     });
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
-            "midi-channel" => m.channel = int_leaf(cx, k),
+            "midi-channel" => m.channel = int_leaf_in(cx, k, 1, 16),
             "midi-name" => m.name = Some(leaf(cx, k)),
             "midi-bank" => m.bank = Some(leaf(cx, k)),
-            "midi-program" => m.program = int_leaf(cx, k),
-            "midi-unpitched" => m.unpitched = int_leaf(cx, k),
+            "midi-program" => m.program = int_leaf_in(cx, k, 1, 128),
+            "midi-unpitched" => m.unpitched = int_leaf_in(cx, k, 1, 128),
             "volume" => m.volume = Some(leaf(cx, k)),
             "pan" => m.pan = Some(leaf(cx, k)),
             "elevation" => m.elevation = Some(leaf(cx, k)),
@@ -839,7 +856,7 @@ fn forward(cx: &mut Cx, n: Node) -> Option<What> {
         match k.tag_name().name() {
             "duration" => duration = divs_leaf(cx, k),
             "voice" => voice = Some(leaf(cx, k)),
-            "staff" => staff = int_leaf(cx, k),
+            "staff" => staff = int_leaf_in(cx, k, 1, limits::STAVES),
             _ => return false,
         }
         true
@@ -954,7 +971,7 @@ fn repeat(cx: &mut Cx, n: Node) -> Option<Repeat> {
     attrs(cx, n, |cx, a, v| {
         match a {
             "direction" => direction = word(cx, n, a, v, REPEAT),
-            "times" => r.times = int(cx, n, a, v),
+            "times" => r.times = int_in(cx, n, a, v, 0, limits::REPEAT_TIMES),
             "winged" => r.winged = word(cx, n, a, v, WINGED),
             "after-jump" => r.after_jump = yes(cx, n, a, v),
             _ => return false,
@@ -975,14 +992,14 @@ fn attributes(cx: &mut Cx, n: Node) -> Attributes {
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
             "divisions" => {
-                x.divisions = int_leaf(cx, k).filter(|d: &i64| *d > 0);
+                x.divisions = int_leaf_in(cx, k, 1, limits::DIVISIONS);
                 if x.divisions.is_none() {
                     cx.fatal(k, "no usable <divisions>".into());
                 }
             }
             "key" => x.keys.extend(key(cx, k)),
             "time" => x.times.extend(time(cx, k)),
-            "staves" => x.staves = int_leaf(cx, k),
+            "staves" => x.staves = int_leaf_in(cx, k, 1, limits::STAVES),
             "part-symbol" => x.part_symbol = part_symbol(cx, k),
             "instruments" => x.instruments = int_leaf(cx, k),
             "clef" => x.clefs.extend(clef(cx, k)),
@@ -1006,6 +1023,7 @@ fn key(cx: &mut Cx, n: Node) -> Option<Key> {
         }
         true
     });
+    // (`Some(None)`: stated, out of the keys there are)
     let mut fifths = None;
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
@@ -1019,18 +1037,19 @@ fn key(cx: &mut Cx, n: Node) -> Option<Key> {
                     true
                 });
                 let t = text_of(cx, k);
-                if let Some(f) = int(cx, k, "cancel", &t) {
+                if let Some(f) = int_in(cx, k, "cancel", &t, -7, 7) {
                     x.cancel = Some((f, location));
                 }
             }
-            "fifths" => fifths = int_leaf(cx, k),
+            "fifths" => fifths = Some(int_leaf_in(cx, k, -7, 7)),
             "mode" => x.mode = Some(leaf(cx, k)),
             _ => return false,
         }
         true
     });
     match fifths {
-        Some(f) => x.fifths = f,
+        Some(Some(f)) => x.fifths = f,
+        Some(None) => return None,
         None => {
             cx.missing(n, "fifths");
             return None;
@@ -1084,6 +1103,18 @@ fn time(cx: &mut Cx, n: Node) -> Option<Time> {
         cx.missing(n, "beats");
         return None;
     }
+    // (a number of beats or a beat's type past any time's: a gap, not a bar of 2^31 beats)
+    let numbers = t
+        .signatures
+        .iter()
+        .flat_map(|(b, bt)| b.split('+').chain(bt.split('+')));
+    if let Some(v) = numbers
+        .filter_map(whole)
+        .find(|i| !(0..=limits::TIME_NUMBER).contains(i))
+    {
+        cx.gap(n, format!("a time of {v} beats or beat type"));
+        return None;
+    }
     Some(t)
 }
 
@@ -1119,7 +1150,7 @@ fn clef(cx: &mut Cx, n: Node) -> Option<Clef> {
         match k.tag_name().name() {
             "sign" => sign = Some(leaf(cx, k)),
             "line" => c.line = int_leaf(cx, k),
-            "clef-octave-change" => c.octave_change = int_leaf(cx, k),
+            "clef-octave-change" => c.octave_change = int_leaf_in(cx, k, -4, 4),
             _ => return false,
         }
         true
@@ -1170,8 +1201,8 @@ fn tuning(cx: &mut Cx, n: Node) -> Option<Tuning> {
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
             "tuning-step" => step = Some(leaf(cx, k)),
-            "tuning-alter" => t.alter = int_leaf(cx, k),
-            "tuning-octave" => octave = int_leaf(cx, k),
+            "tuning-alter" => t.alter = int_leaf_in(cx, k, -3, 3),
+            "tuning-octave" => octave = int_leaf_in(cx, k, 0, 9),
             _ => return false,
         }
         true
@@ -1201,9 +1232,9 @@ fn transpose(cx: &mut Cx, n: Node) -> Option<Transpose> {
     let mut chromatic = None;
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
-            "diatonic" => t.diatonic = int_leaf(cx, k),
-            "chromatic" => chromatic = int_leaf(cx, k),
-            "octave-change" => t.octave_change = int_leaf(cx, k),
+            "diatonic" => t.diatonic = int_leaf_in(cx, k, -70, 70),
+            "chromatic" => chromatic = int_leaf_in(cx, k, -127, 127),
+            "octave-change" => t.octave_change = int_leaf_in(cx, k, -10, 10),
             "double" => {
                 attrs(cx, k, |_, _, _| false);
                 empty(cx, k);
@@ -1324,13 +1355,18 @@ fn note(cx: &mut Cx, n: Node) -> Option<What> {
                     true
                 });
                 empty(cx, k);
-                x.dots += 1;
+                // (the note's length cannot be read with more: their count is kept in bounds)
+                if x.dots == limits::DOTS {
+                    cx.fatal(k, format!("more than {} dots", limits::DOTS));
+                } else {
+                    x.dots += 1;
+                }
             }
             "accidental" => x.accidental = accidental(cx, k),
             "time-modification" => x.time_modification = time_modification(cx, k),
             "stem" => x.stem = word_leaf(cx, k, STEM),
             "notehead" => x.notehead = Some(notehead(cx, k)),
-            "staff" => x.staff = int_leaf(cx, k),
+            "staff" => x.staff = int_leaf_in(cx, k, 1, limits::STAVES),
             "beam" => x.beams.extend(beam(cx, k)),
             "notations" => x.notations.push(notations(cx, k)),
             "lyric" => x.lyrics.push(lyric(cx, k)),
@@ -1391,10 +1427,13 @@ fn pitch(cx: &mut Cx, n: Node, micro: &mut Option<f64>) -> Option<Sounding> {
             }
             "alter" => {
                 let t = leaf(cx, k);
-                alter = whole(&t).and_then(|a| i32::try_from(a).ok());
+                alter = whole(&t)
+                    .filter(|a| (-limits::ALTER..=limits::ALTER).contains(a))
+                    .and_then(|a| i32::try_from(a).ok());
                 if alter.is_none() {
                     // a quarter-tone: its nearest semitone, the exact value beside it
-                    let f = t.trim().parse::<f64>().ok().filter(|f| f.abs() < 1e6);
+                    let f =
+                        (t.trim().parse::<f64>().ok()).filter(|f| f.abs() <= limits::ALTER as f64);
                     *micro = f;
                     alter = f.map(|f| f.round() as i32);
                 }
@@ -1402,7 +1441,9 @@ fn pitch(cx: &mut Cx, n: Node, micro: &mut Option<f64>) -> Option<Sounding> {
             }
             "octave" => {
                 let t = leaf(cx, k);
-                octave = whole(&t).and_then(|o| i32::try_from(o).ok());
+                octave = whole(&t)
+                    .filter(|o| (0..=limits::OCTAVE).contains(o))
+                    .and_then(|o| i32::try_from(o).ok());
                 bad |= octave.is_none();
             }
             _ => return false,
@@ -1433,7 +1474,9 @@ fn display(cx: &mut Cx, n: Node) -> (Option<char>, Option<i32>, bool) {
             }
             "display-octave" => {
                 let t = leaf(cx, k);
-                octave = whole(&t).and_then(|o| i32::try_from(o).ok());
+                octave = whole(&t)
+                    .filter(|o| (0..=limits::OCTAVE).contains(o))
+                    .and_then(|o| i32::try_from(o).ok());
                 bad |= octave.is_none();
             }
             _ => return false,
@@ -1498,13 +1541,17 @@ fn time_modification(cx: &mut Cx, n: Node) -> Option<TimeModification> {
     no_attrs(cx, n);
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
-            "actual-notes" => actual = int_leaf(cx, k),
-            "normal-notes" => normal = int_leaf(cx, k),
+            "actual-notes" => actual = int_leaf_in(cx, k, 1, limits::TUPLET),
+            "normal-notes" => normal = int_leaf_in(cx, k, 1, limits::TUPLET),
             "normal-type" => t.normal_type = word_leaf(cx, k, NOTE_TYPES),
             "normal-dot" => {
                 no_attrs(cx, k);
                 empty(cx, k);
-                t.normal_dots += 1;
+                if t.normal_dots == limits::DOTS {
+                    cx.gap(k, format!("more than {} dots", limits::DOTS));
+                } else {
+                    t.normal_dots += 1;
+                }
             }
             _ => return false,
         }
@@ -1819,7 +1866,7 @@ fn ornaments(cx: &mut Cx, n: Node) -> Vec<Ornament> {
                     true
                 });
                 let t = text_of(cx, k);
-                if let Some(marks) = int(cx, k, "tremolo", &t) {
+                if let Some(marks) = int_in(cx, k, "tremolo", &t, 0, 8) {
                     out.push(Ornament::Tremolo { kind, marks });
                 }
             }
@@ -1899,8 +1946,8 @@ fn technical(cx: &mut Cx, n: Node) -> Vec<Technical> {
                     placement,
                 });
             }
-            "string" => out.extend(int_leaf(cx, k).map(Technical::String)),
-            "fret" => out.extend(int_leaf(cx, k).map(Technical::Fret)),
+            "string" => out.extend(int_leaf_in(cx, k, 1, 99).map(Technical::String)),
+            "fret" => out.extend(int_leaf_in(cx, k, 0, 99).map(Technical::Fret)),
             "harmonic" => {
                 no_attrs(cx, k);
                 let (mut kind, mut pitch) = (None, None);
@@ -2081,7 +2128,10 @@ fn offset(cx: &mut Cx, n: Node) -> (Option<i64>, Option<bool>) {
         true
     });
     let t = text_of(cx, n);
-    (int(cx, n, "offset", &t), sound)
+    (
+        int_in(cx, n, "offset", &t, -limits::DURATION, limits::DURATION),
+        sound,
+    )
 }
 
 fn direction(cx: &mut Cx, n: Node) -> Direction {
@@ -2114,7 +2164,7 @@ fn direction(cx: &mut Cx, n: Node) -> Direction {
             }
             "offset" => (d.offset, d.offset_sound) = offset(cx, k),
             "voice" => d.voice = Some(leaf(cx, k)),
-            "staff" => d.staff = int_leaf(cx, k),
+            "staff" => d.staff = int_leaf_in(cx, k, 1, limits::STAVES),
             "sound" => d.sound = Some(sound(cx, k)),
             "listening" => d.listening = Some(listening(cx, k)),
             _ => return false,
@@ -2436,8 +2486,8 @@ fn swing(cx: &mut Cx, n: Node) -> Swing {
                 empty(cx, k);
                 s.straight = true;
             }
-            "first" => s.first = int_leaf(cx, k),
-            "second" => s.second = int_leaf(cx, k),
+            "first" => s.first = int_leaf_in(cx, k, 1, 1000),
+            "second" => s.second = int_leaf_in(cx, k, 1, 1000),
             "swing-type" => s.kind = word_leaf(cx, k, SWING_TYPE),
             "swing-style" => s.style = Some(leaf(cx, k)),
             _ => return false,
@@ -2581,7 +2631,7 @@ fn harmony(cx: &mut Cx, n: Node) -> Option<What> {
                 hk.value = text_of(cx, k).trim().to_owned();
                 kind = Some(hk);
             }
-            "inversion" => h.inversion = int_leaf(cx, k),
+            "inversion" => h.inversion = int_leaf_in(cx, k, 0, 9),
             "bass" => {
                 attrs(cx, k, |cx, a, v| {
                     match a {
@@ -2601,7 +2651,7 @@ fn harmony(cx: &mut Cx, n: Node) -> Option<What> {
                                 cx.gap(b, format!("value {t:?} of bass-step"));
                             }
                         }
-                        "bass-alter" => alter = int_leaf(cx, b),
+                        "bass-alter" => alter = int_leaf_in(cx, b, -limits::ALTER, limits::ALTER),
                         _ => return false,
                     }
                     true
@@ -2611,7 +2661,7 @@ fn harmony(cx: &mut Cx, n: Node) -> Option<What> {
             "degree" => h.degrees.extend(degree(cx, k)),
             "offset" => (h.offset, h.offset_sound) = offset(cx, k),
             "frame" if h.frame.is_none() => h.frame = frame(cx, k),
-            "staff" => h.staff = int_leaf(cx, k),
+            "staff" => h.staff = int_leaf_in(cx, k, 1, limits::STAVES),
             _ => return false,
         }
         true
@@ -2651,7 +2701,7 @@ fn harmony_root(cx: &mut Cx, n: Node) -> Option<Root> {
                     cx.gap(k, format!("value {t:?} of root-step"));
                 }
             }
-            "root-alter" => alter = int_leaf(cx, k),
+            "root-alter" => alter = int_leaf_in(cx, k, -limits::ALTER, limits::ALTER),
             _ => return false,
         }
         true
@@ -2760,8 +2810,8 @@ fn degree(cx: &mut Cx, n: Node) -> Option<Degree> {
     let (mut value, mut alter, mut kind) = (None, None, None);
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
-            "degree-value" => value = int_leaf(cx, k),
-            "degree-alter" => alter = int_leaf(cx, k),
+            "degree-value" => value = int_leaf_in(cx, k, 1, 99),
+            "degree-alter" => alter = int_leaf_in(cx, k, -limits::ALTER, limits::ALTER),
             "degree-type" => kind = word_leaf(cx, k, DEGREE),
             _ => return false,
         }
@@ -2813,7 +2863,7 @@ fn figured_bass(cx: &mut Cx, n: Node) -> FiguredBass {
                 });
                 f.figures.push(g);
             }
-            "duration" => f.duration = int_leaf(cx, k),
+            "duration" => f.duration = int_leaf_in(cx, k, 0, limits::DURATION),
             _ => return false,
         }
         true
