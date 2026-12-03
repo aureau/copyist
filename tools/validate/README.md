@@ -5,8 +5,16 @@ Four checks, none of them part of `cargo test` unless asked for:
 - `python -I tools/validate/check.py FILE|FOLDER... [--fmn] [--all]`: a structural check with no
   dependency: the order and names of elements, listed values, each bar's arithmetic, each
   length against its type, every start with its stop (ties, slurs, hairpins, tuplets, ottavas,
-  dashes, glissandos, beams), numbers not shared by two things open at once in a part. Errors
-  are faults; `note` lines are legal things a reading program may stumble on.
+  dashes and brackets, glissandos, trill lines, beams), numbers not shared by two things open
+  at once in a part. Errors are faults; `note` lines are legal things a reading program may
+  stumble on. With `--fmn` it reads the `.fmn` beside each file: the bars said `pickup`, `short`
+  or `free`, and the span ends the text says alone (`(:open`, `):end`, `~:open`, `~:end`,
+  `-gliss:open`, `-trstart:open`, `\<:open`, `\!:end`, `--:open`, `\--:end`, `\8va:open`,
+  `\loco:end`...: a start with no stop, a stop with no start). Exactly those, counted by part, bar
+  and kind, are no error; one the text does not say stays one, and one it says that the file
+  lacks is an error too (`lone end`). Without `--fmn` a lone end is an error that says it may be
+  legitimate. `python -I -m unittest` in `tools/validate` tests this, compiling small `.fmn`
+  texts with the built `target/release/examples/compile` (else `cargo run`; `COMPILE` names one).
 - `python tools/validate/xsdcheck.py XSD_DIR FILE.musicxml...`: validation against the MusicXML
   4.0 schema. It needs the Python package `xmlschema` (`pip install xmlschema`) and a folder
   holding `musicxml.xsd`, `xlink.xsd` and `xml.xsd`: the three files of the `schema/` folder of

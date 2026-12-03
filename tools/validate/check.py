@@ -1,4 +1,4 @@
-"""A structural check of MusicXML 4.0 as the .fmn compiler writes it (no XSD validator at hand):
+r"""A structural check of MusicXML 4.0 as the .fmn compiler writes it (no XSD validator at hand):
 
   python -I tools/validate/check.py FILE.musicxml|FOLDER ... [--fmn] [--all]
 
@@ -6,13 +6,26 @@ For every file: the order and the names of the elements the schema fixes (within
 <direction>, <attributes>, <barline> and the rest), the values it lists, each bar's arithmetic
 (<backup>, <forward>, a voice never running over itself, the bar as long as its time), each
 length against its <type>, dots and <time-modification>, and every start with its stop: ties,
-slurs, hairpins, tuplets, ottavas, dashes, glissandos, beams, two-note tremolos, endings.
+slurs, hairpins, tuplets, ottavas, dashes and brackets, glissandos, trill lines, beams, two-note
+tremolos, endings.
 
 Prints `FILE: kind: message` a finding and a count by kind at the end; exit 1 if any is an error.
 A line starting `note` is something legal that a reading program may still stumble on (a stop
 written before its start, a bar longer or shorter than its time). `--fmn` reads the `.fmn` beside
 each file for the bars it says are `pickup`, `short` or `free`, whose lengths are then not held
-against the time. `--all` prints every finding, not the first five of a kind in a file."""
+against the time, and for the span ends it says alone. `--all` prints every finding, not the first
+five of a kind in a file.
+
+A span's end said alone in the `.fmn` (`:open` after a start whose end is not written, `:end` after
+an end whose start is not: `(:open`, `):end`, `~:open`, `~:end`, `-gliss:open`, `-gliss:end`,
+`-trstart:open`, `-trstop:end`, `\<:open`, `\>:open`, `\!:end` (old `\!:alone`), `--:open`, `\--:end`,
+`\8va:open` and the other ottavas, `\loco:end`) is in the MusicXML a start with no stop or a stop with
+no start. With `--fmn` such an end is no error where the `.fmn` says it, counted by part, bar, kind
+and role (start or stop): one more than it says stays an error ("the .fmn does not say it alone"), and
+one it says that the MusicXML does not have is an error (`lone end`). Without a `.fmn` to read it is
+an error, said to be legitimate if the `.fmn` says it alone. Only a voice's line of the `.fmn` is read,
+not a lyrics line, a comment, metadata or what is inside quotes.
+"""
 import collections, glob, os, re, sys
 from fractions import Fraction as F
 
@@ -303,7 +316,7 @@ def time_of(t):
     return total
 
 
-def check_part(part, pid, rep, irregular, instruments, shares=False):
+def check_part(part, pid, rep, irregular, instruments, shares=False, lone=None):
     errs = []
     bars = mx.bars_of(part, errs, f"part {pid}")
     for e in errs:
@@ -314,7 +327,7 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
     ties_all = []       # (start/stop, pitch, (bar, at), voice, where, where it ends)
     slurs, wedges, dashes, shifts, gliss, trems = {}, {}, {}, {}, {}, {}
     ending = None
-    spans = []          # (time key, order, kind, id, start/stop, where)
+    spans = []          # (time key, kind, id, start/stop, where, bar's number)
     seen_divisions = False
     lyric_state = {}
     for bi, b in enumerate(bars):
@@ -363,12 +376,14 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
                         st = e.staff
                         key = (bi, e.at, e.k)
                         if c.tag == "wedge":
-                            spans.append((key, "wedge", (n,), "stop" if c.get("type") == "stop" else "start", w))
+                            spans.append((key, "wedge", (n,), "stop" if c.get("type") == "stop" else "start", w, b.number))
                         elif c.tag == "dashes":
-                            spans.append((key, "dashes", (n,), c.get("type"), w))
+                            spans.append((key, "dashes", (n,), c.get("type"), w, b.number))
+                        elif c.tag == "bracket":
+                            spans.append((key, "bracket", (n,), c.get("type"), w, b.number))
                         elif c.tag == "octave-shift":
                             spans.append((key, "octave-shift", (n,),
-                                          "stop" if c.get("type") == "stop" else "start", w))
+                                          "stop" if c.get("type") == "stop" else "start", w, b.number))
                 continue
             if e.tag == "barline":
                 en = el.find("ending")
@@ -489,9 +504,9 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
                     n = c.get("number") or "1"
                     key = (bi, e.at, e.k)
                     if c.tag == "slur":
-                        spans.append((key, "slur", (n,), c.get("type"), w))
+                        spans.append((key, "slur", (n,), c.get("type"), w, b.number))
                     elif c.tag == "glissando":
-                        spans.append((key, "glissando", (n,), c.get("type"), w))
+                        spans.append((key, "glissando", (n,), c.get("type"), w, b.number))
                     elif c.tag == "tuplet":
                         tv = tuplets.setdefault(e.voice, {})
                         if c.get("type") == "start":
@@ -507,7 +522,11 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
                     elif c.tag == "ornaments":
                         for t in c.findall("tremolo"):
                             if t.get("type") in ("start", "stop"):
-                                spans.append((key, "tremolo", (e.voice,), t.get("type"), w))
+                                spans.append((key, "tremolo", (e.voice,), t.get("type"), w, b.number))
+                        for t in c.findall("wavy-line"):
+                            if t.get("type") in ("start", "stop"):
+                                spans.append((key, "trill line", (t.get("number") or "1",), t.get("type"), w,
+                                              b.number))
             if not chord and not grace:
                 if tm is not None and not tuplets.get(e.voice) and not any(
                         t.get("type") == "stop" for no in el.findall("notations") for t in no.findall("tuplet")) \
@@ -580,49 +599,60 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
         rep.err("ending", f"part {pid}: ending {ending} never stops")
     # starts and stops in time order; at one moment in the order written, but a start of a number
     # that is open first takes a stop written later at that moment (another voice's), and a stop
-    # of nothing open waits for the moment's starts (a slur from a grace note to its note)
+    # of nothing open waits for the moment's starts (a slur from a grace note to its note).
+    # What is left over, a stop with no start and a start with no stop, is `residue`: each is
+    # an error unless the .fmn says that end alone (see `settle`)
     moments = collections.defaultdict(list)
     for sp in spans:
         moments[(sp[0][0], sp[0][1])].append(sp)
-    open_ = collections.Counter()
+    open_ = collections.defaultdict(list)   # (kind, id) -> [[bar, where, error if it began on an open one]]
+    residue = []        # [kind, "start"|"stop", bar, [messages], group of a start]
+
+    def close(k):
+        e = open_[k].pop()
+        if e[2]:
+            rep.err(k[0], e[2])
+
     for m in sorted(moments):
         here = sorted(moments[m], key=lambda sp: sp[0][2])
         done, late = set(), []
-        for i, (key, kind, ident, what, w) in enumerate(here):
+        for i, (key, kind, ident, what, w, bar) in enumerate(here):
             k = (kind, ident)
             if i in done:
                 continue
             if what == "stop":
                 if open_[k]:
-                    open_[k] -= 1
+                    close(k)
                 else:
-                    late.append((kind, ident, w))
+                    late.append((kind, ident, w, bar))
             elif what == "start":
+                pending = None
                 if open_[k]:
                     j = next((j for j in range(i + 1, len(here)) if j not in done and here[j][3] == "stop"
                               and (here[j][1], here[j][2]) == k), None)
                     if j is None:
-                        rep.err(kind, f"{w}: {kind} {'/'.join(map(str, ident))} starts while one of its number is open")
+                        pending = f"{w}: {kind} {'/'.join(map(str, ident))} starts while one of its number is open"
                     else:
                         done.add(j)
-                        open_[k] -= 1
-                open_[k] += 1
-        for kind, ident, w in late:
+                        close(k)
+                open_[k].append([bar, w, pending])
+        for kind, ident, w, bar in late:
             if open_[(kind, ident)]:
-                open_[(kind, ident)] -= 1
+                close((kind, ident))
             else:
-                rep.err(kind, f"{w}: {kind} {'/'.join(map(str, ident))} stops and none is open")
-    for (kind, ident), n in open_.items():
-        if n:
-            rep.err(kind, f"part {pid}: {kind} {'/'.join(map(str, ident))} never stops")
+                residue.append([kind, "stop", bar,
+                                [f"{w}: {kind} {'/'.join(map(str, ident))} stops and none is open"], None])
+    for (kind, ident), es in open_.items():
+        for bar, w, pending in es:
+            residue.append([kind, "start", bar, [pending] if pending else [], (kind, ident)])
     # the same in the order written: a stop before its start is legal, and a risk
-    open_ = collections.Counter()
-    for key, kind, ident, what, w in sorted(spans, key=lambda sp: (sp[0][0], sp[0][2])):
+    opened = collections.Counter()
+    for key, kind, ident, what, w, _ in sorted(spans, key=lambda sp: (sp[0][0], sp[0][2])):
         if what == "start":
-            open_[(kind, ident)] += 1
+            opened[(kind, ident)] += 1
         elif what == "stop":
-            if open_[(kind, ident)]:
-                open_[(kind, ident)] -= 1
+            if opened[(kind, ident)]:
+                opened[(kind, ident)] -= 1
             else:
                 rep.note(f"{kind} stop written before its start", f"{w}: {kind} {'/'.join(map(str, ident))}")
     # ties: each stop takes the start of its pitch that ends where it stands, else an earlier one
@@ -637,7 +667,7 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
         cands = [c for c in starts[pit] if id(c) not in used and c[5] <= at]
         exact = [c for c in cands if c[5] == at]
         if not cands:
-            rep.err("tie", f"{w}: a tie stops on {pit} and none is open")
+            residue.append(["tie", "stop", bars[at[0]].number, [f"{w}: a tie stops on {pit} and none is open"], None])
             continue
         c = (exact or cands[-1:])[0]
         used.add(id(c))
@@ -648,8 +678,127 @@ def check_part(part, pid, rep, irregular, instruments, shares=False):
     for pit, cs in starts.items():
         for c in cs:
             if id(c) not in used:
-                rep.err("tie", f"{c[4]}: a tie from {pit} that lands on no note")
+                residue.append(["tie", "start", bars[c[2][0]].number,
+                                [f"{c[4]}: a tie from {pit} that lands on no note"], None])
+    settle(rep, pid, residue, lone)
     return bars
+
+
+# How the .fmn says an end alone, by what is left over in the MusicXML: (kind, "start"|"stop").
+SAID_ALONE = {
+    ("tie", "start"): "~:open", ("tie", "stop"): "~:end",
+    ("slur", "start"): "(:open", ("slur", "stop"): "):end",
+    ("glissando", "start"): "-gliss:open", ("glissando", "stop"): "-gliss:end",
+    ("trill line", "start"): "-trstart:open", ("trill line", "stop"): "-trstop:end",
+    ("wedge", "start"): "\\<:open or \\>:open", ("wedge", "stop"): "\\!:end",
+    ("dashes", "start"): "--:open", ("dashes", "stop"): "\\--:end",
+    ("bracket", "start"): "--:open:solid:down (a bracket)", ("bracket", "stop"): "\\--:end:up (a bracket)",
+    ("octave-shift", "start"): "\\8va:open (or \\15ma, \\8vb, \\15mb)",
+    ("octave-shift", "stop"): "\\loco:end",
+}
+
+
+def settle(rep, pid, residue, lone):
+    """What is left over of the starts and stops in a part: each is an error, unless the .fmn says
+    that end alone, in that bar of that part (`lone`: (bar, kind, "start"|"stop") -> how many
+    the .fmn says; None where there is no .fmn to read). The .fmn's ends that the MusicXML does not
+    have are errors as well: the two must agree."""
+    left = collections.Counter(lone) if lone is not None else None
+    groups = collections.defaultdict(list)      # the starts of a number left open, in the order found
+    for kind, role, bar, msgs, group in residue:
+        said = SAID_ALONE.get((kind, role), "")
+        if left is not None and left[(bar, kind, role)] > 0:
+            left[(bar, kind, role)] -= 1
+            continue
+        hint = (f" (the .fmn does not say it alone: `{said}`)" if left is not None
+                else f" (legitimate if the .fmn says it alone: `{said}`; --fmn reads it there)")
+        if group is None:
+            rep.err(kind, msgs[0] + hint)
+        else:
+            groups[group].append((msgs, hint))
+    for (kind, ident), items in groups.items():
+        for msgs, hint in items:
+            for m in msgs:
+                rep.err(kind, m)
+        hint = items[0][1]
+        rep.err(kind, f"part {pid}: {kind} {'/'.join(map(str, ident))} never stops{hint}")
+    for (bar, kind, role), n in sorted(left.items()) if left is not None else ():
+        if n > 0:
+            rep.err("lone end", f"part {pid} bar {bar}: the .fmn says {n} {kind} {role} alone "
+                                f"(`{SAID_ALONE.get((kind, role), '')}`), the MusicXML has none of it")
+
+
+QUOTED = re.compile(r'"(?:\\"|[^"])*"')
+VOICE_LINE = re.compile(r"([^\s.:/]+)(?:\.\d+)?(?:/\d+)?:(?:\s+(.*))?$")
+CHORD = re.compile(r"(?<![\\\w])<(?=[a-gr])([^<>]*)>(\S*)")
+ALONE_MARKS = [  # (pattern, kind, role): each is one of a note's or a direction's marks
+    (re.compile(r"\(:open"), "slur", "start"), (re.compile(r"\):end"), "slur", "stop"),
+    (re.compile(r"-gliss:open"), "glissando", "start"), (re.compile(r"-gliss:end"), "glissando", "stop"),
+    (re.compile(r"-trstart:open"), "trill line", "start"), (re.compile(r"-trstop:end"), "trill line", "stop"),
+    (re.compile(r"(?<!\S)\\[<>]:open(?!\S)"), "wedge", "start"),
+    (re.compile(r"(?<!\S)\\!:(?:end|alone)(?!\S)"), "wedge", "stop"),
+    (re.compile(r"(?<!\S)[_^]\"\"--:open(?=\s|$)"), "dashes", "start"),
+    (re.compile(r"(?<!\S)\\--:end(?=\s|$)"), "dashes", "stop"),
+    # (drawn as a bracket: `--:open:solid:down`, `\--:end:up`)
+    (re.compile(r"(?<!\S)[_^]\"\"--:open(?=:)"), "bracket", "start"),
+    (re.compile(r"(?<!\S)\\--:end(?=:)"), "bracket", "stop"),
+    (re.compile(r"(?<!\S)\\(?:8va|15ma|8vb|15mb)(?::voice)?:open(?!\S)"), "octave-shift", "start"),
+    (re.compile(r"(?<!\S)\\loco:end(?!\S)"), "octave-shift", "stop"),
+]
+TIE_MARKS = [(re.compile(r"~:open"), "start"), (re.compile(r"~:end"), "stop")]
+
+
+def strip_comment(line):
+    """The line without its comment: `#` at its start or after a space, not inside quotes."""
+    quoted, prev = False, " "
+    for i, c in enumerate(line):
+        if c == '"' and quoted and prev == "\\":
+            pass
+        elif c == '"':
+            quoted = not quoted
+        elif c == "#" and not quoted and prev.isspace():
+            return line[:i]
+        prev = c
+    return line
+
+
+def fmn_lone_ends(text):
+    """The ends of spans a .fmn says alone (`(:open`, `):end`, `~:open`, `~:end`, `-gliss:open`,
+    `-gliss:end`, `-trstart:open`, `-trstop:end`, `\\<:open`, `\\>:open`, `\\!:end` and its old
+    spelling `\\!:alone`, `--:open` after words, `\\--:end`, `\\8va:open` and the other ottavas,
+    `\\loco:end`), counted by part in the order the .fmn declares them, bar, kind and role:
+    [{(bar, kind, role): n}, ...]. Only a voice's line is read (`P.1/2: ...`), and not what is
+    inside quotes (`_"cresc."--:open` keeps its dashes), a lyrics line, a comment or the metadata."""
+    parts, counts, bar = [], [], None
+    for raw in text.splitlines():
+        line = strip_comment(raw).strip()
+        word = line.split(None, 1)
+        if not word:
+            continue
+        if word[0] == "part" and len(word) > 1 and bar is None:
+            parts.append(word[1].split(None, 1)[0])
+            counts.append(collections.Counter())
+            continue
+        if word[0] == "bar" and len(word) > 1:
+            bar = word[1].split(None, 1)[0]
+            continue
+        m = VOICE_LINE.fullmatch(line)
+        if bar is None or not m or m.group(1) not in parts:
+            continue
+        mine = counts[parts.index(m.group(1))]
+        body = QUOTED.sub('""', m.group(2) or "")
+        # a chord's suffix, `<c4 g4>/4~:open`, is on each of its notes
+        def chord(c):
+            n = len(c.group(1).split())
+            for pat, role in TIE_MARKS:
+                mine[(bar, "tie", role)] += len(pat.findall(c.group(1))) + n * len(pat.findall(c.group(2)))
+            return " " + re.sub("~:(open|end)", "", c.group(2)) + " "
+        body = CHORD.sub(chord, body)
+        for pat, role in TIE_MARKS:
+            mine[(bar, "tie", role)] += len(pat.findall(body))
+        for pat, kind, role in ALONE_MARKS:
+            mine[(bar, kind, role)] += len(pat.findall(body))
+    return {p: +c for p, c in zip(parts, counts)}, parts
 
 
 def check(path, fmn=False):
@@ -662,10 +811,16 @@ def check(path, fmn=False):
     shape(root, rep)
     irregular = set()
     shares = False
+    lone = None         # the .fmn's lone ends, by part in order: None with no .fmn to read
+    done_parts = []
     if fmn:
         f = os.path.splitext(path)[0] + ".fmn"
         if os.path.exists(f):
-            for line in open(f, encoding="utf-8"):
+            with open(f, encoding="utf-8") as fh:
+                text = fh.read()
+            by_part, order = fmn_lone_ends(text)
+            lone = [by_part[p] for p in order]
+            for line in text.splitlines():
                 # a voice's line with a length that is a share of its value (`c5/8*2/3`)
                 if re.match(r"\S+:\s", line) and re.search(r"/\d+\.*\*\d", line.split("#")[0]):
                     shares = True
@@ -682,7 +837,9 @@ def check(path, fmn=False):
         for mi in sp.findall("midi-instrument"):
             if mi.get("id") not in instruments:
                 rep.err("instrument", f"<midi-instrument id={mi.get('id')!r}> is no score-instrument")
-        bars = check_part(part, part.get("id"), rep, irregular, instruments, shares)
+        bars = check_part(part, part.get("id"), rep, irregular, instruments, shares,
+                          None if lone is None else lone[len(done_parts)] if len(done_parts) < len(lone) else {})
+        done_parts.append(part.get("id"))
         ns = [b.number for b in bars]
         if numbers is None:
             numbers = ns
