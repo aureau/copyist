@@ -277,3 +277,38 @@ fn a_lines_mark_paired_with_nothing_is_said_alone() {
     assert!(p.contains("V: e5/1 \\--:end\n"), "{p}");
     crate::compile_text(&p).unwrap_or_else(|e| panic!("{e:#}\n{p}"));
 }
+
+/// A line of metadata says a character by its code point, `\u{20}`, as a syllable does: a space
+/// at a line's end or start, which the line would lose. Any other backslash is itself.
+#[test]
+fn a_line_of_metadata_says_a_character_by_its_code_point() {
+    let text = "title: Test\narranger: Source:\\u{20}\narranger:+ \\u{20}Joseph \\ \\x\nlyricist: a \\u{23}1\npart V \"Voice\" voice\nkey 0 major\ntime 4/4\nbar 1\nV: c5/1\n";
+    let c = compile(text).unwrap_or_else(|e| panic!("{e:#}"));
+    super::tests::keep(text, &c.musicxml);
+    let x = &c.musicxml;
+    assert!(
+        x.contains("<creator type=\"arranger\">Source: \n Joseph \\ \\x</creator>"),
+        "{x}"
+    );
+    assert!(
+        x.contains("<creator type=\"lyricist\">a #1</creator>"),
+        "{x}"
+    );
+    // printed so from a value that holds them, and read back the same
+    let (mut s, _) = fmn::parse(text).unwrap_or_else(|e| panic!("{e}"));
+    s.meta
+        .push(("rights".into(), " a\tb \\u{41} #2 \u{D}\n\n end ".into()));
+    let p = fmn::print(&s).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        p.contains("arranger: Source:\\u{20}\narranger:+ \\u{20}Joseph \\ \\x\n"),
+        "{p}"
+    );
+    assert!(
+        p.contains(
+            "rights: \\u{20}a\\u{9}b \\u{5C}u{41} \\u{23}2\\u{20}\\u{D}\nrights:+\nrights:+ \\u{20}end\\u{20}\n"
+        ),
+        "{p}"
+    );
+    let (again, _) = fmn::parse(&p).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(again.meta, s.meta, "{p}");
+}

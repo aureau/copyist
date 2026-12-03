@@ -702,7 +702,7 @@ pub fn parse_line(
         if let Some((last, v)) = doc.meta.last_mut() {
             if last == k && bar.is_none() && doc.parts.is_empty() {
                 v.push('\n');
-                v.push_str(rest);
+                v.push_str(&meta_text(rest));
                 return Ok(());
             }
         }
@@ -715,7 +715,7 @@ pub fn parse_line(
                     "metadata ({k}:) goes before the parts"
                 ));
             }
-            doc.meta.push((k.to_owned(), rest.to_owned()));
+            doc.meta.push((k.to_owned(), meta_text(rest)));
             return Ok(());
         }
     }
@@ -2662,8 +2662,31 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
     (text, hyphens > 0)
 }
 
+/// A line of metadata's text (`arranger: ...`, `arranger:+ ...`): `\u{20}` is the character of
+/// that code point, as in a syllable (a space at the line's end or start, which the line would
+/// lose; a carriage return's `\u{D}`); any other backslash is itself.
+pub(crate) fn meta_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        match code_point(&rest[i + 1..]) {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &rest[i + 1 + len..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `u{HEX}` at the start of `s` (after a backslash): the character, and the bytes it takes.
-fn code_point(s: &str) -> Option<(char, usize)> {
+pub(crate) fn code_point(s: &str) -> Option<(char, usize)> {
     let hex = s.strip_prefix("u{")?;
     let end = hex.find('}')?;
     let digits = &hex[..end];

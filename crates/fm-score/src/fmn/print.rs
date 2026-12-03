@@ -329,13 +329,37 @@ fn set_mark(s: &mut Score, id: MarkId, f: impl Fn(&mut DirKind)) {
 // ---------------------------------------------------------------------------------------------
 // The header
 
+/// A line of metadata as said ([`crate::fmn::parse::meta_text`] reads it back): a space at its
+/// start or end, a character that shows nothing anywhere, a `#` that would begin a comment and a
+/// backslash that would be read as a code point's, each by its code point (`\u{20}`).
+fn meta_line(l: &str) -> String {
+    let kept = l.trim_matches(char::is_whitespace);
+    let from = l.len() - l.trim_start_matches(char::is_whitespace).len();
+    let to = from + kept.len();
+    let mut s = String::new();
+    let mut prev = ' ';
+    for (i, c) in l.char_indices() {
+        let code = (i < from || i >= to)
+            || c.is_control()
+            || (c == '#' && prev.is_whitespace())
+            || (c == '\\' && crate::fmn::parse::code_point(&l[i + 1..]).is_some());
+        if code {
+            let _ = write!(s, "\\u{{{:X}}}", c as u32);
+        } else {
+            s.push(c);
+        }
+        prev = c;
+    }
+    s
+}
+
 fn header(score: &Score) -> Result<String> {
     let mut x = String::new();
     for (k, v) in &score.meta {
         // (a line more of it, `rights:+ ...`)
         for (i, l) in v.split('\n').enumerate() {
             let more = if i == 0 { "" } else { "+" };
-            let _ = writeln!(x, "{}", format!("{k}:{more} {l}").trim_end());
+            let _ = writeln!(x, "{}", format!("{k}:{more} {}", meta_line(l)).trim_end());
         }
     }
     for p in &score.parts {
@@ -1759,9 +1783,9 @@ pub(crate) fn lyric_token(text: &str) -> Result<String> {
                 s.push('\\');
                 s.push(c);
             }
-            // (a space inside the syllable, or the syllable; one at its end is written by its
-            // code point, as a character that shows nothing is)
-            ' ' if i < last || last == 0 => s.push_str("\\ "),
+            // (a space inside the syllable; one at its end, or the syllable a space alone, is
+            // written by its code point, as a character that shows nothing is: `\u{20}`)
+            ' ' if i < last => s.push_str("\\ "),
             c if c.is_whitespace() || c.is_control() => {
                 let _ = write!(s, "\\u{{{:X}}}", c as u32);
             }
