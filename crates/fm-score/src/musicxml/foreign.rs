@@ -4468,16 +4468,18 @@ impl Foreign {
             // (nor, from another voice, a slur's start at the stop's own time on a note that
             // is not a grace note, where an earlier one is open: .fmn has no slur from a note
             // to a note of another voice at once, and the file's slur of that number in the
-            // other voice began before)
+            // other voice began before; nor one from a grace note to another voice's grace note
+            // at once, which .fmn has no word for either)
+            let grace = |a: &Anchor| {
+                a.note()
+                    .is_some_and(|n| self.score.notes[n].grace.is_some())
+            };
             let at_once = |s: &FEnd| {
                 e.end.line == Line::Slur
                     && s.voice != e.voice
                     && s.end.when.bar == e.end.when.bar
                     && s.end.when.at == e.end.when.at
-                    && s.end
-                        .anchor
-                        .note()
-                        .is_some_and(|n| self.score.notes[n].grace.is_none())
+                    && (!grace(&s.end.anchor) || grace(&e.end.anchor))
             };
             let pick = starts
                 .iter()
@@ -7681,6 +7683,25 @@ All</rights></identification>
     /// A slur's stop in one voice at the time another voice's slur of its number starts: it
     /// ends the slur its own number began before (in a third voice), not the one starting at
     /// its time, which `.fmn` cannot say; that one ends later in its own voice.
+    #[test]
+    fn a_slur_from_a_grace_note_to_another_voices_grace_note_at_once_is_a_gap() {
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let grace = |step: char, voice: u8, more: &str| {
+            format!("<note><grace slash=\"yes\"/><pitch><step>{step}</step><octave>4</octave></pitch><voice>{voice}</voice><type>eighth</type>{more}</note>")
+        };
+        let v2 = |n: String| n.replace("<voice>1</voice>", "<voice>2</voice>");
+        let m = format!(
+            "{}{}<backup><duration>8</duration></backup>{}{}",
+            grace('B', 1, &slur("start")),
+            whole('C'),
+            grace('G', 2, &slur("stop")),
+            v2(whole('E')),
+        );
+        let (_, c) = read_checked(&file(&[&m]));
+        let c: Vec<_> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
+        assert_eq!(c, [(0, SLUR_AT_ONCE)]);
+    }
+
     #[test]
     fn a_slurs_stop_takes_the_one_begun_before_not_one_starting_at_its_time() {
         let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
