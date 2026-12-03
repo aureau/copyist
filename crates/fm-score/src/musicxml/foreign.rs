@@ -73,6 +73,7 @@ const TIE_ANOTHER_VOICE: &str =
 const HAIRPIN_PAIRS: &str =
     "hairpin .fmn pairs otherwise (one end missing, or its ends on two staves)";
 const DASHES_ONE_END: &str = "line of dashes with one end missing";
+const OTTAVA_TWICE: &str = "two ottava lines open at once on one staff";
 const SYLLABLE_TIED_OVER: &str =
     "syllable on a note reached only by ties (no lyric token reaches it)";
 const ENDING_AGAIN: &str =
@@ -4420,6 +4421,46 @@ impl Foreign {
         }
     }
 
+    /// A span's end said alone, its other end not in the file (`:open` on a start, `:end` on a
+    /// stop): a slur's on a note or a rest, a glissando's or a trill line's on a note, a line of
+    /// dashes' or an ottava line's on its mark. False where `.fmn` has no such end alone.
+    fn lone_end(&mut self, e: &End) -> bool {
+        match (e.line, &e.anchor) {
+            (Line::Slur | Line::Glissando | Line::Trill, Anchor::Note(n)) => {
+                let n = *n;
+                let ev = &self.score.notes[n];
+                let ok = match e.line {
+                    Line::Slur => matches!(ev.kind, Kind::Pitches(_) | Kind::Rest | Kind::BarRest),
+                    Line::Glissando => {
+                        matches!(ev.kind, Kind::Pitches(_)) && (!e.start || ev.gliss_start)
+                    }
+                    _ => {
+                        matches!(ev.kind, Kind::Pitches(_))
+                            && if e.start { ev.wavy_start } else { ev.wavy_stop }
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+                let l = self.score.lone_notes.entry(n).or_default();
+                match (e.line, e.start) {
+                    (Line::Slur, true) => l.slur_opens += 1,
+                    (Line::Slur, false) => l.slur_ends += 1,
+                    (Line::Glissando, true) => l.gliss_open = true,
+                    (Line::Glissando, false) => l.gliss_end = true,
+                    (_, true) => l.trill_open = true,
+                    (_, false) => l.trill_end = true,
+                }
+                true
+            }
+            (Line::Dashes | Line::Ottava, Anchor::Mark(id)) => {
+                self.score.lone_marks.insert(*id);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:end`).
     fn wedge_alone(&mut self, id: MarkId) {
         if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
@@ -4454,6 +4495,25 @@ impl Foreign {
         for e in ends {
             let k = (e.end.part, e.end.line, e.end.number);
             if e.end.start {
+                let starts = open.entry(k).or_default();
+                // (an ottava line opened on a staff while one of its number is open there:
+                // .fmn opens a staff's line over none)
+                let staff = |r: &Self, a: &Anchor| match a {
+                    Anchor::Mark(id) => r.mark_place(*id).map(|p| p.2 .0),
+                    _ => None,
+                };
+                if e.end.line == Line::Ottava {
+                    let here = staff(self, &e.end.anchor);
+                    let was = starts
+                        .iter()
+                        .rev()
+                        .find(|s| here.is_some() && staff(self, &s.end.anchor) == here);
+                    if let Some(was) = was {
+                        let (pi, a, b) = (e.end.part, was.end.when.bar, e.end.when.bar);
+                        self.gap(pi, a, OTTAVA_TWICE);
+                        self.gap(pi, b, OTTAVA_TWICE);
+                    }
+                }
                 open.entry(k).or_default().push(e);
                 continue;
             }
@@ -4495,6 +4555,9 @@ impl Foreign {
                 let (pi, bi) = (e.end.part, e.end.when.bar);
                 match e.end.line {
                     Line::Slur => lone_stops.push(e),
+                    // (an ottava line's, a glissando's, a trill line's end from nowhere: said
+                    // alone, `\loco:end`, `-gliss:end`, `-trstop:end`)
+                    _ if e.end.line != Line::Hairpin && self.lone_end(&e.end) => {}
                     Line::Ottava => {
                         self.gap(pi, bi, "ottava line with one end missing");
                         if let Anchor::Mark(id) = e.end.anchor {
@@ -4587,7 +4650,10 @@ impl Foreign {
                 }
             }
             let Some((k, i)) = best else {
-                self.gap(pi, bi, "slur with one end missing");
+                // (a slur from nowhere: `):end`)
+                if !self.lone_end(&e.end) {
+                    self.gap(pi, bi, "slur with one end missing");
+                }
                 continue;
             };
             let Some(st) = open
@@ -4611,6 +4677,13 @@ impl Foreign {
         for ((pi, line, _), starts) in open {
             for s in starts {
                 let bi = s.end.when.bar;
+                match line {
+                    // (a line to nothing: `(:open`, `-gliss:open`, `-trstart:open`, `\8va:open`,
+                    // `_"cresc."--:open`)
+                    Line::Hairpin => {}
+                    _ if self.lone_end(&s.end) => continue,
+                    _ => {}
+                }
                 match line {
                     Line::Slur => self.gap(pi, bi, "slur with one end missing"),
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
@@ -8169,6 +8242,89 @@ All</rights></identification>
                 && xml.contains("<fermata"),
             "{xml}"
         );
+    }
+
+    /// A line with one end missing from the file, said alone at the end it has: a line of
+    /// dashes to nothing and from nothing (`--:open`, `\--:end`), a slur's (`(:open`, `):end`),
+    /// an ottava line's end (`\loco:end`), a trill line to nothing (`-trstart:open`). Nothing is
+    /// closed, and the file is written back as it is.
+    #[test]
+    fn a_line_with_one_end_missing_is_said_alone() {
+        let dt = |t: &str| {
+            format!(
+                "<direction placement=\"below\"><direction-type>{t}</direction-type></direction>"
+            )
+        };
+        let words = format!(
+            "<direction placement=\"below\"><direction-type><words font-style=\"italic\">cresc.</words></direction-type><direction-type><dashes type=\"start\" number=\"1\"/></direction-type></direction>"
+        );
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let trill = "<notations><ornaments><trill-mark/><wavy-line type=\"start\" number=\"1\"/></ornaments></notations>";
+        let x = file(&[
+            &format!("{words}{}", note('C', 4, 8, "whole", &slur("stop"))),
+            &format!(
+                "{}{}",
+                dt("<octave-shift type=\"stop\" size=\"8\" number=\"1\"/>"),
+                note('D', 4, 8, "whole", trill)
+            ),
+            &format!(
+                "{}{}",
+                dt("<dashes type=\"stop\" number=\"2\"/>"),
+                note('E', 4, 8, "whole", &slur("start"))
+            ),
+        ]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        let (text, _) = printed_again(&s);
+        for said in [
+            "\"cresc.\"--:open c4/1):end",
+            "\\loco:end d4/1-trstart:open",
+            "\\--:end e4/1(:open",
+        ] {
+            assert!(text.contains(said), "{said} in {text}");
+        }
+        for bi in 0..3 {
+            s.set_anew(0, bi);
+        }
+        let anew = splice::write(&s).unwrap();
+        for b in [
+            "<dashes type=\"start\" number=\"16\"/>",
+            "<slur type=\"stop\" number=\"15\"/>",
+            "<octave-shift type=\"stop\" size=\"8\" number=\"15\"/>",
+            "<wavy-line type=\"start\" number=\"16\"/>",
+            "<dashes type=\"stop\" number=\"15\"/>",
+            "<slur type=\"start\" number=\"16\"/>",
+        ] {
+            assert!(anew.contains(b), "{b} in {anew}");
+        }
+    }
+
+    /// Two ottava lines of one number open at once on a staff (a second start before the first's
+    /// stop): `.fmn` opens a staff's line over none, so both bars are closed, by name.
+    #[test]
+    fn two_ottava_lines_open_at_once_on_a_staff_are_a_gap() {
+        let dt = |t: &str| {
+            format!(
+                "<direction placement=\"above\"><direction-type>{t}</direction-type></direction>"
+            )
+        };
+        let x = file(&[
+            &format!(
+                "{}{}",
+                dt("<octave-shift type=\"down\" size=\"8\" number=\"1\"/>"),
+                whole('C')
+            ),
+            &format!(
+                "{}{}{}",
+                dt("<octave-shift type=\"down\" size=\"8\" number=\"1\"/>"),
+                whole('D'),
+                dt("<octave-shift type=\"stop\" size=\"8\" number=\"1\"/>")
+            ),
+        ]);
+        let (_, c) = read_checked(&x);
+        let c: Vec<_> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
+        assert_eq!(c, [(0, OTTAVA_TWICE), (1, OTTAVA_TWICE)]);
     }
 
     #[test]
