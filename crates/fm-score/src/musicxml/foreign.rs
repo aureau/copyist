@@ -285,6 +285,8 @@ struct EndingDrawn {
 struct FEnd {
     end: End,
     voice: String,
+    /// Its place among the file's ends (set where they are paired).
+    order: usize,
 }
 
 /// What a part's measure says of its bar.
@@ -1302,6 +1304,7 @@ impl Foreign {
                 // (a mark's end pairs first with a start on its staff: MuseScore numbers
                 // the hairpins of each staff apart)
                 voice: format!("staff {staff}"),
+                order: 0,
             });
         }
         // a line of the staff with a note's boundary there: before the note that starts
@@ -1896,6 +1899,7 @@ impl Foreign {
                                     when,
                                 },
                                 voice: h.voice.clone(),
+                                order: 0,
                             });
                             let mut sg = SpanGiven {
                                 side: side_of(*placement),
@@ -2711,6 +2715,7 @@ impl Foreign {
                     },
                 },
                 voice: vtext.clone(),
+                order: 0,
             });
             if let Some(g) = given {
                 // (said once the span is made: kept by the start's place)
@@ -4484,10 +4489,92 @@ impl Foreign {
         }
     }
 
+    /// The slurs as the file pairs them, by each end's `order`: a stop ends the latest start of
+    /// its number in the part left open before it in the file, whatever voice either is in
+    /// (on one note, a stop before a start); a stop with none open before it, on a note that is
+    /// not a grace note, ends a grace note's start of its number in another voice at its time
+    /// written after it (MuseScore's slur from a grace note to another voice's note, the stop
+    /// written first, as it sounds after the grace note). Returns each stop's start, and those
+    /// pairs from a grace note (stop, start).
+    fn slurs_as_written(&self, ends: &[FEnd]) -> (BTreeMap<usize, usize>, Vec<(usize, usize)>) {
+        let grace = |a: &Anchor| {
+            a.note()
+                .is_some_and(|n| self.score.notes[n].grace.is_some())
+        };
+        let mut idx: Vec<usize> = (0..ends.len())
+            .filter(|&i| ends[i].end.line == Line::Slur)
+            .collect();
+        idx.sort_by_key(|&i| {
+            let e = &ends[i].end;
+            (e.part, e.when.seq, e.start, i)
+        });
+        let mut open: BTreeMap<(usize, u8), Vec<usize>> = BTreeMap::new();
+        let mut taken: BTreeSet<usize> = BTreeSet::new();
+        let mut pairs: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut from_grace: Vec<(usize, usize)> = Vec::new();
+        for (k, &i) in idx.iter().enumerate() {
+            if taken.contains(&i) {
+                continue;
+            }
+            let e = &ends[i];
+            let key = (e.end.part, e.end.number);
+            if e.end.start {
+                open.entry(key).or_default().push(i);
+                continue;
+            }
+            if let Some(s) = open.get_mut(&key).and_then(|v| v.pop()) {
+                pairs.insert(ends[i].order, ends[s].order);
+                continue;
+            }
+            if grace(&e.end.anchor) {
+                continue;
+            }
+            let later = idx[k + 1..]
+                .iter()
+                .take_while(|&&j| {
+                    ends[j].end.part == e.end.part && ends[j].end.when.bar == e.end.when.bar
+                })
+                .find(|&&j| {
+                    let s = &ends[j];
+                    s.end.start
+                        && s.end.number == e.end.number
+                        && s.voice != e.voice
+                        && s.end.when.at == e.end.when.at
+                        && grace(&s.end.anchor)
+                        && !taken.contains(&j)
+                });
+            if let Some(&j) = later {
+                taken.insert(j);
+                pairs.insert(ends[i].order, ends[j].order);
+                from_grace.push((ends[i].order, ends[j].order));
+            }
+        }
+        (pairs, from_grace)
+    }
+
     /// The numbered lines' spans, paired from the file's starts and stops.
     fn link_lines(&mut self) {
         let mut spans: Vec<SpanAt> = Vec::new();
         let mut ends = self.ends.clone();
+        for (i, e) in ends.iter_mut().enumerate() {
+            e.order = i;
+        }
+        let (written, from_grace) = self.slurs_as_written(&ends);
+        // (a slur from a grace note to another voice's note at its time, the stop written
+        // first: paired as written, before the rest, so neither end is taken by another)
+        for &(stop, start) in &from_grace {
+            let (s, e) = (&ends[start], &ends[stop]);
+            let given = self.span_given_of(s, e);
+            spans.push((
+                e.end.when,
+                SpanKind::Slur,
+                s.end.anchor.clone(),
+                Some(e.end.anchor.clone()),
+                given,
+            ));
+        }
+        let paired: BTreeSet<usize> = from_grace.iter().flat_map(|&(a, b)| [a, b]).collect();
+        ends.retain(|e| !paired.contains(&e.order));
         ends.sort_by(|a, b| by_time(&a.end.when, &b.end.when));
         let mut open: BTreeMap<(usize, Line, u8), Vec<FEnd>> = BTreeMap::new();
         let mut remove: Vec<MarkId> = Vec::new();
@@ -4548,6 +4635,16 @@ impl Foreign {
             // (only a start at its time in another voice: a slur from a note to another
             // voice's at once, which .fmn has no word for; the start ends in its own voice)
             if pick.is_none() && starts.iter().any(|s| !own(s) && at_once(s)) {
+                // (where the file ends that start with this stop, it is taken with it: left
+                // open, a later stop of its number would end it, bars on, in another voice)
+                let mine = written.get(&e.order).and_then(|w| {
+                    starts
+                        .iter()
+                        .position(|s| s.order == *w && !own(s) && at_once(s))
+                });
+                if let Some(i) = mine {
+                    starts.remove(i);
+                }
                 self.gap(e.end.part, e.end.when.bar, SLUR_AT_ONCE);
                 continue;
             }
@@ -7773,6 +7870,83 @@ All</rights></identification>
         let (_, c) = read_checked(&file(&[&m]));
         let c: Vec<_> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
         assert_eq!(c, [(0, SLUR_AT_ONCE)]);
+    }
+
+    /// Such a slur in two bars: each bar closed, and the first one's start taken with its stop,
+    /// not left open for the second bar's stop to end bars on in another voice (jcw4smb1g4).
+    #[test]
+    fn a_slur_at_once_takes_its_start_with_it() {
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let grace = |step: char, voice: u8, more: &str| {
+            format!("<note><grace slash=\"yes\"/><pitch><step>{step}</step><octave>4</octave></pitch><voice>{voice}</voice><type>eighth</type>{more}</note>")
+        };
+        let v2 = |n: String| n.replace("<voice>1</voice>", "<voice>2</voice>");
+        let m = format!(
+            "{}{}<backup><duration>8</duration></backup>{}{}",
+            grace('B', 1, &slur("start")),
+            whole('C'),
+            grace('G', 2, &slur("stop")),
+            v2(whole('E')),
+        );
+        let (s, c) = read_checked(&file(&[&m, &m]));
+        let c: Vec<_> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
+        assert_eq!(c, [(0, SLUR_AT_ONCE), (1, SLUR_AT_ONCE)]);
+        assert!(s.spans.iter().all(|sp| sp.kind != SpanKind::Slur));
+        crate::fmn::print(&s).expect("printed");
+    }
+
+    /// A stop at the time of a slur another voice starts (not said), and a grace note's start
+    /// in a third voice at that time written after it: the grace note's slur onto the stop's
+    /// note, in each bar; the grace note's start is not left open for the next bar's stop
+    /// (wp002n5a27, 7214p4n46d).
+    #[test]
+    fn a_grace_notes_slur_onto_a_stop_at_another_voices_start_is_said_in_its_bar() {
+        let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
+        let v = |n: String, voice: u8| {
+            n.replace("<voice>1</voice>", &format!("<voice>{voice}</voice>"))
+        };
+        let back = "<backup><duration>8</duration></backup>";
+        let grace = format!("<note><grace/><pitch><step>F</step><octave>3</octave></pitch><voice>3</voice><type>quarter</type>{}</note>", slur("start"));
+        let m = format!(
+            "{}{}<note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>{back}{}{back}{grace}{}",
+            note('C', 5, 2, "quarter", &slur("start")),
+            note('D', 5, 2, "quarter", &slur("stop")),
+            v(note('A', 4, 8, "whole", &slur("stop")), 2),
+            v(note('F', 3, 8, "whole", ""), 3),
+        );
+        let x = file(&[&m, &m]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let slurs = |s: &Score| -> Vec<(char, bool, char)> {
+            let mut v: Vec<_> = s
+                .spans
+                .iter()
+                .filter(|sp| sp.kind == SpanKind::Slur)
+                .map(|sp| {
+                    let a = sp.start.note().unwrap();
+                    let z = sp.end.as_ref().and_then(Anchor::note).unwrap();
+                    let step = |n: EventId| match &s.notes[n].kind {
+                        Kind::Pitches(ps) => ps[0].step,
+                        _ => '-',
+                    };
+                    (step(a), s.notes[a].grace.is_some(), step(z))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let want = vec![
+            ('C', false, 'D'),
+            ('C', false, 'D'),
+            ('F', true, 'A'),
+            ('F', true, 'A'),
+        ];
+        assert_eq!(slurs(&s), want);
+        assert!(s.lone_notes.is_empty());
+        let (text, again) = printed_again(&s);
+        assert_eq!(slurs(&again), want, "{text}");
+        assert_eq!(text.matches("(>").count(), 2, "{text}");
+        assert!(!text.contains(":open") && !text.contains(":end"), "{text}");
     }
 
     #[test]
