@@ -80,6 +80,11 @@ pub fn text(bytes: &[u8]) -> Result<String, TextError> {
     }
 }
 
+/// The most an `.mxl`'s score (or its container) may unpack to: the largest MusicXML files
+/// are some tens of megabytes.
+#[cfg(feature = "mxl")]
+const MXL_LARGEST: u64 = 256 << 20;
+
 /// An `.mxl`'s score: the rootfile its `META-INF/container.xml` names, else its first
 /// `.xml` or `.musicxml` outside `META-INF/`, [`decode`]d.
 #[cfg(feature = "mxl")]
@@ -89,10 +94,26 @@ pub fn unzip_mxl(bytes: &[u8]) -> Result<String, TextError> {
     let io = |e: std::io::Error| TextError::Zip(e.to_string());
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip)?;
     let mut rootfile: Option<String> = None;
-    if let Ok(mut container) = archive.by_name("META-INF/container.xml") {
+    // (each file unpacked to at most `MXL_LARGEST` bytes: a zip bomb is refused, not unpacked)
+    let unpack = |file: &mut dyn Read| -> Result<Vec<u8>, TextError> {
         let mut buf = Vec::new();
-        container.read_to_end(&mut buf).map_err(io)?;
+        file.take(MXL_LARGEST + 1)
+            .read_to_end(&mut buf)
+            .map_err(io)?;
+        if buf.len() as u64 > MXL_LARGEST {
+            return Err(TextError::Zip(format!(
+                "a file in it unpacks to more than {} MB",
+                MXL_LARGEST >> 20
+            )));
+        }
+        Ok(buf)
+    };
+    if let Ok(mut container) = archive.by_name("META-INF/container.xml") {
+        let buf = unpack(&mut container)?;
         let text = decode(&buf);
+        if let Some(why) = too_deep(&text) {
+            return Err(TextError::Zip(format!("META-INF/container.xml: {why}")));
+        }
         let doc = roxmltree::Document::parse(&text)
             .map_err(|e| TextError::Zip(format!("META-INF/container.xml: {e}")))?;
         rootfile = doc
@@ -112,8 +133,7 @@ pub fn unzip_mxl(bytes: &[u8]) -> Result<String, TextError> {
             .ok_or(TextError::NoRootfile)?,
     };
     let mut file = archive.by_name(&name).map_err(zip)?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(io)?;
+    let buf = unpack(&mut file)?;
     Ok(decode(&buf).into_owned())
 }
 
@@ -121,6 +141,99 @@ pub fn unzip_mxl(bytes: &[u8]) -> Result<String, TextError> {
 #[cfg(not(feature = "mxl"))]
 pub fn unzip_mxl(_bytes: &[u8]) -> Result<String, TextError> {
     Err(TextError::NoMxl)
+}
+
+/// The deepest nesting of elements a text may have to be parsed. The XML parser recurses once
+/// a level, and a few thousand levels overflow a thread's stack (an abort no `catch_unwind`
+/// takes); MusicXML's own nesting is about ten.
+pub const DEEPEST: usize = 256;
+
+/// Why a text is not to be given to the XML parser: elements nested deeper than [`DEEPEST`],
+/// or an entity whose value holds markup or a character reference, which may be markup once
+/// expanded (either nests elements where this scan cannot see them). The scan passes over comments, CDATA, processing instructions, the DOCTYPE and
+/// quoted values, so in well-formed XML it counts the nesting exactly; in text that is not
+/// well-formed it may count more, and the parser refuses such text anyway.
+pub fn too_deep(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    // (the end of the first `pat` from `from`, or the text's end)
+    let past = |from: usize, pat: &[u8]| -> usize {
+        b.get(from..)
+            .and_then(|s| s.windows(pat.len()).position(|w| w == pat))
+            .map_or(b.len(), |p| from + p + pat.len())
+    };
+    // (the closing quote of a value opened at `at`, or the text's end)
+    let quote_end = |at: usize| -> usize {
+        let q = b[at];
+        b.get(at + 1..)
+            .and_then(|s| s.iter().position(|&c| c == q))
+            .map_or(b.len(), |p| at + 1 + p)
+    };
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &b[i..];
+        if rest.starts_with(b"<!--") {
+            i = past(i + 4, b"-->");
+        } else if rest.starts_with(b"<![CDATA[") {
+            i = past(i + 9, b"]]>");
+        } else if rest.starts_with(b"<?") {
+            i = past(i + 2, b"?>");
+        } else if rest.starts_with(b"<!") {
+            // a DOCTYPE (its internal subset in brackets) or a stray declaration
+            let mut j = i + 2;
+            let mut subset = false;
+            let mut entity = false;
+            while j < b.len() {
+                match b[j] {
+                    b'"' | b'\'' => {
+                        let end = quote_end(j);
+                        let value = b.get(j + 1..end).unwrap_or_default();
+                        if entity && (value.contains(&b'<') || value.windows(2).any(|w| w == b"&#"))
+                        {
+                            return Some("an entity whose value holds markup".into());
+                        }
+                        j = end;
+                    }
+                    b'[' => subset = true,
+                    b']' => subset = false,
+                    b'<' if b[j..].starts_with(b"<!--") => {
+                        j = past(j + 4, b"-->");
+                        continue;
+                    }
+                    b'<' if b[j..].starts_with(b"<!ENTITY") => entity = true,
+                    b'>' if entity => entity = false,
+                    b'>' if !subset => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j + 1;
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            i = past(i + 2, b">");
+        } else {
+            // a start tag: to its `>`, past quoted values
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'>' {
+                if matches!(b[j], b'"' | b'\'') {
+                    j = quote_end(j);
+                }
+                j += 1;
+            }
+            if j < b.len() && b[j - 1] != b'/' {
+                depth += 1;
+                if depth > DEEPEST {
+                    return Some(format!("elements nested deeper than {DEEPEST}"));
+                }
+            }
+            i = j + 1;
+        }
+    }
+    None
 }
 
 /// A byte of ISO-8859-1, whose bytes are the first 256 code points, but with 0x80..0x9F as

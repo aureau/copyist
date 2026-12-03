@@ -104,6 +104,12 @@ const STAVES_CHANGE: &str = "staves or staff lines change inside the piece";
 const TREMOLO: &str = "tremolo fmn cannot write (unmeasured, on a grace note, 5+ strokes)";
 const FERMATA_SHAPE: &str = "fermata shape fmn has no name for";
 
+/// A length as a note's scale (numerator, denominator), each kept within `1..=u32::MAX`.
+fn scale_of(q: Q) -> (u32, u32) {
+    let part = |x: i64| u32::try_from(x.max(1)).unwrap_or(u32::MAX);
+    (part(q.n()), part(q.d()))
+}
+
 /// `a - b`.
 fn sub(a: Q, b: Q) -> Q {
     a.add(Q::new(-b.n(), b.d()))
@@ -321,6 +327,9 @@ struct Foreign {
     scaled: Vec<Vec<Option<(Q, Q)>>>,
 }
 
+/// The most parts a file may have to be read: no score has nearly as many.
+const MOST_PARTS: usize = 256;
+
 /// The score of a MusicXML text the strict reader refused.
 pub(super) fn read(text: &str) -> R<Score> {
     let mut x = xml::read_lenient(text)?;
@@ -334,6 +343,11 @@ pub(super) fn read(text: &str) -> R<Score> {
     }
     if x.parts.is_empty() {
         return fail_score("no parts");
+    }
+    // (deriving takes time growing faster than the square of the parts: a small file of a
+    // few thousand empty parts would take minutes)
+    if x.parts.len() > MOST_PARTS {
+        return fail_score(format!("more than {MOST_PARTS} parts"));
     }
     for (pi, p) in x.parts.iter().enumerate() {
         if source.parts()[pi].measures.len() != p.measures.len() {
@@ -399,6 +413,20 @@ pub(super) fn read(text: &str) -> R<Score> {
         f.gap(pi, bi, PART_SHORTER);
     }
     f.header(&x);
+    // (a measure whose lengths the arithmetic cannot take is closed, read as holding nothing
+    // but its attributes, which later measures depend on)
+    for (pi, p) in x.parts.iter_mut().enumerate() {
+        let mut div = f.first_div.unwrap_or(1).max(1);
+        for (bi, m) in p.measures.iter_mut().enumerate() {
+            if let Some(why) = unfit(m, &mut div) {
+                f.unreadable(pi, bi, why);
+                m.items.retain(|it| matches!(it.what, What::Attributes(_)));
+                for g in &mut m.gaps {
+                    g.item = None;
+                }
+            }
+        }
+    }
     // (a note written with no duration lasts its value, in the divisions in force)
     for (pi, p) in x.parts.iter_mut().enumerate() {
         let mut div = f.first_div.unwrap_or(1).max(1);
@@ -1036,7 +1064,7 @@ impl Foreign {
         let mut ev = blank_note(Kind::Space);
         match spell(d) {
             Some((b, dots)) => (ev.base, ev.dots) = (b, dots),
-            None => ev.scale = Some((d.n() as u32, d.d() as u32)),
+            None => ev.scale = Some(scale_of(d)),
         }
         ev.dur = d;
         let id = self.score.notes.len();
@@ -1130,7 +1158,9 @@ impl Foreign {
             lines.keys().copied().filter(|k| k.0 == staff).collect()
         };
         for k in &keys {
-            let line = &mut lines.get_mut(k).expect("a line").1;
+            let Some((_, line, _)) = lines.get_mut(k) else {
+                continue;
+            };
             let mut pos = Q::ZERO;
             let mut at = None;
             for (ii, it) in line.iter().enumerate() {
@@ -1158,7 +1188,9 @@ impl Foreign {
         }
         // a space of a line split there
         for k in &keys {
-            let line = &mut lines.get_mut(k).expect("a line").1;
+            let Some((_, line, _)) = lines.get_mut(k) else {
+                continue;
+            };
             let mut pos = Q::ZERO;
             for ii in 0..line.len() {
                 let Item::Note(n) = line[ii] else { continue };
@@ -1168,7 +1200,9 @@ impl Foreign {
                     let (a, b) = (sub(p.at, pos), sub(after, p.at));
                     let first = self.space(a);
                     let second = self.space(b);
-                    let line = &mut lines.get_mut(k).expect("a line").1;
+                    let Some((_, line, _)) = lines.get_mut(k) else {
+                        return;
+                    };
                     line.splice(
                         ii..=ii,
                         [Item::Note(first), Item::Dir(dir), Item::Note(second)],
@@ -1371,7 +1405,7 @@ impl Foreign {
                 self.gap(pi, bi, "time of no staff of the part");
                 continue;
             }
-            let Some(time) = time_of(tm) else {
+            let Some(time) = time_fit(tm) else {
                 self.gap(pi, bi, TIME_SIGNATURE);
                 continue;
             };
@@ -2170,7 +2204,7 @@ impl Foreign {
                             .iter()
                             .fold(Q::new(1, 1), |a, t| a.mul(Q::new(t.0 as i64, t.1 as i64)));
                         let left = ratio.mul(Q::new(open.d(), open.n()));
-                        (left.n() as u32, left.d() as u32)
+                        scale_of(left)
                     }
                 };
                 let _ = number;
@@ -2312,7 +2346,7 @@ impl Foreign {
             }
             if want != dur && want != Q::ZERO && Q::ZERO.lt(dur) {
                 let s = dur.mul(Q::new(want.d(), want.n()));
-                ev.scale = Some((s.n() as u32, s.d() as u32));
+                ev.scale = Some(scale_of(s));
             } else if dur == Q::ZERO {
                 self.unreadable(pi, bi, "a note of no length");
             }
@@ -3474,8 +3508,9 @@ impl Foreign {
                                 } else {
                                     "treble"
                                 };
-                                let c = crate::tables::clef_named(implied).expect("a clef");
-                                self.score.clefs.push((id.clone(), st, c));
+                                if let Ok(c) = crate::tables::clef_named(implied) {
+                                    self.score.clefs.push((id.clone(), st, c));
+                                }
                             }
                         }
                     }
@@ -3487,12 +3522,12 @@ impl Foreign {
                         } else {
                             "treble"
                         };
-                        let default = crate::tables::clef_named(default).expect("a clef");
+                        let default = crate::tables::clef_named(default).ok();
                         let Some(c) = self.frames[pi][0].clefs[st as usize - 1] else {
                             continue;
                         };
                         let carried = drums && st == 1;
-                        if c != default || (c.sign == "percussion") != carried {
+                        if Some(c) != default || (c.sign == "percussion") != carried {
                             self.score.clefs.push((id.clone(), st, c));
                         }
                     }
@@ -3638,7 +3673,7 @@ impl Foreign {
             }
         }
         // a bar whose voices do not fill its time, where nothing else says so
-        let t = self.score.time.expect("set");
+        let t = (self.score.time).unwrap_or(Time::plain(0, 0, Some("none")));
         let mut times = Held::new(t, &self.score.own_times);
         for bi in 0..bars {
             let frame = &self.score.bars[bi];
@@ -3701,7 +3736,7 @@ impl Foreign {
                             }
                             for tm in &a.times {
                                 let ok = tm.number.is_none_or(|n| n >= 1 && n <= staves);
-                                let (Some(time), true, true) = (time_of(tm), ok, t == Q::ZERO)
+                                let (Some(time), true, true) = (time_fit(tm), ok, t == Q::ZERO)
                                 else {
                                     continue;
                                 };
@@ -3752,7 +3787,7 @@ impl Foreign {
         let mut held: Option<Held<Time>> = None;
         for bi in 0..bars {
             let (time, own) = scoped_time(&stated[bi], &said[bi]);
-            match &mut held {
+            let h = match &mut held {
                 None => {
                     let all: Vec<&Time> = stated[bi]
                         .iter()
@@ -3762,11 +3797,13 @@ impl Foreign {
                     let t =
                         time.or_else(|| commonest(&all))
                             .unwrap_or(Time::plain(0, 0, Some("none")));
-                    held = Some(Held::new(t, &own));
+                    held.insert(Held::new(t, &own))
                 }
-                Some(h) => h.take(time.as_ref(), &own),
-            }
-            let h = held.as_ref().expect("held");
+                Some(h) => {
+                    h.take(time.as_ref(), &own);
+                    h
+                }
+            };
             let score = h.score.length();
             let lengths: Vec<Vec<Q>> = self
                 .score
@@ -3917,7 +3954,7 @@ impl Foreign {
                         self.gap(pi, bi, "whole bar's rest in a bar of no time");
                     } else if dur != len && !local {
                         let s = dur.mul(Q::new(len.d(), len.n()));
-                        self.score.notes[n].scale = Some((s.n() as u32, s.d() as u32));
+                        self.score.notes[n].scale = Some(scale_of(s));
                     }
                 }
             }
@@ -4300,10 +4337,13 @@ impl Foreign {
                             .note()
                             .is_some_and(|n| self.score.notes[n].grace.is_none())
                 };
-                let Some(i) = open.get(&k).and_then(|v| v.iter().position(grace)) else {
+                let Some(v) = open.get_mut(&k) else {
                     return true;
                 };
-                let st = open.get_mut(&k).expect("open").remove(i);
+                let Some(i) = v.iter().position(grace) else {
+                    return true;
+                };
+                let st = v.remove(i);
                 let given = self.span_given_of(&st, e);
                 spans.push((
                     e.end.when,
@@ -4339,7 +4379,13 @@ impl Foreign {
                 self.gap(pi, bi, "slur with one end missing");
                 continue;
             };
-            let st = open.get_mut(&k).expect("open").remove(i);
+            let Some(st) = open
+                .get_mut(&k)
+                .filter(|v| i < v.len())
+                .map(|v| v.remove(i))
+            else {
+                continue;
+            };
             self.gap(k.0, st.end.when.bar, SLUR_OTHER_PART);
             self.gap(pi, bi, SLUR_OTHER_PART);
             let given = self.span_given_of(&st, &e);
@@ -4415,12 +4461,26 @@ impl Foreign {
                         }
                     }
                 }
-                // (at one moment, a stop first)
+                // (at one moment, a stop first: the stop of one open before it; but the stop
+                // of one that starts at that moment, a hairpin of no length (`\< \!`), after
+                // its start)
                 marks.sort_by(|a, b| {
                     let t = (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d()));
                     t.then(a.1.cmp(&b.1))
                 });
-                for (_, starts, staff, id) in marks {
+                let mut ordered = Vec::with_capacity(marks.len());
+                for group in marks.chunk_by(|a, b| a.0 == b.0) {
+                    let starting = |id: &MarkId| {
+                        start_of
+                            .get(id)
+                            .is_some_and(|s| group.iter().any(|m| m.1 && m.3 == *s))
+                    };
+                    let (late, early): (Vec<&(Q, bool, u8, MarkId)>, Vec<_>) =
+                        group.iter().partition(|m| !m.1 && starting(&m.3));
+                    ordered.extend(early);
+                    ordered.extend(late);
+                }
+                for &(_, starts, staff, id) in ordered {
                     if starts {
                         let free = (1..=16u8).find(|k| !open.contains_key(&(staff, *k)));
                         match free {
@@ -4443,8 +4503,9 @@ impl Foreign {
                             numbers.insert(id, k);
                         }
                         Some(key) => {
-                            let (_, b) = open.remove(&key).expect("found");
-                            found.push((pi, b));
+                            if let Some((_, b)) = open.remove(&key) {
+                                found.push((pi, b));
+                            }
                             found.push((pi, bi));
                         }
                         None => found.push((pi, bi)),
@@ -5222,6 +5283,92 @@ impl Foreign {
 /// not their values and each such is MuseScore's slip under a local time: a tuplet's note
 /// written at its value times the tuplet's actual notes (a duplet's 32nd at twice it, a
 /// triplet's eighth at three times). `div` is the divisions in force at its start.
+/// A time `.fmn` can say whose bar the arithmetic can take: at most [`BEATS`] beats of a
+/// type of at most [`BEAT_TYPE`] (or none, senza misura).
+fn time_fit(t: &xml::Time) -> Option<Time> {
+    time_of(t).filter(|t| {
+        (t.beats == 0 && t.beat_type == 0)
+            || ((1..=BEATS).contains(&t.beats) && (1..=BEAT_TYPE).contains(&t.beat_type))
+    })
+}
+const BEATS: u32 = 255;
+const BEAT_TYPE: u32 = 128;
+
+/// The longest a measure may be, in quarters, and the finest its lengths may be (the least
+/// denominator of all of them, in quarters): a measure past either is closed unread. No score
+/// comes near either (the catalogue's longest bar is some tens of quarters, its finest lengths
+/// 1/480 of one); within them the exact arithmetic of a measure's times stays in range.
+const LONGEST: i128 = 1 << 12;
+const FINEST: i128 = 1 << 24;
+
+/// Why measure `m` cannot be read where its lengths are past [`LONGEST`] or [`FINEST`], in the
+/// divisions `div` in force at its start (left as those in force at its end).
+fn unfit(m: &xml::XMeasure, div: &mut i64) -> Option<String> {
+    fn gcd(a: i128, b: i128) -> i128 {
+        if b == 0 {
+            a.abs()
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    let mut den: i128 = 1;
+    let mut fine = |q: Q| -> bool {
+        let d = i128::from(q.d());
+        den = den / gcd(den, d).max(1) * d;
+        den <= FINEST
+    };
+    let long = |q: Q| i128::from(q.n()).abs() > LONGEST * i128::from(q.d());
+    // (where the voices' cursor goes, roughly: only its reach is bounded)
+    let (mut t, mut reach) = (0f64, 0f64);
+    for it in &m.items {
+        let length = |d: Q, div: i64| Q::new(d.n(), d.d().saturating_mul(div.max(1)));
+        let len = match &it.what {
+            What::Attributes(a) => {
+                if let Some(d) = a.divisions {
+                    *div = d;
+                }
+                continue;
+            }
+            What::Note(n) => {
+                if let Some(k) = n.kind.as_ref().filter(|k| base_of(k.value) != 0) {
+                    let mut v = written(base_of(k.value), n.dots);
+                    if let Some(tm) = &n.time_modification {
+                        v = v.mul(Q::new(tm.normal as i64, tm.actual.max(1) as i64));
+                    }
+                    if !fine(v) {
+                        return Some("a note's value too fine to read".into());
+                    }
+                }
+                let Some(d) = n.duration else { continue };
+                let l = length(d, *div);
+                if !n.chord && n.grace.is_none() {
+                    t += l.n() as f64 / l.d() as f64;
+                }
+                l
+            }
+            What::Forward(fw) => {
+                let l = length(fw.duration, *div);
+                t += l.n() as f64 / l.d() as f64;
+                l
+            }
+            What::Backup(d) => {
+                let l = length(*d, *div);
+                t -= l.n() as f64 / l.d() as f64;
+                l
+            }
+            _ => continue,
+        };
+        reach = reach.max(t);
+        if long(len) || reach > LONGEST as f64 {
+            return Some(format!("a measure longer than {LONGEST} quarters"));
+        }
+        if !fine(len) {
+            return Some("a length too fine to read".into());
+        }
+    }
+    None
+}
+
 fn values_fill(xm: &xml::XMeasure, own: Q, score: Q, mut div: i64) -> bool {
     let mut sums: BTreeMap<Option<String>, Q> = BTreeMap::new();
     let mut other = false;
@@ -8027,5 +8174,141 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
         );
         let (text, _) = printed_again(&s);
         assert!(text.contains("lyrics: Ste"), "{text}");
+    }
+
+    // ---- no input panics: what cannot be read is a closed measure or a refusal ----
+
+    /// `x` read (by the whole reader: the strict one first), then heard, printed and written
+    /// back as the laws do: none of it panics, and the file written back is the file.
+    fn read_safely(x: &str) -> Score {
+        let mut s = crate::musicxml::read::read(x).expect("read");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        crate::sound::heard(&s);
+        let _ = crate::sound::playing_order(&s);
+        let _ = crate::fmn::print(&s);
+        for pi in 0..s.parts.len() {
+            for bi in 0..s.bars.len() {
+                let _ = splice::check_measure(&mut s, pi, bi);
+            }
+        }
+        s
+    }
+
+    fn closed_why(s: &Score, bi: usize) -> Option<(Why, String)> {
+        s.closed(0, bi).map(|c| (c.why, c.what.clone()))
+    }
+
+    #[test]
+    fn a_hairpin_of_no_length_is_read_open() {
+        // (`\< \!` at one moment: its stop is after its start, not before it as a stop of
+        // another would be; the compiler's own texts have them)
+        let t = r#"part V "Voice" voice
+time 4/4
+bar 1
+V: c5/2 \< \! d5/2
+bar 2
+V: \> \! e5/1
+"#;
+        let (a, b) = heard_both(t);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_key_of_more_than_seven_sharps_closes_its_measure() {
+        // (it panicked deriving the key's accidentals)
+        for fifths in ["8", "-8", "120", "-2147483648"] {
+            let x = file(&[&whole('C')])
+                .replace("<fifths>0</fifths>", &format!("<fifths>{fifths}</fifths>"));
+            let s = read_safely(&x);
+            assert_eq!(closed_why(&s, 0).map(|c| c.0), Some(Why::Gap), "{fifths}");
+        }
+    }
+
+    #[test]
+    fn too_many_dots_close_the_measure_unread() {
+        // (33 dots overflowed the note's value)
+        let dots = "<dot/>".repeat(33);
+        let x = file(&[&note('C', 4, 8, "half", &dots)]);
+        let s = read_safely(&x);
+        assert_eq!(closed_why(&s, 0).map(|c| c.0), Some(Why::Unreadable));
+    }
+
+    #[test]
+    fn a_time_of_too_many_beats_is_a_gap() {
+        // (2147483647/4 overflowed the bar's length where it was heard)
+        let x = file(&[&whole('C'), &whole('D')])
+            .replace("<beats>4</beats>", "<beats>2147483647</beats>");
+        let s = read_safely(&x);
+        assert_eq!(
+            closed_why(&s, 0),
+            Some((Why::Gap, TIME_SIGNATURE.to_owned()))
+        );
+    }
+
+    #[test]
+    fn lengths_past_what_a_measure_holds_close_it_unread() {
+        // (a duration of 2^31 divisions, a forward as long, a note's value 1/999 of a
+        // 1024th: each overflowed the exact arithmetic of times somewhere)
+        let long = note('C', 4, 2147483647, "whole", "");
+        let forward = format!(
+            "{}<forward><duration>2147483647</duration></forward>",
+            whole('C')
+        );
+        let fine = format!(
+            "<attributes><divisions>1048576</divisions></attributes>{}",
+            "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1.000001</duration><voice>1</voice><type>1024th</type><time-modification><actual-notes>999</actual-notes><normal-notes>997</normal-notes></time-modification></note>"
+        );
+        for m in [long, forward, fine] {
+            let x = file(&[&m, &whole('D')]);
+            let s = read_safely(&x);
+            assert_eq!(closed_why(&s, 0).map(|c| c.0), Some(Why::Unreadable), "{m}");
+            // (the next measure is read as it would be)
+            assert!(s.closed(0, 1).is_none(), "{m}");
+        }
+    }
+
+    #[test]
+    fn numbers_out_of_bounds_are_gaps() {
+        // (each a value the arithmetic or an index could not take)
+        for (from, to) in [
+            ("<divisions>2</divisions>", "<divisions>0</divisions>"),
+            (
+                "<divisions>2</divisions>",
+                "<divisions>9223372036854775807</divisions>",
+            ),
+            ("<octave>4</octave>", "<octave>2147483647</octave>"),
+            ("<octave>4</octave>", "<octave>-1</octave>"),
+            ("<duration>8</duration>", "<duration>-8</duration>"),
+            ("<voice>1</voice>", "<voice>1</voice><staff>0</staff>"),
+            ("<octave>4</octave>", "<alter>99</alter><octave>4</octave>"),
+            (
+                "<octave>4</octave>",
+                "<alter>1e300</alter><octave>4</octave>",
+            ),
+            ("</attributes>", "<staves>255</staves></attributes>"),
+        ] {
+            let x = file(&[&whole('C'), &whole('D')]).replacen(from, to, 1);
+            assert_ne!(x, file(&[&whole('C'), &whole('D')]), "{to}");
+            let s = read_safely(&x);
+            assert!(s.closed(0, 0).is_some(), "{to}");
+        }
+    }
+
+    #[test]
+    fn text_nested_too_deep_to_parse_is_refused() {
+        // (the XML parser recursed until the stack overflowed: an abort, not a panic)
+        let deep = format!("{}{}", "<a>".repeat(50_000), "</a>".repeat(50_000));
+        let x = file(&[&whole('C')]).replace("</part-list>", &format!("</part-list>{deep}"));
+        let Err(e) = crate::musicxml::read::read(&x) else {
+            panic!("read")
+        };
+        assert!(e.what.contains("nested deeper"), "{e}");
+        // (an entity whose value holds markup could nest it out of sight)
+        let x = file(&[&whole('C')]).replacen(
+            "<score-partwise",
+            "<!DOCTYPE score-partwise [<!ENTITY e \"<a><a></a></a>\">]><score-partwise",
+            1,
+        );
+        assert!(crate::musicxml::read::read(&x).is_err());
     }
 }

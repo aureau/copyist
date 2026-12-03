@@ -149,6 +149,28 @@ fn divs(s: &str, what: &str) -> Result<Q, String> {
     Ok(Q::new(n, 10i64.pow(f.len() as u32)))
 }
 
+/// The longest a measure's times may run, either way, in quarters, and the finest they may be
+/// (their denominator): past either, its facts are not taken (an error, as where its bytes
+/// cannot be read). No score comes near; within them the exact arithmetic stays in range.
+const LONGEST: i64 = 1 << 12;
+const FINEST: i64 = 1 << 24;
+
+/// `q`, a time or a length in quarters, where it is within [`LONGEST`] and [`FINEST`].
+fn kept(q: Q) -> Result<Q, String> {
+    if q.d() > FINEST || q.n().unsigned_abs() > LONGEST.unsigned_abs() * q.d().unsigned_abs() {
+        return Err(format!("a time past what the facts take ({q})"));
+    }
+    Ok(q)
+}
+
+/// A length `d` in divisions `div`, in quarters ([`kept`]); divisions of at least 1.
+fn in_quarters(d: Q, div: i64) -> Result<Q, String> {
+    if !(1..=super::xml::limits::DIVISIONS).contains(&div) {
+        return Err(format!("divisions of {div}"));
+    }
+    kept(d * Q::new(1, div))
+}
+
 fn tag<'a>(n: Node<'a, '_>) -> &'a str {
     n.tag_name().name()
 }
@@ -173,6 +195,9 @@ fn written_value(el: Node) -> Option<Q> {
         _ => return None,
     };
     let dots = children(el, "dot").count() as u32;
+    if dots > super::xml::limits::DOTS {
+        return None;
+    }
     let mut v = base;
     let mut add = base;
     for _ in 0..dots {
@@ -180,8 +205,11 @@ fn written_value(el: Node) -> Option<Q> {
         v = v + add;
     }
     if let Some(tm) = child(el, "time-modification") {
-        let a = find_text(tm, "actual-notes").and_then(|t| t.trim().parse::<i64>().ok());
-        let n = find_text(tm, "normal-notes").and_then(|t| t.trim().parse::<i64>().ok());
+        let ratio = |t: String| {
+            (t.trim().parse::<i64>().ok()).filter(|x| (1..=super::xml::limits::TUPLET).contains(x))
+        };
+        let a = find_text(tm, "actual-notes").and_then(ratio);
+        let n = find_text(tm, "normal-notes").and_then(ratio);
         if let (Some(a), Some(n)) = (a, n) {
             if a > 0 {
                 v = v * Q::new(n, a);
@@ -218,7 +246,7 @@ pub fn of_measure(
         "<facts xmlns:xlink=\"http://www.w3.org/1999/xlink\">{}</facts>",
         measure_xml.trim_start_matches('\u{feff}')
     );
-    let doc = roxmltree::Document::parse(&wrapped).map_err(|e| e.to_string())?;
+    let doc = super::xml::parse(&wrapped)?;
     let m = elements(doc.root_element())
         .find(|c| tag(*c) == "measure")
         .ok_or("no <measure>")?;
@@ -232,12 +260,7 @@ pub fn of_measure(
     // (barfacts says nothing of the first measure's key, time and clefs: they are the
     // score's, not a change)
     let here = !cx.first;
-    let of = |d: Q, div: i64| -> Result<Q, String> {
-        if div == 0 {
-            return Err("divisions of 0".into());
-        }
-        Ok(d * Q::new(1, div))
-    };
+    let of = in_quarters;
     for el in elements(m) {
         let at = t + drift;
         match tag(el) {
@@ -290,16 +313,16 @@ pub fn of_measure(
                 let d = find_text(el, "duration").ok_or("a <backup> with no <duration>")?;
                 let d = of(divs(&d, "duration")?, div)?;
                 // (by the score's bar: back from where the voice is)
-                t = match scale {
+                t = kept(match scale {
                     Some(k) => t + drift + minus(d * k),
                     None => t + minus(d),
-                };
+                })?;
                 drift = Q::ZERO;
             }
             "forward" => {
                 let d = find_text(el, "duration").ok_or("a <forward> with no <duration>")?;
                 let d = of(divs(&d, "duration")?, div)?;
-                t = t + scale.map_or(d, |k| d * k);
+                t = kept(t + scale.map_or(d, |k| d * k))?;
             }
             "note" => note(
                 el,
@@ -421,7 +444,7 @@ fn with_measure<T>(
         "<facts xmlns:xlink=\"http://www.w3.org/1999/xlink\">{}</facts>",
         measure_xml.trim_start_matches('\u{feff}')
     );
-    let doc = roxmltree::Document::parse(&wrapped).map_err(|e| e.to_string())?;
+    let doc = super::xml::parse(&wrapped)?;
     let m = elements(doc.root_element())
         .find(|c| tag(*c) == "measure")
         .ok_or("no <measure>")?;
@@ -431,7 +454,7 @@ fn with_measure<T>(
 /// An element's `<duration>` in quarters in `div`, where it is a number.
 fn duration_of(n: Node, div: i64) -> Option<Q> {
     let d = divs(&find_text(n, "duration")?, "duration").ok()?;
-    (div > 0).then(|| d * Q::new(1, div))
+    in_quarters(d, div).ok()
 }
 
 /// What one part's measure says of its bar's length as the file writes it, as the reader
@@ -464,7 +487,7 @@ pub fn said_lengths(measure_xml: &str, divisions: i64) -> Result<Vec<Q>, String>
                             voices.len() - 1
                         }
                     };
-                    voices[i].1 = voices[i].1 + d;
+                    voices[i].1 = kept(voices[i].1 + d)?;
                     let Some(r) = child(el, "rest") else { continue };
                     if r.attribute("measure") == Some("yes") {
                         said.push(d);
@@ -513,7 +536,7 @@ pub fn keeps_values(measure_xml: &str, divisions: i64, own: Q) -> Result<bool, S
                         }
                     };
                     if child(el, "chord").is_none() {
-                        sums[i].1 = sums[i].1 + want;
+                        sums[i].1 = kept(sums[i].1 + want)?;
                     }
                     if d != want || !sums[i].1.le(own) {
                         return Ok(false);
@@ -542,12 +565,7 @@ fn note(
     let rest = child(el, "rest");
     let d = find_text(el, "duration").filter(|d| !d.is_empty());
     let dur = match (&d, grace) {
-        (Some(d), None) => {
-            if div == 0 {
-                return Err("divisions of 0".into());
-            }
-            divs(d, "duration")? * Q::new(1, div)
-        }
+        (Some(d), None) => in_quarters(divs(d, "duration")?, div)?,
         _ => Q::ZERO,
     };
     let hidden_rest = el.attribute("print-object") == Some("no") && rest.is_some();
@@ -555,13 +573,13 @@ fn note(
     // (local time: a rest moves the voice by its written value, not its duration)
     let stretched = local_time && rest.is_some() && !bar_rest && grace.is_none() && !chord;
     match (written_value(el), scale) {
-        (Some(v), _) if stretched => *drift = *drift + v + minus(dur),
+        (Some(v), _) if stretched => *drift = kept(*drift + v + minus(dur))?,
         // (by the score's bar: a whole bar's rest, or a rest with no type)
         (None, Some(k)) if local_time && rest.is_some() && grace.is_none() && !chord => {
-            *drift = *drift + dur * k + minus(dur);
+            *drift = kept(*drift + dur * k + minus(dur))?;
         }
         (_, Some(k)) if bar_rest && grace.is_none() && !chord => {
-            *drift = *drift + dur * k + minus(dur);
+            *drift = kept(*drift + dur * k + minus(dur))?;
         }
         _ => {}
     }
@@ -699,7 +717,7 @@ fn note(
         out.push(Fact(head));
     }
     if !chord && grace.is_none() {
-        *t = *t + advance;
+        *t = kept(*t + advance)?;
     }
     Ok(())
 }

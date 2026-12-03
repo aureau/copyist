@@ -53,7 +53,26 @@ pub struct Source {
     events: std::collections::BTreeMap<usize, Vec<Range<u32>>>,
     /// Each part's: whether the file states its MIDI program (`<midi-program>`).
     programs: Vec<bool>,
+    /// Each part's note trace, once asked for.
+    traces: Traces,
 }
+
+/// Each part's [`Source::note_trace`], worked out once for all (the text parsed once, not once
+/// a part): kept beside the source, not part of what it is, so two sources that differ only
+/// here are equal.
+#[derive(Clone, Debug, Default)]
+struct Traces(std::sync::OnceLock<Vec<Trace>>);
+
+/// A part's [`Source::note_trace`].
+type Trace = Vec<Option<(usize, usize)>>;
+
+impl PartialEq for Traces {
+    fn eq(&self, _: &Traces) -> bool {
+        true
+    }
+}
+
+impl Eq for Traces {}
 
 fn r32(r: Range<usize>) -> Range<u32> {
     r.start as u32..r.end as u32
@@ -70,11 +89,7 @@ impl Source {
         if text.len() > u32::MAX as usize {
             return Err("the text is longer than 4 GB".into());
         }
-        let opt = roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        };
-        let doc = roxmltree::Document::parse_with_options(text, opt).map_err(|e| e.to_string())?;
+        let doc = super::xml::parse(text)?;
         let root = doc.root_element();
         if root.tag_name().name() != "score-partwise" {
             return Err(format!(
@@ -179,6 +194,7 @@ impl Source {
             into: Vec::new(),
             events: std::collections::BTreeMap::new(),
             programs: Vec::new(),
+            traces: Traces::default(),
         })
     }
 
@@ -219,34 +235,36 @@ impl Source {
     /// rest too) and a `<note>` not read (in a measure the reader closed unread). Empty for a
     /// part there is not.
     pub fn note_trace(&self, part: usize) -> Vec<Option<(usize, usize)>> {
+        let all = self.traces.0.get_or_init(|| self.traces_of_all());
+        all.get(part).cloned().unwrap_or_default()
+    }
+
+    /// Every part's [`Source::note_trace`], the text parsed once.
+    fn traces_of_all(&self) -> Vec<Trace> {
         let mut at: std::collections::HashMap<u32, (usize, usize)> = Default::default();
         for (&id, ranges) in &self.events {
             for (k, r) in ranges.iter().enumerate() {
                 at.insert(r.start, (id, k));
             }
         }
-        let opt = roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        };
-        let Ok(doc) = roxmltree::Document::parse_with_options(&self.text, opt) else {
+        let Ok(doc) = super::xml::parse(&self.text) else {
             return Vec::new();
         };
-        let Some(p) = doc
+        let parts = doc
             .root_element()
             .children()
-            .filter(|n| n.has_tag_name("part"))
-            .nth(part)
-        else {
-            return Vec::new();
-        };
-        p.descendants()
-            .filter(|n| n.has_tag_name("note"))
-            .map(|n| {
-                if n.children().any(|c| c.has_tag_name("rest")) {
-                    return None;
-                }
-                at.get(&(n.range().start as u32)).copied()
+            .filter(|n| n.has_tag_name("part"));
+        parts
+            .map(|p| {
+                p.descendants()
+                    .filter(|n| n.has_tag_name("note"))
+                    .map(|n| {
+                        if n.children().any(|c| c.has_tag_name("rest")) {
+                            return None;
+                        }
+                        at.get(&(n.range().start as u32)).copied()
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -268,6 +286,7 @@ impl Source {
         events: std::collections::BTreeMap<usize, Vec<Range<u32>>>,
     ) {
         self.events = events;
+        self.traces = Traces::default();
     }
 
     /// The whole text.
@@ -277,7 +296,7 @@ impl Source {
 
     /// Everything before the first part's piece.
     pub fn header(&self) -> &str {
-        &self.text[us(&self.header)]
+        self.text.get(us(&self.header)).unwrap_or_default()
     }
 
     /// The header's range.
@@ -292,7 +311,7 @@ impl Source {
 
     /// What follows the last part's piece: `</score-partwise>` and its line's end.
     pub fn tail(&self) -> &str {
-        &self.text[us(&self.tail)]
+        self.text.get(us(&self.tail)).unwrap_or_default()
     }
 
     /// The range of a part's measure (both counted from 0, by position in the file: a bar's
@@ -303,12 +322,13 @@ impl Source {
 
     /// A part's measure as it is in the text.
     pub fn measure(&self, part: usize, bar: usize) -> Option<&str> {
-        self.measure_range(part, bar).map(|r| &self.text[us(&r)])
+        self.measure_range(part, bar)
+            .and_then(|r| self.text.get(us(&r)))
     }
 
-    /// The text of a range.
+    /// The text of a range (none where it is not one of the text's).
     pub fn slice(&self, r: &Range<u32>) -> &str {
-        &self.text[us(r)]
+        self.text.get(us(r)).unwrap_or_default()
     }
 
     /// Every piece's range, in order: they tile the text.
@@ -336,9 +356,9 @@ impl Source {
     pub fn with_measure(&self, part: usize, bar: usize, new: &str) -> Option<String> {
         let r = us(&self.measure_range(part, bar)?);
         let mut out = String::with_capacity(self.text.len() + new.len());
-        out.push_str(&self.text[..r.start]);
+        out.push_str(self.text.get(..r.start)?);
         out.push_str(new);
-        out.push_str(&self.text[r.end..]);
+        out.push_str(self.text.get(r.end..)?);
         Some(out)
     }
 }

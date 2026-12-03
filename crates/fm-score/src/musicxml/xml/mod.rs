@@ -22,6 +22,41 @@ mod lenient;
 pub use layout::{LAYOUT_ATTRIBUTES, LAYOUT_ELEMENTS};
 pub use lenient::read_lenient;
 
+/// The bounds of the numbers a file states, wider than any score's: a value outside them is a
+/// gap where it is (as a value out of its set is), and the arithmetic the readers do with the
+/// values that pass stays in range whatever the file says.
+pub mod limits {
+    /// `<divisions>`: from 1.
+    pub const DIVISIONS: i64 = 1 << 20;
+    /// A `<duration>` (or an `<offset>`, either way) in divisions.
+    pub const DURATION: i64 = 1 << 31;
+    /// `<staves>` and a `<staff>` number.
+    pub const STAVES: i64 = 16;
+    /// The dots of a note (or of a tuplet's normal note).
+    pub const DOTS: u32 = 8;
+    /// A tuplet's actual or normal notes.
+    pub const TUPLET: i64 = 999;
+    /// A pitch's alteration, either way, in semitones.
+    pub const ALTER: i64 = 3;
+    /// A pitch's octave: from 0.
+    pub const OCTAVE: i64 = 9;
+    /// A repeat's `times`.
+    pub const REPEAT_TIMES: i64 = 99;
+}
+
+/// `text` parsed as XML (a DTD allowed: MusicXML files carry one), unless it is nested too
+/// deep to parse ([`super::text::too_deep`]). Every parse of a score's text goes through here.
+pub(crate) fn parse(text: &str) -> Result<roxmltree::Document<'_>, String> {
+    if let Some(why) = super::text::too_deep(text) {
+        return Err(why);
+    }
+    let opt = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    roxmltree::Document::parse_with_options(text, opt).map_err(|e| e.to_string())
+}
+
 /// Something in the file the reader has no field for, or a value it cannot take: where it is
 /// and what it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
