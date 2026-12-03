@@ -2209,10 +2209,15 @@ pub(crate) fn write_note(
                 .map(String::as_str)
                 .filter(|a| ARTICULATIONS.contains(a))
                 .collect();
-            if !arts.is_empty() {
+            // (a symbol the file draws as an articulation)
+            let articulated = given.map_or(&[][..], |g| &g.symbols_articulated[..]);
+            if !arts.is_empty() || !articulated.is_empty() {
                 no.push_str("<articulations>");
                 for a in arts {
                     no.push_str(&mark_xml(a, given));
+                }
+                for g in articulated {
+                    let _ = write!(no, "<other-articulation smufl=\"{}\"/>", esc(g));
                 }
                 no.push_str("</articulations>");
             }
@@ -2381,6 +2386,7 @@ pub(crate) fn write_note(
                 .articulations
                 .iter()
                 .filter_map(|a| a.strip_prefix("symbol:"))
+                .filter(|g| !given.is_some_and(|x| x.symbols_articulated.iter().any(|s| s == g)))
             {
                 let _ = write!(no, "<other-notation type=\"single\" smufl=\"{}\"/>", esc(g));
             }

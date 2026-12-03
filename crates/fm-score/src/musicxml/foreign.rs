@@ -2005,7 +2005,15 @@ impl Foreign {
                                     _ => {}
                                 }
                             } else if m.name == "other-articulation" {
-                                self.gap(pi, bi, LOOSE_SYMBOL);
+                                // (a SMuFL glyph by its name alone, drawn as an
+                                // articulation: `-sym:NAME`, so drawn a given)
+                                match &m.smufl {
+                                    Some(g) if m.text.is_empty() && glyph(g) => {
+                                        arts.push(format!("symbol:{g}"));
+                                        given.symbols_articulated.push(g.clone());
+                                    }
+                                    _ => self.gap(pi, bi, LOOSE_SYMBOL),
+                                }
                             } else {
                                 self.gap(pi, bi, "articulation fmn has no name for");
                             }
@@ -5185,6 +5193,7 @@ impl Foreign {
                 && g.blanks.is_empty()
                 && g.empty_texts.is_empty()
                 && !g.lone_ties_unsounded
+                && g.symbols_articulated.is_empty()
                 && !g.notations_hidden
                 && !g.rest_hidden
                 && g.duration.is_none()
@@ -5725,6 +5734,27 @@ mod tests {
             (anew.matches(up).count(), anew.matches(down).count()),
             (2, 0),
             "{anew}"
+        );
+    }
+
+    /// A glyph drawn as an articulation (`<other-articulation smufl>`) is the note's symbol,
+    /// `-sym:NAME`, drawn so as given.
+    #[test]
+    fn a_glyph_drawn_as_an_articulation_is_a_symbol() {
+        let art = "<notations><articulations><other-articulation placement=\"above\" smufl=\"guitarVolumeSwell\"></other-articulation></articulations></notations>";
+        let x = file(&[&note('C', 4, 8, "whole", art)]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(
+            s.notes[0].articulations,
+            vec!["symbol:guitarVolumeSwell".to_string()]
+        );
+        s.set_anew(0, 0);
+        let w = splice::write(&s).expect("written");
+        assert!(
+            w.contains("<other-articulation smufl=\"guitarVolumeSwell\"/>")
+                && !w.contains("other-notation"),
+            "{w}"
         );
     }
 

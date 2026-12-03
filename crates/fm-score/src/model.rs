@@ -1509,6 +1509,9 @@ pub struct Given {
     /// Its ties' ends alone (`~:open`, `~:end`) drawn without their sound (`<tied>` and no
     /// `<tie>`), as Finale writes a curve before a repeat.
     pub lone_ties_unsounded: bool,
+    /// The glyphs of its symbols (`-sym:NAME`) the file draws as an articulation
+    /// (`<other-articulation smufl>`), not a notation of its own.
+    pub symbols_articulated: Vec<String>,
     /// Its marks sound but are not drawn: every `<notations>` of its elements is
     /// `print-object="no"` (a staccato or an arpeggio for playback only).
     pub notations_hidden: bool,
