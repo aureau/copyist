@@ -7277,9 +7277,10 @@ mod tests {
         let x = file_parts(&[&[&whole('C'), &three], &[&whole('E'), &whole('F')]]);
         let (s, c) = read_checked(&x);
         // (read as a short bar, the second part's whole note is longer than the first's three
-        // quarters: the compiler refuses `bar 2: P2.1/1 lasts 4 quarter(s), other voices 3`)
+        // quarters: the compiler would refuse `bar 2: P2.1/1 lasts 4 quarter(s), other voices
+        // 3`); closed, the measure prints as rests, so the printed text parses
         let t = crate::fmn::print(&s).expect("printed");
-        assert!(crate::fmn::parse(&t).is_err(), "{t}");
+        assert!(crate::fmn::parse(&t).is_ok(), "{t}");
         let c: Vec<_> = c.iter().map(|c| (c.0, c.1, c.3.as_str())).collect();
         assert_eq!(c, [(1, 1, VOICES_UNEVEN)]);
         // every part filling the bar: open
