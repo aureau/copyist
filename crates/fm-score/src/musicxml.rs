@@ -700,11 +700,10 @@ pub fn write_measure(
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
     let last_voice = voices.len().saturating_sub(1);
-    // (the barlines drawn inside the bar: after the note of their staff's first voice that ends
-    // where they stand)
-    let middle_xml = |s: &str| {
-        format!("      <barline location=\"middle\"><bar-style>{s}</bar-style></barline>\n")
-    };
+    // (the barlines drawn inside the bar that a file gives as a hint, not said
+    // (`DirKind::Barline`): after the note of their staff's first voice that ends where they
+    // stand. For `foreign.rs`, which gives them so until it says them)
+    let middle_xml = middle_barline_xml;
     let mut middle: Vec<(Q, u8, &'static str)> =
         mg.map_or_else(Vec::new, |g| g.middle_barlines.clone());
     let mut first = true;
@@ -771,11 +770,21 @@ pub fn write_measure(
                         DirKind::Wedge(_, 0) => given_number,
                         _ => span.map(|s| given_number.unwrap_or(s.number)),
                     };
+                    let drawn = doc.brackets.get(&d.id).copied();
                     match doc.given_marks.get(&d.id) {
-                        None => write_dir(x, d, derived, mv, staff, number),
+                        None if drawn.is_none() => write_dir(x, d, derived, mv, staff, number),
+                        None => {
+                            let mut one = String::new();
+                            write_dir(&mut one, d, derived, mv, staff, number);
+                            bracket_xml(&mut one, drawn.expect("drawn"));
+                            x.push_str(&one);
+                        }
                         Some(g) => {
                             let mut one = String::new();
                             write_dir(&mut one, d, derived, mv, staff, number);
+                            if let Some(b) = drawn {
+                                bracket_xml(&mut one, b);
+                            }
                             let one = given_dir(one, g, mv, &dur);
                             if !(g.joined && join_direction(x, &one)) {
                                 x.push_str(&one);
@@ -943,6 +952,24 @@ fn set_attr(s: &mut String, tag: &str, name: &str, value: &str) {
     }
 }
 
+/// A line of dashes' start or end as [`write_dir`] wrote it (`s`), drawn as a bracket: its
+/// `<dashes>` a `<bracket>`, with its end and its line where said.
+fn bracket_xml(s: &mut String, b: BracketDrawn) {
+    if let Some(a) = s.find("<dashes ") {
+        if let Some(len) = s[a..].find("/>") {
+            let attrs = s[a + "<dashes ".len()..a + len].trim_end().to_owned();
+            let mut more = String::new();
+            if let Some(e) = b.line_end {
+                let _ = write!(more, " line-end=\"{e}\"");
+            }
+            if let Some(t) = b.line_type {
+                let _ = write!(more, " line-type=\"{t}\"");
+            }
+            s.replace_range(a..a + len + 2, &format!("<bracket {attrs}{more}/>"));
+        }
+    }
+}
+
 /// A direction as [`write_dir`] wrote it (`s`), drawn as the file drew it (`g`): its side, its
 /// voice's number, its offset, the sounds beside it, a pedal's line and sign, a hairpin's
 /// niente.
@@ -1005,20 +1032,9 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> Len) -> S
             1,
         );
     }
+    // (compat: the foreign reader's hint, until it says `Score::brackets`)
     if let Some(b) = g.bracket {
-        if let Some(a) = s.find("<dashes ") {
-            if let Some(len) = s[a..].find("/>") {
-                let attrs = s[a + "<dashes ".len()..a + len].trim_end().to_owned();
-                let mut more = String::new();
-                if let Some(e) = b.line_end {
-                    let _ = write!(more, " line-end=\"{e}\"");
-                }
-                if let Some(t) = b.line_type {
-                    let _ = write!(more, " line-type=\"{t}\"");
-                }
-                s.replace_range(a..a + len + 2, &format!("<bracket {attrs}{more}/>"));
-            }
-        }
+        bracket_xml(&mut s, b);
     }
     if g.dynamic_as_words {
         // (`<dynamics><mf/></dynamics>` as `<other-dynamics>mf</other-dynamics>`)
@@ -1320,7 +1336,13 @@ pub(crate) fn write_dir(
             f.push_str("</figured-bass>");
             let _ = writeln!(x, "      {f}");
         }
+        DirKind::Barline(s) => x.push_str(&middle_barline_xml(s)),
     }
+}
+
+/// A barline drawn inside the bar, of a `<bar-style>` (`DirKind::Barline`).
+fn middle_barline_xml(style: &str) -> String {
+    format!("      <barline location=\"middle\"><bar-style>{style}</bar-style></barline>\n")
 }
 
 /// A figure of figured bass as MusicXML: `6`, `#6`, `b`, `4+`, `6\`, `_`
@@ -1939,10 +1961,11 @@ pub(crate) fn write_note(
         let sounding = written.map(|p| doc.sounding(n, p));
         let p = sounding.as_ref();
         let mut s = String::from("      <note>");
+        // (a rest not printed, `-hidden`; or given so by `foreign.rs`, until it says it)
+        if crate::fmn::parse::is_hidden(ev) || given.is_some_and(|g| g.rest_hidden) {
+            set_attr(&mut s, "note", "print-object", "no");
+        }
         if let Some(g) = given {
-            if g.rest_hidden {
-                set_attr(&mut s, "note", "print-object", "no");
-            }
             if let Some(Some(id)) = g.ids.get(k) {
                 set_attr(&mut s, "note", "id", &esc(id));
             }

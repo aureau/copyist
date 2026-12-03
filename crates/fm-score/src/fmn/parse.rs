@@ -54,6 +54,79 @@ pub(crate) const BAR_STYLES: &[&str] = &[
     "short",
 ];
 
+/// A rest not printed (`-hidden`, MusicXML's `print-object="no"` on the rest).
+pub(crate) fn is_hidden(ev: &NoteEv) -> bool {
+    ev.articulations.iter().any(|a| a == "hidden")
+}
+
+/// Whether a rest not printed carries what makes it more than time with nothing written (`s`):
+/// a mark, or a slur's end.
+pub(crate) fn hidden_carries(ev: &NoteEv) -> bool {
+    ev.articulations.iter().any(|a| a != "hidden")
+        || ev.slur_starts + ev.slur_stops > 0
+        || !ev.named_slur_starts.is_empty()
+        || !ev.named_slur_stops.is_empty()
+}
+
+/// A barline inside the bar (`\barline:NAME`) by the names a bar's end takes: its
+/// `<bar-style>` (`final` light-heavy, `double` light-light, the others their own).
+pub(crate) fn middle_style(name: &str) -> Option<&'static str> {
+    match name {
+        "final" => Some("light-heavy"),
+        "double" => Some("light-light"),
+        _ => BAR_STYLES.iter().find(|s| **s == name).copied(),
+    }
+}
+
+/// A bracket's lines (MusicXML's `line-type`).
+const BRACKET_TYPES: &[&str] = &["solid", "dashed", "dotted", "wavy"];
+/// A bracket's ends (MusicXML's `line-end`).
+const BRACKET_ENDS: &[&str] = &["none", "up", "down", "both", "arrow"];
+
+/// A line of dashes drawn as a bracket, as said after `--:` (`_"rit."--:solid:down`,
+/// `\--:down`): its end (`none` `up` `down` `both` `arrow`, which MusicXML requires), and
+/// before it its line where said (`solid` `dashed` `dotted` `wavy`).
+pub(crate) fn bracket_drawn(spec: &str, t: &str) -> Result<BracketDrawn> {
+    let bad = || {
+        refuse!(
+            Refused::Syntax(Syntax::Mark),
+            "{t}: a bracket is its end (none, up, down, both, arrow), its line (solid, dashed, \
+             dotted, wavy) before it where said: `--:down`, `--:solid:down`"
+        )
+    };
+    let mut b = BracketDrawn::default();
+    let (line, end) = match spec.split_once(':') {
+        Some((l, e)) => (Some(l), e),
+        None => (None, spec),
+    };
+    b.line_end = Some(BRACKET_ENDS.iter().find(|x| **x == end).ok_or_else(bad)?);
+    if let Some(l) = line {
+        b.line_type = Some(BRACKET_TYPES.iter().find(|x| **x == l).ok_or_else(bad)?);
+    }
+    Ok(b)
+}
+
+/// [`bracket_drawn`]'s words for a bracket: its line where it has one, and its end. `None`
+/// for one with no end, which `.fmn` does not say (nor MusicXML).
+pub(crate) fn bracket_said(b: &BracketDrawn) -> Option<String> {
+    let in_list = |v: &str, l: &[&str]| l.contains(&v);
+    let e = b.line_end.filter(|e| in_list(e, BRACKET_ENDS))?;
+    match b.line_type {
+        None => Some(e.to_owned()),
+        Some(t) if in_list(t, BRACKET_TYPES) => Some(format!("{t}:{e}")),
+        Some(_) => None,
+    }
+}
+
+/// [`middle_style`]'s name for a `<bar-style>`.
+pub(crate) fn middle_style_name(style: &str) -> &str {
+    match style {
+        "light-heavy" => "final",
+        "light-light" => "double",
+        s => s,
+    }
+}
+
 /// The modes a key may name beside major and minor (MusicXML's `<mode>`: `key 0 dorian`, and
 /// `none`, a key of no mode).
 const OTHER_MODES: &[&str] = &[
@@ -1164,6 +1237,8 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     Ok(v.to_owned())
                 }
             };
+            // (a line of dashes' end drawn as a bracket: `\--:down`)
+            let mut drawn = None;
             let kind = match d {
                 "<" => DirKind::Wedge("crescendo", 1),
                 ">" => DirKind::Wedge("diminuendo", 1),
@@ -1241,6 +1316,18 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     } else if let Some(g) = d.strip_prefix("sym:") {
                         // a symbol placed by itself: a SMuFL glyph by its name
                         DirKind::Symbol(glyph_name(g, t)?.to_owned())
+                    } else if let Some(b) = d.strip_prefix("--:") {
+                        drawn = Some(bracket_drawn(b, t)?);
+                        DirKind::DashesStop
+                    } else if let Some(b) = d.strip_prefix("barline:") {
+                        // a barline inside the bar, where it stands: `\barline:dotted`
+                        DirKind::Barline(middle_style(b).ok_or_else(|| {
+                            refuse!(
+                                Refused::Syntax(Syntax::Barline),
+                                "{t}: a barline inside the bar is one of final, double, none, \
+                                 dashed, dotted, heavy, heavy-heavy, tick, short"
+                            )
+                        })?)
                     } else if let Some(m) = d.strip_prefix("tempo:") {
                         // `\tempo:"Più mosso"`, `\tempo:"Più mosso":4=96`, `\tempo:4=96!`
                         let (words, bpm) = if m.starts_with('"') {
@@ -1267,31 +1354,44 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     }
                 }
             };
+            let id = doc.new_mark_id();
+            if let Some(b) = drawn {
+                doc.brackets.insert(id, b);
+            }
             items.push(Item::Dir(DirEv {
                 kind,
                 at: Q::ZERO,
-                id: doc.new_mark_id(),
+                id,
             }));
             continue;
         }
         if let Some(w) = t.strip_prefix('^').or_else(|| t.strip_prefix('_')) {
             if w.starts_with('"') {
                 let (text, rest) = quoted(w)?;
-                // `--` after the words: a line of dashes runs on from them, to `\--`
-                if !rest.is_empty() && rest != "--" {
+                // `--` after the words: a line of dashes runs on from them, to `\--`; drawn as
+                // a bracket, `--:bracket`, `--:solid:down`
+                let drawn = match rest.strip_prefix("--:") {
+                    Some(b) => Some(bracket_drawn(b, t)?),
+                    None => None,
+                };
+                if !rest.is_empty() && rest != "--" && drawn.is_none() {
                     return Err(refuse!(
                         Refused::Syntax(Syntax::Quote),
                         "text after the closing quote of {t}"
                     ));
                 }
+                let id = doc.new_mark_id();
+                if let Some(b) = drawn {
+                    doc.brackets.insert(id, b);
+                }
                 items.push(Item::Dir(DirEv {
                     kind: DirKind::Words {
                         text,
                         above: t.starts_with('^'),
-                        dashes: rest == "--",
+                        dashes: rest.starts_with("--"),
                     },
                     at: Q::ZERO,
-                    id: doc.new_mark_id(),
+                    id,
                 }));
                 continue;
             }
@@ -1747,6 +1847,15 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 ev.gliss_start = true;
                 cs = r;
             } else if let Some(r) = cs
+                .strip_prefix("-hidden")
+                .filter(|r| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
+            {
+                // a rest not printed that carries a mark (`r/4-hidden-fermata`): said first
+                if !ev.articulations.iter().any(|a| a == "hidden") {
+                    ev.articulations.insert(0, "hidden".to_owned());
+                }
+                cs = r;
+            } else if let Some(r) = cs
                 .strip_prefix("-string")
                 .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
             {
@@ -1934,6 +2043,19 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         "{t}: a rest has no {a}"
                     ));
                 }
+                // (a rest not printed is said so for the marks it carries; with none it is `s`)
+                if is_hidden(&ev) && !hidden_carries(&ev) {
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "{t}: a rest not printed (-hidden) carries a mark; one with none is `s`"
+                    ));
+                }
+            }
+            Kind::Pitches(_) if is_hidden(&ev) => {
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Mark),
+                    "{t}: only a rest is not printed (-hidden); a note's head not drawn is -head:none"
+                ));
             }
             _ => {}
         }
@@ -2081,10 +2203,6 @@ pub(crate) fn join_split_tuplets(items: &[Item], notes: &mut [NoteEv]) {
     }
 }
 
-/// A syllable with its apostrophes straight: the right single quote and
-/// the modifier letter apostrophe (`s’io`, what an OCR or a model copying
-/// it writes) become `'`, so a transcription spells them one way whatever
-/// it was read from.
 /// A line of words as its tokens: apart at spaces, but for a space with a backslash before it
 /// (`to\ the`: two words under one note).
 pub(crate) fn lyric_tokens(body: &str) -> Vec<String> {
@@ -2104,7 +2222,11 @@ pub(crate) fn lyric_tokens(body: &str) -> Vec<String> {
 
 /// A lyric token's text, and whether its word goes on (a `-` at its end). A backslash takes the
 /// character after it as it stands: `\ ` a space, `\_` `\*` `\#` `\-` `\\` the marks the format
-/// reads otherwise.
+/// reads otherwise, `\’` and `\ʼ` an apostrophe drawn so; `\u{A0}` is the character of that
+/// code point (hexadecimal: a no-break space, `\u{A}` a line break), so a character that shows
+/// nothing is written visibly. An apostrophe not escaped is `'`: the right single quote and
+/// the modifier letter apostrophe (`s’io`, what an OCR or a model copying it writes) become
+/// straight, so a transcription spells them one way whatever it was read from.
 pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
     let mut text = String::new();
     // (the hyphens at its end that are the format's, not the text's)
@@ -2112,6 +2234,15 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
     let mut cs = tok.chars();
     while let Some(c) = cs.next() {
         match (c, cs.clone().next()) {
+            ('\\', Some('u')) if code_point(cs.as_str()).is_some() => {
+                let (ch, len) = code_point(cs.as_str()).expect("just seen");
+                cs = cs.as_str()[len..].chars();
+                match ch {
+                    '_' => text.push_str(LYRIC_UNDERSCORE),
+                    c => text.push(c),
+                }
+                hyphens = 0;
+            }
             ('\\', Some(next)) => {
                 cs.next();
                 match next {
@@ -2124,6 +2255,10 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
                 text.push('-');
                 hyphens += 1;
             }
+            ('\u{2019}' | '\u{02BC}', _) => {
+                text.push('\'');
+                hyphens = 0;
+            }
             _ => {
                 text.push(c);
                 hyphens = 0;
@@ -2134,8 +2269,23 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
     (text, hyphens > 0)
 }
 
+/// `u{HEX}` at the start of `s` (after a backslash): the character, and the bytes it takes.
+fn code_point(s: &str) -> Option<(char, usize)> {
+    let hex = s.strip_prefix("u{")?;
+    let end = hex.find('}')?;
+    let digits = &hex[..end];
+    if digits.is_empty() || digits.len() > 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ch = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+    Some((ch, 2 + end + 1))
+}
+
+/// A syllable's apostrophes as said: [`lyric_text`] has made the ones not escaped straight and
+/// kept an escaped one (`\’`) as drawn, so this keeps the text as it is. (Kept for the callers
+/// in `ops`, which call it after `lyric_text`; to go with them.)
 pub(crate) fn straight_apostrophes(s: &str) -> String {
-    s.replace(['\u{2019}', '\u{02BC}'], "'")
+    s.to_owned()
 }
 
 /// A SMuFL glyph's name, as `\sym:` and `-sym:` take it: letters and digits.

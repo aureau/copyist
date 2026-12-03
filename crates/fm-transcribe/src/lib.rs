@@ -22,6 +22,8 @@ use fm_score::{fmn, musicxml};
 mod checker;
 #[cfg(test)]
 mod gap_tests;
+#[cfg(test)]
+mod hint_tests;
 #[cfg(feature = "keep")]
 pub mod keep;
 mod rewrite;

@@ -445,7 +445,19 @@ fn voice_line(
     for item in items {
         let n = match item {
             Item::Dir(d) => {
-                marks.push(dir_token(d)?);
+                let mut tok = dir_token(d)?;
+                // (a line of dashes drawn as a bracket: `--:solid:down`, `\--:down`)
+                if let Some(b) = score.brackets.get(&d.id) {
+                    let Some(said) = crate::fmn::parse::bracket_said(b) else {
+                        return Err(refuse!(
+                            Refused::Print(Print::Marks),
+                            "a bracket with no end has no .fmn"
+                        ));
+                    };
+                    tok.push(':');
+                    tok.push_str(&said);
+                }
+                marks.push(tok);
                 continue;
             }
             Item::Note(n) => *n,
@@ -720,6 +732,7 @@ pub(crate) fn marks_text(ev: &NoteEv, s: &mut String) -> Result<()> {
             "arpeggiate" => "arp".into(),
             "non-arpeggiate" => "nonarp".into(),
             "breath-mark" => "breath".into(),
+            "hidden" => "hidden".into(),
             "accidental-mark:below:sharp" => "turnsharp".into(),
             "accidental-mark:below:flat" => "turnflat".into(),
             "accidental-mark:below:natural" => "turnnatural".into(),
@@ -904,6 +917,7 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         DirKind::Octave(o) => format!("\\{}", octave_word(*o)),
         DirKind::OctaveVoice(o) => format!("\\{}:voice", octave_word(*o)),
         DirKind::Figures(fs) => format!("\\fig:{}", fs.join("/")),
+        DirKind::Barline(s) => format!("\\barline:{}", crate::fmn::parse::middle_style_name(s)),
     })
 }
 
@@ -1349,9 +1363,16 @@ pub(crate) fn lyric_token(text: &str) -> Result<String> {
                 s.push(c);
             }
             '-' if i == last => s.push_str("\\-"),
-            c if c.is_whitespace() => {
+            // (an apostrophe drawn curly: escaped, as it stands)
+            '\u{2019}' | '\u{02BC}' => {
                 s.push('\\');
                 s.push(c);
+            }
+            // (a space inside the syllable, or the syllable; one at its end is written by its
+            // code point, as a character that shows nothing is)
+            ' ' if i < last || last == 0 => s.push_str("\\ "),
+            c if c.is_whitespace() || c.is_control() => {
+                let _ = write!(s, "\\u{{{:X}}}", c as u32);
             }
             c => s.push(c),
         }

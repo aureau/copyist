@@ -26,6 +26,7 @@
 use super::source::Source;
 use super::xml::{self, DirMark, Notation, Ornament, Technical, What};
 use crate::derive::{self, beams_of, spell, written};
+use crate::fmn::parse::middle_style_name;
 use crate::model::*;
 use crate::musicxml::{figure_xml, harmony_xml, write_measure};
 use crate::tables::{BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MAXIMA, META_KEYS};
@@ -128,15 +129,77 @@ fn fail_score<T>(what: impl Into<String>) -> R<T> {
 /// A file the compiler did not write is read by the general front-end (`foreign`) instead:
 /// as far as the model can say it, every measure it cannot closed (`Score::gaps`). Only a text
 /// that is not a partwise score, or whose parts have measures of different counts, is refused.
+///
+/// Which reader read it, and why the strict reader refused it, [`read_reporting`] says.
 pub fn read(text: &str) -> R<Score> {
+    read_reporting(text).map(|(score, _)| score)
+}
+
+/// Which reader read a file ([`read_reporting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadBy {
+    /// The strict reader: the compiler's own MusicXML, every measure its bytes again.
+    Strict,
+    /// The general front-end (`foreign`): a file the strict reader refused.
+    Foreign,
+}
+
+/// How a file was read: by which reader, and why the strict reader refused it where it did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadReport {
+    pub reader: ReadBy,
+    /// The strict reader's refusal, where the file went to the foreign reader.
+    pub strict_refusal: Option<ReadError>,
+    /// The file says the compiler wrote it ([`COMPILER_MARK`] in its `<encoding>`).
+    pub compiler_mark: bool,
+}
+
+impl ReadReport {
+    /// The strict reader's refusal of a file that says the compiler wrote it: the compiler's own
+    /// file that the strict reader cannot read back (a fault of the reader or of the writer, or
+    /// a file edited since). The score is still read, by the foreign reader; this says so.
+    pub fn own_file_refused(&self) -> Option<&ReadError> {
+        self.strict_refusal.as_ref().filter(|_| self.compiler_mark)
+    }
+}
+
+/// The mark the writer puts in every file it writes ([`crate::musicxml::write`]'s
+/// `<encoding>`).
+pub const COMPILER_MARK: &str = "<software>fermata-cli transcribe</software>";
+
+/// [`read`], saying which reader read the file and why the strict reader refused it, where it
+/// did. A file the strict reader refuses is read by the foreign reader as ever; a caller that
+/// must know when the compiler's own file was refused asks [`ReadReport::own_file_refused`].
+pub fn read_reporting(text: &str) -> R<(Score, ReadReport)> {
+    let compiler_mark = text.contains(COMPILER_MARK);
     match read_strict(text) {
-        Ok(score) => Ok(score),
-        Err(_) => foreign::read(text),
+        Ok(score) => {
+            let report = ReadReport {
+                reader: ReadBy::Strict,
+                strict_refusal: None,
+                compiler_mark,
+            };
+            Ok((score, report))
+        }
+        Err(refusal) => {
+            let mut score = foreign::read(text)?;
+            // (what the foreign reader still gives as a hint and `.fmn` now says, said)
+            lift::lift(&mut score);
+            let report = ReadReport {
+                reader: ReadBy::Foreign,
+                strict_refusal: Some(refusal),
+                compiler_mark,
+            };
+            Ok((score, report))
+        }
     }
 }
 
 #[path = "foreign.rs"]
 mod foreign;
+
+#[path = "lift.rs"]
+mod lift;
 
 /// The strict reader: a file the compiler wrote, or a refusal.
 fn read_strict(text: &str) -> R<Score> {
@@ -883,6 +946,14 @@ impl<'t> Reader<'t> {
                     frame.new_page = p.new_page == Some(true);
                     frame.new_system = p.new_system == Some(true) && !frame.new_page;
                 }
+                // (a barline inside the bar: its voice's, where it stands)
+                What::Barline(b) if b.location == Some("middle") => {
+                    began = true;
+                    if voices.is_empty() {
+                        voices.push(Vec::new());
+                    }
+                    voices.last_mut().expect("one").push(it);
+                }
                 What::Barline(b) => self.barline(pi, bi, b, &mut frame)?,
                 What::Attributes(a) if !began && Self::is_frame(bi, a) => {
                     began = true;
@@ -1152,6 +1223,23 @@ impl<'t> Reader<'t> {
                     let kind = DirKind::Figures(figs);
                     line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
                 }
+                What::Barline(b)
+                    if b.location == Some("middle")
+                        && b.ending.is_none()
+                        && b.repeat.is_none()
+                        && b.fermatas.is_empty()
+                        && b.segno.is_none()
+                        && b.coda.is_none() =>
+                {
+                    let style = b
+                        .style
+                        .and_then(|s| crate::fmn::parse::middle_style(middle_style_name(s)));
+                    let Some(style) = style else {
+                        return fail(pi, bi, "a barline in the middle");
+                    };
+                    let kind = DirKind::Barline(style);
+                    line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
+                }
                 What::Print(_) | What::Barline(_) | What::Backup(_) => {
                     return fail(pi, bi, "a frame's element inside a voice");
                 }
@@ -1189,6 +1277,8 @@ impl<'t> Reader<'t> {
         let bad = || fail(pi, bi, format!("a direction {:?}", d.types));
         let types: Vec<&[DirMark]> = d.types.iter().map(Vec::as_slice).collect();
         let mut line: Option<(Line, bool, u8)> = None;
+        // (a line of dashes drawn as a bracket: `--:solid:down`, `\--:down`)
+        let mut drawn: Option<BracketDrawn> = None;
         let kind = match types.as_slice() {
             [[DirMark::Dynamics(ds)]] => match ds.as_slice() {
                 [xml::Dynamic::Mark(m)] => DirKind::Dynamic((*m).to_owned()),
@@ -1221,6 +1311,19 @@ impl<'t> Reader<'t> {
                         line = Some((Line::Dashes, true, number.unwrap_or(1)));
                         true
                     }
+                    [[DirMark::Bracket {
+                        kind: "start",
+                        number,
+                        line_end,
+                        line_type,
+                    }]] => {
+                        line = Some((Line::Dashes, true, number.unwrap_or(1)));
+                        drawn = Some(BracketDrawn {
+                            line_end: *line_end,
+                            line_type: *line_type,
+                        });
+                        true
+                    }
                     _ => return bad(),
                 };
                 DirKind::Words {
@@ -1234,6 +1337,19 @@ impl<'t> Reader<'t> {
                 number,
             }]] => {
                 line = Some((Line::Dashes, false, number.unwrap_or(1)));
+                DirKind::DashesStop
+            }
+            [[DirMark::Bracket {
+                kind: "stop",
+                number,
+                line_end,
+                line_type,
+            }]] => {
+                line = Some((Line::Dashes, false, number.unwrap_or(1)));
+                drawn = Some(BracketDrawn {
+                    line_end: *line_end,
+                    line_type: *line_type,
+                });
                 DirKind::DashesStop
             }
             [[DirMark::OctaveShift { kind, size, number }]] => {
@@ -1263,6 +1379,12 @@ impl<'t> Reader<'t> {
             },
         };
         let mark = self.mark(kind, pos, place);
+        if let Some(b) = drawn {
+            if crate::fmn::parse::bracket_said(&b).is_none() {
+                return fail(pi, bi, "a bracket with no end");
+            }
+            self.score.brackets.insert(mark.id, b);
+        }
         if let Some((line, start, number)) = line {
             let seq = self.next_seq();
             self.ends.push(End {
@@ -1564,6 +1686,15 @@ impl<'t> Reader<'t> {
             }
         }
         ev.articulations = arts;
+        // a rest not printed that carries a mark (a slur's end, a fermata) is `-hidden`; with
+        // none it is time with nothing written
+        let slurred = lines.iter().any(|l| matches!(l.0, Line::Slur));
+        if !print && pitch.is_none() && (!ev.articulations.is_empty() || slurred) {
+            if ev.kind == Kind::Space {
+                ev.kind = Kind::Rest;
+            }
+            ev.articulations.insert(0, "hidden".to_owned());
+        }
         // the notehead (a chord's first note says it for all)
         if let Some(h) = &n.notehead {
             ev.head_fill = h.filled;

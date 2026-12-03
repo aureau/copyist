@@ -266,6 +266,10 @@ pub enum DirKind {
     /// MusicXML's `<other-direction smufl>`. A note's is its articulation `symbol:NAME`
     /// (`-sym:NAME`, `<other-notation type="single" smufl>`).
     Symbol(String),
+    /// A barline drawn inside the bar, where it stands in its voice's line (`\barline:dotted`):
+    /// MusicXML's `<barline location="middle">` of this `<bar-style>`, written after the note
+    /// before it. It divides nothing: the bar's time is the bar's.
+    Barline(&'static str),
 }
 
 /// What is worked out for a mark from what the score says of it and of the marks around it
@@ -982,6 +986,10 @@ pub struct Score {
     pub derived: Vec<Derived>,
     /// What starts in one place and ends in another, as far as the bars are placed.
     pub spans: Spans,
+    /// A line of dashes drawn as a bracket (a text line), by the mark that opens it (words
+    /// with `--:solid:down`) or closes it (`\--:down`): said, as the mark's own shape. A mark
+    /// with none is drawn as dashes.
+    pub brackets: BTreeMap<MarkId, BracketDrawn>,
     /// What deriving worked out for the marks ([`DerivedMark`]), by id, as far as they are
     /// derived.
     pub derived_marks: BTreeMap<MarkId, DerivedMark>,
@@ -1620,7 +1628,8 @@ pub struct MarkGiven {
     pub bracket: Option<BracketDrawn>,
 }
 
-/// How a line of dashes is drawn as a bracket (`MarkGiven::bracket`): MusicXML's `line-end`
+/// How a line of dashes is drawn as a bracket (`Score::brackets`, said; `MarkGiven::bracket`
+/// as the foreign reader still gives it): MusicXML's `line-end`
 /// (`none`, `up`, `down`, `both`, `arrow`) and, at its start, its `line-type` (`solid`,
 /// `dashed`, `dotted`, `wavy`), each as the file writes it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
