@@ -252,6 +252,24 @@ pub(crate) fn tombstone(s: &mut Score, n: EventId) {
         ev.onset = Q::ZERO;
         ev.dur = Q::ZERO;
     }
+    s.lone_notes.remove(&n);
+}
+
+/// A rest not printed (`-hidden`) left carrying no mark and no slur's end: time with nothing
+/// written (`s`), as `.fmn` has it ("one with none is `s`"), "hidden" dropped.
+pub(crate) fn unhide_bare(s: &mut Score, n: EventId) {
+    let lone = s
+        .lone_notes
+        .get(&n)
+        .is_some_and(|l| l.slur_opens + l.slur_ends > 0);
+    let Some(ev) = s.notes.get_mut(n) else {
+        return;
+    };
+    let hidden = ev.articulations.iter().any(|a| a == "hidden");
+    if hidden && ev.kind == Kind::Rest && !lone && !crate::fmn::parse::hidden_carries(ev) {
+        ev.articulations.retain(|a| a != "hidden");
+        ev.kind = Kind::Space;
+    }
 }
 
 /// The next note of a voice after `loc` that a tie or a glissando out of it lands on: not a

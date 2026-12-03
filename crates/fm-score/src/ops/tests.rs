@@ -1446,3 +1446,29 @@ fn a_score_not_whole_refuses_every_operation() {
         })
         .is_err());
 }
+
+/// A slur taken away from a rest not printed that carried only its end leaves time with
+/// nothing written (`s`): `.fmn` has no hidden rest that carries nothing.
+#[test]
+fn a_slur_taken_from_a_hidden_rest_leaves_time_with_nothing_written() {
+    let text = format!("{HEAD}bar 1\nV: c5/4( r/4-hidden)\n");
+    let mut s = compiled(&text);
+    let mut e = s.edit();
+    let id = spans(e.score(), SpanKind::Slur)[0];
+    e.apply(Op::RemoveSpan { span: id }).unwrap();
+    e.commit().unwrap();
+    let want = compiled(&format!("{HEAD}bar 1\nV: c5/4 s/4\n"));
+    assert_eq!(said::dump(&s), said::dump(&want));
+    // so with its last mark taken off
+    let mut s = compiled(&format!("{HEAD}bar 1\nV: c5/4 r/4-hidden-fermata\n"));
+    let mut e = s.edit();
+    let n = note(e.score(), 0, 1);
+    e.apply(Op::Mark {
+        ev: n,
+        mark: MarkKind("fermata".into()),
+        on: false,
+    })
+    .unwrap();
+    e.commit().unwrap();
+    assert_eq!(said::dump(&s), said::dump(&want));
+}

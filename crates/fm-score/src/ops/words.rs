@@ -143,6 +143,8 @@ pub(super) fn note_mark(
     }
     rec.touch(s, loc.part, loc.bar)?;
     s.notes[ev].articulations = n.articulations;
+    // (a rest not printed whose last mark went: time with nothing written)
+    super::find::unhide_bare(s, ev);
     Ok(())
 }
 

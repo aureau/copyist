@@ -215,6 +215,11 @@ pub(super) fn take_away(s: &mut Score, rec: &mut Record, id: SpanId, lost: bool)
                     ev.named_slur_stops.pop();
                 }
             }
+            // (a rest not printed that carried only the slur's end is time with nothing
+            // written)
+            for n in [from, to].into_iter().flatten() {
+                unhide_bare(s, n);
+            }
         }
         SpanKind::Tie(_) => {
             if let Anchor::Pitch(n, key) = span.start {
