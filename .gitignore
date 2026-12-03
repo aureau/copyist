@@ -6,3 +6,4 @@
 # (what MuseScore wrote for tests/shapes/musescore.fmn: the fixture a test reads)
 !crates/fm-transcribe/tests/shapes/*.musicxml
 *.mxl
+__pycache__/
