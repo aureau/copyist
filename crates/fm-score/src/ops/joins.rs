@@ -21,10 +21,9 @@ pub(super) fn tie(
     on: bool,
 ) -> Result<()> {
     let loc = event(s, ev)?;
-    let which = pitch_indexes(s, &loc, ev, note)?;
-    let Kind::Pitches(ps) = s.notes[ev].kind.clone() else {
-        unreachable!("pitch_indexes found pitches")
-    };
+    let (ps, which) = pitches(s, &loc, ev, note)?;
+    // (each index found is one of the note's pitches)
+    let which: Vec<usize> = which.into_iter().filter(|&i| i < ps.len()).collect();
     if !on {
         for i in which {
             let key = ps[i].key();
@@ -105,6 +104,7 @@ pub(super) fn tie(
         rec.new_spans.push(id);
         rec.span = Some(id);
     }
+    order_ties(s, ev);
     // the note it lands on, reached by ties alone, sings nothing
     if let Some((verse, syl)) = s.notes[n].lyrics.iter().next() {
         if only_tied(s, n) {
@@ -118,6 +118,47 @@ pub(super) fn tie(
         }
     }
     Ok(())
+}
+
+/// The ties out of a chord in the order the file has them: a tie is read when its end is, so in
+/// the order their ends are written (where they end, and the pitch they end on there), not
+/// after those there (one made is put among them).
+fn order_ties(s: &mut Score, ev: EventId) {
+    let at_pitch = |a: &Anchor| -> usize {
+        let Anchor::Pitch(n, k) = a else {
+            return usize::MAX;
+        };
+        match s.notes.get(*n).map(|e| &e.kind) {
+            Some(Kind::Pitches(ps)) => ps.iter().position(|p| p.key() == *k).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        }
+    };
+    let ends = |sp: &Span| {
+        let end = sp.end.as_ref();
+        let loc = end.and_then(|e| anchor_loc(s, e));
+        (
+            loc.map(|l| (l.bar, l.part, l.line, l.index)),
+            end.map_or(usize::MAX, at_pitch),
+            at_pitch(&sp.start),
+        )
+    };
+    let ties: Vec<_> = s
+        .spans
+        .with_ids()
+        .filter(|(_, sp)| matches!(sp.kind, SpanKind::Tie(_)) && sp.start.note() == Some(ev))
+        .map(|(id, sp)| (ends(sp), id, sp.clone()))
+        .collect();
+    if ties.windows(2).all(|w| w[0].0 <= w[1].0) {
+        return;
+    }
+    let mut ties = ties;
+    ties.sort_by_key(|t| t.0);
+    for (_, id, _) in &ties {
+        s.spans.remove(*id);
+    }
+    for (_, id, sp) in ties {
+        s.spans.push_as(id, sp);
+    }
 }
 
 /// Whether every pitch of note `n` only goes on from a tie (so it takes no syllable): reached by
@@ -137,6 +178,8 @@ fn clear_tie(s: &mut Score, ev: EventId, key: PitchKey) {
         for p in ps.iter_mut().filter(|p| p.key() == key) {
             p.tie = false;
             p.held = false;
+            p.respelt = false;
+            p.to_grace = false;
         }
     }
 }
@@ -221,6 +264,20 @@ fn note_at(s: &Score, a: &Anchor) -> Result<(Loc, EventId)> {
     Ok((event(s, n)?, n))
 }
 
+/// The refusal of a slur's end on time with nothing written, which `.fmn` gives no mark.
+fn slur_on_space(s: &Score, ends: &[(&Loc, EventId)]) -> Result<()> {
+    for &(l, n) in ends {
+        if s.notes[n].kind == Kind::Space {
+            let said = format!(
+                "{} is time with nothing written: a slur does not start or end on it",
+                note_words(s, l)
+            );
+            return Err(at_note(refused(Refused::Span, said), s, l, n));
+        }
+    }
+    Ok(())
+}
+
 /// A mark put just before a note, or just after it: its id.
 fn put_mark(
     s: &mut Score,
@@ -232,14 +289,12 @@ fn put_mark(
     rec.touch(s, at.part, at.bar)?;
     let id = s.new_mark_id();
     let i = at.index + usize::from(after);
-    line_mut(s, at).insert(
-        i,
-        Item::Dir(DirEv {
-            kind,
-            at: Q::ZERO,
-            id,
-        }),
-    );
+    let mark = Item::Dir(DirEv {
+        kind,
+        at: Q::ZERO,
+        id,
+    });
+    insert_at(s, at, i, mark)?;
     Ok(id)
 }
 
@@ -247,8 +302,8 @@ fn put_mark(
 fn take_mark(s: &mut Score, rec: &mut Record, id: MarkId) -> Result<DirEv> {
     let loc = mark(s, id)?;
     rec.touch(s, loc.part, loc.bar)?;
-    let Item::Dir(d) = line_mut(s, &loc).remove(loc.index) else {
-        unreachable!("a mark")
+    let Item::Dir(d) = remove_at(s, &loc)? else {
+        return Err(not_there("mark"));
     };
     drop_if_empty(s, loc.part, loc.bar, loc.line);
     Ok(d)
@@ -317,6 +372,7 @@ pub(super) fn add_span(
             if !earlier(wa, wz) {
                 return Err(backwards(s, &a, &z));
             }
+            slur_on_space(s, &[(&a, f), (&z, t)])?;
             rec.reach(s, a.part, a.bar)?;
             rec.reach(s, z.part, z.bar)?;
             s.notes[f].slur_starts += 1;
@@ -411,7 +467,9 @@ pub(super) fn add_span(
                     }
                     (SpanKind::Ottava, DirKind::Octave(*o), DirKind::Octave(0))
                 }
-                _ => unreachable!("a span of marks"),
+                NewSpan::Slur | NewSpan::TrillLine | NewSpan::Glissando => {
+                    return Err(refused(Refused::Span, "a span of notes has no marks"));
+                }
             };
             // one at a time: a hairpin and an ottava line on its staff, a line of dashes in
             // its voice
@@ -468,10 +526,11 @@ pub(super) fn move_end(
     }
     match span.kind {
         SpanKind::Slur => {
-            let (f0, t0) = (
-                span.start.note().expect("a note"),
-                span.end.as_ref().and_then(Anchor::note).expect("a note"),
-            );
+            let (Some(f0), Some(t0)) =
+                (span.start.note(), span.end.as_ref().and_then(Anchor::note))
+            else {
+                return Err(no_span(id));
+            };
             let (new_start, new_end) = match which {
                 End::Start => ((z.clone(), t), (sz.clone(), t0)),
                 End::Stop => ((sa.clone(), f0), (z.clone(), t)),
@@ -479,6 +538,7 @@ pub(super) fn move_end(
             if !earlier(when(s, &new_start.0), when(s, &new_end.0)) {
                 return Err(backwards(s, &new_start.0, &new_end.0));
             }
+            slur_on_space(s, &[(&z, t)])?;
             for l in [&sa, &sz, &z] {
                 rec.reach(s, l.part, l.bar)?;
             }
@@ -507,10 +567,10 @@ pub(super) fn move_end(
         }
         SpanKind::Hairpin | SpanKind::Dashes | SpanKind::Ottava => {
             let moving = match which {
-                End::Start => &span.start,
-                End::Stop => span.end.as_ref().expect("ends"),
+                End::Start => Some(&span.start),
+                End::Stop => span.end.as_ref(),
             };
-            let Anchor::Mark(m) = moving else {
+            let Some(Anchor::Mark(m)) = moving else {
                 return Err(no_span(id));
             };
             // where it would stand against the other end
@@ -547,14 +607,15 @@ pub(super) fn move_end(
             let z = event(s, t)?;
             rec.touch(s, z.part, z.bar)?;
             let i = z.index + usize::from(which == End::Stop);
-            line_mut(s, &z).insert(i, Item::Dir(d));
+            insert_at(s, &z, i, Item::Dir(d))?;
             rec.moved_spans.push(id);
         }
         SpanKind::TrillLine => {
-            let (f0, t0) = (
-                span.start.note().expect("a note"),
-                span.end.as_ref().and_then(Anchor::note).expect("a note"),
-            );
+            let (Some(f0), Some(t0)) =
+                (span.start.note(), span.end.as_ref().and_then(Anchor::note))
+            else {
+                return Err(no_span(id));
+            };
             let (nf, nt) = match which {
                 End::Start => (t, t0),
                 End::Stop => (f0, t),
@@ -637,11 +698,13 @@ pub(super) fn misjoined(s: &Score, bars: &BTreeSet<usize>) -> Vec<(String, Refus
         if !bars.contains(&a.bar) && !bars.contains(&z.bar) {
             continue;
         }
-        let (f, t) = (
-            sp.start.note().expect("a note"),
-            sp.end.as_ref().and_then(Anchor::note).expect("a note"),
-        );
+        let (Some(f), Some(t)) = (sp.start.note(), sp.end.as_ref().and_then(Anchor::note)) else {
+            continue;
+        };
         let next = next_in_voice(s, &a).map(|x| x.1);
+        // (whether a tie lands on its pitch, written at one octave: a tie misjoined so before
+        // and now no longer so is misjoined anew)
+        let mut lands_at = true;
         let ok = if tie {
             let Anchor::Pitch(_, key) = sp.start else {
                 continue;
@@ -655,7 +718,11 @@ pub(super) fn misjoined(s: &Score, bars: &BTreeSet<usize>) -> Vec<(String, Refus
                 Kind::Pitches(ps) => ps.iter().any(|p| s.sounding_key(n, p) == w),
                 _ => false,
             };
-            let lands = has(t);
+            // (and written at one octave: a tie over an ottava line's edge, its ends written
+            // octaves apart, is no tie the file can say)
+            let ottava = |n: EventId| s.derived.get(n).map_or(0, |d| d.ottava);
+            let lands = has(t) && ottava(f) == ottava(t);
+            lands_at = lands;
             if next == Some(t) {
                 lands
             } else {
@@ -685,7 +752,7 @@ pub(super) fn misjoined(s: &Score, bars: &BTreeSet<usize>) -> Vec<(String, Refus
                 note_words(s, &z)
             );
             let r = at_note(refused(Refused::Tied, said), s, &a, f);
-            out.push((format!("span {}", id.0), r));
+            out.push((format!("span {} {lands_at}", id.0), r));
         }
     }
     for &b in bars {
@@ -721,4 +788,111 @@ pub(super) fn misjoined(s: &Score, bars: &BTreeSet<usize>) -> Vec<(String, Refus
         }
     }
     out
+}
+
+/// A score's slurs, each (the note it starts on, the note it ends on), in order.
+fn slur_pairs(s: &Score) -> Vec<(EventId, EventId)> {
+    let mut out: Vec<(EventId, EventId)> = s
+        .spans
+        .iter()
+        .filter(|sp| sp.kind == SpanKind::Slur)
+        .filter_map(|sp| Some((sp.start.note()?, sp.end.as_ref()?.note()?)))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The slurs the `.fmn` pairing makes of a score's notes' slur marks (`pair_slurs`, bar by bar
+/// from the first), in order; `None` where it refuses them.
+fn slurs_paired(s: &Score) -> Option<Vec<(EventId, EventId)>> {
+    let mut d = s.clone();
+    let ids: Vec<SpanId> = d
+        .spans
+        .with_ids()
+        .filter(|(_, sp)| sp.kind == SpanKind::Slur)
+        .map(|(i, _)| i)
+        .collect();
+    for id in ids {
+        d.spans.remove(id);
+    }
+    let mut open = crate::fmn::place::Slurs::default();
+    for bi in 0..d.bars.len() {
+        crate::fmn::place::pair_slurs(&mut d, bi, &mut open).ok()?;
+    }
+    Some(slur_pairs(&d))
+}
+
+/// The slurs one list has and the other has not, each as often as it is over.
+fn slurs_apart(a: &[(EventId, EventId)], b: &[(EventId, EventId)]) -> Vec<(EventId, EventId)> {
+    let mut b = b.to_vec();
+    let mut out = Vec::new();
+    for x in a {
+        match b.iter().position(|y| y == x) {
+            Some(i) => {
+                b.remove(i);
+            }
+            None => out.push(*x),
+        }
+    }
+    out.extend(b);
+    out.sort_unstable();
+    out
+}
+
+/// What the `.fmn` pairing would make of the draft's slurs, from their marks: each the slur
+/// the draft has. An operation after which one would pair otherwise (a slur added from a note
+/// that starts another, whose ends the pairing would swap) is refused, unless it was so
+/// before.
+pub(super) fn check_slurs(before: &Score, after: &Score, bars: &BTreeSet<usize>) -> Result<()> {
+    // (only where a slur was made, moved or taken away, or a bar changed holds a slur's mark)
+    let marked = |s: &Score| {
+        bars.iter().any(|&b| {
+            s.parts.iter().any(|p| {
+                p.measures.get(b).is_some_and(|m| {
+                    m.voices.values().flatten().any(|it| match it {
+                        Item::Note(n) => s.notes.get(*n).is_some_and(|ev| {
+                            ev.slur_starts + ev.slur_stops > 0
+                                || !ev.named_slur_starts.is_empty()
+                                || !ev.named_slur_stops.is_empty()
+                        }),
+                        Item::Dir(_) => false,
+                    })
+                })
+            })
+        })
+    };
+    if slur_pairs(before) == slur_pairs(after) && !marked(before) && !marked(after) {
+        return Ok(());
+    }
+    let (was, now) = (slur_pairs(before), slur_pairs(after));
+    let Some(paired) = slurs_paired(after) else {
+        if slurs_paired(before).is_none() {
+            return Ok(());
+        }
+        let said = "the slurs' marks would not pair: a slur would end that never began, or one would never end";
+        return Err(refused(Refused::Span, said));
+    };
+    let apart = slurs_apart(&now, &paired);
+    if apart.is_empty() {
+        return Ok(());
+    }
+    let was_apart = slurs_paired(before).map_or_else(Vec::new, |p| slurs_apart(&was, &p));
+    let new: Vec<&(EventId, EventId)> = apart.iter().filter(|x| !was_apart.contains(x)).collect();
+    let Some(&&(f, t)) = new.first() else {
+        return Ok(());
+    };
+    let (a, z) = (find_event(after, f), find_event(after, t));
+    let said = match (&a, &z) {
+        (Some(a), Some(z)) => format!(
+            "the slur from {} to {} would not pair so: .fmn's slur marks would pair it otherwise",
+            note_words(after, a),
+            note_words(after, z)
+        ),
+        _ => "a slur would not pair so: .fmn's slur marks would pair it otherwise".to_owned(),
+    };
+    let r = refused(Refused::Span, said);
+    Err(match a {
+        Some(a) => at_note(r, after, &a, f),
+        None => r,
+    })
 }

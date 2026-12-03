@@ -40,14 +40,26 @@ pub(super) fn step(
     by: i32,
 ) -> Result<()> {
     let loc = event(s, ev)?;
-    let which = pitch_indexes(s, &loc, ev, note)?;
+    let (ps, which) = pitches(s, &loc, ev, note)?;
     let staff = s.notes[ev].on_staff.unwrap_or(loc.line.0);
     let f = fifths(s, loc.bar, &s.parts[loc.part].id.clone(), staff)?;
-    repitch(s, rec, &loc, ev, &which, |p| {
-        let i = STEPS.find(p.step).expect("a step") as i32;
-        let total = i + by + 7 * p.octave as i32;
-        let step = STEPS.as_bytes()[total.rem_euclid(7) as usize] as char;
-        let alter = key_alter(f, step) + (p.alter - key_alter(f, p.step));
+    if !(-7..=7).contains(&f) {
+        let said = format!(
+            "{} is in a key of {f} fifths, which no scale has: its steps are not known",
+            note_words(s, &loc)
+        );
+        return Err(at_note(refused(Refused::Pitch, said), s, &loc, ev));
+    }
+    repitch(s, rec, &loc, ev, &ps, &which, |p| {
+        // (a step no scale has stays where it is, and is refused as out of range)
+        let Some(i) = STEPS.find(p.step) else {
+            return Pitch { step: '?', ..*p };
+        };
+        let total = i as i64 + i64::from(by) + 7 * i64::from(p.octave);
+        let step = char::from(STEPS.as_bytes()[total.rem_euclid(7) as usize]);
+        let alter = key_alter(f, step)
+            .saturating_add(p.alter)
+            .saturating_sub(key_alter(f, p.step));
         Pitch {
             step,
             alter,
@@ -66,8 +78,8 @@ pub(super) fn alter(
     by: i8,
 ) -> Result<()> {
     let loc = event(s, ev)?;
-    let which = pitch_indexes(s, &loc, ev, note)?;
-    repitch(s, rec, &loc, ev, &which, |p| Pitch {
+    let (ps, which) = pitches(s, &loc, ev, note)?;
+    repitch(s, rec, &loc, ev, &ps, &which, |p| Pitch {
         alter: p.alter.saturating_add(by),
         ..*p
     })
@@ -76,30 +88,41 @@ pub(super) fn alter(
 /// Every pitch of a note moved `by` octaves.
 pub(super) fn octave(s: &mut Score, rec: &mut Record, ev: EventId, by: i8) -> Result<()> {
     let loc = event(s, ev)?;
-    let which = pitch_indexes(s, &loc, ev, None)?;
-    repitch(s, rec, &loc, ev, &which, |p| p.shifted(by))
+    let (ps, which) = pitches(s, &loc, ev, None)?;
+    // (a shift past what an octave can hold is out of range)
+    repitch(s, rec, &loc, ev, &ps, &which, |p| {
+        match p.octave.checked_add(by) {
+            Some(_) => p.shifted(by),
+            None => Pitch {
+                octave: i8::MAX,
+                ..*p
+            },
+        }
+    })
 }
 
 /// The pitches at `which` changed by `to`: refused where one is tied, or where one falls out of
 /// the language's range or onto a pitch the chord has already.
+#[allow(clippy::too_many_arguments)]
 fn repitch(
     s: &mut Score,
     rec: &mut Record,
     loc: &Loc,
     ev: EventId,
+    ps: &[Pitch],
     which: &[usize],
     to: impl Fn(&Pitch) -> Pitch,
 ) -> Result<()> {
-    let Kind::Pitches(ps) = &s.notes[ev].kind else {
-        unreachable!("pitch_indexes found pitches")
-    };
-    let mut new = ps.clone();
+    let mut new = ps.to_vec();
     for &i in which {
-        if is_tied(s, ev, &ps[i]) {
+        let (Some(p), Some(slot)) = (ps.get(i), new.get_mut(i)) else {
+            return Err(not_there("pitch"));
+        };
+        if is_tied(s, ev, p) {
             return Err(tied_refusal(s, loc, ev));
         }
-        new[i] = to(&ps[i]);
-        if !in_range(&new[i]) {
+        *slot = to(p);
+        if !in_range(slot) {
             let said = format!(
                 "{} would be out of the range .fmn says (octaves 0 to 9, at most two sharps or flats)",
                 note_words(s, loc)
@@ -145,8 +168,9 @@ pub(super) fn insert(s: &mut Score, rec: &mut Record, at: Place, what: New) -> R
     let mut ev = blank(kind, base, dots);
     // (within a tuplet: between two notes of its group)
     let items = line(s, &loc);
-    let notes_before: Vec<EventId> = notes_in(&items[..loc.index]);
-    let notes_after: Vec<EventId> = notes_in(&items[loc.index..]);
+    let cut = loc.index.min(items.len());
+    let notes_before: Vec<EventId> = notes_in(&items[..cut]);
+    let notes_after: Vec<EventId> = notes_in(&items[cut..]);
     let real = |n: &&EventId| s.notes[**n].grace.is_none();
     if let (Some(&a), Some(&z)) = (
         notes_before.iter().rev().find(real),
@@ -161,7 +185,7 @@ pub(super) fn insert(s: &mut Score, rec: &mut Record, at: Place, what: New) -> R
         }
     }
     let n = new_note(s, ev);
-    line_mut(s, &loc).insert(loc.index, Item::Note(n));
+    insert_at(s, &loc, loc.index, Item::Note(n))?;
     rec.event = Some(n);
     Ok(())
 }
@@ -182,7 +206,7 @@ pub(super) fn delete(s: &mut Score, rec: &mut Record, ev: EventId) -> Result<()>
             text: syl.text.clone(),
         });
     }
-    line_mut(s, &loc).remove(loc.index);
+    remove_at(s, &loc)?;
     drop_if_empty(s, loc.part, loc.bar, loc.line);
     tombstone(s, ev);
     Ok(())
@@ -226,10 +250,7 @@ pub(super) fn add_note(s: &mut Score, rec: &mut Record, ev: EventId, pitch: Pitc
 /// One pitch taken out of a chord, with the ties on it (lost).
 pub(super) fn remove_note(s: &mut Score, rec: &mut Record, ev: EventId, note: u8) -> Result<()> {
     let loc = event(s, ev)?;
-    let which = pitch_indexes(s, &loc, ev, Some(note))?;
-    let Kind::Pitches(ps) = s.notes[ev].kind.clone() else {
-        unreachable!("pitch_indexes found pitches")
-    };
+    let (ps, which) = pitches(s, &loc, ev, Some(note))?;
     if ps.len() == 1 {
         let said = format!(
             "{} has one pitch: delete the note, or make it a rest, instead",
@@ -237,9 +258,10 @@ pub(super) fn remove_note(s: &mut Score, rec: &mut Record, ev: EventId, note: u8
         );
         return Err(at_note(refused(Refused::Pitch, said), s, &loc, ev));
     }
+    let Some((i, key)) = which.first().and_then(|&i| Some((i, ps.get(i)?.key()))) else {
+        return Err(not_there("pitch"));
+    };
     rec.touch(s, loc.part, loc.bar)?;
-    let i = which[0];
-    let key = ps[i].key();
     let ties: Vec<SpanId> = s
         .spans
         .with_ids()
@@ -254,10 +276,12 @@ pub(super) fn remove_note(s: &mut Score, rec: &mut Record, ev: EventId, note: u8
     }
     let n = &mut s.notes[ev];
     let Kind::Pitches(ps) = &mut n.kind else {
-        unreachable!()
+        return Err(not_there("pitch"));
     };
-    ps.remove(i);
-    if n.fingers.len() == ps.len() + 1 {
+    if i < ps.len() {
+        ps.remove(i);
+    }
+    if n.fingers.len() == ps.len() + 1 && i < n.fingers.len() {
         n.fingers.remove(i);
     }
     Ok(())
@@ -286,7 +310,7 @@ pub(super) fn tuplet(
         );
         return Err(at_note(refused(Refused::Tuplet, said), s, &a, first));
     }
-    let members = notes_in(&line(s, &a)[a.index..=z.index]);
+    let members = notes_in(line(s, &a).get(a.index..=z.index).unwrap_or_default());
     let shape =
         |n: EventId| -> Vec<(u32, u32)> { s.notes[n].tuplets.iter().map(|t| (t.0, t.1)).collect() };
     let real: Vec<EventId> = members
@@ -334,7 +358,10 @@ pub(super) fn untuplet(s: &mut Score, rec: &mut Record, ev: EventId) -> Result<(
         return Err(at_note(refused(Refused::Tuplet, said), s, &loc, ev));
     }
     let l = level - 1;
-    let items = line(s, &loc).clone();
+    let items = line(s, &loc).to_vec();
+    if loc.index >= items.len() {
+        return Err(not_there("note"));
+    }
     let in_it = |n: EventId| s.notes[n].tuplets.len() > l;
     // the group: back to its first note, on to its last
     let mut lo = loc.index;
@@ -365,7 +392,7 @@ pub(super) fn untuplet(s: &mut Score, rec: &mut Record, ev: EventId) -> Result<(
         hi += 1;
     }
     rec.touch(s, loc.part, loc.bar)?;
-    for n in notes_in(&items[lo..=hi]) {
+    for n in notes_in(items.get(lo..=hi).unwrap_or_default()) {
         if s.notes[n].tuplets.len() == level {
             s.notes[n].tuplets.truncate(l);
         }
@@ -435,7 +462,7 @@ pub(super) fn to_voice(s: &mut Score, rec: &mut Record, ev: EventId, to: (u8, u8
     space.tuplets = note.tuplets.clone();
     space.scale = note.scale;
     let sp = new_note(s, space);
-    line_mut(s, &loc)[loc.index] = Item::Note(sp);
+    *item_mut(s, &loc)? = Item::Note(sp);
     if let Some((i, old)) = taken {
         s.notes[ev].tuplets = s.notes[old].tuplets.clone();
         let dest = Loc {
@@ -443,7 +470,7 @@ pub(super) fn to_voice(s: &mut Score, rec: &mut Record, ev: EventId, to: (u8, u8
             index: i,
             ..loc.clone()
         };
-        line_mut(s, &dest)[i] = Item::Note(ev);
+        *item_mut(s, &dest)? = Item::Note(ev);
         tombstone(s, old);
     } else if let Some((lead, tail)) = made {
         let mut items = Vec::new();

@@ -61,9 +61,10 @@ fn voice_counts(s: &Score) -> BTreeMap<(usize, String, u8), usize> {
     let mut out = BTreeMap::new();
     for bi in 0..s.bars.len() {
         for (vk, items) in s.voices_placed(bi) {
-            let written = items.iter().any(
-                |i| matches!(i, Item::Note(n) if matches!(s.notes[*n].kind, Kind::Pitches(_))),
-            );
+            let written = items.iter().any(|i| match i {
+                Item::Note(n) => matches!(s.notes.get(*n).map(|e| &e.kind), Some(Kind::Pitches(_))),
+                Item::Dir(_) => false,
+            });
             if written {
                 *out.entry((bi, vk.0.clone(), vk.1)).or_insert(0) += 1;
             }
@@ -119,13 +120,21 @@ fn has_mark(ev: &NoteEv, name: &str) -> bool {
     }
 }
 
-/// The members of the tuplet at `level` that event `n` starts, in its voice's line.
+/// The members of the tuplet at `level` that event `n` starts, in its voice's line. A grace
+/// note among them that is in no tuplet of that level (as a file's grace notes are) is not
+/// one of them.
 fn tuplet_members(s: &Score, line: &[EventId], n: EventId, level: usize) -> Option<Vec<EventId>> {
     let from = line.iter().position(|&m| m == n)?;
-    let ratio = s.notes[n].tuplets.get(level).map(|t| (t.0, t.1))?;
+    let ratio = s.notes.get(n)?.tuplets.get(level).map(|t| (t.0, t.1))?;
     let mut out = Vec::new();
-    for &m in &line[from..] {
-        let t = s.notes[m].tuplets.get(level)?;
+    for &m in line.get(from..)? {
+        let ev = s.notes.get(m)?;
+        let Some(t) = ev.tuplets.get(level) else {
+            if ev.grace.is_some() {
+                continue;
+            }
+            return None;
+        };
         if (t.0, t.1) != ratio || (m != n && t.2) {
             return None;
         }
@@ -182,7 +191,9 @@ pub(crate) fn settle(before: &Score, d: &mut Score) -> Vec<Lost> {
                     });
                 }
                 Some(now) if now.start != old.start || now.end != old.end => {
-                    let g = d.given_spans.get_mut(&id).expect("listed");
+                    let Some(g) = d.given_spans.get_mut(&id) else {
+                        continue;
+                    };
                     if g.number.take().is_some() {
                         lost.push(Lost::Hint {
                             bar,
@@ -240,13 +251,14 @@ fn events(before: &Score, d: &mut Score, lost: &mut Vec<Lost>) {
             let same_place = g
                 .iter()
                 .all(|n| now.get(n) == Some(&(key.0, key.1.clone())));
-            let same_length = g
-                .iter()
-                .all(|&n| length(&before.notes[n]) == length(&d.notes[n]));
+            let same_length = g.iter().all(|&n| {
+                let (a, b) = (before.notes.get(n), d.notes.get(n));
+                a.zip(b).is_some_and(|(a, b)| length(a) == length(b))
+            });
             // (nothing put among them, nothing taken from among them)
             let together = same_place
                 && lines_now.get(key).is_some_and(|l| {
-                    let at = l.iter().position(|m| *m == g[0]);
+                    let at = g.first().and_then(|g0| l.iter().position(|m| m == g0));
                     at.is_some_and(|at| l[at..].starts_with(&g))
                 });
             if !(same_length && together) {
@@ -265,8 +277,12 @@ fn events(before: &Score, d: &mut Score, lost: &mut Vec<Lost>) {
             lose(lost, bar, n, "every hint (the note is gone)");
             continue;
         };
-        let (ev0, ev1) = (&before.notes[n], &d.notes[n]);
-        let mut g = d.given.remove(&n).expect("listed");
+        let (Some(ev0), Some(ev1)) = (before.notes.get(n), d.notes.get(n)) else {
+            continue;
+        };
+        let Some(mut g) = d.given.remove(&n) else {
+            continue;
+        };
         let pitch_changed = keys(ev0) != keys(ev1) || ev0.kind != ev1.kind;
         let voice_changed = place != (bar, vk.clone());
         let staff = |s: &BTreeMap<(usize, String, u8), usize>, (b, v): &(usize, VoiceKey)| {
@@ -296,11 +312,25 @@ fn events(before: &Score, d: &mut Score, lost: &mut Vec<Lost>) {
             let line0 = lines_was.get(&(bar, vk.clone()));
             let line1 = lines_now.get(&place);
             let before_n = g.tuplets.len();
+            // (where no group is found either side, as for a file's tuplet that does not
+            // close in its line, it is the same group where nothing in its line changed)
+            let line_kept = line0.is_some()
+                && line0 == line1
+                && line0.is_some_and(|l| {
+                    l.iter().all(|&m| {
+                        let (a, b) = (before.notes.get(m), d.notes.get(m));
+                        a.zip(b).is_some_and(|(a, b)| length(a) == length(b))
+                    })
+                });
             g.tuplets.retain(|t| {
                 let l = t.level as usize;
                 let m0 = line0.and_then(|line| tuplet_members(before, line, n, l));
                 let m1 = line1.and_then(|line| tuplet_members(d, line, n, l));
-                m0.is_some() && m0 == m1
+                match (m0, m1) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => line_kept,
+                    _ => false,
+                }
             });
             if g.tuplets.len() != before_n {
                 lose(lost, bar, n, "tuplet drawn");
@@ -364,10 +394,45 @@ fn events(before: &Score, d: &mut Score, lost: &mut Vec<Lost>) {
         if g.naturals.len() > pitches {
             g.naturals.truncate(pitches);
         }
+        if g.cents.len() > pitches {
+            g.cents.truncate(pitches);
+        }
+        // (a list by pitch the reader keeps has one a pitch: a pitch added says nothing in it)
+        for list in [&mut g.ids, &mut g.instruments] {
+            if !list.is_empty() && list.len() < pitches {
+                list.resize(pitches, None);
+            }
+        }
+        if !g.cents.is_empty() && g.cents.len() < pitches {
+            g.cents.resize(pitches, None);
+        }
+        if !g.naturals.is_empty() && g.naturals.len() < pitches {
+            g.naturals.resize(pitches, None);
+        }
+        if says_nothing(&g) {
+            continue;
+        }
         if g != Given::default() {
             d.given.insert(n, g);
         }
     }
+}
+
+/// Whether a note's hints say nothing: none but lists by pitch that hold no value (the reader
+/// keeps none such).
+fn says_nothing(g: &Given) -> bool {
+    let bare = Given {
+        ids: Vec::new(),
+        instruments: Vec::new(),
+        naturals: Vec::new(),
+        cents: Vec::new(),
+        ..g.clone()
+    };
+    bare == Given::default()
+        && g.ids.iter().all(Option::is_none)
+        && g.instruments.iter().all(Option::is_none)
+        && g.naturals.iter().all(Option::is_none)
+        && g.cents.iter().all(Option::is_none)
 }
 
 #[cfg(test)]
@@ -586,6 +651,58 @@ mod tests {
             lost.contains(&(HintOf::Event(a), "tuplet drawn")),
             "{lost:?}"
         );
+    }
+
+    #[test]
+    fn a_tuplet_drawn_with_a_grace_note_in_no_tuplet_among_its_members_stays() {
+        let (t, _) = crate::fmn::parse(&format!(
+            "{HEAD}bar 1
+V: 3:2{{ c5/8 g:d5/16 d5/8 e5 }} f5/4
+"
+        ))
+        .unwrap();
+        // (as a file's grace note is: in no tuplet)
+        let x = musicxml::write(&t).unwrap().replacen(
+            "<type>16th</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>",
+            "<type>16th</type>",
+            1,
+        );
+        let mut s = read(&x).unwrap();
+        let (a, g, f) = (note(&s, 0, 0), note(&s, 0, 1), note(&s, 0, 4));
+        assert!(s.notes[g].grace.is_some() && s.notes[g].tuplets.is_empty());
+        s.given.entry(a).or_default().tuplets = vec![TupletShown {
+            level: 0,
+            number: Some(ShowNumber::None),
+            bracket: Some(true),
+        }];
+        assert!(edited(&mut s, |_| {}).is_empty());
+        assert!(edited(&mut s, |e| step(e, f)).is_empty());
+        assert_eq!(s.given[&a].tuplets.len(), 1);
+    }
+
+    #[test]
+    fn a_hint_left_saying_nothing_goes_and_a_pitch_added_says_nothing_in_the_lists() {
+        let mut s = read_of(
+            "bar 1
+V: c5/4 d5
+",
+        );
+        let (a, b) = (note(&s, 0, 0), note(&s, 0, 1));
+        let g = s.given.entry(a).or_default();
+        g.stem = Some(Stem::Down);
+        g.ids = vec![None];
+        s.given.entry(b).or_default().ids = vec![Some("n2".into())];
+        let lost = edited(&mut s, |e| {
+            step(e, a);
+            e.apply(Op::AddNote {
+                ev: b,
+                pitch: pitch('F', 5),
+            })
+            .unwrap();
+        });
+        assert_eq!(lost, vec![(HintOf::Event(a), "stem")]);
+        assert!(!s.given.contains_key(&a), "{:?}", s.given.get(&a));
+        assert_eq!(s.given[&b].ids, vec![Some("n2".into()), None]);
     }
 
     #[test]

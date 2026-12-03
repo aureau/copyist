@@ -300,28 +300,81 @@ pub struct Edit<'a> {
     score: &'a mut Score,
     draft: Score,
     rec: Record,
+    /// Why the score cannot be edited at all, where it cannot ([`whole`]).
+    broken: Option<Refusal>,
 }
 
 impl Score {
     /// A draft: operations on a copy, then [`Edit::commit`] or drop.
     pub fn edit(&mut self) -> Edit<'_> {
         let draft = self.clone();
+        let broken = whole(&draft).err();
         Edit {
             score: self,
             draft,
             rec: Record::default(),
+            broken,
         }
     }
+}
+
+/// Whether a score holds together as the operations take it: every part has a measure for
+/// each bar, every note said in a line and every note a span is on is in the score's arena,
+/// and each has what is worked out for it. A score read or compiled does; one put together by
+/// hand may not, and is not edited (every operation and the commit are refused).
+fn whole(s: &Score) -> Result<()> {
+    let broken = |what: String| {
+        let said = format!("the score cannot be edited: {what}");
+        Err(refused(Refused::NoSuchPlace, said))
+    };
+    let bars = s.bars.len();
+    if let Some(p) = s.parts.iter().find(|p| p.measures.len() != bars) {
+        return broken(format!(
+            "part {} has {} measures for {bars} bars",
+            p.id,
+            p.measures.len()
+        ));
+    }
+    if s.derived.len() != s.notes.len() {
+        return broken(format!(
+            "{} notes, and what is worked out for {}",
+            s.notes.len(),
+            s.derived.len()
+        ));
+    }
+    let said = s
+        .parts
+        .iter()
+        .flat_map(|p| &p.measures)
+        .flat_map(|m| m.voices.values())
+        .flatten()
+        .filter_map(|it| match it {
+            Item::Note(n) => Some(*n),
+            Item::Dir(_) => None,
+        });
+    let spanned = s
+        .spans
+        .iter()
+        .flat_map(|sp| [sp.start.note(), sp.end.as_ref().and_then(Anchor::note)])
+        .flatten();
+    if let Some(n) = said.chain(spanned).find(|&n| n >= s.notes.len()) {
+        return broken(format!("note {n} is named, and not in it"));
+    }
+    Ok(())
 }
 
 impl Edit<'_> {
     /// One operation on the draft, or why not (and the draft as it was).
     pub fn apply(&mut self, op: Op) -> Result<Applied> {
+        if let Some(r) = &self.broken {
+            return Err(r.clone());
+        }
         let mut d = self.draft.clone();
         let mut rec = Record::default();
         apply(&mut d, op, &mut rec)?;
         refresh(&mut d, &rec)?;
         check_joins(&self.draft, &d, &rec)?;
+        joins::check_slurs(&self.draft, &d, &rec.bars())?;
         let applied = Applied {
             bars: rec.bars().into_iter().collect(),
             event: rec.event,
@@ -393,7 +446,15 @@ impl Edit<'_> {
     /// `musicxml::splice::check_measure` (which closes it). Returns the bars written anew; for
     /// a score with no file, the bars whose measures changed.
     pub fn commit(self) -> Result<Vec<usize>> {
-        let Edit { score, draft, rec } = self;
+        let Edit {
+            score,
+            draft,
+            rec,
+            broken,
+        } = self;
+        if let Some(r) = broken {
+            return Err(r);
+        }
         let settled = settle(score, &draft, &rec)?;
         let mut d = settled.score;
         for &b in &rec.measure_bars() {
@@ -401,7 +462,7 @@ impl Edit<'_> {
             for f in derive::fill(&d, b, &carry) {
                 if f.has != f.wants {
                     let said = f.sentence(&names(&d, b, &f.voice));
-                    let number = d.bars[b].number;
+                    let number = find::number(&d, b);
                     let voice = f.voice.clone();
                     return Err(refused(Refused::Fill(f), said).bar(number).voice(voice));
                 }
@@ -555,7 +616,7 @@ fn names(s: &Score, bar: usize, vk: &VoiceKey) -> Names {
     let staff = (staves > 1).then(|| {
         let of = |c: &&(String, u8, Clef)| c.0 == vk.0 && c.1 == vk.1;
         let mut clef: Option<&Clef> = s.clefs.iter().rfind(of).map(|c| &c.2);
-        for f in &s.bars[..=bar] {
+        for f in s.bars.iter().take(bar.saturating_add(1)) {
             clef = f.clefs.iter().rfind(of).map(|c| &c.2).or(clef);
         }
         let name = clef

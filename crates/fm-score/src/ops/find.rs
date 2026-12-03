@@ -19,8 +19,19 @@ pub(crate) struct Loc {
 impl Loc {
     /// Its voice, by name.
     pub(crate) fn voice(&self, s: &Score) -> VoiceKey {
-        (s.parts[self.part].id.clone(), self.line.0, self.line.1)
+        let part = s
+            .parts
+            .get(self.part)
+            .map_or_else(String::new, |p| p.id.clone());
+        (part, self.line.0, self.line.1)
     }
+}
+
+/// The refusal of an operation that finds the score otherwise than it was found a moment
+/// before (a line, a note or a mark no longer where it was): the score is not changed.
+pub(crate) fn not_there(what: &str) -> Refusal {
+    let said = format!("the edit found no {what} where the score had it a moment before");
+    refused(Refused::NoSuchPlace, said)
 }
 
 /// Where note `ev` is said, if it is in a said line.
@@ -75,21 +86,60 @@ pub(crate) fn mark(s: &Score, id: MarkId) -> Result<Loc> {
     })
 }
 
-/// The line a place is in.
-pub(crate) fn line<'a>(s: &'a Score, loc: &Loc) -> &'a Vec<Item> {
-    &s.parts[loc.part].measures[loc.bar].voices[&loc.line]
+/// The line a place is in (nothing where there is none).
+pub(crate) fn line<'a>(s: &'a Score, loc: &Loc) -> &'a [Item] {
+    s.parts
+        .get(loc.part)
+        .and_then(|p| p.measures.get(loc.bar))
+        .and_then(|m| m.voices.get(&loc.line))
+        .map_or(&[], Vec::as_slice)
 }
 
-pub(crate) fn line_mut<'a>(s: &'a mut Score, loc: &Loc) -> &'a mut Vec<Item> {
-    s.parts[loc.part].measures[loc.bar]
-        .voices
-        .get_mut(&loc.line)
-        .expect("a said line")
+/// What stands at a place, if anything.
+pub(crate) fn item<'a>(s: &'a Score, loc: &Loc) -> Option<&'a Item> {
+    line(s, loc).get(loc.index)
+}
+
+/// The line a place is in, to change: or the refusal, where there is none.
+pub(crate) fn line_mut<'a>(s: &'a mut Score, loc: &Loc) -> Result<&'a mut Vec<Item>> {
+    s.parts
+        .get_mut(loc.part)
+        .and_then(|p| p.measures.get_mut(loc.bar))
+        .and_then(|m| m.voices.get_mut(&loc.line))
+        .ok_or_else(|| not_there("voice's line"))
+}
+
+/// `it` put in a place's line at `i` (at most its length).
+pub(crate) fn insert_at(s: &mut Score, loc: &Loc, i: usize, it: Item) -> Result<()> {
+    let items = line_mut(s, loc)?;
+    if i > items.len() {
+        return Err(not_there("place in a voice's line"));
+    }
+    items.insert(i, it);
+    Ok(())
+}
+
+/// What stands at a place taken out of its line.
+pub(crate) fn remove_at(s: &mut Score, loc: &Loc) -> Result<Item> {
+    let items = line_mut(s, loc)?;
+    if loc.index >= items.len() {
+        return Err(not_there("note or mark"));
+    }
+    Ok(items.remove(loc.index))
+}
+
+/// What stands at a place, to change: or the refusal, where nothing does.
+pub(crate) fn item_mut<'a>(s: &'a mut Score, loc: &Loc) -> Result<&'a mut Item> {
+    line_mut(s, loc)?
+        .get_mut(loc.index)
+        .ok_or_else(|| not_there("note or mark"))
 }
 
 /// A line taken out of its measure where it holds nothing any more: a staff with no line rests.
 pub(crate) fn drop_if_empty(s: &mut Score, part: usize, bar: usize, line: (u8, u8)) {
-    let m = &mut s.parts[part].measures[bar];
+    let Some(m) = s.parts.get_mut(part).and_then(|p| p.measures.get_mut(bar)) else {
+        return;
+    };
     if m.voices.get(&line).is_some_and(Vec::is_empty) {
         m.voices.remove(&line);
     }
@@ -198,8 +248,10 @@ pub(crate) fn new_note(s: &mut Score, ev: NoteEv) -> EventId {
 /// A note gone from every line: its slot stays (an id is never given again) and lasts nothing,
 /// so nothing counts it.
 pub(crate) fn tombstone(s: &mut Score, n: EventId) {
-    s.notes[n].onset = Q::ZERO;
-    s.notes[n].dur = Q::ZERO;
+    if let Some(ev) = s.notes.get_mut(n) {
+        ev.onset = Q::ZERO;
+        ev.dur = Q::ZERO;
+    }
 }
 
 /// The next note of a voice after `loc` that a tie or a glissando out of it lands on: not a
@@ -207,8 +259,9 @@ pub(crate) fn tombstone(s: &mut Score, n: EventId) {
 /// next bar.
 pub(crate) fn next_in_voice(s: &Score, loc: &Loc) -> Option<(Loc, EventId)> {
     let takes = |n: EventId| {
-        let ev = &s.notes[n];
-        ev.grace.is_none() && ev.kind != Kind::Space
+        s.notes
+            .get(n)
+            .is_some_and(|ev| ev.grace.is_none() && ev.kind != Kind::Space)
     };
     let items = line(s, loc);
     for (i, it) in items.iter().enumerate().skip(loc.index + 1) {
@@ -222,7 +275,7 @@ pub(crate) fn next_in_voice(s: &Score, loc: &Loc) -> Option<(Loc, EventId)> {
             }
         }
     }
-    let next = s.parts[loc.part].measures.get(loc.bar + 1)?;
+    let next = s.parts.get(loc.part)?.measures.get(loc.bar + 1)?;
     let items = next.voices.get(&loc.line)?;
     for (i, it) in items.iter().enumerate() {
         if let Item::Note(n) = it {
@@ -242,9 +295,10 @@ pub(crate) fn next_in_voice(s: &Score, loc: &Loc) -> Option<(Loc, EventId)> {
 
 /// When a note or mark is: (its bar, its time in the bar).
 pub(crate) fn when(s: &Score, loc: &Loc) -> (usize, Q) {
-    let at = match &line(s, loc)[loc.index] {
-        Item::Note(n) => s.notes[*n].onset,
-        Item::Dir(d) => d.at,
+    let at = match item(s, loc) {
+        Some(Item::Note(n)) => s.notes.get(*n).map_or(Q::ZERO, |ev| ev.onset),
+        Some(Item::Dir(d)) => d.at,
+        None => Q::ZERO,
     };
     (loc.bar, at)
 }
@@ -257,7 +311,7 @@ pub(crate) fn earlier(a: (usize, Q), b: (usize, Q)) -> bool {
 /// The fifths of the key in force on a staff as bar `bar` starts.
 pub(crate) fn fifths(s: &Score, bar: usize, part: &str, staff: u8) -> Result<i8> {
     let mut key = super::carry_before(s, bar)?.key;
-    let frame = &s.bars[bar];
+    let frame = s.bars.get(bar).ok_or_else(|| not_there("bar"))?;
     let own = crate::derive::fifths_of(&frame.own_keys);
     key.take(frame.key.as_ref().map(|k| &k.0), &own);
     Ok(*key.of(part, staff))
@@ -274,7 +328,7 @@ pub(crate) fn resolve(s: &mut Score, at: &Place, note: bool) -> Result<Loc> {
                 loc.index += 1;
             } else if note {
                 let items = line(s, &loc);
-                while loc.index > 0 && matches!(items[loc.index - 1], Item::Dir(_)) {
+                while loc.index > 0 && matches!(items.get(loc.index - 1), Some(Item::Dir(_))) {
                     loc.index -= 1;
                 }
             }
@@ -293,7 +347,11 @@ pub(crate) fn resolve(s: &mut Score, at: &Place, note: bool) -> Result<Loc> {
                     refused(Refused::NoSuchPlace, said)
                 })?;
             let line = (voice.1, voice.2);
-            let items = s.parts[part].measures[*bar].voices.entry(line).or_default();
+            let m = s.parts[part]
+                .measures
+                .get_mut(*bar)
+                .ok_or_else(|| not_there("measure"))?;
+            let items = m.voices.entry(line).or_default();
             let index = match at {
                 Place::Start { .. } => 0,
                 _ => items.len(),
@@ -308,19 +366,20 @@ pub(crate) fn resolve(s: &mut Score, at: &Place, note: bool) -> Result<Loc> {
     }
 }
 
-/// The pitches of a note at `note` (all where `None`), or the refusal: a rest has none, a chord
+/// A note's pitches, and those at `note` (all where `None`) by their index there: or the
+/// refusal: a rest has none, a chord
 /// has no such pitch.
-pub(crate) fn pitch_indexes(
+pub(crate) fn pitches(
     s: &Score,
     loc: &Loc,
     ev: EventId,
     note: Option<u8>,
-) -> Result<Vec<usize>> {
-    let Kind::Pitches(ps) = &s.notes[ev].kind else {
+) -> Result<(Vec<Pitch>, Vec<usize>)> {
+    let Some(Kind::Pitches(ps)) = s.notes.get(ev).map(|e| &e.kind) else {
         let said = format!("{} is not a note: it has no pitch", note_words(s, loc));
         return Err(at_note(refused(Refused::Pitch, said), s, loc, ev));
     };
-    match note {
+    let which = match note {
         None => Ok((0..ps.len()).collect()),
         Some(i) if (i as usize) < ps.len() => Ok(vec![i as usize]),
         Some(i) => {
@@ -328,11 +387,12 @@ pub(crate) fn pitch_indexes(
                 "{} has {} pitch(es), not a pitch {}",
                 note_words(s, loc),
                 ps.len(),
-                i + 1
+                u32::from(i) + 1
             );
             Err(at_note(refused(Refused::NoSuchPlace, said), s, loc, ev))
         }
-    }
+    };
+    Ok((ps.clone(), which?))
 }
 
 /// Whether a pitch of a note is an end of a tie (out of it or into it).

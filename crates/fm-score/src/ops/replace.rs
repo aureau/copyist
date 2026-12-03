@@ -99,6 +99,18 @@ pub(super) fn replace_voices(
         return Err(refused(Refused::NoSuchPlace, said));
     };
     rec.touch(s, pi, bar)?;
+    // (a line's end, and a tab, are the text's own; any other control character a file
+    // cannot hold)
+    if fmn
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        let said = format!(
+            "bar {}: the text holds a character a file cannot hold",
+            number(s, bar)
+        );
+        return Err(refused(Refused::NoSuchPlace, said).bar(number(s, bar)));
+    }
     let st = staff.staff;
     // the text parsed, line by line, into a bar of its own
     let mut open = Some(OpenBar::default());
@@ -124,7 +136,10 @@ pub(super) fn replace_voices(
         parse_line(text, ln, s, &mut words, &mut open)
             .map_err(|e| text_refusal(s, bar, e.on_line(ln, raw)))?;
     }
-    let open = open.expect("still open");
+    // (the parser closes the bar only at its end, which a staff's lines never reach)
+    let Some(open) = open else {
+        return Err(not_there("bar being read"));
+    };
     let new_lines: BTreeMap<Line, Vec<Item>> = open
         .voices
         .into_iter()
@@ -189,7 +204,11 @@ pub(super) fn replace_voices(
                 .iter()
                 .rposition(|n| s.notes[*n].lyrics.contains_key(&verse));
             if let Some(i) = last {
-                if i + 1 == sung_here.len() && s.notes[sung_here[i]].lyrics[&verse].extend {
+                let held = s.notes[sung_here[i]]
+                    .lyrics
+                    .get(&verse)
+                    .is_some_and(|l| l.extend);
+                if i + 1 == sung_here.len() && held {
                     held_out.insert((line, verse));
                 }
             }
@@ -219,22 +238,37 @@ pub(super) fn replace_voices(
                     let sig = note_sig(&s.notes[*n]);
                     let old = old_notes
                         .iter()
-                        .find(|(o, l)| l.line == line && !alive.contains(*o) && old_sigs[*o] == sig)
+                        .find(|(o, l)| {
+                            l.line == line && !alive.contains(*o) && old_sigs.get(*o) == Some(&sig)
+                        })
                         .map(|(o, _)| *o);
                     if let Some(o) = old {
                         s.notes[o] = s.notes[*n].clone();
-                        s.derived[o] = s.derived[*n].clone();
+                        if let Some(d) = s.derived.get(*n).cloned() {
+                            if let Some(slot) = s.derived.get_mut(o) {
+                                *slot = d;
+                            }
+                        }
                         tombstone(s, *n);
-                        s.parts[pi].measures[bar]
-                            .voices
-                            .get_mut(&line)
-                            .expect("a line")[i] = Item::Note(o);
+                        let at = Loc {
+                            part: pi,
+                            bar,
+                            line,
+                            index: i,
+                        };
+                        *item_mut(s, &at)? = Item::Note(o);
                         alive.insert(o);
                     }
                 }
                 Item::Dir(d) => {
                     let key = (format!("{:?}", d.kind), d.at);
-                    let taken: BTreeSet<MarkId> = s.parts[pi].measures[bar].voices[&line]
+                    let here = Loc {
+                        part: pi,
+                        bar,
+                        line,
+                        index: i,
+                    };
+                    let taken: BTreeSet<MarkId> = super::find::line(s, &here)
                         .iter()
                         .filter_map(|it| match it {
                             Item::Dir(d) => Some(d.id),
@@ -244,15 +278,11 @@ pub(super) fn replace_voices(
                     let old = old_marks
                         .iter()
                         .find(|(o, l)| {
-                            l.line == line && !taken.contains(*o) && old_kinds[*o] == key
+                            l.line == line && !taken.contains(*o) && old_kinds.get(*o) == Some(&key)
                         })
                         .map(|(o, _)| *o);
                     if let Some(o) = old {
-                        if let Item::Dir(d) = &mut s.parts[pi].measures[bar]
-                            .voices
-                            .get_mut(&line)
-                            .expect("a line")[i]
-                        {
+                        if let Item::Dir(d) = item_mut(s, &here)? {
                             d.id = o;
                         }
                     }
@@ -263,7 +293,7 @@ pub(super) fn replace_voices(
     // the notes gone, and their syllables
     for (&o, loc) in &old_notes {
         if !alive.contains(&o) {
-            for (verse, syl) in &old_lyrics[&o] {
+            for (verse, syl) in old_lyrics.get(&o).into_iter().flatten() {
                 rec.lost.push(Lost::Syllable {
                     bar: loc.bar,
                     verse: *verse,
@@ -347,11 +377,11 @@ impl Joins {
             .map(|(i, sp)| (i, sp.clone()))
             .collect()
     }
-    fn where_is(&self, s: &Score, n: EventId) -> Loc {
-        self.here_notes
-            .get(&n)
-            .cloned()
-            .unwrap_or_else(|| find_event(s, n).expect("a said note"))
+    fn where_is(&self, s: &Score, n: EventId) -> Result<Loc> {
+        match self.here_notes.get(&n) {
+            Some(l) => Ok(l.clone()),
+            None => event(s, n),
+        }
     }
 
     /// Ties: a `~` said keeps the tie that was there, or makes one to the voice's next note; a
@@ -391,7 +421,7 @@ impl Joins {
             if self.alive(&e) {
                 continue;
             }
-            let a = find_event(s, f).expect("a said note");
+            let a = event(s, f)?;
             rec.reach(s, a.part, a.bar)?;
             let w = (
                 from.0,
@@ -516,10 +546,12 @@ impl Joins {
         }
         let mut loose: Vec<(SpanId, Span)> = Vec::new();
         for (id, sp) in self.spans_of(s, |k| k == kind) {
-            let (f, t) = (
-                sp.start.note().expect("a note"),
-                sp.end.as_ref().and_then(Anchor::note).expect("a note"),
-            );
+            // (a slur or a trill line is from note to note; one that ends nowhere goes)
+            let (Some(f), Some(t)) = (sp.start.note(), sp.end.as_ref().and_then(Anchor::note))
+            else {
+                s.spans.remove(id);
+                continue;
+            };
             if !slur && f == t {
                 // a trill line on one note: its flag
                 let keep = self.alive(&sp.start) && s.notes[f].wavy_whole;
@@ -528,15 +560,20 @@ impl Joins {
                 }
                 continue;
             }
-            let ok_start = !self.here(&sp.start) || (self.alive(&sp.start) && starts[&f] > 0);
-            let ok_end =
-                !self.here(&Anchor::Note(t)) || (self.alive(&Anchor::Note(t)) && stops[&t] > 0);
+            let left = |m: &BTreeMap<EventId, u32>, n: EventId| m.get(&n).copied().unwrap_or(0);
+            let ok_start = !self.here(&sp.start) || (self.alive(&sp.start) && left(&starts, f) > 0);
+            let ok_end = !self.here(&Anchor::Note(t))
+                || (self.alive(&Anchor::Note(t)) && left(&stops, t) > 0);
             if ok_start && ok_end {
                 if self.here(&sp.start) {
-                    *starts.get_mut(&f).expect("here") -= 1;
+                    if let Some(k) = starts.get_mut(&f) {
+                        *k = k.saturating_sub(1);
+                    }
                 }
                 if self.here(&Anchor::Note(t)) {
-                    *stops.get_mut(&t).expect("here") -= 1;
+                    if let Some(k) = stops.get_mut(&t) {
+                        *k = k.saturating_sub(1);
+                    }
                 }
                 continue;
             }
@@ -545,28 +582,30 @@ impl Joins {
         // what is left over, in the bar's order
         let mut left_starts: Vec<EventId> = Vec::new();
         let mut left_stops: Vec<EventId> = Vec::new();
-        let mut by_time: Vec<EventId> = self.here_notes.keys().copied().collect();
-        crate::sort_stable(&mut by_time, |a, b| {
-            order(s, &self.here_notes[a], &self.here_notes[b])
-        });
+        let mut by_time: Vec<(EventId, Loc)> = self
+            .here_notes
+            .iter()
+            .map(|(n, l)| (*n, l.clone()))
+            .collect();
+        crate::sort_stable(&mut by_time, |a, b| order(s, &a.1, &b.1));
         // within the bar: a stop closes the latest start before it
         let mut pairs: Vec<(EventId, EventId)> = Vec::new();
-        for &n in &by_time {
-            for _ in 0..stops[&n] {
+        for &(n, _) in &by_time {
+            for _ in 0..stops.get(&n).copied().unwrap_or(0) {
                 match left_starts.pop() {
                     Some(a) => pairs.push((a, n)),
                     None => left_stops.push(n),
                 }
             }
-            for _ in 0..starts[&n] {
+            for _ in 0..starts.get(&n).copied().unwrap_or(0) {
                 left_starts.push(n);
             }
         }
         for (id, sp) in loose {
-            let (f, t) = (
-                sp.start.note().expect("a note"),
-                sp.end.as_ref().and_then(Anchor::note).expect("a note"),
-            );
+            let (Some(f), Some(t)) = (sp.start.note(), sp.end.as_ref().and_then(Anchor::note))
+            else {
+                continue;
+            };
             let (start_here, end_here) = (self.here(&sp.start), self.here(&Anchor::Note(t)));
             let new = match (start_here, end_here) {
                 (false, true) if !left_stops.is_empty() => Some((f, left_stops.remove(0))),
@@ -578,7 +617,7 @@ impl Joins {
                     s.spans.set_ends(id, Anchor::Note(a), Some(Anchor::Note(z)));
                     rec.moved_spans.push(id);
                     for n in [a, z] {
-                        let l = self.where_is(s, n);
+                        let l = self.where_is(s, n)?;
                         if l.bar != self.bar {
                             rec.reach(s, l.part, l.bar)?;
                         }
@@ -593,7 +632,7 @@ impl Joins {
                         _ => None,
                     };
                     if let Some((n, is_start)) = far {
-                        let l = self.where_is(s, n);
+                        let l = self.where_is(s, n)?;
                         rec.touch(s, l.part, l.bar)?;
                         let ev = &mut s.notes[n];
                         match (slur, is_start) {
@@ -628,7 +667,7 @@ impl Joins {
             }
         }
         if let Some(&n) = left_starts.first().or(left_stops.first()) {
-            let loc = &self.here_notes[&n];
+            let loc = &self.where_is(s, n)?;
             let what = if slur { "slur" } else { "trill line" };
             let said = if left_starts.contains(&n) {
                 format!(
@@ -663,7 +702,10 @@ impl Joins {
     /// Glissandos: from a note with its flag to its voice's next note.
     fn glissandos(&self, s: &mut Score, rec: &mut Record) -> Result<()> {
         for (id, sp) in self.spans_of(s, |k| k == SpanKind::Glissando) {
-            let f = sp.start.note().expect("a note");
+            let Some(f) = sp.start.note() else {
+                s.spans.remove(id);
+                continue;
+            };
             let keep_start =
                 !self.here(&sp.start) || (self.alive(&sp.start) && s.notes[f].gliss_start);
             if !keep_start {
@@ -673,7 +715,7 @@ impl Joins {
                 }
                 continue;
             }
-            let a = self.where_is(s, f);
+            let a = self.where_is(s, f)?;
             let next =
                 next_in_voice(s, &a).filter(|(_, t)| matches!(s.notes[*t].kind, Kind::Pitches(_)));
             match next {
@@ -741,10 +783,19 @@ impl Joins {
         };
         let kind_of = |s: &Score, m: MarkId| -> Option<DirKind> {
             let l = find_mark(s, m)?;
-            match &line(s, &l)[l.index] {
+            match item(s, &l)? {
                 Item::Dir(d) => Some(d.kind.clone()),
                 Item::Note(_) => None,
             }
+        };
+        // (where each of the bar's marks is, and what it is)
+        let at = |m: &MarkId| {
+            self.here_marks.get(m).cloned().unwrap_or(Loc {
+                part: 0,
+                bar: self.bar,
+                line: (0, 0),
+                index: usize::MAX,
+            })
         };
         let used: BTreeSet<MarkId> = s
             .spans
@@ -762,14 +813,12 @@ impl Joins {
             .copied()
             .filter(|m| !used.contains(m))
             .collect();
-        crate::sort_stable(&mut marks, |a, b| {
-            order(s, &self.here_marks[a], &self.here_marks[b])
-        });
+        crate::sort_stable(&mut marks, |a, b| order(s, &at(a), &at(b)));
         let mut left_opens: Vec<MarkId> = Vec::new();
         let mut left_closes: Vec<MarkId> = Vec::new();
         let mut left_alone: Vec<MarkId> = Vec::new();
         for &m in &marks {
-            let k = kind_of(s, m).expect("a mark");
+            let Some(k) = kind_of(s, m) else { continue };
             if opens(&k) {
                 left_opens.push(m);
             } else if closes(&k) {
@@ -834,7 +883,7 @@ impl Joins {
                                 left_opens.retain(|x| *x != m);
                                 left_closes.retain(|x| *x != m);
                                 // (said in the text, it stays to pair below)
-                                if opens(&kind_of(s, m).expect("a mark")) {
+                                if kind_of(s, m).is_some_and(|k| opens(&k)) {
                                     left_opens.insert(0, m);
                                 } else {
                                     left_closes.insert(0, m);
@@ -845,7 +894,7 @@ impl Joins {
                             if kind == SpanKind::Ottava {
                                 rec.over.extend(l.bar.min(self.bar)..=l.bar.max(self.bar));
                             }
-                            line_mut(s, &l).remove(l.index);
+                            remove_at(s, &l)?;
                             drop_if_empty(s, l.part, l.bar, l.line);
                         }
                     }
@@ -858,16 +907,11 @@ impl Joins {
             }
         }
         // what is left pairs in the bar, an opening with the closing after it
-        crate::sort_stable(&mut left_opens, |a, b| {
-            order(s, &self.here_marks[a], &self.here_marks[b])
-        });
-        crate::sort_stable(&mut left_closes, |a, b| {
-            order(s, &self.here_marks[a], &self.here_marks[b])
-        });
+        crate::sort_stable(&mut left_opens, |a, b| order(s, &at(a), &at(b)));
+        crate::sort_stable(&mut left_closes, |a, b| order(s, &at(a), &at(b)));
         while let Some(&a) = left_opens.first() {
-            let at = &self.here_marks[&a];
-            let after =
-                |z: &MarkId| order(s, &self.here_marks[z], at) == std::cmp::Ordering::Greater;
+            let from = at(&a);
+            let after = |z: &MarkId| order(s, &at(z), &from) == std::cmp::Ordering::Greater;
             let Some(i) = left_closes.iter().position(after) else {
                 break;
             };
@@ -895,10 +939,11 @@ impl Joins {
                 "closes and none is open"
             };
             let said = format!("bar {}: a {what} {how}", number(s, self.bar));
-            let l = &self.here_marks[&m];
-            return Err(refused(Refused::Span, said)
-                .bar(number(s, self.bar))
-                .voice(l.voice(s)));
+            let r = refused(Refused::Span, said).bar(number(s, self.bar));
+            return Err(match self.here_marks.get(&m) {
+                Some(l) => r.voice(l.voice(s)),
+                None => r,
+            });
         }
         Ok(())
     }
@@ -921,7 +966,12 @@ fn last_syllable_before(
 ) -> Option<(usize, EventId, bool)> {
     let mut between = false;
     for b in (0..bar).rev() {
-        let Some(items) = s.parts[part].measures[b].voices.get(&line) else {
+        let Some(items) = s
+            .parts
+            .get(part)
+            .and_then(|p| p.measures.get(b))
+            .and_then(|m| m.voices.get(&line))
+        else {
             continue;
         };
         for n in notes_in(items).into_iter().rev() {
@@ -939,7 +989,7 @@ fn last_syllable_before(
 
 /// The first sung note of a voice after bar `bar`, if any.
 fn first_sung_after(s: &Score, part: usize, bar: usize, line: Line) -> Option<EventId> {
-    for m in s.parts[part].measures.iter().skip(bar + 1) {
+    for m in s.parts.get(part)?.measures.iter().skip(bar + 1) {
         let Some(items) = m.voices.get(&line) else {
             continue;
         };
@@ -988,7 +1038,13 @@ fn lyrics(
         if !lines.contains(&line) {
             continue;
         }
-        let items = s.parts[pi].measures[bar].voices[&line].clone();
+        let here = Loc {
+            part: pi,
+            bar,
+            line,
+            index: 0,
+        };
+        let items = super::find::line(s, &here).to_vec();
         let sung_here: Vec<EventId> = notes_in(&items)
             .into_iter()
             .filter(|&n| sung(s, n))
@@ -1027,8 +1083,10 @@ fn lyrics(
                 verse_lang_before(s, &loc, verse)
             });
         // the syllable before: (its note, whether it is in this bar, whether it goes on)
-        let mut prev: Option<(EventId, bool, bool)> =
-            before.map(|(_, n, _)| (n, false, s.notes[n].lyrics[&verse].continues));
+        let mut prev: Option<(EventId, bool, bool)> = before.map(|(_, n, _)| {
+            let cont = s.notes[n].lyrics.get(&verse).is_some_and(|l| l.continues);
+            (n, false, cont)
+        });
         let mut first = true;
         let mut last_syl: Option<EventId> = None;
         let mut after_last = 0;
@@ -1040,15 +1098,14 @@ fn lyrics(
                         return Err(refused(Refused::Syllable, said).bar(number).note(n));
                     };
                     if !cont {
-                        if !in_bar && !s.notes[p].lyrics[&verse].extend {
-                            let l = find_event(s, p).expect("a said note");
+                        let held = s.notes[p].lyrics.get(&verse).is_some_and(|l| l.extend);
+                        if !in_bar && !held {
+                            let l = event(s, p)?;
                             rec.touch(s, l.part, l.bar)?;
                         }
-                        s.notes[p]
-                            .lyrics
-                            .get_mut(&verse)
-                            .expect("its syllable")
-                            .extend = true;
+                        if let Some(l) = s.notes[p].lyrics.get_mut(&verse) {
+                            l.extend = true;
+                        }
                     }
                     after_last += 1;
                 }
@@ -1056,14 +1113,12 @@ fn lyrics(
                     // a syllable held into the bar over no note here holds no more
                     if let (true, Some((p, false, _)), Some((_, _, false))) = (first, prev, before)
                     {
-                        if s.notes[p].lyrics[&verse].extend {
-                            let l = find_event(s, p).expect("a said note");
+                        if s.notes[p].lyrics.get(&verse).is_some_and(|l| l.extend) {
+                            let l = event(s, p)?;
                             rec.touch(s, l.part, l.bar)?;
-                            s.notes[p]
-                                .lyrics
-                                .get_mut(&verse)
-                                .expect("its syllable")
-                                .extend = false;
+                            if let Some(l) = s.notes[p].lyrics.get_mut(&verse) {
+                                l.extend = false;
+                            }
                         }
                     }
                     after_last += 1;
@@ -1098,16 +1153,14 @@ fn lyrics(
         // the bar's last syllable, with no note after it here, held on into the next bar as it
         // was (the next bar's `_` says so)
         if let Some(n) = last_syl {
-            let syl = &s.notes[n].lyrics[&verse];
+            let continues = s.notes[n].lyrics.get(&verse).is_some_and(|l| l.continues);
             let next_bare = first_sung_after(s, pi, bar, line)
                 .is_some_and(|m| !s.notes[m].lyrics.contains_key(&verse));
             let was_held = held_out.contains(&(line, verse));
-            if after_last == 0 && !syl.continues && next_bare && was_held {
-                s.notes[n]
-                    .lyrics
-                    .get_mut(&verse)
-                    .expect("its syllable")
-                    .extend = true;
+            if after_last == 0 && !continues && next_bare && was_held {
+                if let Some(l) = s.notes[n].lyrics.get_mut(&verse) {
+                    l.extend = true;
+                }
             }
         }
     }
@@ -1116,8 +1169,10 @@ fn lyrics(
 
 /// The language of a part's verse said last before a place's bar, or in it on another staff.
 fn verse_lang_before(s: &Score, loc: &Loc, verse: u32) -> Option<String> {
+    let p = s.parts.get(loc.part)?;
     for b in (0..=loc.bar).rev() {
-        for items in s.parts[loc.part].measures[b].voices.values() {
+        let Some(m) = p.measures.get(b) else { continue };
+        for items in m.voices.values() {
             for n in notes_in(items) {
                 if let Some(syl) = s.notes[n].lyrics.get(&verse) {
                     return syl.lang.clone();
