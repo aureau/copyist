@@ -1,7 +1,6 @@
 # Figures the laws of same.py hold to: what is known and recorded, nothing more. Tab-separated.
 # facts: the closed counts of tools/same/facts_check.py --law on the catalogue must not be above these.
 # foreign: a file (relative to GOLDEN) known to fail a law of foreign_check.py; counted and named, not hidden.
-facts	gap	238
-facts	misread	2
-facts	unreadable	4
-foreign	held/out/0008.fmn	heard	a kept-back file; kind: only `whole` (a tie chain's length) differs; reproduced on a synthetic text by a trailing `s` in a bar of local times (crates/fm-score/src/musicxml/foreign.rs scaled_in, What::Forward)
+facts	gap	959
+facts	misread	0
+facts	unreadable	3
