@@ -61,14 +61,14 @@ fn read_foreign(x: &str) -> String {
 }
 
 #[test]
-fn an_apostrophe_drawn_curly_is_escaped_and_written_so() {
+fn an_apostrophe_drawn_curly_is_written_so_escaped_or_not() {
     let x =
         ok("bar 1\nV: c5/4 d5 e5 f5\nV lyrics: s\\\u{2019}io l\\\u{02BC}ho ch'io e\u{2019}er\n");
     assert!(x.contains("<text>s\u{2019}io</text>"), "{x}");
     assert!(x.contains("<text>l\u{02BC}ho</text>"), "{x}");
     assert!(x.contains("<text>ch'io</text>"), "{x}");
-    // (one not escaped is straight, as ever)
-    assert!(x.contains("<text>e'er</text>"), "{x}");
+    // (one not escaped stays curly too)
+    assert!(x.contains("<text>e\u{2019}er</text>"), "{x}");
     // read from a file that draws it so
     let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>e\u{2019}er</text></lyric>";
     let text = read_foreign(&foreign(&note('C', 32, "whole", ly)));

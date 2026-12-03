@@ -159,8 +159,8 @@ right by its letters (the one miss is a comma, "ler,"), and of its 7
 wrong bars 5 are how a chord's length is written where a second voice
 starts under it (bars 29, 33, 51, 59, 62), one a chord's pitches (58)
 and one a run Audiveris misread and the model kept (bar 54's voice,
-B♭4 for C5). The compiler writes apostrophes straight whatever the
-draft had (the OCR's `’`). Haiku reads the notes as well (97.8 to
+B♭4 for C5). The compiler wrote apostrophes straight then, whatever the
+draft had (the OCR's `’`; since 3 Dec 2026 it keeps them as written). Haiku reads the notes as well (97.8 to
 99.3% in three runs) and the words worse: it copies the draft's joined
 syllables ("cerco", "tremo", "avvam") and misreadings ("vò" for "rò"),
 and on the patched draft's system 13 it left a slur open from the
@@ -872,7 +872,7 @@ part from there on:
 | `der. \ ` | a syllable of a space alone (a no-break space, a verse's note left blank): a backslash and the space, at a line's end too |
 | `ser,_` `fri_-` | an `_` at a syllable's end: its extender is drawn, where no `_` token after it says so (the notes it is held over are reached by ties and take no token, or its word goes on: `fri_- ce` draws the line under `fri` and the hyphen) |
 | `*` | nothing on this note |
-| `s\’io` `l\ʼho` | an apostrophe printed curly (’) or as the modifier letter (ʼ): escaped. One not escaped is written straight (`'`), whatever the reading had |
+| `s’io` `lʼho` | an apostrophe printed curly (’) or as the modifier letter (ʼ) stays as written, in lyrics as in words and metadata; `'` is straight. `s\’io` (escaped) is the same and still read |
 | `la\u{A0}` `der\u{20}\u{A}` | a character by its code point (one to six hex digits): a no-break space, a space or a line break at a syllable's end, any character hard to type. A `\u` not followed by `{HEX}` is a `u` as it stands |
 | `to\ the` `a\_b` `\*` `\#1` `x\-` `\\` | a backslash takes the character after it as it stands: a space inside a syllable (two words under one note), and the marks read otherwise: an underscore, an asterisk, a sharp after a space (else a comment's start), a hyphen at a syllable's end that is its own, a backslash |
 

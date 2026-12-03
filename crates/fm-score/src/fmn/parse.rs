@@ -2658,9 +2658,9 @@ pub(crate) fn lyric_tokens(body: &str) -> Vec<String> {
 /// character after it as it stands: `\ ` a space, `\_` `\*` `\#` `\-` `\\` the marks the format
 /// reads otherwise, `\’` and `\ʼ` an apostrophe drawn so; `\u{A0}` is the character of that
 /// code point (hexadecimal: a no-break space, `\u{A}` a line break), so a character that shows
-/// nothing is written visibly. An apostrophe not escaped is `'`: the right single quote and
-/// the modifier letter apostrophe (`s’io`, what an OCR or a model copying it writes) become
-/// straight, so a transcription spells them one way whatever it was read from.
+/// nothing is written visibly. An apostrophe is the character the text has: the right single
+/// quote and the modifier letter apostrophe (`s’io`, `lʼho`) stay as written, escaped or not,
+/// as they do in words and in metadata; `'` is straight.
 pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
     let mut text = String::new();
     // (the hyphens at its end that are the format's, not the text's)
@@ -2688,10 +2688,6 @@ pub(crate) fn lyric_text(tok: &str) -> (String, bool) {
             ('-', _) => {
                 text.push('-');
                 hyphens += 1;
-            }
-            ('\u{2019}' | '\u{02BC}', _) => {
-                text.push('\'');
-                hyphens = 0;
             }
             _ => {
                 text.push(c);

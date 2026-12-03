@@ -326,12 +326,11 @@ fn sixteenths_get_two_beams_and_triplets_fit() {
 }
 
 #[test]
-fn apostrophes_are_straight() {
+fn apostrophes_stay_as_written() {
     let x = ok("bar 1\nV: f4/8 g4 a4 bf4\nV lyrics: s\u{2019}io l\u{02BC}ho ch'io nel\n");
-    assert!(x.contains("<text xml:lang=\"it\">s'io</text>"));
-    assert!(x.contains("<text xml:lang=\"it\">l'ho</text>"));
+    assert!(x.contains("<text xml:lang=\"it\">s\u{2019}io</text>"));
+    assert!(x.contains("<text xml:lang=\"it\">l\u{02BC}ho</text>"));
     assert!(x.contains("<text xml:lang=\"it\">ch'io</text>"));
-    assert!(!x.contains('\u{2019}'));
 }
 
 #[test]
