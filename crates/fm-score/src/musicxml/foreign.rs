@@ -4762,9 +4762,13 @@ impl Foreign {
                                     .any(|&(j, zj)| j == i && le(on(z), on(&stops[zj]))))
                     })
             };
-            // (a start: no tie of its pitch ends before it ends and lands after)
+            // (a start: no tie of its pitch ends before it ends and lands after, and no stop of
+            // its pitch left alone after it, which a reader would take it to)
             let start_alone = |a: &TieEnd| {
                 plain(a)
+                    && !lone_stops
+                        .iter()
+                        .any(|&zi| kin(a, &stops[zi]) && le(self.end_of(a), on(&stops[zi])))
                     && !pairs.iter().any(|&(j, zj)| {
                         let (b, z) = (&starts[j], &stops[zj]);
                         kin(a, b) && le(self.end_of(b), self.end_of(a)) && le(self.end_of(a), on(z))
@@ -6293,8 +6297,8 @@ mod tests {
     }
 
     /// A tie whose other end is missing (here onto another octave) is its ends alone, `~:open`
-    /// and `~:end`, written back as the file has them; a stop a reader could pair with a start
-    /// of its pitch (here three bars on) stays a gap, the start `~:open`.
+    /// and `~:end`, written back as the file has them; a start and a stop a reader could pair
+    /// (here three bars apart) stay gaps.
     #[test]
     fn a_ties_end_alone_is_read_as_one_where_nothing_would_pair_it() {
         let start = "<tie type=\"start\"/>";
@@ -6336,7 +6340,7 @@ mod tests {
         ]);
         let (_, c) = read_checked(&x);
         let why: Vec<(usize, &str)> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
-        assert_eq!(why, vec![(3, TIE_ONE_END)]);
+        assert_eq!(why, vec![(0, TIE_ONE_END), (3, TIE_ONE_END)]);
     }
 
     /// A whole bar's rest of a decimal duration lasts it, exactly.
