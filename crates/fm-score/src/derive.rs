@@ -40,10 +40,11 @@ pub struct Carry {
     pub voice_ottava: BTreeMap<VoiceKey, i8>,
     /// The verses whose last syllable's word goes on (a hyphen followed it).
     pub words_on: BTreeSet<VerseKey>,
-    /// The lines of dashes open, by the voice whose mark opened each: its number, its side of
-    /// the staff (above), and the mark it starts at. (The mark is an id, not a value: a `\--`
-    /// is matched to the line it ends by its span's start.)
-    pub dashes: BTreeMap<VoiceKey, (u8, bool, MarkId)>,
+    /// The lines of dashes open, by the voice whose mark opened each and the mark it starts at
+    /// (two may be open in one voice, one by a name): its number and its side of the staff
+    /// (above). (The mark is an id, not a value: a `\--` is matched to the line it ends by its
+    /// span's start.)
+    pub dashes: BTreeMap<(VoiceKey, MarkId), (u8, bool)>,
 }
 
 impl Carry {
@@ -823,10 +824,13 @@ pub(crate) fn place_syllabic(score: &mut Score, bi: usize, words_on: &mut BTreeS
 pub(crate) fn number_dashes(
     score: &mut Score,
     bi: usize,
-    open: &mut BTreeMap<VoiceKey, (u8, bool, MarkId)>,
+    open: &mut BTreeMap<(VoiceKey, MarkId), (u8, bool)>,
 ) {
-    type Open = BTreeMap<VoiceKey, (u8, bool, MarkId)>;
+    type Open = BTreeMap<(VoiceKey, MarkId), (u8, bool)>;
+    // (a line said alone, `--:open` or `\--:end`, is numbered apart: it opens and ends none)
+    let alone = &score.lone_marks;
     let marks = marks_of(score, bi, |vk, _, d| match d.kind {
+        _ if alone.contains(&d.id) => None,
         DirKind::Words {
             dashes: true,
             above,
@@ -835,10 +839,10 @@ pub(crate) fn number_dashes(
         DirKind::DashesStop => Some((vk.clone(), d.id, None)),
         _ => None,
     });
-    // the voice whose line a `\--` in `vk` would close: its own, else one of its staff's
-    let closed_by = |vk: &VoiceKey, open: &Open| -> Option<VoiceKey> {
-        let staff = |k: &&VoiceKey| k.0 == vk.0 && k.1 == vk.1;
-        let own = open.contains_key(vk).then(|| vk.clone());
+    // the line a `\--` in `vk` would close: its own voice's, else one of its staff's
+    let closed_by = |vk: &VoiceKey, open: &Open| -> Option<(VoiceKey, MarkId)> {
+        let staff = |k: &&(VoiceKey, MarkId)| k.0 .0 == vk.0 && k.0 .1 == vk.1;
+        let own = open.keys().find(|k| &k.0 == vk).cloned();
         own.or_else(|| open.keys().find(staff).cloned())
     };
     let mut derived: Vec<(MarkId, u8, Option<bool>)> = Vec::new();
@@ -853,11 +857,11 @@ pub(crate) fn number_dashes(
                 Some(above) => {
                     let used: Vec<u8> = open
                         .iter()
-                        .filter(|(k, _)| k.0 == vk.0)
+                        .filter(|(k, _)| k.0 .0 == vk.0)
                         .map(|(_, l)| l.0)
                         .collect();
                     if let Some(n) = (1..=16u8).find(|k| !used.contains(k)) {
-                        open.insert(vk, (n, above, id));
+                        open.insert((vk, id), (n, above));
                         derived.push((id, n, None));
                     }
                 }
@@ -867,11 +871,9 @@ pub(crate) fn number_dashes(
                         Anchor::Mark(m) => Some(m),
                         _ => None,
                     });
-                    let by_span = open.iter().find(|(_, l)| Some(l.2) == start);
-                    let from = by_span
-                        .map(|(k, _)| k.clone())
-                        .or_else(|| closed_by(&vk, open));
-                    if let Some((k, up, _)) = from.and_then(|v| open.remove(&v)) {
+                    let by_span = open.keys().find(|k| Some(k.1) == start).cloned();
+                    let from = by_span.or_else(|| closed_by(&vk, open));
+                    if let Some((k, up)) = from.and_then(|v| open.remove(&v)) {
                         derived.push((id, k, Some(up)));
                     }
                 }

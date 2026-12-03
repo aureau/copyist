@@ -634,6 +634,9 @@ composer: W. A. Mozart         #       arranger source rights transcriber
                                #       transcribed (a date) notes
 rights: (c) 2001 A. Publisher  # a line more of the same (a line break in it):
 rights:+ All rights reserved   #   `KEY:+ ...`, right after its `KEY:` line
+arranger: Source:\u{20}        # a character by its code point (`\u{20}`), as in a
+                               #   syllable: a space at a line's end or start, a
+                               #   ` #` kept (`\u{23}`); any other `\` is itself
 part V "Cherubino" voice lang=it      # a sung part: program 54, voice.vocals
 part P "Piano" piano                  # two staves, program 1
 # other options: staves=N program=N (MusicXML's 1-based) sound=voice.soprano
@@ -789,6 +792,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-lv` | a tie's curve after the note that lands on no note (laissez vibrer: left to ring), a chord's on each of its notes; MusicXML's `<tied type="let-ring"/>` |
 | `(` `)` | slur start, end (after the duration). `)` ends its own voice's innermost open slur; with none open in its voice, the one opened last in another voice of its part (its own staff's before the other's), so a slur may start in one voice and end in another (`P.1/2: e4/4( f4`, `P.1: c5/4 d5)`). A slur from a grace note that ends on another voice's note at the grace note's time is begun `(>` (`P.1/2: g:f4/8(> a4/2`, `P.1: c5/2)`; named, `(2>`): the grace note's marks are taken before the others at its time, as it sounds before them. Only a grace note before its note takes it |
 | `(2` `)2` | a slur with a name (1 to 9), for the slurs that rule would pair otherwise: `)2` ends the slur `(2` began, whichever voice or staff of the part it began in and whatever other slurs are open (two that cross: `c5/4( d5(2 e5) f5)2`; one that leaves its voice past another's: `P.1/2: e4/4(2 f4`, `P.1: c5/4( d5)2 e5)`). A name is free again once its slur has ended; plain `(` and `)` pair among themselves as before |
+| `(:open` `):end` | a slur's end alone, its other end on no note (one into a second ending, out of a bar the file's reader could not say): `(:open` a slur from the note to none, `):end` one into the note from none (`c5/4(:open d5 e5):end f5`); `):end` where `)` is, `(:open` where `(` is. Every span said alone is said so, one rule: a start whose end is not written takes `:open` after its mark, an end whose start is not `:end` after its (for a tie and a glissando, which have no mark of their own at the end, after the start's: `~:end`, `-gliss:end`). Neither pairs with a span said plainly nor counts for one; MusicXML gets the start (numbered 16) or the stop (15) with no other end |
 | `-.` `->` `-_` `-^` `-'` | staccato, accent, tenuto, marcato, staccatissimo |
 | `-fermata` `-tr` `-turn` `-mordent` `-prall` `-arp` `-breath` | the marks so named |
 | `-nonarp` | a non-arpeggiate bracket: the chord's notes struck together, not spread (`<c4 e4 g4>/2-nonarp`); a chord's from its lowest note to its highest, or a note's (a bracket beside one note); never a rest's. MusicXML's `<non-arpeggiate type="bottom"/>` on the lowest and `type="top"` on the highest, on one note its `top` alone (as MuseScore writes it) |
@@ -798,6 +802,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-invturn` `-delayedturn` `-shake` `-schleifer` `-haydn` | more ornaments |
 | `-trline` | a trill with its wavy line, as long as the note (`c5/1-trline`): MusicXML's `<trill-mark/>` and a `<wavy-line>` that starts and stops on the note, as MuseScore writes a trill line over one note |
 | `-trstart` `-trstop` | a trill whose wavy line runs on over later notes: `-trstart` on the note with the trill sign, `-trstop` on the note the line ends over (`c5/2-trstart~ c5/4 d5/4-trstop`). `-trstop` ends its own voice's open line, else one another voice of its part opened; a line may end in a later bar, and one never ended is refused, as a hairpin is |
+| `-trstart:open` `-trstop:end` | a trill's wavy line alone: `-trstart:open` one that runs on to no note, `-trstop:end` the end of one from none (`c5/2-trstart:open:flat`: the accidental after) |
 | `-upbow` `-downbow` `-open` `-stopped` `-snap` `-thumb` | a string part's marks: the bowings, an open string (o), stopped (+), a snap pizzicato, thumb position |
 | `-harm` | a natural harmonic (the small circle over the note) |
 | `<d4 g4>/4-aharm` | an artificial harmonic, written as its chord: the stopped note, then the note touched (drawn as a diamond), then the sounding note if it is printed too |
@@ -812,6 +817,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `-f1` `-f135` | fingering: one digit a note, a chord's low to high |
 | `-trem3` | a tremolo of three strokes on the note; `-trem2=` joins it to the next note (a two-note tremolo: each is written at the whole length, and takes half) |
 | `-gliss` | a glissando to the voice's next note |
+| `-gliss:open` `-gliss:end` | a glissando alone: `-gliss:open` one to no note, `-gliss:end` on the note one lands on from none |
 | `-cue` | a note or rest printed small, its time still its own (a second verse's other rhythm, an optional note, an ossia); MusicXML's `<type size="cue">`, as MuseScore writes a small sung note. Per note or chord |
 | `-cue:silent` | a cue note: printed small and not played (another part's notes shown for the entry, an ossia over the staff, a second verse's rhythm the first does not sing); it fills its voice's time as any note. MusicXML's `<cue/>`, as MuseScore writes a small note with its playing turned off; `readback` leaves it out of what sounds. Per note, chord or rest |
 | `-head:x` | the notehead's shape: `x` `diamond` `triangle` `slash` `square` `cross` `circlex` |
@@ -826,10 +832,12 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\dyn:dolce` `\dyn:"più f"` `\dyn:"sub."` | words printed as a dynamic (MusicXML's `<other-dynamics>`): its text, bare or in quotes; beside a dynamic in one mark, each is said (`\dyn:"più " \f`) |
 | `\<` `\>` `\!` | a hairpin opens, closes: the staff's, whichever of its voices' lines each mark is written on (opened in `P.1/2` and closed later in `P.1` is one hairpin); a staff's marks pair in time order |
 | `\<2` `\>2` `\!2` | a second hairpin at once on the staff (and `3`, `4`), closed by its own number |
-| `\<:open` `\>:open` `\!:alone` | a hairpin drawn alone, paired with nothing: `\<:open` (and `\>:open`) a hairpin the file never closes, `\!:alone` a close that closes none; neither takes part in the staff's pairing, so `\<:open c4/2 \< d4 \!` is one open hairpin and one closed |
+| `\<:open` `\>:open` `\!:end` | a hairpin drawn alone, paired with nothing: `\<:open` (and `\>:open`) a hairpin the file never closes, `\!:end` a close that closes none (old spelling `\!:alone`, kept); neither takes part in the staff's pairing, so `\<:open c4/2 \< d4 \!` is one open hairpin and one closed |
 | `^"dolce"` `_"cresc."` | words above, below. In any quoted text (words, a part's name, a tempo's, a mark's) `\"` is a double quote and `\n` a line break: `^"Solo\n\"cantabile\""` |
 | `_"cresc."--` `\--` | words with a line of dashes running on from them (`cresc. - - -`), and where the line ends: `\--` ends its own voice's line or, where that has none open, the one another voice of its staff opened (in time order, as hairpins); `^""--`, a line from no words |
 | `_"rit."--:solid:down` `\--:down` | a line of dashes drawn as a bracket (a text line): at its start or its end, the end of the line (`none` `up` `down` `both` `arrow`) and before it, where said, the line (`solid` `dashed` `dotted` `wavy`): `^"8va bassa"--:dashed:up c4/1 \--:up`. Each end of the line says its own; one with nothing after `--` is dashes. MusicXML's `<bracket>` for `<dashes>` |
+| `_"cresc."--:open` `\--:end` | a line of dashes alone: `--:open` one that runs on to no end, `\--:end` the end of one from none; the bracket options after (`^"8va bassa"--:open:solid:down`) |
+| `_"dim."--2` `\--2` | a line of dashes with a name (1 to 9), for two open at once in one voice, which the plain rule would pair otherwise: `\--2` ends the line `--2` began, whatever other lines are open (`_"rit."-- c5/4 _"dim."--2 d5 \-- e5 \--2 f5`). A name is free again once its line has ended |
 | `\barline:dotted` | a barline drawn inside the bar, after the note it follows in its voice's line (a phrase's division, a chant's verse): `final` `double` `none` `dashed` `dotted` `heavy` `heavy-heavy` `tick` `short`. It divides nothing: the bar's time is the bar's. MusicXML's `<barline location="middle">` |
 | `\clef:bass` | a clef change in the bar |
 | `\key:2` `\key:-3:minor` | a key change in the bar, before the note it holds from, on the staff it is written on (each staff of a piano says its own); the mode only if said |
@@ -843,6 +851,7 @@ holds what its voices hold, and MusicXML's measure simply holds that.
 | `\ped:discontinue` `\ped:resume` | a pedal mark left open: it ends here with no release sign printed (`Ped.` with no star after it, a pedal line broken off); and a pedal taken up again with no new press. MusicXML's `<pedal type="discontinue">` and `type="resume"`, as MuseScore writes a pedal whose end is hidden |
 | `\8va` `\15ma` `\8vb` `\15mb` `\loco` | an ottava line opens (the pitches are written as they sound), closes: the staff's, over every voice of it, whichever voice's line says it |
 | `\8va:voice` `\15ma:voice` `\8vb:voice` `\15mb:voice` | an ottava line over the notes of its own voice alone (the staff's other voice is as printed); that voice's next `\loco` closes it |
+| `\8va:open` `\loco:end` | an ottava line alone: `\8va:open` (`\15ma:open` `\8vb:open` `\15mb:open`, `\8va:voice:open`) one that runs on to no end, shifting the notes after it on its staff up to its staff's next ottava mark; `\loco:end` the end of one from none |
 | `\fig:6/4` `\fig:#6/_` | figured bass: the figures top to bottom, `/` between, `_` an extender |
 
 **A line of words** is `PART[.STAFF][/VOICE] lyrics[N]: tokens`, one token

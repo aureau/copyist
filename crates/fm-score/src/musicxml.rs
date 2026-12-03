@@ -499,29 +499,18 @@ pub fn write_measure(
     // an ending starts where the bar before is in no ending or another,
     // and ends where the bar after is
     // (or where the file drew its bracket anew, the bar before in the same ending)
-    // (compat: the foreign reader's hints, beside what the bar says)
-    let again = |b: usize| {
-        doc.bars.get(b).is_some_and(|f| f.ending_again)
-            || p.measures
-                .get(b)
-                .and_then(|m| m.given.as_deref())
-                .is_some_and(|g| g.ending_again)
-    };
+    let again = |b: usize| doc.bars.get(b).is_some_and(|f| f.ending_again);
     let ending_starts =
         bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending || again(bi));
     let ending_ends = bar.ending.is_some()
         && (doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending) || again(bi + 1));
-    let ending_hidden = if bar.ending_hidden || mg.is_some_and(|g| g.ending_hidden) {
+    let ending_hidden = if bar.ending_hidden {
         " print-object=\"no\""
     } else {
         ""
     };
-    let ending_none = mg.is_some_and(|g| g.ending_none)
-        || bar
-            .ending_over
-            .as_ref()
-            .is_some_and(|over| !over.contains(&p.id));
-    let ending_text = (bar.ending_text.as_deref()).or(mg.and_then(|g| g.ending_text.as_deref()));
+    let ending_none = (bar.ending_over.as_ref()).is_some_and(|over| !over.contains(&p.id));
+    let ending_text = bar.ending_text.as_deref();
     let start_mark = match (&bar.ending, ending_starts && !ending_none) {
         (Some(n), true) => match ending_text {
             Some(text) => format!(
@@ -707,12 +696,6 @@ pub fn write_measure(
     }
     let voices: Vec<(VoiceKey, &Vec<Item>)> = p.voices_placed(bi).collect();
     let last_voice = voices.len().saturating_sub(1);
-    // (the barlines drawn inside the bar that a file gives as a hint, not said
-    // (`DirKind::Barline`): after the note of their staff's first voice that ends where they
-    // stand. For `foreign.rs`, which gives them so until it says them)
-    let middle_xml = middle_barline_xml;
-    let mut middle: Vec<(Q, u8, &'static str)> =
-        mg.map_or_else(Vec::new, |g| g.middle_barlines.clone());
     let mut first = true;
     let mut prev_total = Q::ZERO;
     for (vi, (vk, items)) in voices.into_iter().enumerate() {
@@ -775,6 +758,8 @@ pub fn write_measure(
                     let number = match d.kind {
                         // (a hairpin alone: the file's number, else one nothing pairs it by)
                         DirKind::Wedge(_, 0) => given_number,
+                        // (a line said alone: as a hairpin alone, a start 16 and an end 15)
+                        _ if doc.lone_marks.contains(&d.id) => Some(lone_number(&d.kind)),
                         _ => span.map(|s| given_number.unwrap_or(s.number)),
                     };
                     let drawn = doc.brackets.get(&d.id).copied();
@@ -822,12 +807,6 @@ pub fn write_measure(
                     let from = x.len();
                     write_note(x, (*n, doc), mv, staff, d, p, &drums)?;
                     pos = pos.add(ev.dur);
-                    if let Some(k) = middle
-                        .iter()
-                        .position(|m| m.0 == pos && m.1 == vk.1 && ev.grace.is_none())
-                    {
-                        x.push_str(&middle_xml(middle.remove(k).2));
-                    }
                     // (the syllables of the note it leads to the file draws on it)
                     let before =
                         |m: EventId| doc.notes[m].grace.is_some() && doc.notes[m].steal == 0;
@@ -871,10 +850,6 @@ pub fn write_measure(
             return Err(Refusal::new(Refused::Internal, said));
         }
     }
-    // (any no note ends at: at the bar's end)
-    for m in middle {
-        x.push_str(&middle_xml(m.2));
-    }
     if pi == 0 {
         for j in bar.jumps.iter().filter(|j| !jump_starts(j)) {
             x.push_str(&jump_drawn_xml(*j, jump_drawn(j)));
@@ -883,9 +858,7 @@ pub fn write_measure(
     // an ending closed with a hook where it repeats, open where it does not
     let end_mark = match (&bar.ending, ending_ends && !ending_none) {
         (Some(n), true) => {
-            let hook = (bar.ending_hook)
-                .or(mg.and_then(|g| g.ending_hook))
-                .unwrap_or(bar.right == Some("repeat-end"));
+            let hook = (bar.ending_hook).unwrap_or(bar.right == Some("repeat-end"));
             let kind = if hook { "stop" } else { "discontinue" };
             format!("<ending number=\"{n}\" type=\"{kind}\"{ending_hidden}/>")
         }
@@ -1050,10 +1023,6 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> Len) -> S
             1,
         );
     }
-    // (compat: the foreign reader's hint, until it says `Score::brackets`)
-    if let Some(b) = g.bracket {
-        bracket_xml(&mut s, b);
-    }
     if g.dynamic_as_words {
         // (`<dynamics><mf/></dynamics>` as `<other-dynamics>mf</other-dynamics>`)
         if let Some(a) = s.find("<dynamics><") {
@@ -1084,9 +1053,6 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> Len) -> S
 /// fretboard diagram and its offset, before its staff.
 fn given_harmony(mut s: String, g: &MarkGiven, dur: &dyn Fn(Q) -> Len) -> String {
     let mut more = String::new();
-    if let Some(f) = &g.frame {
-        more.push_str(&frame_xml(f));
-    }
     if let Some((q, sound)) = g.offset {
         let sound = if sound { " sound=\"yes\"" } else { "" };
         let _ = write!(more, "<offset{sound}>{}</offset>", dur(q));
@@ -1783,6 +1749,19 @@ fn mark_xml(a: &str, given: Option<&Given>) -> String {
     t
 }
 
+/// The number a span's end said alone is written with (`:open`, `:end`): 16 a start, 15 an end,
+/// apart from every span paired and from each other, so that no reader pairs it with anything.
+pub(crate) const LONE_START: u8 = 16;
+pub(crate) const LONE_END: u8 = 15;
+
+/// A mark said alone's number ([`LONE_START`], [`LONE_END`]): which end it is, its kind says.
+fn lone_number(kind: &DirKind) -> u8 {
+    match kind {
+        DirKind::DashesStop | DirKind::Octave(0) | DirKind::Wedge("stop", _) => LONE_END,
+        _ => LONE_START,
+    }
+}
+
 /// The number of the last of these spans, or 1 with none: of a note's glissandos or trill lines
 /// only one starts on it and one ends on it, and its marks carry that one's number.
 fn last_number<'a>(doc: &Score, spans: impl Iterator<Item = (SpanId, &'a Span)>) -> u8 {
@@ -1840,25 +1819,7 @@ fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) ->
         } else {
             let _ = write!(s, "<lyric number=\"{number}\">");
         }
-        // (the apostrophes the file draws curly)
-        let mut text = l.text.clone();
-        if let Some(g) = given.filter(|g| g.apostrophes.iter().any(|a| a.0 == *verse)) {
-            let mut k = 0u32;
-            text = text
-                .chars()
-                .map(|c| {
-                    if c != '\'' {
-                        return c;
-                    }
-                    k += 1;
-                    g.apostrophes
-                        .iter()
-                        .find(|a| a.0 == *verse && a.1 == k - 1)
-                        .map_or(c, |a| a.2.glyph())
-                })
-                .collect();
-        }
-        let parts: Vec<&str> = text.split('_').collect();
+        let parts: Vec<&str> = l.text.split('_').collect();
         for (i, t) in parts.iter().enumerate() {
             if i > 0 {
                 s.push_str("<elision>\u{203F}</elision>");
@@ -1875,14 +1836,7 @@ fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) ->
                     }
                 }
             }
-            let mut t = t.replace(LYRIC_UNDERSCORE, "_");
-            // (the spaces after it the file has)
-            if i + 1 == parts.len() {
-                let blanks = given.and_then(|g| g.blanks.iter().find(|x| x.0 == *verse));
-                if let Some((_, b)) = blanks {
-                    t.extend(b.iter().map(|b| b.glyph()));
-                }
-            }
+            let t = t.replace(LYRIC_UNDERSCORE, "_");
             let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
         }
         // (an empty text after it, the file's)
@@ -1986,8 +1940,8 @@ pub(crate) fn write_note(
         let sounding = written.map(|p| doc.sounding(n, p));
         let p = sounding.as_ref();
         let mut s = String::from("      <note>");
-        // (a rest not printed, `-hidden`; or given so by `foreign.rs`, until it says it)
-        if crate::fmn::parse::is_hidden(ev) || given.is_some_and(|g| g.rest_hidden) {
+        // (a rest not printed, `-hidden`)
+        if crate::fmn::parse::is_hidden(ev) {
             set_attr(&mut s, "note", "print-object", "no");
         }
         if let Some(g) = given {
@@ -2205,6 +2159,7 @@ pub(crate) fn write_note(
         }
         // notations
         let mut no = String::new();
+        let alone = doc.lone_notes.get(&n).copied().unwrap_or_default();
         if tie_stop && !stop_given.is_some_and(|g| g.tie_undrawn.1) {
             no.push_str(&tied("stop", stop_given));
         }
@@ -2220,6 +2175,9 @@ pub(crate) fn write_note(
                 Some(g) => no.push_str(&tuplet_marks_shown(ev, &g.tuplets)),
                 None => no.push_str(&tuplet_marks(ev)),
             }
+            if alone.gliss_end {
+                let _ = write!(no, "<glissando type=\"stop\" number=\"{LONE_END}\"/>");
+            }
             if der.gliss_stop {
                 let _ = write!(
                     no,
@@ -2228,10 +2186,13 @@ pub(crate) fn write_note(
                 );
             }
             if ev.gliss_start {
+                let k = match alone.gliss_open {
+                    true => LONE_START,
+                    false => last_number(doc, spans.starting_ids(n, SpanKind::Glissando)),
+                };
                 let _ = write!(
                     no,
-                    "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
-                    last_number(doc, spans.starting_ids(n, SpanKind::Glissando))
+                    "<glissando type=\"start\" number=\"{k}\" line-type=\"wavy\">gliss.</glissando>"
                 );
             }
         }
@@ -2240,6 +2201,12 @@ pub(crate) fn write_note(
             let g = doc.given_spans.get(id);
             g.map_or(0, |g| if start { g.pitch.0 } else { g.pitch.1 }) as usize == k
         };
+        // (a slur's end said alone, `):end`, and its start, `(:open`: numbered apart)
+        if k == 0 {
+            for _ in 0..alone.slur_ends {
+                let _ = write!(no, "<slur type=\"stop\" number=\"{LONE_END}\"/>");
+            }
+        }
         for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
             if on(&id, false) {
                 no.push_str(&slur("stop", sp, doc.given_spans.get(&id)));
@@ -2248,6 +2215,11 @@ pub(crate) fn write_note(
         for (id, sp) in spans.starting_ids(n, SpanKind::Slur) {
             if on(&id, true) {
                 no.push_str(&slur("start", sp, doc.given_spans.get(&id)));
+            }
+        }
+        if k == 0 {
+            for _ in 0..alone.slur_opens {
+                let _ = write!(no, "<slur type=\"start\" number=\"{LONE_START}\"/>");
             }
         }
         if k == 0 {
@@ -2282,7 +2254,9 @@ pub(crate) fn write_note(
             // a trill's wavy line: the end of one from an earlier note first, then after the
             // trill sign the start of this note's, and its end where it is this note's alone
             let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
-            let wavy_end = if ev.wavy_stop {
+            let wavy_end = if ev.wavy_stop && alone.trill_end {
+                wavy("stop", LONE_END)
+            } else if ev.wavy_stop {
                 wavy(
                     "stop",
                     last_number(doc, spans.ending_ids(n, SpanKind::TrillLine)),
@@ -2300,7 +2274,9 @@ pub(crate) fn write_note(
                 // an accidental-mark belongs to the ornament before it: the turn's go right after the turn
                 for a in orns {
                     no.push_str(&mark_xml(a, given));
-                    if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
+                    if a == "trill-mark" && ev.wavy_start && alone.trill_open {
+                        no.push_str(&wavy("start", LONE_START));
+                    } else if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
                         no.push_str(&wavy(
                             "start",
                             last_number(doc, spans.starting_ids(n, SpanKind::TrillLine)),
@@ -2584,12 +2560,13 @@ mod given_tests {
             implicit: Some(true),
             hidden: vec![(Sign::Key, None), (Sign::Time, None), (Sign::Clef, None)],
             repeat_times: Some(3),
-            ending_text: Some("1.-3.".into()),
-            ending_hidden: true,
-            ending_hook: Some(false),
             staves: vec![(1, StaffDrawn::Size(75.0))],
             ..MeasureGiven::default()
         }));
+        // (the ending's options are the bar's, said: `ending 1 "1.-3." hidden open`)
+        s.bars[0].ending_text = Some("1.-3.".into());
+        s.bars[0].ending_hidden = true;
+        s.bars[0].ending_hook = Some(false);
         let m = measure(&s, 0);
         for want in [
             "<measure number=\"1a\" implicit=\"yes\">",

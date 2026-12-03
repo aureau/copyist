@@ -27,6 +27,8 @@ pub(crate) struct Book {
     pub(crate) slurs: Slurs,
     pub(crate) wedges: Hairpins,
     pub(crate) dashes: Dashes,
+    /// The lines of dashes open by name (`--2`), per part: (from the bar, the mark).
+    pub(crate) dash_names: BTreeMap<(String, u8), (i64, MarkId)>,
     pub(crate) verse_langs: BTreeMap<(String, u32), String>,
     pub(crate) lyric_state: LyricState,
     pub(crate) glisses: BTreeMap<VoiceKey, i64>,
@@ -41,6 +43,54 @@ pub(crate) struct Book {
     /// (octaves, from the bar numbered).
     pub(crate) octaves: BTreeMap<(String, u8), (i8, i64)>,
     pub(crate) voice_octaves: BTreeMap<VoiceKey, (i8, i64)>,
+    /// The same as heard, the lines said alone in them (`\8va:open`).
+    pub(crate) octaves_heard: OttavasOpen,
+}
+
+/// The ottava lines open over each staff and over one voice alone: (octaves, from the bar).
+pub(crate) type OttavasOpen = (
+    BTreeMap<(String, u8), (i8, i64)>,
+    BTreeMap<VoiceKey, (i8, i64)>,
+);
+
+/// Bar `bi`'s ottava marks said alone (`\8va:open`, `\loco:end`) set aside, each made a mark
+/// of no line, for the checks of the lines that pair: where each was, and what it was.
+fn set_aside_lone_ottavas(doc: &mut Score, bi: usize) -> Vec<(usize, (u8, u8), usize, DirKind)> {
+    let mut aside = Vec::new();
+    if doc.lone_marks.is_empty() {
+        return aside;
+    }
+    let lone = &doc.lone_marks;
+    for (pi, p) in doc.parts.iter_mut().enumerate() {
+        let Some(m) = p.measures.get_mut(bi) else {
+            continue;
+        };
+        for (k, items) in m.voices.iter_mut() {
+            for (ii, it) in items.iter_mut().enumerate() {
+                if let Item::Dir(d) = it {
+                    let ottava = matches!(d.kind, DirKind::Octave(_) | DirKind::OctaveVoice(_));
+                    if ottava && lone.contains(&d.id) {
+                        let was = std::mem::replace(&mut d.kind, DirKind::Symbol(String::new()));
+                        aside.push((pi, *k, ii, was));
+                    }
+                }
+            }
+        }
+    }
+    aside
+}
+
+/// The marks [`set_aside_lone_ottavas`] set aside, put back.
+fn put_back(doc: &mut Score, bi: usize, aside: Vec<(usize, (u8, u8), usize, DirKind)>) {
+    for (pi, k, ii, was) in aside {
+        if let Some(Item::Dir(d)) = doc.parts[pi].measures[bi]
+            .voices
+            .get_mut(&k)
+            .and_then(|v| v.get_mut(ii))
+        {
+            d.kind = was;
+        }
+    }
 }
 
 /// Where the placing of a score's bars stands after some of them: what the next bar inherits
@@ -73,6 +123,7 @@ impl PlaceState {
             wedges: BTreeMap::new(),
             // the lines of dashes open, per voice: (above, from the bar numbered, its mark)
             dashes: BTreeMap::new(),
+            dash_names: BTreeMap::new(),
             // the language each verse of a part is in, once a lyrics line has said one
             verse_langs: BTreeMap::new(),
             // lyrics: per (part, staff, voice, verse): the note carrying the last
@@ -86,6 +137,7 @@ impl PlaceState {
             octave_staff: BTreeMap::new(),
             octaves: BTreeMap::new(),
             voice_octaves: BTreeMap::new(),
+            octaves_heard: (BTreeMap::new(), BTreeMap::new()),
         };
         Ok(PlaceState {
             carry,
@@ -181,7 +233,15 @@ pub fn place_bars(
         // no line (from here on the bar's voices are taken as placed: said and implied), and
         // the ottava lines' shifts
         lay_out(doc, bi, &time);
-        let lines = ottavas(doc, bi, &mut book.octaves, &mut book.voice_octaves, true)?;
+        // (checked with the lines said alone set aside, `\8va:open` `\loco:end`, which pair
+        // with nothing; heard with them: a line to nothing shifts what follows it on its
+        // staff up to its next ottava mark, as a reader takes a start with no stop)
+        let aside = set_aside_lone_ottavas(doc, bi);
+        let checked = ottavas(doc, bi, &mut book.octaves, &mut book.voice_octaves, true);
+        put_back(doc, bi, aside);
+        checked?;
+        let (staff, voice) = &mut book.octaves_heard;
+        let lines = ottavas(doc, bi, staff, voice, false)?;
         set_ottava(doc, bi, &lines.shifts);
         pair_bar(doc, bi, &fills, book, loose_grace_ties)?;
         place_lyrics(doc, words, bi, &mut book.lyric_state, &mut book.verse_langs)?;
@@ -208,6 +268,7 @@ fn pair_bar(
         slurs,
         wedges,
         dashes,
+        dash_names,
         glisses,
         gliss_from,
         trills,
@@ -228,10 +289,12 @@ fn pair_bar(
         let total = fills.iter().find(|f| f.voice == *vk).map(|f| f.has);
         for item in items.iter() {
             let Item::Note(n) = item else { continue };
+            let alone = doc.lone_notes.get(n).copied().unwrap_or_default();
             let ev = &mut doc.notes[*n];
             // a trill's wavy line ends (its own voice's, else one another voice of its
-            // part opened), and one starts
-            if ev.wavy_stop {
+            // part opened), and one starts (one said alone, `-trstop:end`, `-trstart:open`,
+            // pairs with nothing)
+            if ev.wavy_stop && !alone.trill_end {
                 let other = || trills.keys().find(|k| k.0 == vk.0).cloned();
                 let from = if trills.contains_key(vk) {
                     Some(vk.clone())
@@ -256,7 +319,7 @@ fn pair_bar(
                 doc.spans
                     .push(SpanKind::TrillLine, Anchor::Note(*n), Anchor::Note(*n));
             }
-            if ev.wavy_start {
+            if ev.wavy_start && !alone.trill_open {
                 if let Some((_, b)) = trills.insert(vk.clone(), (*n, number)) {
                     let line = doc.text.note(*n);
                     return Err(refuse!(
@@ -285,7 +348,7 @@ fn pair_bar(
                     }
                     landed.push(*n);
                 }
-                if ev.gliss_start {
+                if ev.gliss_start && !alone.gliss_open {
                     glisses.insert(vk.clone(), number);
                 }
             }
@@ -497,7 +560,7 @@ fn pair_bar(
     for id in open {
         doc.spans.push_open(SpanKind::Hairpin, Anchor::Mark(id));
     }
-    pair_dashes(doc, bi, dashes, &mut pairs)?;
+    pair_dashes(doc, bi, dashes, dash_names, &mut pairs)?;
     for (from, to) in pairs {
         doc.spans
             .push(SpanKind::Dashes, Anchor::Mark(from), Anchor::Mark(to));
@@ -539,6 +602,7 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
         slurs,
         wedges,
         dashes,
+        dash_names,
         glisses,
         trills,
         octaves,
@@ -624,6 +688,13 @@ pub fn finish_place(doc: &mut Score, st: PlaceState, warnings: &mut Vec<String>)
         )
         .bar(b)
         .voice(vk));
+    }
+    if let Some(((p, k), (b, _))) = dash_names.into_iter().next() {
+        return Err(refuse!(
+            Refused::Dashes(DashesRefused::NeverClosed { from_bar: b }),
+            "the line of dashes `--{k}` in {p} from bar {b} is never closed (\\--{k})"
+        )
+        .bar(b));
     }
     if let Some((vk, b)) = glisses.into_iter().next() {
         return Err(refuse!(
@@ -792,7 +863,8 @@ pub(crate) fn link_lines(
             if landed.contains(n) {
                 gliss.extend(gliss_from.remove(&vk).map(|from| (from, *n)));
             }
-            if doc.notes[*n].gliss_start {
+            let alone = doc.lone_notes.get(n).is_some_and(|l| l.gliss_open);
+            if doc.notes[*n].gliss_start && !alone {
                 gliss_from.insert(vk.clone(), *n);
             }
         }
@@ -804,6 +876,10 @@ pub(crate) fn link_lines(
         for item in items {
             let Item::Dir(d) = item else { continue };
             let id = d.id;
+            // (a line said alone pairs with nothing)
+            if doc.lone_marks.contains(&id) {
+                continue;
+            }
             let of_staff = marks.entry((vk.0.clone(), vk.1)).or_default();
             match d.kind {
                 DirKind::OctaveVoice(_) => {
@@ -1168,16 +1244,20 @@ pub(crate) fn hairpins_in(
 /// A bar's lines of dashes, in time order: each opens in its voice (one at a time there, and
 /// at most 16 at once in a part); `\--` closes its own voice's line, or where that has none
 /// open, one another voice of its staff opened. (Every bar whose lines pair a voice's line at a
-/// time, as they were taken before, pairs so too.) Their numbers, and a `\--`'s side of the
+/// time, as they were taken before, pairs so too.) A line said by a name (`--2`) is apart from
+/// those: the part's `\--2` ends it, wherever it opened and whatever else is open. One said
+/// alone (`--:open`, `\--:end`) pairs with nothing. Their numbers, and a `\--`'s side of the
 /// staff, are derived ([`number_dashes`]).
 pub(crate) fn pair_dashes(
     doc: &Score,
     bi: usize,
     dashes: &mut Dashes,
+    named: &mut BTreeMap<(String, u8), (i64, MarkId)>,
     pairs: &mut Vec<MarkPair>,
 ) -> Result<()> {
     let number = doc.bars[bi].number;
     let marks = marks_of(doc, bi, |vk, ii, d| match d.kind {
+        _ if doc.lone_marks.contains(&d.id) => None,
         DirKind::Words { dashes: true, .. } => Some((vk.clone(), ii, false)),
         DirKind::DashesStop => Some((vk.clone(), ii, true)),
         _ => None,
@@ -1188,20 +1268,55 @@ pub(crate) fn pair_dashes(
         let own = dashes.contains_key(vk).then(|| vk.clone());
         own.or_else(|| dashes.keys().find(staff).cloned())
     };
-    in_order(
+    let name_of = |vk: &VoiceKey, ii: usize| -> Option<u8> {
+        match voice_placed(&doc.parts, bi, vk).and_then(|v| v.get(ii)) {
+            Some(Item::Dir(d)) => doc.dash_names.get(&d.id).copied(),
+            _ => None,
+        }
+    };
+    let mut state = (std::mem::take(dashes), std::mem::take(named));
+    let done = in_order(
         Order::ByTime,
         marks,
-        dashes,
-        |m, dashes| m.2 && closed_by(&m.0, dashes).is_some(),
-        |(vk, ii, _), dashes| {
+        &mut state,
+        |m, (dashes, named)| {
+            m.2 && match name_of(&m.0, m.1) {
+                Some(k) => named.contains_key(&(m.0 .0.clone(), k)),
+                None => closed_by(&m.0, dashes).is_some(),
+            }
+        },
+        |(vk, ii, _), (dashes, named)| {
             let who = format!("{}.{}/{}", vk.0, vk.1, vk.2);
             let Some(Item::Dir(d)) = voice_placed(&doc.parts, bi, &vk).and_then(|v| v.get(ii))
             else {
                 return Ok(());
             };
             let id = d.id;
-            match &d.kind {
-                DirKind::Words { dashes: true, .. } => {
+            let open_here = |dashes: &Dashes, named: &BTreeMap<(String, u8), (i64, MarkId)>| {
+                dashes.keys().filter(|k| k.0 == vk.0).count()
+                    + named.keys().filter(|k| k.0 == vk.0).count()
+            };
+            match (&d.kind, doc.dash_names.get(&id).copied()) {
+                (DirKind::Words { dashes: true, .. }, Some(k)) => {
+                    if let Some(&(from, _)) = named.get(&(vk.0.clone(), k)) {
+                        let kind =
+                            Refused::Dashes(DashesRefused::OpensWhileOpen { from_bar: from });
+                        let said = refuse!(kind, "bar {number}: a line of dashes `--{k}` opens in {who} while the one of that name from bar {from} is open (close it with \\--{k})");
+                        return Err(said.bar(number).voice(vk));
+                    }
+                    if open_here(dashes, named) >= 16 {
+                        let kind = Refused::TooManyOpen {
+                            what: "lines of dashes",
+                        };
+                        let said = refuse!(
+                            kind,
+                            "bar {number}: more than 16 lines of dashes open at once"
+                        );
+                        return Err(said.bar(number).voice(vk));
+                    }
+                    named.insert((vk.0.clone(), k), (number, id));
+                }
+                (DirKind::Words { dashes: true, .. }, None) => {
                     if let Some(&(from, _)) = dashes.get(&vk) {
                         let kind =
                             Refused::Dashes(DashesRefused::OpensWhileOpen { from_bar: from });
@@ -1209,7 +1324,7 @@ pub(crate) fn pair_dashes(
                         return Err(said.bar(number).voice(vk));
                     }
                     // (the lines open in a part at once are told apart by 16 numbers)
-                    if dashes.keys().filter(|k| k.0 == vk.0).count() >= 16 {
+                    if open_here(dashes, named) >= 16 {
                         let kind = Refused::TooManyOpen {
                             what: "lines of dashes",
                         };
@@ -1221,7 +1336,19 @@ pub(crate) fn pair_dashes(
                     }
                     dashes.insert(vk.clone(), (number, id));
                 }
-                DirKind::DashesStop => {
+                (DirKind::DashesStop, Some(k)) => {
+                    let Some((_, from)) = named.remove(&(vk.0.clone(), k)) else {
+                        let kind = Refused::Dashes(DashesRefused::EndsNone);
+                        let said = refuse!(
+                            kind,
+                            "bar {number}: \\--{k} ends no line of dashes `--{k}` in {}",
+                            vk.0
+                        );
+                        return Err(said.bar(number).voice(vk));
+                    };
+                    pairs.push((from, id));
+                }
+                (DirKind::DashesStop, None) => {
                     let Some((_, from)) = closed_by(&vk, dashes).and_then(|v| dashes.remove(&v))
                     else {
                         let kind = Refused::Dashes(DashesRefused::EndsNone);
@@ -1235,7 +1362,9 @@ pub(crate) fn pair_dashes(
             }
             Ok(())
         },
-    )
+    );
+    (*dashes, *named) = state;
+    done
 }
 
 /// A tie held over the notes that follow it (`~~`): the voice it is in, its note and pitch (as it
