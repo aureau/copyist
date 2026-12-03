@@ -568,6 +568,14 @@ fn clef_of(c: &xml::Clef) -> Option<Clef> {
     })
 }
 
+/// The most beats, or the largest beat's type, a time may have (as the lenient reading has it,
+/// `xml::limits::TIME_NUMBER`): no time the compiler writes comes near, and past it the
+/// arithmetic of a bar's length overflows.
+const TIME_NUMBER: u32 = 1024;
+
+/// A time signature, or none where the compiler would not write it so (a number of beats or a
+/// beat's type of none or past [`TIME_NUMBER`] among them: the file goes to the foreign
+/// reader).
 fn time_of(t: &xml::Time) -> Option<Time> {
     if t.senza_misura {
         return Some(Time::plain(0, 0, Some("none")));
@@ -575,7 +583,8 @@ fn time_of(t: &xml::Time) -> Option<Time> {
     let [(beats, beat_type)] = t.signatures.as_slice() else {
         return None;
     };
-    let mut time = Time::plain(0, beat_type.parse().ok()?, None);
+    let bounded = |n: u32| (1..=TIME_NUMBER).contains(&n).then_some(n);
+    let mut time = Time::plain(0, bounded(beat_type.parse().ok()?)?, None);
     time.symbol = match t.symbol {
         Some("common") => Some("common"),
         Some("cut") => Some("cut"),
@@ -591,9 +600,9 @@ fn time_of(t: &xml::Time) -> Option<Time> {
             return None;
         }
         time.groups[..groups.len()].copy_from_slice(&groups);
-        time.beats = groups.iter().map(|g| *g as u32).sum();
+        time.beats = bounded(groups.iter().map(|g| *g as u32).sum())?;
     } else {
-        time.beats = beats.parse().ok()?;
+        time.beats = bounded(beats.parse().ok()?)?;
     }
     Some(time)
 }
@@ -3036,6 +3045,49 @@ P2.2: c3/2
         let body = "bar 1\nP1: fs4/8 fs4!/8 c5?/8 d5/8\nP2.1: c4/8 d4/8[ e4/8] f4/8\nP2.2: c3/2\n";
         let (read, parsed, _) = both(body);
         assert_eq!(said::dump(&read), said::dump(&parsed));
+    }
+
+    /// A time of no beats, or of more beats or a larger beat's type than any time has, is
+    /// refused by the strict reader, whatever the lenient reading lets by: the file is the
+    /// foreign reader's.
+    #[test]
+    fn a_time_past_any_times_numbers_is_refused_by_the_strict_reader() {
+        let (_, _, x) = both(
+            "bar 1
+P1: c5/2
+P2.1: c4/2
+P2.2: c3/2
+",
+        );
+        let said = "<beats>2</beats><beat-type>4</beat-type>";
+        assert!(x.contains(said), "{x}");
+        for (beats, beat_type) in [
+            ("1025", "4"),
+            ("2", "1025"),
+            ("0", "4"),
+            ("2", "0"),
+            ("+2000", "4"),
+        ] {
+            let t = xml::Time {
+                signatures: vec![(beats.to_owned(), beat_type.to_owned())],
+                ..xml::Time::default()
+            };
+            assert_eq!(time_of(&t), None, "{beats}/{beat_type}");
+            let odd = x.replace(
+                said,
+                &format!("<beats>{beats}</beats><beat-type>{beat_type}</beat-type>"),
+            );
+            assert!(read_strict(&odd).is_err(), "{beats}/{beat_type}");
+            let (score, report) = read_reporting(&odd).unwrap();
+            assert_eq!(report.reader, ReadBy::Foreign);
+            let _ = crate::sound::heard(&score);
+        }
+        let t = |beats: &str| xml::Time {
+            signatures: vec![(beats.to_owned(), "1024".to_owned())],
+            ..xml::Time::default()
+        };
+        assert_eq!(time_of(&t("1024")).map(|t| t.beats), Some(1024));
+        assert_eq!(time_of(&t("3+2")).map(|t| t.beats), Some(5));
     }
 
     #[test]
