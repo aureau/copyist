@@ -32,7 +32,7 @@
 //!   numbers, note ids, accidentals the rule would not show, placements, ...).
 
 use super::*;
-use crate::model::{Blank, Given};
+use crate::model::{Blank, BreathShape, CaesuraShape, Given};
 use crate::musicxml::{jump_xml, time_modification, trim_float, tuplet_marks};
 use crate::tables::{ARTICULATIONS, DYNAMICS, ORNAMENTS, TECHNICAL};
 use std::ops::Range;
@@ -105,6 +105,30 @@ const TIME_SIGNATURE: &str = "time signature fmn cannot write";
 const STAVES_CHANGE: &str = "staves or staff lines change inside the piece";
 const TREMOLO: &str = "tremolo fmn cannot write (unmeasured, on a grace note, 5+ strokes)";
 const FERMATA_SHAPE: &str = "fermata shape fmn has no name for";
+
+// ---- content the file gives that `.fmn` does not say yet: each closes its measure by name
+// (`close_unsaid`, `say`), its hint kept on the closed measure, so what is heard is as before ----
+
+const BREATH_SHAPE: &str = "breath mark of a shape fmn has no name for (tick, upbow, salzedo)";
+const CAESURA_SHAPE: &str = "caesura of a shape fmn has no name for (thick, short, curved, single)";
+const LYRIC_HIDDEN: &str = "syllable not printed";
+const NOTE_LOUDNESS: &str = "note's own loudness (dynamics, end-dynamics)";
+const GRACE_TIMING: &str = "grace note's timing (steal-time-following, make-time)";
+const MARKS_UNPRINTED: &str = "marks for playback only (notations not printed)";
+const TIE_UNSOUNDED: &str = "tie's end alone drawn without its sound";
+const DURATION_WRITTEN: &str = "duration written otherwise than its value";
+const NIENTE: &str = "hairpin from or to nothing (niente)";
+const SOUND_TEMPO: &str = "tempo played otherwise than printed (sound tempo)";
+const TEMPO_UNSOUNDED: &str = "tempo mark not played (another part's is)";
+const OFFSET_SOUNDED: &str = "mark's offset that moves its sound";
+const SOUNDS_UNPRINTED: &str = "sound with nothing printed (tempo, dynamics, swing)";
+const REPEAT_TIMES: &str = "repeat played other times than fmn says";
+const ENDING_LEFT_OPEN: &str = "ending left open at its end";
+const ENDING_PARTS: &str = "ending drawn otherwise in some parts";
+const BRACKET_UNSAID: &str = "line of dashes drawn as a bracket fmn has no words for";
+const FRETBOARD_UNSAID: &str = "fretboard diagram fmn has no words for";
+const HARMONIC_CHORD: &str =
+    "artificial harmonic not a chord of its stopped, touched (and sounding) notes";
 
 /// A length as a note's scale (numerator, denominator), each kept within `1..=u32::MAX`.
 fn scale_of(q: Q) -> (u32, u32) {
@@ -373,6 +397,12 @@ struct Foreign {
     scaled: Vec<Vec<Option<(Q, Q)>>>,
     /// What `.fmn` says that is said once the score is whole.
     said: Said,
+    /// The notes of artificial harmonics' chords other than the first that say their part in
+    /// it: (the chord, which of its notes).
+    harmonics: Vec<(EventId, usize)>,
+    /// The file is the compiler's (`read::COMPILER_MARK`): under a part's own time it moves
+    /// by value.
+    compiled: bool,
 }
 
 /// The most parts a file may have to be read: no score has nearly as many.
@@ -460,6 +490,8 @@ pub(super) fn read(text: &str) -> R<Score> {
         local: Vec::new(),
         scaled: Vec::new(),
         said: Said::default(),
+        harmonics: Vec::new(),
+        compiled: text.contains(super::COMPILER_MARK),
     };
     for &(pi, bi) in &missing {
         f.gap(pi, bi, PART_SHORTER);
@@ -550,6 +582,7 @@ pub(super) fn read(text: &str) -> R<Score> {
     f.link_ties();
     f.extenders();
     f.differences()?;
+    f.close_unsaid();
     let first = f.first_div.unwrap_or(1);
     source.set_divisions(first, std::mem::take(&mut f.into));
     source.set_events(std::mem::take(&mut f.ranges));
@@ -777,6 +810,12 @@ impl Foreign {
             self.by_values = values_fill(xm, own, score, self.div);
             self.by_values.then_some((own, score))
         });
+        // (backups and forwards as the compiler writes them, by value, in its own file where so
+        // read every voice fills its own bar exactly; MuseScore's, by the score's bar, never do)
+        let moves = match scaled {
+            Some((own, _)) if self.compiled && moves_by_value(xm, own, self.div) => None,
+            s => s,
+        };
         let mut t = Q::ZERO;
         // (the file's cursor: where its durations put it. A rest stretched in a bar of local
         // times moves `t` by its written value, until the next backup)
@@ -835,7 +874,7 @@ impl Foreign {
                     last = None;
                     // (in a part in a time of its own, MuseScore goes back by the score's bar:
                     // from where the voice's values have put it, in its own time)
-                    let (from, back) = match scaled {
+                    let (from, back) = match moves {
                         Some((own, score)) => {
                             (t, self.qd(*d).mul(own).mul(Q::new(score.d(), score.n())))
                         }
@@ -853,7 +892,7 @@ impl Foreign {
                     if let (Some(v), Some(s)) = (&fw.voice, fw.staff) {
                         self.forwards.push((v.clone(), s));
                     }
-                    let d = match scaled {
+                    let d = match moves {
                         Some((own, score)) => self
                             .qd(fw.duration)
                             .mul(own)
@@ -863,7 +902,7 @@ impl Foreign {
                     t = t.add(d);
                     ft = ft.add(d);
                     // (MuseScore may go forward past its own bar there: the bar is no longer)
-                    if let Some((own, _)) = scaled {
+                    if let Some((own, _)) = moves {
                         reach = max_q(reach, if own.lt(t) { own } else { t });
                         continue;
                     }
@@ -2705,6 +2744,12 @@ impl Foreign {
                 kind: Some("natural"),
                 pitch: None,
             } => arts.push("harmonic".into()),
+            // (an artificial harmonic, `-aharm`: the chord's first note the stopped one; its
+            // others say theirs, `chord_technical`, checked in `close_unsaid`)
+            Technical::Harmonic {
+                kind: Some("artificial"),
+                pitch: Some("base-pitch"),
+            } => arts.push("harmonic:artificial".into()),
             Technical::String(s) => arts.push(format!("string:{s}")),
             Technical::Fret(f) => arts.push(format!("fret:{f}")),
             _ => self.gap(pi, bi, TECHNICAL_NAME),
@@ -2746,6 +2791,15 @@ impl Foreign {
                     }
                     None => self.gap(pi, bi, "fret on some notes of a chord only"),
                 }
+            }
+            // (the note touched, then the one sounding, of an artificial harmonic)
+            Technical::Harmonic {
+                kind: Some("artificial"),
+                pitch: Some(p),
+            } if ev.articulations.iter().any(|a| a == "harmonic:artificial")
+                && [(1, "touching-pitch"), (2, "sounding-pitch")].contains(&(k, *p)) =>
+            {
+                self.harmonics.push((head, k));
             }
             _ => self.gap(pi, bi, "mark on a chord's other note"),
         }
@@ -5168,6 +5222,63 @@ impl Foreign {
         None
     }
 
+    /// Every measure that holds content the file gives as a hint and `.fmn` does not say yet,
+    /// closed by its name (`unsaid_given`, `unsaid_mark`, `unsaid_measure`).
+    fn close_unsaid(&mut self) {
+        let mut notes: BTreeMap<EventId, (usize, usize)> = BTreeMap::new();
+        let mut marks: BTreeMap<MarkId, (usize, usize)> = BTreeMap::new();
+        for (pi, p) in self.score.parts.iter().enumerate() {
+            for (bi, m) in p.measures.iter().enumerate() {
+                for it in m.voices.values().flatten() {
+                    match it {
+                        Item::Note(n) => {
+                            notes.insert(*n, (pi, bi));
+                        }
+                        Item::Dir(d) => {
+                            marks.insert(d.id, (pi, bi));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found: Vec<(usize, usize, &'static str)> = Vec::new();
+        // (an artificial harmonic is a chord of two or three notes, each saying its part)
+        for (n, &(pi, bi)) in &notes {
+            let ev = &self.score.notes[*n];
+            if !ev.articulations.iter().any(|a| a == "harmonic:artificial") {
+                continue;
+            }
+            let count = match &ev.kind {
+                Kind::Pitches(ps) => ps.len(),
+                _ => 0,
+            };
+            let each = (1..count).all(|k| self.harmonics.contains(&(*n, k)));
+            if !(2..=3).contains(&count) || !each {
+                found.push((pi, bi, HARMONIC_CHORD));
+            }
+        }
+        for (n, g) in &self.score.given {
+            if let Some(&(pi, bi)) = notes.get(n) {
+                found.extend(unsaid_given(g).into_iter().map(|w| (pi, bi, w)));
+            }
+        }
+        for (id, g) in &self.score.given_marks {
+            if let Some(&(pi, bi)) = marks.get(id) {
+                found.extend(unsaid_mark(g).into_iter().map(|w| (pi, bi, w)));
+            }
+        }
+        for (pi, p) in self.score.parts.iter().enumerate() {
+            for (bi, m) in p.measures.iter().enumerate() {
+                if let Some(g) = m.given.as_deref() {
+                    found.extend(unsaid_measure(g).into_iter().map(|w| (pi, bi, w)));
+                }
+            }
+        }
+        for (pi, bi, what) in found {
+            self.gap(pi, bi, what);
+        }
+    }
+
     /// The score derived; where deriving refuses a bar, its measures closed and its ottava
     /// lines dropped, and derived again.
     fn derive(&mut self) -> R<()> {
@@ -5379,6 +5490,47 @@ impl Foreign {
 /// not their values and each such is MuseScore's slip under a local time: a tuplet's note
 /// written at its value times the tuplet's actual notes (a duplet's 32nd at twice it, a
 /// triplet's eighth at three times). `div` is the divisions in force at its start.
+/// Whether measure `xm`, of a part in a time of its own whose bar is `own`, moves by its
+/// `<backup>`s and `<forward>`s by value, as the compiler writes them (and not by the score's
+/// bar, as MuseScore does): it has one, and so read, each voice ends its own bar exactly where
+/// the file goes back and at the measure's end, and no backup goes before the measure's start.
+/// `div` is the divisions in force at its start.
+fn moves_by_value(xm: &xml::XMeasure, own: Q, mut div: i64) -> bool {
+    let mut t = Q::ZERO;
+    let mut moved = false;
+    for it in &xm.items {
+        match &it.what {
+            What::Attributes(a) => {
+                if let Some(d) = a.divisions.filter(|d| *d > 0) {
+                    div = d;
+                }
+            }
+            What::Note(n) if !n.chord && n.grace.is_none() => {
+                let Some(d) = n.duration else {
+                    return false;
+                };
+                t = t.add(d.mul(Q::new(1, div.max(1))));
+            }
+            What::Backup(d) => {
+                if t != own {
+                    return false;
+                }
+                moved = true;
+                t = sub(t, d.mul(Q::new(1, div.max(1))));
+                if t.lt(Q::ZERO) {
+                    return false;
+                }
+            }
+            What::Forward(fw) => {
+                moved = true;
+                t = t.add(fw.duration.mul(Q::new(1, div.max(1))));
+            }
+            _ => {}
+        }
+    }
+    moved && t == own
+}
+
 /// A time `.fmn` can say whose bar the arithmetic can take: at most [`BEATS`] beats of a
 /// type of at most [`BEAT_TYPE`] (or none, senza misura).
 fn time_fit(t: &xml::Time) -> Option<Time> {
@@ -5639,6 +5791,70 @@ fn swing_given(w: &crate::musicxml::xml::Swing) -> Option<SoundGiven> {
     })))
 }
 
+/// What of a note's hint is content `.fmn` does not say yet, by the name it closes its measure
+/// with (a quarter-tone is closed as it is read).
+fn unsaid_given(g: &Given) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if g.breath.is_some_and(|b| b != BreathShape::Comma) {
+        v.push(BREATH_SHAPE);
+    }
+    if g.caesura.is_some_and(|c| c != CaesuraShape::Normal) {
+        v.push(CAESURA_SHAPE);
+    }
+    if !g.hidden_lyrics.is_empty() {
+        v.push(LYRIC_HIDDEN);
+    }
+    if g.dynamics.is_some() || g.end_dynamics.is_some() {
+        v.push(NOTE_LOUDNESS);
+    }
+    if g.grace.is_some() {
+        v.push(GRACE_TIMING);
+    }
+    if g.notations_hidden {
+        v.push(MARKS_UNPRINTED);
+    }
+    if g.lone_ties_unsounded {
+        v.push(TIE_UNSOUNDED);
+    }
+    if g.duration.is_some() {
+        v.push(DURATION_WRITTEN);
+    }
+    v
+}
+
+/// What of a mark's hint is content `.fmn` does not say yet (an offset that moves the drawing
+/// alone is drawing). A dynamic's `<sound dynamics>` is not closed: MuseScore writes one beside
+/// nearly every dynamic (it would close a quarter of the catalogue's bars), so it stays a hint
+/// until `.fmn` says it.
+fn unsaid_mark(g: &MarkGiven) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if g.niente {
+        v.push(NIENTE);
+    }
+    if g.sound_tempo.is_some() {
+        v.push(SOUND_TEMPO);
+    }
+    if g.tempo_unsounded {
+        v.push(TEMPO_UNSOUNDED);
+    }
+    if g.offset.is_some_and(|o| o.1) {
+        v.push(OFFSET_SOUNDED);
+    }
+    v
+}
+
+/// What of a measure's hint is content `.fmn` does not say yet.
+fn unsaid_measure(g: &MeasureGiven) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if !g.sounds.is_empty() {
+        v.push(SOUNDS_UNPRINTED);
+    }
+    if g.repeat_times.is_some() || g.repeat_times_unsaid {
+        v.push(REPEAT_TIMES);
+    }
+    v
+}
+
 // ---- what `.fmn` says that is said once the score is whole: its closed measures known, its
 // lines made, every part's measure of a bar read ----
 
@@ -5665,6 +5881,33 @@ fn say(score: &mut Score, said: Said) {
     say_brackets(score, said.brackets);
     say_fretboards(score, said.fretboards);
     say_endings(score, said.endings);
+}
+
+/// Part `pi`'s measure of bar `bi` closed for a gap `what`, where it is open.
+fn close_gap(score: &mut Score, pi: usize, bi: usize, what: &'static str) {
+    if score.closed(pi, bi).is_none() {
+        let why = Closed {
+            why: Why::Gap,
+            what: what.to_owned(),
+            at: None,
+        };
+        score.close(pi, bi, why);
+    }
+}
+
+/// Where each mark is: (part, bar), by its id.
+fn mark_places(score: &Score) -> BTreeMap<MarkId, (usize, usize)> {
+    let mut at = BTreeMap::new();
+    for (pi, p) in score.parts.iter().enumerate() {
+        for (bi, m) in p.measures.iter().enumerate() {
+            for it in m.voices.values().flatten() {
+                if let Item::Dir(d) = it {
+                    at.insert(d.id, (pi, bi));
+                }
+            }
+        }
+    }
+    at
 }
 
 /// A rest not printed that carries a mark: `-hidden`, first of its marks. One whose marks are
@@ -5717,9 +5960,11 @@ fn said_places(score: &Score) -> BTreeMap<EventId, (usize, usize)> {
 }
 
 /// A line of dashes drawn as a bracket: `--:solid:down` on its words and `\--:down` at its end
-/// (`Score::brackets`). One on a mark no longer a line of dashes's, or that `.fmn` does not
-/// say, stays a hint.
+/// (`Score::brackets`). One that `.fmn` does not say (no line end, or of a kind it has no
+/// word for) closes its measure, a hint; one on a mark no longer a line of dashes's stays a
+/// hint, on no measure.
 fn say_brackets(score: &mut Score, brackets: Vec<(MarkId, BracketDrawn)>) {
+    let at = mark_places(score);
     let mut dashes = std::collections::BTreeSet::new();
     for p in &score.parts {
         for m in &p.measures {
@@ -5741,24 +5986,33 @@ fn say_brackets(score: &mut Score, brackets: Vec<(MarkId, BracketDrawn)>) {
             continue;
         }
         score.given_marks.entry(id).or_default().bracket = Some(b);
+        if let Some(&(pi, bi)) = at.get(&id).filter(|_| dashes.contains(&id)) {
+            close_gap(score, pi, bi, BRACKET_UNSAID);
+        }
     }
 }
 
 /// A chord symbol's fretboard diagram: `\frame:6x5:3,2,0,0,0,3` after it (`Score::fretboards`),
-/// where `.fmn` says it (its strings in order, from the lowest); else a hint.
+/// where `.fmn` says it (its strings in order, from the lowest); else a hint, its measure
+/// closed.
 fn say_fretboards(score: &mut Score, frames: Vec<(MarkId, Fretboard)>) {
+    let at = mark_places(score);
     for (id, f) in frames {
         if crate::fmn::parse::fretboard_said(&f).is_some() {
             score.fretboards.insert(id, f);
             continue;
         }
         score.given_marks.entry(id).or_default().frame = Some(f);
+        if let Some(&(pi, bi)) = at.get(&id) {
+            close_gap(score, pi, bi, FRETBOARD_UNSAID);
+        }
     }
 }
 
 /// How an ending is drawn: said on the bar (`ending 1 "1.-3." hidden open over=V`), where every
-/// part that draws its bracket there draws it alike; what they do not draw alike, or in a bar
-/// with a measure closed, stays each part's hint.
+/// part that draws its bracket there draws it alike. What they do not draw alike, or in a bar
+/// with a measure closed, stays each part's hint, its measure closed; so does an ending left
+/// open at its end (drawn over no part).
 fn say_endings(score: &mut Score, mut drawn_as: BTreeMap<(usize, usize), EndingDrawn>) {
     let parts = score.parts.len();
     for bi in 0..score.bars.len() {
@@ -5791,6 +6045,9 @@ fn say_endings(score: &mut Score, mut drawn_as: BTreeMap<(usize, usize), EndingD
             Some(Some(ids))
         };
         let Some(over) = over else {
+            for pi in 0..parts {
+                close_gap(score, pi, bi, ENDING_LEFT_OPEN);
+            }
             continue;
         };
         // what every part drawing it draws alike
@@ -5835,6 +6092,7 @@ fn say_endings(score: &mut Score, mut drawn_as: BTreeMap<(usize, usize), EndingD
         if e == EndingDrawn::default() {
             continue;
         }
+        close_gap(score, pi, bi, ENDING_PARTS);
         let m = &mut score.parts[pi].measures[bi];
         let g = m.given.get_or_insert_with(Default::default);
         g.ending_none = e.none;
@@ -6000,6 +6258,19 @@ mod tests {
     }
 
     /// Read, every measure checked as the judge does: the score and why each measure is closed.
+    /// `x` read, its measures closed for `what` alone (content `.fmn` does not say yet), then
+    /// opened again: what the model holds of them, and how the writer writes it, still tested.
+    fn read_closed_for(x: &str, what: &str) -> Score {
+        let (mut s, c) = read_checked(x);
+        assert!(!c.is_empty() && c.iter().all(|c| c.3 == what), "{c:?}");
+        for p in &mut s.parts {
+            for m in &mut p.measures {
+                m.closed = None;
+            }
+        }
+        s
+    }
+
     fn read_checked(x: &str) -> (Score, Vec<(usize, usize, Why, String)>) {
         let mut s = read(x).expect("read");
         for pi in 0..s.parts.len() {
@@ -6153,8 +6424,7 @@ mod tests {
             "<barline location=\"left\"><ending number=\"2\" type=\"start\">2.</ending></barline>{}",
             whole('D')
         );
-        let (s, c) = read_checked(&file(&[&whole('C'), &start, &whole('E')]));
-        assert!(c.is_empty(), "{c:?}");
+        let s = read_closed_for(&file(&[&whole('C'), &start, &whole('E')]), ENDING_LEFT_OPEN);
         assert!(s.parts[0].measures[2].given.as_ref().unwrap().ending_none);
         // (opened and left open in one bar: a gap)
         let (_, c) = read_checked(&file(&[&whole('C'), &start]));
@@ -6570,8 +6840,7 @@ mod tests {
                 &bar2,
             ],
         ]);
-        let (mut s, closed) = read_checked(&x);
-        assert!(closed.is_empty(), "{closed:?}");
+        let mut s = read_closed_for(&x, DURATION_WRITTEN);
         assert!(!s.bars[1].free && !s.bars[1].short);
         assert_eq!(crate::sound::bar_length(&s, 1), Q::new(2, 1));
         let line = |s: &Score, pi: usize| -> Vec<EventId> {
@@ -6646,8 +6915,7 @@ mod tests {
         let start = "<barline location=\"left\"><ending number=\"1, 2\" type=\"start\"/></barline>";
         let end = "<barline location=\"right\"><bar-style>light-heavy</bar-style><ending number=\"1, 2\" type=\"stop\"/><repeat direction=\"backward\"/></barline>";
         let b1 = format!("{start}{}{end}", whole('C'));
-        let (mut s, c) = read_checked(&file(&[&whole('D'), &b1, &whole('E')]));
-        assert!(c.is_empty(), "{c:?}");
+        let mut s = read_closed_for(&file(&[&whole('D'), &b1, &whole('E')]), REPEAT_TIMES);
         let g = s.parts[0].measures[1].given.as_ref().expect("given");
         assert!(g.repeat_times_unsaid && g.repeat_times.is_none());
         s.parts[0].measures[1].anew = true;
@@ -6689,8 +6957,7 @@ mod tests {
         };
         let p1 = format!("{}{}", mark(120, "<sound tempo=\"120\"/>"), whole('C'));
         let p2 = format!("{}{}", mark(100, ""), whole('E'));
-        let (mut s, c) = read_checked(&file_parts(&[&[&p1], &[&p2]]));
-        assert!(c.is_empty(), "{c:?}");
+        let mut s = read_closed_for(&file_parts(&[&[&p1], &[&p2]]), TEMPO_UNSOUNDED);
         assert_eq!(
             s.given_marks.values().filter(|g| g.tempo_unsounded).count(),
             1
@@ -6794,8 +7061,7 @@ mod tests {
             &format!("<sound fine=\"yes\" dynamics=\"80\"/>{}", whole('D')),
             &format!("{}<sound dacapo=\"yes\"/>", whole('E')),
         ]);
-        let (mut s, c) = read_checked(&x);
-        assert!(c.is_empty(), "{c:?}");
+        let mut s = read_closed_for(&x, SOUNDS_UNPRINTED);
         assert_eq!(s.bars[1].jumps, vec![Jump::Fine]);
         assert_eq!(s.bars[2].jumps, vec![Jump::DaCapo("")]);
         let g = s.parts[0].measures[1].given.as_ref().expect("given");
@@ -6894,8 +7160,7 @@ mod tests {
         assert_eq!(w.matches("<tied type=\"stop\"/>").count(), 1, "{w}");
         // (its curve alone, no sound, as Finale draws one before a repeat: given)
         let x = file(&[&note('B', 4, 8, "whole", &tied("start"))]);
-        let (mut s, c) = read_checked(&x);
-        assert!(c.is_empty(), "{c:?}");
+        let mut s = read_closed_for(&x, TIE_UNSOUNDED);
         assert!(s.given[&0].lone_ties_unsounded);
         s.set_anew(0, 0);
         let w = splice::write(&s).expect("written");
@@ -7275,8 +7540,7 @@ All</rights></identification>
         let hidden =
             "<notations print-object=\"no\"><articulations><staccato/></articulations></notations>";
         let x = file(&[&note('C', 4, 8, "whole", hidden)]);
-        let (s, closed) = read_checked(&x);
-        assert!(closed.is_empty(), "{closed:?}");
+        let s = read_closed_for(&x, MARKS_UNPRINTED);
         assert!(s.notes[0].articulations.iter().any(|a| a == "staccato"));
         assert!(s.given[&0].notations_hidden);
         let back = crate::musicxml::write(&s).unwrap();
@@ -8291,6 +8555,142 @@ All</rights></identification>
     }
 
     #[test]
+    fn content_fmn_does_not_say_closes_its_measure_by_name() {
+        let arts = |a: &str| format!("<notations><articulations>{a}</articulations></notations>");
+        let cases = [
+            (
+                note('C', 4, 8, "whole", &arts("<breath-mark>tick</breath-mark>")),
+                BREATH_SHAPE,
+            ),
+            (
+                note('C', 4, 8, "whole", &arts("<caesura>curved</caesura>")),
+                CAESURA_SHAPE,
+            ),
+            (
+                whole('C').replace("<note>", "<note dynamics=\"80\">"),
+                NOTE_LOUDNESS,
+            ),
+            (
+                note('C', 4, 8, "whole", "<lyric number=\"1\" print-object=\"no\"><syllabic>single</syllabic><text>la</text></lyric>"),
+                LYRIC_HIDDEN,
+            ),
+        ];
+        for (m, what) in cases {
+            let s = read_closed_for(&file(&[&m]), what);
+            assert_eq!(s.notes.len(), 1);
+        }
+        // (the default shapes are drawn alike: hints, open)
+        let x = file(&[&note(
+            'C',
+            4,
+            8,
+            "whole",
+            &arts("<breath-mark>comma</breath-mark>"),
+        )]);
+        let (_, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn an_artificial_harmonic_is_read() {
+        for t in [
+            "part P \"Guitar\"
+time 2/4
+bar 1
+P.1: <d4 g4>/4-aharm c4
+",
+            "part P \"Guitar\"
+time 2/4
+bar 1
+P.1: <d4 g4 d6>/4-aharm c4
+",
+        ] {
+            let (a, b) = heard_both(t);
+            assert_eq!(a, b, "{t}");
+            let (s, _) = crate::fmn::parse(t).expect("compiled");
+            let x = crate::musicxml::write(&s).expect("written");
+            let (mut f, c) = read_checked(&x);
+            assert!(c.is_empty(), "{c:?}");
+            assert!(f.notes[0]
+                .articulations
+                .contains(&"harmonic:artificial".to_owned()));
+            f.set_anew(0, 0);
+            assert_eq!(splice::write(&f).unwrap(), x);
+        }
+        // (one note alone: a gap)
+        let x = file(&[&note(
+            'C',
+            4,
+            8,
+            "whole",
+            "<notations><technical><harmonic><artificial/><base-pitch/></harmonic></technical></notations>",
+        )]);
+        let (_, c) = read_checked(&x);
+        assert_eq!(c[0].3, HARMONIC_CHORD);
+    }
+
+    #[test]
+    fn a_parts_own_time_moves_by_value_where_the_compiler_wrote_it() {
+        // (the compiler writes a part's `<forward>`s and `<backup>`s under a time of its own by
+        // value; MuseScore by the score's bar)
+        let texts = [
+            // (time with nothing written at a voice's end, a bar of local times)
+            "part V \"Voice\" voice
+part P \"Piano\" piano
+time 6/8
+time V 2/4
+bar 1
+V: c5/4~ s/4
+P.1: c4/4. c4/4.
+bar 2
+V: c5/4 r/4
+P.1: c4/2.
+",
+            // (and at its start)
+            "part V \"Voice\" voice
+part P \"Piano\" piano
+time 4/4
+time P 6/8
+bar 1
+V: s/4 e3/8 e3/4 e3/4 g4/8
+P.1: c4/4~ c4/4~ c4/4~~
+bar 2
+V: e3/4 g3/8 c5/8 e4/8 g3/8~ g3/4
+P.1: c4/4 c5/4~~ c5/4
+",
+            // (two voices: a backup, under a shorter time and a longer)
+            "part V \"Voice\" voice
+part P \"Piano\" piano
+time 6/8
+time P 2/4
+bar 1
+V: c5/4. d5/4.
+P.1: c4/4 s/8 e4/8
+P.1/2: s/4 g3/4
+bar 2
+V: c5/2.
+P.1: c4/2
+",
+            "part V \"Voice\" voice
+part P \"Piano\" piano
+time 2/4
+time P 6/8
+bar 1
+V: c5/4 d5/4
+P.1: c4/4. s/4.
+P.1/2: s/8 g3/8 a3/8 s/4.
+bar 2
+V: c5/2
+P.1: c4/2.
+",
+        ];
+        for t in texts {
+            let (a, b) = heard_both(t);
+            assert_eq!(a, b, "{t}");
+        }
+    }
+
+    #[test]
     fn a_compiled_text_is_heard_as_the_strict_reader_hears_it() {
         let texts = [
             // a drum's MIDI note is its instrument's
@@ -8393,8 +8793,7 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
             &format!("{segno}{}", whole('C')),
             &format!("{}{ds}", whole('D')),
         ]);
-        let (s, closed) = read_checked(&x);
-        assert!(closed.is_empty(), "{closed:?}");
+        let s = read_closed_for(&x, SOUNDS_UNPRINTED);
         assert_eq!(s.bars[1].jumps, vec![Jump::DalSegno(" al Coda")]);
         let sounds = &s.parts[0].measures[1].given.as_ref().unwrap().sounds;
         assert_eq!(
