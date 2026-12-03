@@ -692,7 +692,7 @@ SAID_ALONE = {
     ("trill line", "start"): "-trstart:open", ("trill line", "stop"): "-trstop:end",
     ("wedge", "start"): "\\<:open or \\>:open", ("wedge", "stop"): "\\!:end",
     ("dashes", "start"): "--:open", ("dashes", "stop"): "\\--:end",
-    ("bracket", "start"): "--:open:solid:down (a bracket)", ("bracket", "stop"): "\--:end:up (a bracket)",
+    ("bracket", "start"): "--:open:solid:down (a bracket)", ("bracket", "stop"): "\\--:end:up (a bracket)",
     ("octave-shift", "start"): "\\8va:open (or \\15ma, \\8vb, \\15mb)",
     ("octave-shift", "stop"): "\\loco:end",
 }
