@@ -790,6 +790,10 @@ fn voice_line(
         let n = match item {
             Item::Dir(d) => {
                 let mut tok = dir_token(d)?;
+                // (a dynamic's loudness where it is not its own: `\mf:72`)
+                if let Some(l) = score.loudness.get(&d.id) {
+                    let _ = write!(tok, ":{l}");
+                }
                 // (a line of dashes by its name, `--2` `\--2`; a mark said alone, `--:open`
                 // `\--:end` `\8va:open` `\loco:end`)
                 if let Some(k) = dashes.get(&d.id) {
@@ -1251,6 +1255,8 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
     Ok(match &d.kind {
         DirKind::Dynamic(t) if is_dynamic(t) => format!("\\{t}"),
         // words as a dynamic (`più f`, `dolce`)
+        // (quoted where it has a `:`, which a loudness would follow: `\dyn:"a:2":72`)
+        DirKind::Dynamic(t) if t.contains(':') => format!("\\dyn:{}", quote(t)),
         DirKind::Dynamic(t) => format!("\\dyn:{}", bare_or_quoted(t)),
         DirKind::Wedge(w, k) => {
             let sign = match *w {
@@ -1311,6 +1317,7 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
         DirKind::OctaveVoice(o) => format!("\\{}:voice", octave_word(*o)),
         DirKind::Figures(fs) => format!("\\fig:{}", fs.join("/")),
         DirKind::Barline(s) => format!("\\barline:{}", crate::fmn::parse::middle_style_name(s)),
+        DirKind::Loudness(l) => format!("\\loud:{l}"),
     })
 }
 

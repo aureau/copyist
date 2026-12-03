@@ -415,6 +415,12 @@ pub(super) fn set_words(s: &mut Score, rec: &mut Record, dir: MarkId, text: Stri
     }
     sayable(&kind).map_err(|r| r.bar(number(s, loc.bar)).voice(loc.voice(s)))?;
     rec.touch(s, loc.part, loc.bar)?;
+    // (a dynamic's loudness stays with it; where it is the new dynamic's own, derived)
+    if let DirKind::Dynamic(name) = &kind {
+        if s.loudness.get(&dir).copied() == Loudness::of_dynamic(name) {
+            s.loudness.remove(&dir);
+        }
+    }
     if let Item::Dir(d) = item_mut(s, &loc)? {
         d.kind = kind;
     }

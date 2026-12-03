@@ -56,6 +56,7 @@ pub fn dump(score: &Score) -> String {
         fretboards: _,
         lone_marks: _,
         lone_notes: _,
+        loudness: _,
         dash_names: _,
         derived: _,
         derived_marks: _,
@@ -100,6 +101,9 @@ pub fn dump(score: &Score) -> String {
                             }
                             if score.lone_marks.contains(id) {
                                 let _ = writeln!(x, "  {ii} alone");
+                            }
+                            if let Some(l) = score.loudness.get(id) {
+                                let _ = writeln!(x, "  {ii} loudness {l}");
                             }
                             marks.insert(*id, at);
                         }

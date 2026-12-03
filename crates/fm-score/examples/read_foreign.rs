@@ -56,7 +56,7 @@ fn given_fields() -> Vec<Field<Given>> {
 }
 
 fn mark_fields() -> Vec<Field<MarkGiven>> {
-    fields!(MarkGiven, "mark."; side, offset, sound_dynamics, pedal, niente, sound_tempo, voice, joined,
+    fields!(MarkGiven, "mark."; side, offset, pedal, niente, sound_tempo, voice, joined,
         dynamic_as_words, tempo_unsounded, other_direction, frame, words_unwritten, bracket)
 }
 

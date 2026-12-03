@@ -270,6 +270,73 @@ pub enum DirKind {
     /// MusicXML's `<barline location="middle">` of this `<bar-style>`, written after the note
     /// before it. It divides nothing: the bar's time is the bar's.
     Barline(&'static str),
+    /// A loudness played from here on with nothing printed (`\loud:72`): MusicXML's
+    /// `<sound dynamics>` standing alone in the measure. (A printed dynamic's own loudness is
+    /// [`Score::loudness`].)
+    Loudness(Loudness),
+}
+
+/// A loudness as MusicXML's `<sound dynamics>` states it: percent of a forte's (MIDI velocity
+/// 90), a decimal held as its digits (`units` over ten to the `scale`, no trailing zero after
+/// the point), so that it compares and prints exactly as the file writes it, never by a
+/// float's rounding: `54.44` is `5444` at scale 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Loudness {
+    units: u64,
+    scale: u8,
+}
+
+impl Loudness {
+    /// A loudness as `.fmn` and MusicXML write it: digits, and a point with digits after it
+    /// (`72`, `54.44`), 18 digits at most. Anything else (a sign, an exponent, a point with no
+    /// digit on one side, blanks) is none: it cannot be said.
+    pub fn parse(s: &str) -> Option<Loudness> {
+        let (int, frac) = match s.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (s, None),
+        };
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        if !digits(int) || frac.is_some_and(|f| !digits(f)) {
+            return None;
+        }
+        let frac = frac.unwrap_or("").trim_end_matches('0');
+        let all = format!("{}{frac}", int.trim_start_matches('0'));
+        if all.len() > 18 {
+            return None;
+        }
+        Some(Loudness {
+            units: all.parse().unwrap_or(0),
+            scale: frac.len() as u8,
+        })
+    }
+
+    /// Percent of a forte's loudness.
+    pub fn percent(self) -> f64 {
+        self.units as f64 / 10f64.powi(self.scale as i32)
+    }
+
+    /// The loudness a printed dynamic is played at where none is stated beside it (the table
+    /// `LOUDNESS` of `tables.rs`: MuseScore's, its velocity over 90 in percent to two
+    /// decimals), or none for a dynamic with no loudness of its own (words: `dolce`, `più`).
+    /// A stated loudness equal to its dynamic's is not said: it is derived.
+    pub fn of_dynamic(name: &str) -> Option<Loudness> {
+        crate::tables::LOUDNESS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, v)| Loudness::parse(v))
+    }
+}
+
+impl std::fmt::Display for Loudness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.scale as usize;
+        let d = format!("{:0>w$}", self.units, w = s + 1);
+        if s == 0 {
+            f.write_str(&d)
+        } else {
+            write!(f, "{}.{}", &d[..d.len() - s], &d[d.len() - s..])
+        }
+    }
 }
 
 /// What is worked out for a mark from what the score says of it and of the marks around it
@@ -1018,6 +1085,11 @@ pub struct Score {
     /// The span ends said alone on a note, by the note ([`LoneNote`]): slurs, a trill's line,
     /// a glissando.
     pub lone_notes: BTreeMap<EventId, LoneNote>,
+    /// The loudness said of a printed dynamic, by its mark (`\mf:72`, `\dyn:"più f":100`):
+    /// one played otherwise than its dynamic's own ([`Loudness::of_dynamic`]), or one beside a
+    /// dynamic that has none. MusicXML's `<sound dynamics>` in the dynamic's direction. One
+    /// equal to its dynamic's own is never held: it is derived, and nothing is written for it.
+    pub loudness: BTreeMap<MarkId, Loudness>,
     /// The lines of dashes said by a name (`_"dim."--2` ... `\--2`), by the mark that opens or
     /// ends each: ended by the mark of its name, whatever else is open in its staff.
     pub dash_names: BTreeMap<MarkId, u8>,
@@ -1798,8 +1870,6 @@ pub struct MarkGiven {
     /// The direction's `<offset>` from where it stands, in quarters, and whether it moves the
     /// sound too (`sound="yes"`).
     pub offset: Option<(Q, bool)>,
-    /// `<sound dynamics>` beside a dynamic: its loudness in percent.
-    pub sound_dynamics: Option<f64>,
     /// A pedal drawn with a line, or its sign shown or hidden.
     pub pedal: Option<PedalDrawn>,
     /// A hairpin from or to nothing (`niente`).
@@ -1914,8 +1984,6 @@ pub enum Sign {
 pub enum SoundGiven {
     /// Quarters a minute.
     Tempo(f64),
-    /// Loudness in percent of the default.
-    Dynamics(f64),
     /// Swing: the first and second of a pair as a ratio (2:1) and the unit swung, or straight
     /// (`None`).
     Swing(Option<Swing>),

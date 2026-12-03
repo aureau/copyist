@@ -13,6 +13,19 @@
 //! - [`slurred`], [`file_voice`], [`syllables`]: which notes are under a slur (along their
 //!   file's voice, whatever staff it is on), and each note's syllables with their place in
 //!   their word.
+//! - [`loudness_marks`], [`loudness_at`]: the loudness each dynamic and each loudness alone
+//!   sets, and the loudness in force at a place.
+//!
+//! # Loudness
+//!
+//! A loudness is a percent of a forte's (MusicXML's `<sound dynamics>`, 100 being MIDI velocity
+//! 90). A printed dynamic sets the loudness said beside it (`\mf:72`, [`Score::loudness`]),
+//! else its own ([`Loudness::of_dynamic`]: `p` 54.44, `f` 106.67, ...); a dynamic with none of
+//! its own and none said (words: `\dyn:dolce`) sets nothing. A loudness alone (`\loud:72`,
+//! [`DirKind::Loudness`]) sets its own. Each holds on its staff from where it stands, in
+//! written order (bar, then time; marks at one time in their lines' order), until the next
+//! one on that staff; before the first, none is in force (the player's own default). A hairpin
+//! is not a loudness here: what it reaches is the next mark's.
 //!
 //! # Ties, and what each form sounds like
 //!
@@ -618,6 +631,86 @@ pub fn syllables(score: &Score, n: EventId) -> Vec<Sung<'_>> {
         .collect()
 }
 
+/// A mark that sets a loudness ([`loudness_marks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoudnessMark {
+    pub mark: MarkId,
+    /// The part, as an index into [`Score::parts`], and the bar, into [`Score::bars`].
+    pub part: usize,
+    pub bar: usize,
+    /// The line it is written in: (staff, voice). It holds on the staff.
+    pub voice: (u8, u8),
+    /// Where it stands in its bar.
+    pub at: Q,
+    pub loudness: Loudness,
+    /// Said in the score (`\mf:72`, `\loud:72`), not its dynamic's own.
+    pub said: bool,
+    /// The printed dynamic (`mf`, `più f`), where one is: none for a loudness alone.
+    pub dynamic: Option<String>,
+}
+
+/// Every mark that sets a loudness, by part, then bar, then time (in its lines' order at one
+/// time): each dynamic with its loudness, said or its own, and each loudness alone. A dynamic
+/// with no loudness (said or its own) is not one.
+pub fn loudness_marks(score: &Score) -> Vec<LoudnessMark> {
+    let mut out = Vec::new();
+    for (pi, part) in score.parts.iter().enumerate() {
+        let mut here = Vec::new();
+        for (bi, m) in part.measures.iter().enumerate() {
+            for (&voice, items) in &m.voices {
+                for it in items {
+                    let Item::Dir(d) = it else { continue };
+                    let said = score.loudness.get(&d.id).copied();
+                    let (loudness, dynamic) = match &d.kind {
+                        DirKind::Dynamic(name) => (
+                            said.or_else(|| Loudness::of_dynamic(name)),
+                            Some(name.clone()),
+                        ),
+                        DirKind::Loudness(l) => (Some(*l), None),
+                        _ => continue,
+                    };
+                    let Some(loudness) = loudness else { continue };
+                    here.push(LoudnessMark {
+                        mark: d.id,
+                        part: pi,
+                        bar: bi,
+                        voice,
+                        at: d.at,
+                        loudness,
+                        said: said.is_some() || dynamic.is_none(),
+                        dynamic,
+                    });
+                }
+            }
+        }
+        crate::sort_stable(&mut here, |a, b| a.bar.cmp(&b.bar).then(q_cmp(a.at, b.at)));
+        out.extend(here);
+    }
+    out
+}
+
+/// The loudness in force on staff `staff` of part `part` at time `at` of bar `bar`: that of the
+/// last mark on the staff at or before it in written order ([`loudness_marks`]; one standing
+/// there is in force there), or none where no mark comes before.
+pub fn loudness_at(score: &Score, part: usize, staff: u8, bar: usize, at: Q) -> Option<Loudness> {
+    loudness_marks(score)
+        .into_iter()
+        .filter(|m| m.part == part && m.voice.0 == staff)
+        .take_while(|m| m.bar < bar || (m.bar == bar && !at.lt(m.at)))
+        .last()
+        .map(|m| m.loudness)
+}
+
+fn q_cmp(a: Q, b: Q) -> std::cmp::Ordering {
+    if a.lt(b) {
+        std::cmp::Ordering::Less
+    } else if b.lt(a) {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
+
 /// A bar and the marks that decide where the music goes after it, as the playing order reads
 /// them (Fermata's `fm_model::Bar`, cut to these).
 #[derive(Debug, Clone, Default)]
@@ -1002,6 +1095,40 @@ mod tests {
 
     fn q(n: i64, d: i64) -> Q {
         Q::new(n, d)
+    }
+
+    /// A dynamic sets its own loudness, or the one said beside it; a loudness alone sets its
+    /// own; words as a dynamic with none set nothing; each holds from where it stands.
+    #[test]
+    fn the_loudness_in_force_is_the_last_marks() {
+        let s = score(&format!(
+            "{HEAD}bar 1\nP: \\p c4/4 \\mf:72 e4/4\n\nbar 2\nP: \\dyn:dolce c4/4 \\loud:61.11 e4/4\n\nbar 3\nP: \\dyn:\"più f\":100 c4/4 \\f e4/4\n"
+        ));
+        let marks: Vec<(usize, Q, String, bool)> = loudness_marks(&s)
+            .into_iter()
+            .map(|m| (m.bar, m.at, m.loudness.to_string(), m.said))
+            .collect();
+        let s1 = |b, at: i64, l: &str, said| (b, q(at, 1), l.to_owned(), said);
+        assert_eq!(
+            marks,
+            [
+                s1(0, 0, "54.44", false),
+                s1(0, 1, "72", true),
+                s1(1, 1, "61.11", true),
+                s1(2, 0, "100", true),
+                s1(2, 1, "106.67", false),
+            ]
+        );
+        let at = |b, t: i64| loudness_at(&s, 0, 1, b, q(t, 2)).map(|l| l.to_string());
+        assert_eq!(at(0, 0).as_deref(), Some("54.44"));
+        assert_eq!(at(0, 1).as_deref(), Some("54.44"));
+        assert_eq!(at(0, 2).as_deref(), Some("72"));
+        // (`dolce` sets nothing: the bar before's holds until the loudness alone)
+        assert_eq!(at(1, 1).as_deref(), Some("72"));
+        assert_eq!(at(1, 2).as_deref(), Some("61.11"));
+        assert_eq!(at(2, 3).as_deref(), Some("106.67"));
+        assert_eq!(loudness_at(&s, 0, 2, 2, q(0, 1)), None);
+        assert!((loudness_marks(&s)[1].loudness.percent() - 72.0).abs() < 1e-9);
     }
 
     #[test]

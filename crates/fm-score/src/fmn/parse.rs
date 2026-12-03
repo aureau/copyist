@@ -106,6 +106,34 @@ pub(crate) fn bracket_drawn(spec: &str, t: &str) -> Result<BracketDrawn> {
     Ok(b)
 }
 
+/// A mark's text (after `\`) and the loudness said after it, where it is a dynamic's with
+/// one: `mf:72`, `dyn:"più f":100`, `dyn:dolce:61.11` (a last `:` and digits, with a point and
+/// digits where it has them). Any other mark is as it was.
+pub(crate) fn dynamic_loudness<'a>(d: &'a str, t: &str) -> Result<(&'a str, Option<Loudness>)> {
+    let Some((head, v)) = d.rsplit_once(':') else {
+        return Ok((d, None));
+    };
+    let number = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let dynamic = is_dynamic(head)
+        || head
+            .strip_prefix("dyn:")
+            .is_some_and(|m| !m.is_empty() && (m.starts_with('"') == m.ends_with('"')));
+    if !number || !dynamic || head == "dyn:\"" {
+        return Ok((d, None));
+    }
+    Ok((head, Some(loudness_of(v, t)?)))
+}
+
+/// A loudness as `.fmn` says it (`72`, `54.44`), or the refusal.
+pub(crate) fn loudness_of(v: &str, t: &str) -> Result<Loudness> {
+    Loudness::parse(v).ok_or_else(|| {
+        refuse!(
+            Refused::Syntax(Syntax::Mark),
+            "{t}: a loudness is a percent of forte's, digits with a point where it has one (\\mf:72, \\p:61.11, \\loud:72)"
+        )
+    })
+}
+
 /// What follows `--` on a line of dashes' words or its end (`\--`): its name where said (`--2`,
 /// 1 to 9: the line that `\--2` ends, whatever else is open in its staff), whether it is alone
 /// (`--:open` on the words, a line to nothing; `\--:end`, an end from nothing), and how it is
@@ -1548,6 +1576,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     Ok(v.to_owned())
                 }
             };
+            // (a dynamic's loudness where it is played otherwise than its own: `\mf:72`,
+            // `\dyn:"più f":100`)
+            let (d, loud) = dynamic_loudness(d, t)?;
             // (a line of dashes' end drawn as a bracket: `\--:down`; named, `\--2`; and a mark
             // said alone, `\--:end`, `\8va:open`, `\loco:end`)
             let (mut drawn, mut name, mut alone) = (None, None, false);
@@ -1597,6 +1628,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     }
                 }
                 _ if is_dynamic(d) => DirKind::Dynamic(d.to_owned()),
+                // a loudness played with nothing printed: `\loud:72`
+                _ if d.starts_with("loud:") => {
+                    DirKind::Loudness(loudness_of(&d["loud:".len()..], t)?)
+                }
                 _ => {
                     let unknown = || {
                         refuse!(Refused::Syntax(Syntax::Mark), "unknown mark \\{d} (dynamics like \\p, \\< \\> \\!, \\clef:bass, \
@@ -1694,6 +1729,12 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             }
             if alone {
                 doc.lone_marks.insert(id);
+            }
+            // (a loudness equal to its dynamic's own is derived: not held)
+            if let (Some(l), DirKind::Dynamic(name)) = (loud, &kind) {
+                if Loudness::of_dynamic(name) != Some(l) {
+                    doc.loudness.insert(id, l);
+                }
             }
             items.push(Item::Dir(DirEv {
                 kind,

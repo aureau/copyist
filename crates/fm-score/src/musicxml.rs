@@ -764,13 +764,17 @@ pub fn write_measure(
                     };
                     let drawn = doc.brackets.get(&d.id).copied();
                     let board = doc.fretboards.get(&d.id);
+                    let loud = doc.loudness.get(&d.id).copied();
                     match doc.given_marks.get(&d.id) {
-                        None if drawn.is_none() && board.is_none() => {
+                        None if drawn.is_none() && board.is_none() && loud.is_none() => {
                             write_dir(x, d, derived, mv, staff, number)
                         }
                         None => {
                             let mut one = String::new();
                             write_dir(&mut one, d, derived, mv, staff, number);
+                            if let Some(l) = loud {
+                                loudness_xml(&mut one, l);
+                            }
                             if let Some(b) = drawn {
                                 bracket_xml(&mut one, b);
                             }
@@ -782,6 +786,9 @@ pub fn write_measure(
                         Some(g) => {
                             let mut one = String::new();
                             write_dir(&mut one, d, derived, mv, staff, number);
+                            if let Some(l) = loud {
+                                loudness_xml(&mut one, l);
+                            }
                             if let Some(b) = drawn {
                                 bracket_xml(&mut one, b);
                             }
@@ -1038,15 +1045,22 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> Len) -> S
             }
         }
     }
-    for (name, v) in [("dynamics", g.sound_dynamics), ("tempo", g.sound_tempo)] {
-        let Some(v) = v else { continue };
+    if let Some(v) = g.sound_tempo {
         if s.contains("<sound") {
-            set_attr(&mut s, "sound", name, &trim_float(v));
+            set_attr(&mut s, "sound", "tempo", &trim_float(v));
         } else if let Some(at) = s.rfind("</direction>") {
-            s.insert_str(at, &format!("<sound {name}=\"{}\"/>", trim_float(v)));
+            s.insert_str(at, &format!("<sound tempo=\"{}\"/>", trim_float(v)));
         }
     }
     s
+}
+
+/// A dynamic as [`write_dir`] wrote it (`s`) with the loudness said of it
+/// ([`Score::loudness`]): `<sound dynamics>`, last in its direction.
+fn loudness_xml(s: &mut String, l: crate::model::Loudness) {
+    if let Some(at) = s.rfind("</direction>") {
+        s.insert_str(at, &format!("<sound dynamics=\"{l}\"/>"));
+    }
 }
 
 /// A chord symbol as [`write_dir`] wrote it (`s`), drawn as the file drew it (`g`): its
@@ -1211,6 +1225,10 @@ pub(crate) fn write_dir(
                 x,
                 "      <direction placement=\"below\"><direction-type><dynamics>{mark}</dynamics></direction-type>{vo}{st}</direction>"
             );
+        }
+        // (a loudness with nothing printed: a `<sound>` of the measure's, where it stands)
+        DirKind::Loudness(l) => {
+            let _ = writeln!(x, "      <sound dynamics=\"{l}\"/>");
         }
         DirKind::Wedge(w, k) => {
             // (one alone, `\<:open` `\!:end`, numbered apart from every pair and from each

@@ -8,7 +8,7 @@
 //! | beams | for a beam group one of whose events was added, removed or changed in length |
 //! | a tuplet drawn hidden or shown | when the tuplet's members are not the same |
 //! | a mark's side, a fermata's shape, a breath mark's or caesura's | when the mark is removed |
-//! | a direction's hints (`<sound dynamics>`, its side, ...) | when the direction is removed |
+//! | a direction's hints (`<sound tempo>`, its side, ...) | when the direction is removed |
 //! | a rest's height | when the rest changed (no longer a rest, its value, its voice) |
 //! | an accidental drawn natural-sharp or natural-flat | when the pitch changed |
 //! | a hidden syllable | when the syllable is removed |
@@ -757,13 +757,13 @@ V: c5/4 d5
             id,
             MarkGiven {
                 side: Some(Side::Below),
-                sound_dynamics: Some(80.0),
+                sound_tempo: Some(80.0),
                 offset: Some((crate::Q::new(1, 2), false)),
                 ..MarkGiven::default()
             },
         );
         let anew = anew(&mut s, 0);
-        let want = "<direction placement=\"below\"><direction-type><words font-style=\"italic\">dolce</words></direction-type><offset>1</offset><voice>1</voice><sound dynamics=\"80\"/></direction>";
+        let want = "<direction placement=\"below\"><direction-type><words font-style=\"italic\">dolce</words></direction-type><offset>1</offset><voice>1</voice><sound tempo=\"80\"/></direction>";
         assert!(anew.contains(want), "{anew}");
         // (the offset's half a quarter needs two divisions: the measure states its own)
         assert!(anew.contains("<divisions>2</divisions>"), "{anew}");

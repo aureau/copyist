@@ -1164,10 +1164,10 @@ stage ends with the whole check identical to the frozen one: `SAME`, working set
 ### What is still owed after stage 2
 
 - **Content hints that still open or close bars for want of syntax:**
-  - `sound_dynamics` (a sound's per-element dynamics: 19,753 catalogue bars, 24%). It is left a
-    typed hint by exception, because closing those bars would be too many and playback reads it.
-    The user must decide.
-  - Breath and caesura shapes, sounds with nothing printed (tempo, dynamics, swing), notations not
+  - `sound_dynamics` is said now (stage 3): a dynamic's loudness equal to its own (a table,
+    MuseScore's) is derived, another is `\mf:72`, one alone `\loud:72`; `fm_score::sound`
+    answers the loudness in force. Fermata's playback is still to read it.
+  - Breath and caesura shapes, sounds with nothing printed (tempo, swing), notations not
     printed, repeat times, a note's own loudness, a tempo mark not played, a syllable not printed,
     quarter-tones, niente, grace timing, an ending left open.
 - **Not yet said or not yet read:**

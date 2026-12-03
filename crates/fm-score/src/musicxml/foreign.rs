@@ -128,7 +128,8 @@ const NIENTE: &str = "hairpin from or to nothing (niente)";
 const SOUND_TEMPO: &str = "tempo played otherwise than printed (sound tempo)";
 const TEMPO_UNSOUNDED: &str = "tempo mark not played (another part's is)";
 const OFFSET_SOUNDED: &str = "mark's offset that moves its sound";
-const SOUNDS_UNPRINTED: &str = "sound with nothing printed (tempo, dynamics, swing)";
+const SOUNDS_UNPRINTED: &str = "sound with nothing printed (tempo, swing)";
+const LOUDNESS_UNSAID: &str = "loudness fmn cannot say (sound dynamics not a plain decimal)";
 const REPEAT_TIMES: &str = "repeat played other times than fmn says";
 const ENDING_LEFT_OPEN: &str = "ending left open at its end";
 const ENDING_PARTS: &str = "ending drawn otherwise in some parts";
@@ -246,6 +247,8 @@ struct MarkSaid {
     bracket: Option<BracketDrawn>,
     /// A chord symbol's fretboard diagram.
     frame: Option<Fretboard>,
+    /// A dynamic's loudness, where it is not its own (`Score::loudness`).
+    loud: Option<Loudness>,
 }
 
 /// What the file says that `.fmn` says too and that is said only once the score is whole
@@ -1062,8 +1065,8 @@ impl Foreign {
                     if let Some(v) = s.tempo.as_ref().and_then(|v| v.parse::<f64>().ok()) {
                         f.sounds.push((t, SoundGiven::Tempo(v)));
                     }
-                    if let Some(v) = s.dynamics.as_ref().and_then(|v| v.parse::<f64>().ok()) {
-                        f.sounds.push((t, SoundGiven::Dynamics(v)));
+                    if let Some(v) = &s.dynamics {
+                        self.loudness_alone(pi, bi, v, t, 1, &mut pend);
                     }
                     if let Some(g) = s.swing.as_ref().and_then(swing_given) {
                         f.sounds.push((t, g));
@@ -1359,6 +1362,9 @@ impl Foreign {
         }
         if let Some(f) = p.said.frame {
             self.said.fretboards.push((id, f));
+        }
+        if let Some(l) = p.said.loud {
+            self.score.loudness.insert(id, l);
         }
         // a line of dashes opened while another is open on its staff goes in a line of its own
         // (`.fmn` opens one line of dashes in a voice at a time)
@@ -3006,19 +3012,14 @@ impl Foreign {
                 .all(|m| is_sign(m) || matches!(m, DirMark::Words { .. }));
         if jumps || sign_alone {
             // (what else its sound plays, with nothing printed for it: a tempo, a loudness)
-            for (v, g) in [
-                (
-                    sound.and_then(|s| s.tempo.as_ref()),
-                    SoundGiven::Tempo as fn(f64) -> _,
-                ),
-                (
-                    sound.and_then(|s| s.dynamics.as_ref()),
-                    SoundGiven::Dynamics,
-                ),
-            ] {
-                if let Some(v) = v.and_then(|v| v.parse::<f64>().ok()) {
-                    f.sounds.push((t, g(v)));
-                }
+            if let Some(v) = sound
+                .and_then(|s| s.tempo.as_ref())
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                f.sounds.push((t, SoundGiven::Tempo(v)));
+            }
+            if let Some(v) = sound.and_then(|s| s.dynamics.as_ref()) {
+                self.loudness_alone(pi, bi, v, t, staff, pend);
             }
             self.jump(pi, bi, d, t, staff, f, pend);
             return;
@@ -3096,9 +3097,7 @@ impl Foreign {
                 f.sounds.push((t, SoundGiven::Tempo(v)));
             }
         }
-        let sound_dynamics = sound
-            .and_then(|s| s.dynamics.as_ref())
-            .and_then(|v| v.parse::<f64>().ok());
+        let sound_dynamics = sound.and_then(|s| s.dynamics.as_ref());
         let mut out: Vec<(DirKind, Option<LineMark>)> = Vec::new();
         // (the dynamics written as words though they have an element: by their place in `out`)
         let mut as_words: Vec<usize> = Vec::new();
@@ -3342,15 +3341,32 @@ impl Foreign {
             }
             ti += 1;
         }
+        // (the direction's loudness: on the first of its dynamics that has a loudness of its
+        // own, which it is compared with, else on its first; with none, played alone)
+        let named = |k: &DirKind| match k {
+            DirKind::Dynamic(n) => Some(n.clone()),
+            _ => None,
+        };
+        let loud_on = out
+            .iter()
+            .position(|o| named(&o.0).is_some_and(|n| Loudness::of_dynamic(&n).is_some()))
+            .or_else(|| out.iter().position(|o| named(&o.0).is_some()));
+        let mut loud: Option<(usize, Loudness)> = None;
+        if let Some(v) = sound_dynamics {
+            match (loud_on, Loudness::parse(v)) {
+                (None, _) => self.loudness_alone(pi, bi, v, t, staff, pend),
+                (Some(_), None) => self.gap(pi, bi, LOUDNESS_UNSAID),
+                (Some(i), Some(l)) => {
+                    let own = named(&out[i].0).and_then(|n| Loudness::of_dynamic(&n));
+                    if own != Some(l) {
+                        loud = Some((i, l));
+                    }
+                }
+            }
+        }
         if out.is_empty() {
             return;
         }
-        let out_dynamics: Vec<usize> = out
-            .iter()
-            .enumerate()
-            .filter(|o| matches!(o.1 .0, DirKind::Dynamic(_)))
-            .map(|o| o.0)
-            .collect();
         for (i, (kind, line)) in out.into_iter().enumerate() {
             let mut g = given.clone();
             // (the marks after the first: in its direction)
@@ -3377,11 +3393,6 @@ impl Foreign {
             if !matches!(kind, DirKind::Pedal(_)) {
                 g.pedal = None;
             }
-            // (the direction's sound, with the first of its dynamics: the marks are written in one)
-            let first = out_dynamics.first() == Some(&i);
-            if matches!(kind, DirKind::Dynamic(_)) && first {
-                g.sound_dynamics = sound_dynamics;
-            }
             g.dynamic_as_words = as_words.contains(&i);
             if let Some((_, hidden)) = others.iter().find(|o| o.0 == i) {
                 g.other_direction = Some(*hidden);
@@ -3392,6 +3403,7 @@ impl Foreign {
             pend.push(Pending {
                 said: MarkSaid {
                     bracket,
+                    loud: loud.filter(|l| l.0 == i).map(|l| l.1),
                     ..MarkSaid::default()
                 },
                 kind,
@@ -3402,6 +3414,34 @@ impl Foreign {
                 seq,
             });
         }
+    }
+
+    /// A loudness played with nothing printed (`<sound dynamics>` alone, or beside a jump or
+    /// words): a mark of its own, `\loud:72`, at its time on its staff; one `.fmn` cannot say
+    /// closes the measure.
+    fn loudness_alone(
+        &mut self,
+        pi: usize,
+        bi: usize,
+        v: &str,
+        t: Q,
+        staff: u8,
+        pend: &mut Vec<Pending>,
+    ) {
+        let Some(l) = Loudness::parse(v) else {
+            self.gap(pi, bi, LOUDNESS_UNSAID);
+            return;
+        };
+        let seq = self.next_seq();
+        pend.push(Pending {
+            said: MarkSaid::default(),
+            kind: DirKind::Loudness(l),
+            given: MarkGiven::default(),
+            line: None,
+            at: t,
+            staff,
+            seq,
+        });
     }
 
     /// A tempo mark's words and number, and the texts after its first, or the gap it is.
@@ -6444,9 +6484,7 @@ fn unsaid_given(g: &Given) -> Vec<&'static str> {
 }
 
 /// What of a mark's hint is content `.fmn` does not say yet (an offset that moves the drawing
-/// alone is drawing). A dynamic's `<sound dynamics>` is not closed: MuseScore writes one beside
-/// nearly every dynamic (it would close a quarter of the catalogue's bars), so it stays a hint
-/// until `.fmn` says it.
+/// alone is drawing). (A dynamic's `<sound dynamics>` is said: `\mf:72`, or derived.)
 fn unsaid_mark(g: &MarkGiven) -> Vec<&'static str> {
     let mut v = Vec::new();
     if g.niente {
@@ -7678,7 +7716,8 @@ mod tests {
     }
 
     /// A measure's own `<sound>` (outside a direction) is read as a direction's: a Fine, a D.C.
-    /// it plays is the bar's jump, drawn as nothing; its loudness and tempo are kept.
+    /// it plays is the bar's jump, drawn as nothing; its tempo is kept, its loudness said
+    /// alone (`\loud:80`).
     #[test]
     fn a_measures_own_sound_plays_its_jumps_and_draws_nothing() {
         let x = file(&[
@@ -7692,7 +7731,9 @@ mod tests {
         let g = s.parts[0].measures[1].given.as_ref().expect("given");
         assert_eq!(g.jumps.len(), 1);
         assert!(g.jumps[0].undrawn);
-        assert_eq!(g.sounds, vec![(Q::ZERO, SoundGiven::Dynamics(80.0))]);
+        assert!(g.sounds.is_empty(), "{:?}", g.sounds);
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("\\loud:80"), "{text}");
         assert!(s.parts[0].measures[2].given.as_ref().unwrap().jumps[0].undrawn);
         for m in &mut s.parts[0].measures {
             m.anew = true;
@@ -8726,7 +8767,7 @@ All</rights></identification>
         let (s, closed) = read_checked(&x);
         assert!(closed.is_empty(), "{closed:?}");
         let (text, again) = printed_again(&s);
-        for said in ["\\dyn:dolce", "\\dyn:\"più f\"", "\\p", "\\dyn:sub."] {
+        for said in ["\\dyn:dolce:54.44", "\\dyn:\"più f\"", "\\p", "\\dyn:sub."] {
             assert!(text.contains(said), "{said}\n{text}");
         }
         let xml = crate::musicxml::write(&s).unwrap();
@@ -8757,13 +8798,15 @@ All</rights></identification>
         let (s, closed) = read_checked(&x);
         assert!(closed.is_empty(), "{closed:?}");
         let (text, _) = printed_again(&s);
-        assert!(text.contains("\\mf \\dyn:\" sost.\""), "{text}");
-        let sff = s
-            .given_marks
-            .values()
-            .find(|g| g.dynamic_as_words)
-            .expect("drawn as words");
-        assert_eq!(sff.sound_dynamics, Some(140.0));
+        assert!(text.contains("\\mf:140 \\dyn:\" sost.\""), "{text}");
+        assert!(s.given_marks.values().any(|g| g.dynamic_as_words));
+        assert_eq!(
+            s.loudness
+                .values()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>(),
+            ["140"]
+        );
         let xml = crate::musicxml::write(&s).unwrap();
         assert!(xml.contains("<other-dynamics>mf</other-dynamics>"), "{xml}");
         assert!(xml.contains("<sound dynamics=\"140\"/>"), "{xml}");
@@ -9741,13 +9784,19 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
         let s = read_closed_for(&x, SOUNDS_UNPRINTED);
         assert_eq!(s.bars[1].jumps, vec![Jump::DalSegno(" al Coda")]);
         let sounds = &s.parts[0].measures[1].given.as_ref().unwrap().sounds;
-        assert_eq!(
-            sounds,
-            &vec![
-                (Q::new(4, 1), SoundGiven::Tempo(90.0)),
-                (Q::new(4, 1), SoundGiven::Dynamics(70.0))
-            ]
-        );
+        assert_eq!(sounds, &vec![(Q::new(4, 1), SoundGiven::Tempo(90.0))]);
+        // (its loudness: a mark of its own, at its time)
+        let alone: Vec<String> = s.parts[0].measures[1].voices[&(1, 1)]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Dir(DirEv {
+                    kind: DirKind::Loudness(l),
+                    ..
+                }) => Some(l.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alone, ["70"]);
     }
 
     #[test]

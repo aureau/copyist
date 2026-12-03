@@ -66,6 +66,54 @@ pub(crate) const DYNAMICS: &[&str] = &[
     "ffffff", "sf", "sfz", "sfp", "fp", "fz", "rfz", "rf", "sffz", "pf", "sfpp", "sfzp", "n",
 ];
 
+/// The loudness each printed dynamic is played at where its file states none, in percent of a
+/// forte's (MusicXML's `<sound dynamics>`; [`crate::model::Loudness::of_dynamic`]). It is the
+/// table that makes the most of the catalogue's stated loudnesses derived (26,699 of its 29,169
+/// directions with one; all MuseScore's): MuseScore's MIDI velocity for the mark over 90, in
+/// percent to two decimals (`p` 49: 54.44), and where the catalogue's commonest value for a
+/// mark is another, that value (`pf` 100, `s` 106.67, `sfpp` 42.22, `ffz` and `sfmf` as the
+/// `sf` family). One table for every file: another exporter's other values (Finale's `p` 67,
+/// `f` 111) are said. A dynamic not here (words: `dolce`, `più`) has none: whatever loudness
+/// its file states beside it is said. In a direction of several dynamics (`più` and `f`,
+/// `p` and `dolce`) the file's one loudness is the first of them that is here's (MuseScore
+/// writes that mark's), and is said, if said, on it.
+pub(crate) const LOUDNESS: &[(&str, &str)] = &[
+    ("pppppp", "1.11"),
+    ("ppppp", "5.56"),
+    ("pppp", "11.11"),
+    ("ppp", "17.78"),
+    ("pp", "36.67"),
+    ("p", "54.44"),
+    ("mp", "71.11"),
+    ("mf", "88.89"),
+    ("f", "106.67"),
+    ("ff", "124.44"),
+    ("fff", "140"),
+    ("ffff", "141.11"),
+    ("fffff", "141.11"),
+    ("ffffff", "141.11"),
+    ("fp", "106.67"),
+    ("pf", "100"),
+    ("sf", "124.44"),
+    ("sfz", "124.44"),
+    ("sfp", "124.44"),
+    ("sfpp", "42.22"),
+    ("sfzp", "124.44"),
+    ("sff", "140"),
+    ("sffz", "140"),
+    ("sfff", "140"),
+    ("fz", "124.44"),
+    ("ffz", "124.44"),
+    ("rf", "124.44"),
+    ("rfz", "124.44"),
+    ("sfmf", "124.44"),
+    ("m", "106.67"),
+    ("r", "124.44"),
+    ("s", "106.67"),
+    ("z", "88.89"),
+    ("n", "0"),
+];
+
 /// A dynamic is any run of the letters dynamics are printed in.
 pub(crate) fn is_dynamic(d: &str) -> bool {
     !d.is_empty() && d.chars().all(|c| "pmfszrn".contains(c))
