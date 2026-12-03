@@ -2697,13 +2697,6 @@ pub(crate) fn code_point(s: &str) -> Option<(char, usize)> {
     Some((ch, 2 + end + 1))
 }
 
-/// A syllable's apostrophes as said: [`lyric_text`] has made the ones not escaped straight and
-/// kept an escaped one (`\’`) as drawn, so this keeps the text as it is. (Kept for the callers
-/// in `ops`, which call it after `lyric_text`; to go with them.)
-pub(crate) fn straight_apostrophes(s: &str) -> String {
-    s.to_owned()
-}
-
 /// A SMuFL glyph's name, as `\sym:` and `-sym:` take it: letters and digits.
 fn glyph_name<'a>(g: &'a str, t: &str) -> Result<&'a str> {
     if !g.is_empty() && g.chars().all(|c| c.is_ascii_alphanumeric()) {

@@ -14,9 +14,7 @@
 use super::find::*;
 use super::joins::only_tied;
 use super::{refused, Lost, Record, StaffRef};
-use crate::fmn::parse::{
-    lyric_text, parse_line, parse_target, straight_apostrophes, strip_comment, OpenBar, Words,
-};
+use crate::fmn::parse::{lyric_text, parse_line, parse_target, strip_comment, OpenBar, Words};
 use crate::model::*;
 use crate::refusal::{Edit as Refused, Refusal, Result};
 use crate::Q;
@@ -1137,7 +1135,7 @@ fn lyrics(
                     s.notes[n].lyrics.insert(
                         verse,
                         Syllable {
-                            text: straight_apostrophes(&text),
+                            text,
                             continues: cont,
                             extend,
                             lang: lang.clone(),
