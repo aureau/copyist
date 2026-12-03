@@ -1016,7 +1016,7 @@ The six questions this design asked, as the user answered them on 2026-12-01.
    Nothing is tuned on them, and a difference they show is reproduced on the working set before
    anyone looks at it.
 
-## Built so far: M0 to M7 and MR
+## Built so far: M0 to M7, MR and stage 2
 
 Branch `score-model`, 2026-12-01. Every step ended with `python tools/same/same.py GOLDEN`
 saying `SAME` and the tests green.
@@ -1038,6 +1038,44 @@ The whole check now also runs the laws: `xml_check`, `derive_check`, `print_chec
 `edit_check` (beside `same.py`, each over the same frozen texts; a kept-back set is reported by
 counts and file names only).
 
+Stage 2 (2026-12-02 and 03, on `main`, not pushed). Each branch ended with the whole check
+identical to the frozen one: `SAME`, working set 99.80% right (103 wrong of 50,673).
+
+- **Laws.** `same.py` now also runs `foreign_check`, a catalogue `facts_check` against
+  `tools/same/baseline.tsv` (the closed counts may not rise above it; R1 0, R3 0), `read_fuzz` and
+  `ops_fuzz` (short fixed-seed runs). R4 is judged per open bar, with the scores that have closed
+  measures included.
+- **Crash safety.** No input panics the reading: bounds sit in the lenient layer and in the
+  foreign reader (nesting depth 256, a `.mxl` of 256 MB, a measure of 1,024 items or 256 KB, 256
+  parts, lengths to 4,096 quarters and 1/2^24). `read_fuzz`: 330,000 mutated inputs over three
+  seeds, clean. Operations refuse and never panic (`whole()` is an invariant); `ops_fuzz`: about
+  372,000 attempts over 1,937 scores, clean. `Q` arithmetic is checked. `read_reporting` returns a
+  `ReadReport`: which reader read the file, so a compiler-marked file the strict reader refused
+  is visible.
+- **The given layer audited.** Content is said in `.fmn`; drawing and encoding choices stay
+  hints; content with no syntax yet closes its bar by name. New forms, each new syntax only and in
+  `docs/transcribing.md`: a barline inside a bar (`\barline:dotted`), a hidden rest that carries a
+  mark (`r/2-hidden-fermata`, `R-hidden-fermata`), ending options (`hidden`, `hook`, `open`,
+  `again`, `over=V,P`, a printed text), bracket lines (`--:dashed:up`), fretboard diagrams
+  (`\frame:`), curly apostrophes kept (`s\’io`), blanks and any character by code point
+  (`\u{20}`, also in metadata). One rule says a span's end alone for every kind of span: `:open`
+  after a start whose end is not written, `:end` after an end whose start is not (`(:open`,
+  `):end`, `~:end`, `-gliss:open`, `-trstart:open`, `\8va:open`, `\loco:end`, `\<:open`,
+  `\!:end`, `--:open`, `\--:end`); lines of dashes take a name (`--2`, `\--2`). A closed measure
+  prints as rests. The lift pass existed for one merge and is gone.
+- **The closed-bar figure restated.** Catalogue 1,458 files, 80,757 bars. Closed for a gap: 238
+  (0.29%) before; 959 after content hints close their bars; 977 after slur stops and uneven
+  bars close by name; 952 (1.18%) after lone span ends are said. Misread 0, unreadable 3. What
+  closes them, by the last count of reasons: a breath of a shape other than the comma 266 bars,
+  sounds with nothing printed 176, notations not printed 142, a repeat played other times 78, a
+  note's own loudness 27, a tempo mark not played 21, uneven voices 14, and the rest under ten
+  each.
+- **Part order.** A score's parts are in the `<part-list>`'s order. The `Source` keeps each part's
+  written place, so the file is written back as written. A part id that is not listed, or listed
+  twice, keeps written order; a listed part with no `<part>` is passed over.
+- **`held/0008` holds** in `foreign_check`: a compiler-written part in its own time moves by
+  value.
+
 ### Where the code differs from this design
 
 - **Notes are in an arena, not in their voices.** `Score.notes` holds every note; a voice's line
@@ -1056,12 +1094,15 @@ counts and file names only).
   Every operation keeps the two telling the same story. Removing the counters is still owed.
 - **The text's line numbers are still on the score** (`Score.text`), as the `.fmn` counterpart
   of the source layer: the writer's one refusal with a line needs them.
-- **Given hints exist (M7)**; `loses()` for hints in an edited bar is still to check against the
-  catalogue's R4 rows.
+- **Given hints exist (M7)** and are audited (stage 2): only drawing and encoding choices stay
+  hints; `loses()` for hints in an edited bar is still to check against the catalogue's R4 rows.
 - **`read` no longer refuses a file whole** for what it cannot say: the strict reader runs on the
   lenient XML layer, and a file it refuses goes to `musicxml::foreign`, which closes the measures
-  it cannot say. Parts are ordered by the `<part>` elements as written, not by the part-list
-  (a decision left to the user).
+  it cannot say. `read_reporting` says which reader read it. Parts are in the part list's order
+  and written back as written.
+- **Side tables on `Score` for said things built outside the parser**: `brackets`, `fretboards`,
+  `lone_marks`, `lone_notes`, `dash_names`. The foreign reader and the operations fill them; the
+  printer and the writer read them.
 - **A note with neither duration nor type** is a gap, heard as a quarter. **Repeat times not
   stated** are played as the endings ask. **A single-staff jump on a part other than the first**
   is a gap.
@@ -1086,20 +1127,37 @@ counts and file names only).
 - **A glissando out of a grace note** is still flagged by one rule and paired by another.
 - **The check is Python tools** over examples of `fm-transcribe` and `fm-score`.
 
-### What is still owed after M7 and MR
+### What is still owed after stage 2
 
-- **The gaps left in the catalogue** (238 bars; `facts_check.py`'s report lists them): an
-  instrument change inside the piece (24 bars), dashes with one end missing (23), a lyric on a
-  rest or a grace (21), a mark on a chord's other note (18), a tie with one end missing (18), a
-  whole bar's rest in a bar of no time (16), unisons in a chord (14), syllables reached only by
-  ties and two syllables of a verse on one note (12 each), and a tail of under ten each.
-- **The real set** (`realxml`, counts only): 12 of 17 files still show rows the side by side does
-  not explain (dynamics, slurs, tuplets, harmonies). `foreign_check` on `held/0008` fails,
-  unopened.
-- **Delete Fermata's legacy reader** (about 5,600 lines with the side by side) once the real set
-  is clean.
-- **The push and the repin**: push `score-model`; in Fermata drop the local-only `[patch]`
-  commit, pin `fm-score`, `fm-transcribe` and `fm-vector` to one `rev`, refresh the lock.
+- **Content hints that still open or close bars for want of syntax:**
+  - `sound_dynamics` (a sound's per-element dynamics: 19,753 catalogue bars, 24%). It is left a
+    typed hint by exception, because closing those bars would be too many and playback reads it.
+    The user must decide.
+  - Breath and caesura shapes, sounds with nothing printed (tempo, dynamics, swing), notations not
+    printed, repeat times, a note's own loudness, a tempo mark not played, a syllable not printed,
+    quarter-tones, niente, grace timing, an ending left open.
+- **Not yet said or not yet read:**
+  - A chord symbol of kind `other` closes its bar (10 rows in the open real files, 18 in the kept
+    ones).
+  - A slur from a grace note to another voice's grace note at the same time.
+  - A hairpin with its ends on two staves (7 bars).
+  - A word that runs into a closed measure: the syllable after it prints as "middle" (88 R4
+    rows).
+  - Drum instrument ids for a drum part written out of list order.
+- **Syntax decisions:**
+  - The tie-spelling proposal (`~:held`, `~:respelt`, `~:grace` beside `~~`, `~=`, `~g`) is not
+    implemented.
+  - `\!:alone` and the other old spellings are kept; to deprecate.
+  - `tools/validate/check.py` still calls a lone hairpin end an error.
+  - Curly apostrophes need a backslash to stay curly. An unescaped one is straightened as before,
+    so frozen texts are unchanged. Whether to re-freeze is a decision.
+- **R4 on the catalogue:** 579 files differ, 517 only where a hint draws otherwise; unprintable 0,
+  refused 0.
+- **Delete Fermata's legacy reader** (about 5,600 lines with the side by side): it stays as the
+  witness until the real set is clean.
+- **The push and the repin**: `main` is ahead of the pushed 6c882c8 and is not pushed. Push, then
+  in Fermata drop the local-only `[patch]` commit, pin `fm-score`, `fm-transcribe` and `fm-vector`
+  to one `rev`, refresh the lock.
 - **The wasm workers' name section**: stripping it takes the render worker from 6.05 MB to
   3.87 MB raw (1.58 to 1.35 MB gzipped).
 - **`fm-vector`** can move its sites from refusals' words to `Refusal`'s kinds, one at a time.
