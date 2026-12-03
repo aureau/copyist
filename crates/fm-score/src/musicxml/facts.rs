@@ -859,4 +859,34 @@ mod tests {
         };
         assert!(of_measure(x, &cx, false, None).is_err());
     }
+
+    #[test]
+    fn lengths_past_what_a_measure_holds_are_said_not_overflowed() {
+        // (lengths past 4096 quarters, or finer than 1/2^24 of one, are not carried on: the
+        // rational's i64 overflowed on what fuzzing made of such numbers)
+        let note = |d: &str| {
+            format!("<note><pitch><step>C</step><octave>4</octave></pitch><duration>{d}</duration><voice>1</voice><type>whole</type></note>")
+        };
+        let cx = FactsIn {
+            divisions: 1,
+            first: false,
+        };
+        let x = format!(
+            "<measure>{}{}</measure>",
+            note("2147483647"),
+            note("2147483647")
+        );
+        assert!(of_measure(&x, &cx, false, None).is_err());
+        let x = format!("<measure><attributes><divisions>1048575</divisions></attributes>{}<attributes><divisions>1048573</divisions></attributes>{}</measure>", note("1"), note("1"));
+        assert!(of_measure(&x, &cx, false, None).is_err());
+        // (a note of nine dots has no written value: no fact of one)
+        let x = format!(
+            "<measure>{}</measure>",
+            note("4").replace(
+                "<type>",
+                "<dot/><dot/><dot/><dot/><dot/><dot/><dot/><dot/><dot/><type>"
+            )
+        );
+        assert!(of_measure(&x, &cx, false, None).is_ok());
+    }
 }

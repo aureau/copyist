@@ -89,21 +89,24 @@ const MXL_LARGEST: u64 = 256 << 20;
 /// `.xml` or `.musicxml` outside `META-INF/`, [`decode`]d.
 #[cfg(feature = "mxl")]
 pub fn unzip_mxl(bytes: &[u8]) -> Result<String, TextError> {
+    unzip_within(bytes, MXL_LARGEST)
+}
+
+/// [`unzip_mxl`], each file unpacked to at most `largest` bytes.
+#[cfg(feature = "mxl")]
+fn unzip_within(bytes: &[u8], largest: u64) -> Result<String, TextError> {
     use std::io::{Cursor, Read};
     let zip = |e: zip::result::ZipError| TextError::Zip(e.to_string());
     let io = |e: std::io::Error| TextError::Zip(e.to_string());
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip)?;
     let mut rootfile: Option<String> = None;
-    // (each file unpacked to at most `MXL_LARGEST` bytes: a zip bomb is refused, not unpacked)
+    // (each file unpacked to at most `largest` bytes: a zip bomb is refused, not unpacked)
     let unpack = |file: &mut dyn Read| -> Result<Vec<u8>, TextError> {
         let mut buf = Vec::new();
-        file.take(MXL_LARGEST + 1)
-            .read_to_end(&mut buf)
-            .map_err(io)?;
-        if buf.len() as u64 > MXL_LARGEST {
+        file.take(largest + 1).read_to_end(&mut buf).map_err(io)?;
+        if buf.len() as u64 > largest {
             return Err(TextError::Zip(format!(
-                "a file in it unpacks to more than {} MB",
-                MXL_LARGEST >> 20
+                "a file in it unpacks to more than {largest} bytes"
             )));
         }
         Ok(buf)
@@ -409,6 +412,25 @@ mod tests {
             let none = archive(&[("readme.txt", b"no")]);
             assert_eq!(text(&none), Err(TextError::NoRootfile));
             assert!(matches!(text(b"PK\x03\x04cut"), Err(TextError::Zip(_))));
+        }
+
+        #[test]
+        fn a_file_unpacking_past_the_bound_is_refused_unpacked() {
+            // (a zip bomb: a few kilobytes that unpack to gigabytes)
+            let big = vec![b' '; 5000];
+            let bytes = archive(&[("a.xml", &big)]);
+            assert!(unzip_within(&bytes, 5000).is_ok());
+            let Err(TextError::Zip(why)) = unzip_within(&bytes, 4999) else {
+                panic!("unpacked")
+            };
+            assert!(why.contains("more than 4999 bytes"), "{why}");
+            // (the container too, and one nested too deep for the parser)
+            let deep = format!("{}{}", "<a>".repeat(1000), "</a>".repeat(1000));
+            let bytes = archive(&[("META-INF/container.xml", deep.as_bytes())]);
+            let Err(TextError::Zip(why)) = unzip_within(&bytes, 1 << 20) else {
+                panic!("parsed")
+            };
+            assert!(why.contains("nested"), "{why}");
         }
     }
 }

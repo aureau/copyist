@@ -8311,4 +8311,15 @@ V: \> \! e5/1
         );
         assert!(crate::musicxml::read::read(&x).is_err());
     }
+
+    #[test]
+    fn more_parts_than_a_score_has_are_refused() {
+        // (deriving took minutes over a small file of a few thousand empty parts)
+        let w = whole('C');
+        let one: &[&str] = &[&w];
+        let x = file_parts(&vec![one; MOST_PARTS + 1]);
+        let Err(e) = read(&x) else { panic!("read") };
+        assert!(e.what.contains("parts"), "{e}");
+        assert!(read(&file_parts(&vec![one; 3])).is_ok());
+    }
 }
