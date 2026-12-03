@@ -1016,7 +1016,7 @@ The six questions this design asked, as the user answered them on 2026-12-01.
    Nothing is tuned on them, and a difference they show is reproduced on the working set before
    anyone looks at it.
 
-## Built so far: M0 to M6
+## Built so far: M0 to M7 and MR
 
 Branch `score-model`, 2026-12-01. Every step ended with `python tools/same/same.py GOLDEN`
 saying `SAME` and the tests green.
@@ -1031,6 +1031,8 @@ saying `SAME` and the tests green.
 | M4 | `fmn::print`, `print_bar`, `print_staff`: one normal form, slurs from the spans (named only where the plain rule would pair them otherwise), words from the syllables. `print_check`: every frozen text that compiles (1,249) printed compiles to the same bytes, says the same (`said::dump`), and prints the same again. |
 | M5, round 1 | `musicxml::source` (a file cut into header, parts and measures, each measure's piece one `write_measure` output), `musicxml::xml` (every element the writer emits as typed data; anything not taken is refused with its path), `musicxml::read` (the model, spans linked from the file, then derived; where the file shows an accidental or a beam the rule would not, it was said: `!`, `?`, `[ ]`), `musicxml::splice` (`write`: an untouched measure is its bytes; `write_anew`; `check_measure`). `read_check`: R1, R2 measure by measure and `check_measure` on all 1,249, and every read score is sayable: printed as `.fmn` and compiled it is the same file. |
 | M6 | `ops`: `Score::edit()` gives a draft (`apply`, `fill`, `reaches`, `loses`, `commit`); the 26 operations of section 5, by id; `ReplaceVoices` parses a staff's lines of a bar in its context and reconciles (an exact match keeps its id and its spans). `commit` checks the fill (in words: `fill::VoiceFill`), derives from the changed bars as far as the `Carry` changes, numbers new spans without renumbering the file's, and marks for writing anew exactly the measures whose text differs; one that is its file's bytes again is un-marked. A measure whose lengths need finer divisions than its file opens stating its own and closes stating the file's again, before a trailing `<forward>`; the reader keeps a running value. `edit_check`: on every frozen text, edits made and undone (a step, a tie across a bar line, a syllable, `ReplaceVoices` of a bar as printed, one that needs finer divisions): only the listed measures differ, the file reads back to the draft, the undo gives the original bytes. |
+| M7 | `read` takes any partwise file: the strict reader first (now over the lenient XML layer, `read::whole`, one XML layer for both), then `musicxml::foreign` over `xml::read_lenient`. What `.fmn` and the model cannot say closes its measure (`Closed{why: Gap \| Misread \| Unreadable}`) with a reason naming the gap; nothing is sealed as XML. The given layer (`Given`, `MeasureGiven`, `SpanGiven`) holds what is only drawn otherwise. About thirty pieces of `.fmn` syntax were added, each new syntax only (every frozen text compiles to the same bytes) and in `docs/transcribing.md`: lone and open span ends (`~:open`, `~:end`, `\<:open`, `\>:open`, `\!:alone`, `(>`), unisons (`~=`), stated tempos and their forms (`4..=132!`, `(4=72)!`, `4=/4.!`, `4=_!`), `\dyn:"..."`, `\sym:`/`-sym:`, `\chordtext:`, text escapes, `key none` and modes, `R/1*1/4`, barline styles and fermatas, ornament accidentals, `-cue:*`, `-head:paren`, per-pitch drawing in chords, `-nonarp`, `-acc:none`, `~g`, `ser,_` extenders, `KEY:+` metadata lines. Catalogue (1,458 files, `tools/same/facts_check.py`): all read, none refused; 80,757 bars, closed for a gap 238 (0.29%; 3,360 or 4.16% after round 2), misread 2, unreadable 4; R1 0 failing, R3 0 differing, R4 982 differing all only where a hint draws otherwise. |
+| MR | `fm_score::sound` (sounding pitch, tie chains, playing order with the repeats and endings as the file asks, swing), `Source::note_trace` (each note's byte range), `program_stated`, `file_part_id`; `fm-score` built for `wasm32-unknown-unknown`. In Fermata (`score-reader`): `fm-musicxml/src/view.rs` builds Fermata's views from the model, `side_by_side.rs` compares them with the legacy reader, naming each of the legacy reader's faults it explains. Every public name now goes through the model (`parse_events`, `read_events`, `read_credits`, `only_voice`, `closed_choir`, `parse_str`, `read_bytes`, `read_path`); the legacy reader is private, kept only for the side by side. |
 
 The whole check now also runs the laws: `xml_check`, `derive_check`, `print_check`, `read_check`,
 `edit_check` (beside `same.py`, each over the same frozen texts; a kept-back set is reported by
@@ -1054,12 +1056,15 @@ counts and file names only).
   Every operation keeps the two telling the same story. Removing the counters is still owed.
 - **The text's line numbers are still on the score** (`Score.text`), as the `.fmn` counterpart
   of the source layer: the writer's one refusal with a line needs them.
-- **Given hints do not exist yet.** Round 1 reads only the compiler's own files, where nothing
-  is drawn other than the rule draws it but what `.fmn` can say (`!`, `?`, `[ ]`). `Given`,
-  `MeasureGiven`, `SpanGiven` and `loses()` for hints are M7's.
-- **A file that is not the compiler's is refused whole** by `read`, not read with its unknown
-  measures closed. `Closed`, `Score::gaps()` and every operation's refusal on a closed measure
-  are built and tested by closing a measure by hand; the reader closing one is M7's.
+- **Given hints exist (M7)**; `loses()` for hints in an edited bar is still to check against the
+  catalogue's R4 rows.
+- **`read` no longer refuses a file whole** for what it cannot say: the strict reader runs on the
+  lenient XML layer, and a file it refuses goes to `musicxml::foreign`, which closes the measures
+  it cannot say. Parts are ordered by the `<part>` elements as written, not by the part-list
+  (a decision left to the user).
+- **A note with neither duration nor type** is a gap, heard as a quarter. **Repeat times not
+  stated** are played as the endings ask. **A single-staff jump on a part other than the first**
+  is a gap.
 - **The check before a measure is first written anew compares bytes**, not facts: right for the
   compiler's dialect, where R2 holds. M7 compares facts.
 - **A measure has no `stamp`.** "Its content is again what was read" is decided by writing it
@@ -1081,17 +1086,22 @@ counts and file names only).
 - **A glissando out of a grace note** is still flagged by one rule and paired by another.
 - **The check is Python tools** over examples of `fm-transcribe` and `fm-score`.
 
-### What M7 and MR need next
+### What is still owed after M7 and MR
 
-- **M7.** `read` must stop refusing: each element on one of the four lists, an unknown one
-  closing its measure with its name (`xml::Unread` already says where), spans linked through a
-  closed measure. The given layer (stems, beams, placement, the file's voice and span numbers,
-  a note's `id`) and its rules in an edited bar. The stretched rests. `check_measure` by facts.
-  A file whose divisions change without being restated. `barfacts.py` as the judge (R3, R4),
-  corpus C frozen. The engraver's view of a closing `<attributes>`.
-- **MR.** `fm_score::sound` (sounding pitch from the written one, the part's transposition and
-  `Derived.ottava`; a tie chain's whole length from the tie spans; the playing order from the
-  frames: `readback`'s `expand.rs`), each event's byte range from `xml`'s item ranges, bytes to
-  text (`encoding`, `.mxl` behind a feature), `fm-score` built for `wasm32-unknown-unknown` with
-  only `read`. Then Fermata's two views and the side-by-side test.
+- **The gaps left in the catalogue** (238 bars; `facts_check.py`'s report lists them): an
+  instrument change inside the piece (24 bars), dashes with one end missing (23), a lyric on a
+  rest or a grace (21), a mark on a chord's other note (18), a tie with one end missing (18), a
+  whole bar's rest in a bar of no time (16), unisons in a chord (14), syllables reached only by
+  ties and two syllables of a verse on one note (12 each), and a tail of under ten each.
+- **The real set** (`realxml`, counts only): 12 of 17 files still show rows the side by side does
+  not explain (dynamics, slurs, tuplets, harmonies). `foreign_check` on `held/0008` fails,
+  unopened.
+- **Delete Fermata's legacy reader** (about 5,600 lines with the side by side) once the real set
+  is clean.
+- **The push and the repin**: push `score-model`; in Fermata drop the local-only `[patch]`
+  commit, pin `fm-score`, `fm-transcribe` and `fm-vector` to one `rev`, refresh the lock.
+- **The wasm workers' name section**: stripping it takes the render worker from 6.05 MB to
+  3.87 MB raw (1.58 to 1.35 MB gzipped).
 - **`fm-vector`** can move its sites from refusals' words to `Refusal`'s kinds, one at a time.
+- `check_measure` by facts, the engraver's view of a closing `<attributes>`, removing `.fmn`'s
+  counters beside the spans: as before.
