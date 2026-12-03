@@ -44,6 +44,8 @@ use std::ops::Range;
 type SpanAt = (When, SpanKind, Anchor, Option<Anchor>, Option<SpanGiven>);
 /// A chord's non-arpeggiate bracket ends: its part, its bar, (its note, `top` or `bottom`).
 type NonArps = (usize, usize, Vec<(usize, &'static str)>);
+/// A part's measure's barlines inside the bar: (part, bar, [(where, staff, style)]).
+type Middle = (usize, usize, Vec<(Q, u8, &'static str)>);
 /// The line a mark starts or ends: its kind, whether it starts it, its number.
 type LineMark = (Line, bool, u8);
 
@@ -199,10 +201,54 @@ struct Head {
 struct Pending {
     kind: DirKind,
     given: MarkGiven,
+    said: MarkSaid,
     line: Option<(Line, bool, u8)>,
     at: Q,
     staff: u8,
     seq: usize,
+}
+
+/// What a mark draws that `.fmn` says, kept until the score is whole ([`Said`]).
+#[derive(Debug, Clone, Default)]
+struct MarkSaid {
+    /// A line of dashes drawn as a bracket.
+    bracket: Option<BracketDrawn>,
+    /// A chord symbol's fretboard diagram.
+    frame: Option<Fretboard>,
+}
+
+/// What the file says that `.fmn` says too and that is said only once the score is whole
+/// ([`say`]): where it goes needs the score's lines, its closed measures or every part's
+/// measure of a bar.
+#[derive(Debug, Default)]
+struct Said {
+    /// Each syllable's blanks after its text: (its note, its verse, the blanks).
+    blanks: Vec<(EventId, u32, Vec<Blank>)>,
+    /// The rests not printed that carry a mark.
+    rests_hidden: Vec<EventId>,
+    /// Each line of dashes drawn as a bracket, by its mark.
+    brackets: Vec<(MarkId, BracketDrawn)>,
+    /// Each chord symbol's fretboard diagram, by its mark.
+    fretboards: Vec<(MarkId, Fretboard)>,
+    /// Each part's measure's barlines inside the bar: (part, bar, where, staff, style).
+    middle: Vec<Middle>,
+    /// How each part's measure draws its bar's ending, where it draws it otherwise than the
+    /// writer: by (part, bar).
+    endings: BTreeMap<(usize, usize), EndingDrawn>,
+}
+
+/// How a part's measure draws its bar's ending, where the writer draws it otherwise.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct EndingDrawn {
+    /// No bracket over the part, though the bar is in an ending.
+    none: bool,
+    /// Its printed text, where not the writer's.
+    text: Option<String>,
+    /// Its bracket not printed.
+    hidden: bool,
+    /// Its end closed with a hook (`Some(true)`) or left open, where the writer draws the
+    /// other.
+    hook: Option<bool>,
 }
 
 /// A numbered line's end, with the file's voice it is in.
@@ -325,6 +371,8 @@ struct Foreign {
     /// `<backup>`s and `<forward>`s, its rests and its whole bar's rests by the score's bar, its
     /// notes at their values.
     scaled: Vec<Vec<Option<(Q, Q)>>>,
+    /// What `.fmn` says that is said once the score is whole.
+    said: Said,
 }
 
 /// The most parts a file may have to be read: no score has nearly as many.
@@ -411,6 +459,7 @@ pub(super) fn read(text: &str) -> R<Score> {
         said_lengths: Vec::new(),
         local: Vec::new(),
         scaled: Vec::new(),
+        said: Said::default(),
     };
     for &(pi, bi) in &missing {
         f.gap(pi, bi, PART_SHORTER);
@@ -505,11 +554,13 @@ pub(super) fn read(text: &str) -> R<Score> {
     source.set_divisions(first, std::mem::take(&mut f.into));
     source.set_events(std::mem::take(&mut f.ranges));
     source.set_programs_stated(std::mem::take(&mut f.programs));
+    let said = std::mem::take(&mut f.said);
     let mut score = f.score;
     score.set_source(source);
     for ((pi, bi), c) in f.closed {
         score.close(pi, bi, c);
     }
+    say(&mut score, said);
     Ok(score)
 }
 
@@ -826,6 +877,7 @@ impl Foreign {
                     } else {
                         let seq = self.next_seq();
                         pend.push(Pending {
+                            said: MarkSaid::default(),
                             kind: DirKind::Figures(figs),
                             given: MarkGiven::default(),
                             line: None,
@@ -1131,6 +1183,12 @@ impl Foreign {
         if let Some(g) = Some(p.given).filter(|g| *g != MarkGiven::default()) {
             self.score.given_marks.insert(id, g);
         }
+        if let Some(b) = p.said.bracket {
+            self.said.brackets.push((id, b));
+        }
+        if let Some(f) = p.said.frame {
+            self.said.fretboards.push((id, f));
+        }
         // a line of dashes opened while another is open on its staff goes in a line of its own
         // (`.fmn` opens one line of dashes in a voice at a time)
         let open = self.dashes_open.entry((pi, staff)).or_default();
@@ -1405,6 +1463,7 @@ impl Foreign {
                 }
                 let seq = self.next_seq();
                 pend.push(Pending {
+                    said: MarkSaid::default(),
                     kind: DirKind::Key(k.fifths as i8, k.mode.clone().unwrap_or_default()),
                     given: MarkGiven::default(),
                     line: None,
@@ -1463,6 +1522,7 @@ impl Foreign {
                 }
                 let seq = self.next_seq();
                 pend.push(Pending {
+                    said: MarkSaid::default(),
                     kind: DirKind::Clef(clef),
                     given: MarkGiven::default(),
                     line: None,
@@ -2417,6 +2477,7 @@ impl Foreign {
             .iter()
             .map(|l| (None, l))
             .chain(on_graces.iter().map(|(g, l)| (Some(*g), l)));
+        let mut blanks: Vec<(u32, Vec<Blank>)> = Vec::new();
         for (on_grace, l) in lyrics {
             if pitch.is_none() || (grace && !(before && !n.chord)) {
                 self.gap(pi, bi, LYRIC_ON_REST);
@@ -2482,30 +2543,14 @@ impl Foreign {
                 .iter()
                 .map(|s| s.text.replace('_', LYRIC_UNDERSCORE))
                 .collect();
-            // (an apostrophe is `'`; one drawn curly, a given)
-            let mut k = 0u32;
-            let text: String = text
-                .join("_")
-                .chars()
-                .map(|c| {
-                    let drawn = match c {
-                        '\u{2019}' => Some(Apostrophe::Curly),
-                        '\u{02BC}' => Some(Apostrophe::Modifier),
-                        '\'' => None,
-                        _ => return c,
-                    };
-                    if let Some(a) = drawn {
-                        given.apostrophes.push((verse, k, a));
-                    }
-                    k += 1;
-                    '\''
-                })
-                .collect();
-            // (the spaces after it, which draw nothing: a given)
+            // (an apostrophe drawn curly is the text's own character, `s\’io`)
+            let text: String = text.join("_");
+            // (the spaces after it, which draw nothing: the text's own too, `la\u{A0}`, said
+            // once the score is whole, past `texts`, which closes a line break in a text)
             let kept = text.trim_end_matches(|c| Blank::of(c).is_some());
             let text = if kept.len() < text.len() && !kept.trim().is_empty() {
-                let blanks = text[kept.len()..].chars().filter_map(Blank::of).collect();
-                given.blanks.push((verse, blanks));
+                let b: Vec<Blank> = text[kept.len()..].chars().filter_map(Blank::of).collect();
+                blanks.push((verse, b));
                 kept.to_owned()
             } else {
                 text
@@ -2536,7 +2581,6 @@ impl Foreign {
         {
             given.rest_at = Some((*s, *o as i8));
         }
-        given.rest_hidden = rest_hidden;
         given.ids = vec![n.id.clone()];
         given.instruments = vec![n.instrument.clone()];
         given.naturals = vec![natural];
@@ -2555,6 +2599,12 @@ impl Foreign {
         }
         if given != Given::default() {
             self.score.given.insert(id, given);
+        }
+        for (verse, b) in blanks {
+            self.said.blanks.push((id, verse, b));
+        }
+        if rest_hidden {
+            self.said.rests_hidden.push(id);
         }
         self.files.insert(id, file);
         if let Some(kind) = nonarp {
@@ -2789,6 +2839,7 @@ impl Foreign {
                             given.tempo_unsounded = tempo_sound.is_none()
                                 && tempo.1.is_some_and(|b| b.shown && !b.mark.unplayed);
                             pend.push(Pending {
+                                said: MarkSaid::default(),
                                 kind: DirKind::Tempo(tempo.0, tempo.1),
                                 given,
                                 line: None,
@@ -2801,6 +2852,7 @@ impl Foreign {
                         for text in more {
                             let seq = self.next_seq();
                             pend.push(Pending {
+                                said: MarkSaid::default(),
                                 kind: DirKind::Words {
                                     text,
                                     above: d.placement == Some("above"),
@@ -3120,9 +3172,13 @@ impl Foreign {
                 g.other_direction = Some(*hidden);
             }
             g.words_unwritten = unworded.contains(&i);
-            g.bracket = brackets.iter().find(|b| b.0 == i).map(|b| b.1);
+            let bracket = brackets.iter().find(|b| b.0 == i).map(|b| b.1);
             let seq = self.next_seq();
             pend.push(Pending {
+                said: MarkSaid {
+                    bracket,
+                    ..MarkSaid::default()
+                },
                 kind,
                 given: g,
                 line,
@@ -3325,6 +3381,7 @@ impl Foreign {
         for text in beside {
             let seq = self.next_seq();
             pend.push(Pending {
+                said: MarkSaid::default(),
                 kind: DirKind::Words {
                     text,
                     above: d.placement == Some("above"),
@@ -3392,11 +3449,14 @@ impl Foreign {
         // (its offset from where it stands, and its fretboard diagram: as drawn)
         let given = MarkGiven {
             offset: h.offset.map(|o| (self.q(o), h.offset_sound == Some(true))),
-            frame: h.frame.clone(),
             ..MarkGiven::default()
         };
         let seq = self.next_seq();
         pend.push(Pending {
+            said: MarkSaid {
+                frame: h.frame.clone(),
+                ..MarkSaid::default()
+            },
             kind: DirKind::Harmony(sym),
             given,
             line: None,
@@ -3589,11 +3649,12 @@ impl Foreign {
                     f0.ending_stop.as_ref().map(|e| &e.0),
                 );
                 let mut g = MeasureGiven::default();
+                let mut e = EndingDrawn::default();
                 if lines != first {
                     // (an ending drawn over the first part alone)
                     let none = f.ending_start.is_none() && f.ending_stop.is_none();
                     if (lines.0, lines.1) == (first.0, first.1) && none {
-                        g.ending_none = true;
+                        e.none = true;
                     } else {
                         self.gap(pi, bi, "barline of a part other than the first part's");
                     }
@@ -3607,15 +3668,18 @@ impl Foreign {
                 g.hidden = f.hidden.clone();
                 if let Some((n, text, hidden)) = &f.ending_start {
                     if *text != format!("{n}.") {
-                        g.ending_text = Some(text.clone());
+                        e.text = Some(text.clone());
                     }
-                    g.ending_hidden |= *hidden;
+                    e.hidden |= *hidden;
                 }
                 if let Some((_, hook, hidden)) = &f.ending_stop {
                     if *hook != (frame.right == Some("repeat-end")) {
-                        g.ending_hook = Some(*hook);
+                        e.hook = Some(*hook);
                     }
-                    g.ending_hidden |= *hidden;
+                    e.hidden |= *hidden;
+                }
+                if e != EndingDrawn::default() {
+                    self.said.endings.insert((pi, bi), e);
                 }
                 if f.right == Some("repeat-end") {
                     let default = frame
@@ -3633,7 +3697,9 @@ impl Foreign {
                 g.fermata_once = f.fermata_once && frame.fermata.is_some();
                 g.fermata_unwritten = f.fermata_unwritten;
                 g.fermatas_drawn = f.fermatas_drawn.clone().filter(|_| frame.fermata.is_some());
-                g.middle_barlines = f.middle.clone();
+                if !f.middle.is_empty() {
+                    self.said.middle.push((pi, bi, f.middle.clone()));
+                }
                 g.decimal_lengths = f.decimals;
                 g.divisions_after = f.leave;
                 g.repeat_start_style = f.left_style;
@@ -3668,6 +3734,11 @@ impl Foreign {
                         (Some(_), Some(_)) => {
                             let m = &mut self.score.parts[pi].measures[bi];
                             m.given.get_or_insert_with(Default::default).ending_again = true;
+                            // (said on the bar where the first part draws it anew; the hint
+                            // stays, which `sound` reads)
+                            if pi == 0 && self.score.bars[bi].ending.is_some() {
+                                self.score.bars[bi].ending_again = true;
+                            }
                         }
                         // (a part that draws no ending here)
                         (None, None) if pi > 0 => {}
@@ -3694,8 +3765,7 @@ impl Foreign {
                     self.gap(pi, bi, ENDING_OPEN);
                     continue;
                 }
-                let m = &mut self.score.parts[pi].measures[bi];
-                m.given.get_or_insert_with(Default::default).ending_none = true;
+                self.said.endings.entry((pi, bi)).or_default().none = true;
             }
         }
         // a bar whose voices do not fill its time, where nothing else says so
@@ -5569,6 +5639,315 @@ fn swing_given(w: &crate::musicxml::xml::Swing) -> Option<SoundGiven> {
     })))
 }
 
+// ---- what `.fmn` says that is said once the score is whole: its closed measures known, its
+// lines made, every part's measure of a bar read ----
+
+/// What a barline inside the bar that `.fmn` cannot place closes its measure with.
+pub(crate) const MIDDLE_BARLINE_UNPLACED: &str = "barline inside the bar where no note ends";
+
+/// What a rest not printed whose marks `.fmn` does not say closes its measure with.
+pub(crate) const HIDDEN_REST_UNSAID: &str = "rest not printed whose marks are not said";
+
+/// `said` said in `score`, in this order (each closing a measure the next passes over):
+/// blanks, barlines inside the bar, rests not printed, brackets, fretboards, endings.
+fn say(score: &mut Score, said: Said) {
+    for (n, verse, blanks) in said.blanks {
+        if let Some(l) = score
+            .notes
+            .get_mut(n)
+            .and_then(|ev| ev.lyrics.get_mut(&verse))
+        {
+            l.text.extend(blanks.iter().map(|b| b.glyph()));
+        }
+    }
+    say_middle_barlines(score, said.middle);
+    say_hidden_rests(score, said.rests_hidden);
+    say_brackets(score, said.brackets);
+    say_fretboards(score, said.fretboards);
+    say_endings(score, said.endings);
+}
+
+/// A rest not printed that carries a mark: `-hidden`, first of its marks. One whose marks are
+/// none that `.fmn` says closes its measure.
+fn say_hidden_rests(score: &mut Score, rests: Vec<EventId>) {
+    let at = said_places(score);
+    for n in rests {
+        let Some(&(pi, bi)) = at.get(&n) else {
+            continue;
+        };
+        if score.closed(pi, bi).is_some() {
+            continue;
+        }
+        let ev = &score.notes[n];
+        let slurred = score.spans.on_note(n).iter().any(|id| {
+            score
+                .spans
+                .get(*id)
+                .is_some_and(|s| s.kind == SpanKind::Slur)
+        });
+        let rest = matches!(ev.kind, Kind::Rest | Kind::BarRest);
+        if !rest || !(crate::fmn::parse::hidden_carries(ev) || slurred) {
+            let why = Closed {
+                why: Why::Gap,
+                what: HIDDEN_REST_UNSAID.to_owned(),
+                at: Some((ev.onset, 1)),
+            };
+            score.close(pi, bi, why);
+            continue;
+        }
+        score.notes[n].articulations.insert(0, "hidden".to_owned());
+    }
+}
+
+/// Where each said note is: (part, bar), by its id.
+fn said_places(score: &Score) -> BTreeMap<EventId, (usize, usize)> {
+    let mut at = BTreeMap::new();
+    for (pi, p) in score.parts.iter().enumerate() {
+        for (bi, m) in p.measures.iter().enumerate() {
+            for items in m.voices.values() {
+                for it in items {
+                    if let Item::Note(n) = it {
+                        at.insert(*n, (pi, bi));
+                    }
+                }
+            }
+        }
+    }
+    at
+}
+
+/// A line of dashes drawn as a bracket: `--:solid:down` on its words and `\--:down` at its end
+/// (`Score::brackets`). One on a mark no longer a line of dashes's, or that `.fmn` does not
+/// say, stays a hint.
+fn say_brackets(score: &mut Score, brackets: Vec<(MarkId, BracketDrawn)>) {
+    let mut dashes = std::collections::BTreeSet::new();
+    for p in &score.parts {
+        for m in &p.measures {
+            for it in m.voices.values().flatten() {
+                if let Item::Dir(d) = it {
+                    if matches!(
+                        d.kind,
+                        DirKind::Words { dashes: true, .. } | DirKind::DashesStop
+                    ) {
+                        dashes.insert(d.id);
+                    }
+                }
+            }
+        }
+    }
+    for (id, b) in brackets {
+        if dashes.contains(&id) && crate::fmn::parse::bracket_said(&b).is_some() {
+            score.brackets.insert(id, b);
+            continue;
+        }
+        score.given_marks.entry(id).or_default().bracket = Some(b);
+    }
+}
+
+/// A chord symbol's fretboard diagram: `\frame:6x5:3,2,0,0,0,3` after it (`Score::fretboards`),
+/// where `.fmn` says it (its strings in order, from the lowest); else a hint.
+fn say_fretboards(score: &mut Score, frames: Vec<(MarkId, Fretboard)>) {
+    for (id, f) in frames {
+        if crate::fmn::parse::fretboard_said(&f).is_some() {
+            score.fretboards.insert(id, f);
+            continue;
+        }
+        score.given_marks.entry(id).or_default().frame = Some(f);
+    }
+}
+
+/// How an ending is drawn: said on the bar (`ending 1 "1.-3." hidden open over=V`), where every
+/// part that draws its bracket there draws it alike; what they do not draw alike, or in a bar
+/// with a measure closed, stays each part's hint.
+fn say_endings(score: &mut Score, mut drawn_as: BTreeMap<(usize, usize), EndingDrawn>) {
+    let parts = score.parts.len();
+    for bi in 0..score.bars.len() {
+        let Some(here) = score.bars[bi].ending.clone() else {
+            continue;
+        };
+        if (0..parts).any(|pi| score.closed(pi, bi).is_some()) {
+            continue;
+        }
+        let again = |b: usize| score.bars.get(b).is_some_and(|f| f.ending_again);
+        let starts = bi == 0 || score.bars[bi - 1].ending.as_ref() != Some(&here) || again(bi);
+        let ends = score
+            .bars
+            .get(bi + 1)
+            .is_none_or(|n| n.ending.as_ref() != Some(&here))
+            || again(bi + 1);
+        let gs: Vec<EndingDrawn> = (0..parts)
+            .map(|pi| drawn_as.get(&(pi, bi)).cloned().unwrap_or_default())
+            .collect();
+        let drawn: Vec<usize> = (0..parts).filter(|pi| !gs[*pi].none).collect();
+        let marks = starts || ends;
+        // the parts drawn over
+        let over = if !marks || drawn.len() == parts {
+            Some(None)
+        } else if drawn.is_empty() {
+            // (drawn over no part: an ending left open, the file's)
+            None
+        } else {
+            let ids = drawn.iter().map(|pi| score.parts[*pi].id.clone()).collect();
+            Some(Some(ids))
+        };
+        let Some(over) = over else {
+            continue;
+        };
+        // what every part drawing it draws alike
+        let alike = |f: &dyn Fn(&EndingDrawn) -> String| {
+            drawn.windows(2).all(|w| f(&gs[w[0]]) == f(&gs[w[1]]))
+        };
+        let text = alike(&|g| format!("{:?}", g.text));
+        let hidden = alike(&|g| format!("{:?}", g.hidden));
+        let hook = alike(&|g| format!("{:?}", g.hook));
+        let first = drawn.first().map(|pi| gs[*pi].clone()).unwrap_or_default();
+        let f = &mut score.bars[bi];
+        f.ending_over = over;
+        // (where a part draws it)
+        let drawing = !drawn.is_empty();
+        if text && starts && drawing {
+            f.ending_text = first.text.clone();
+        }
+        if hidden && marks && drawing {
+            f.ending_hidden = first.hidden;
+        }
+        if hook && ends && drawing {
+            f.ending_hook = first.hook;
+        }
+        for pi in 0..parts {
+            let Some(g) = drawn_as.get_mut(&(pi, bi)) else {
+                continue;
+            };
+            g.none = false;
+            if text {
+                g.text = None;
+            }
+            if hidden {
+                g.hidden = false;
+            }
+            if hook {
+                g.hook = None;
+            }
+        }
+    }
+    // (what is not said: each part's hint)
+    for ((pi, bi), e) in drawn_as {
+        if e == EndingDrawn::default() {
+            continue;
+        }
+        let m = &mut score.parts[pi].measures[bi];
+        let g = m.given.get_or_insert_with(Default::default);
+        g.ending_none = e.none;
+        g.ending_text = e.text;
+        g.ending_hidden = e.hidden;
+        g.ending_hook = e.hook;
+    }
+}
+
+/// A barline drawn inside the bar: a `\barline:STYLE` in the line of its staff's first voice
+/// where a note ends at it, after that note. One where no said line's note ends at it closes
+/// its measure.
+fn say_middle_barlines(score: &mut Score, mut middle: Vec<Middle>) {
+    middle.sort_by_key(|m| (m.0, m.1));
+    for (pi, bi, wanted) in middle {
+        if score.closed(pi, bi).is_some() {
+            // (its bytes are the file's)
+            let m = &mut score.parts[pi].measures[bi];
+            m.given.get_or_insert_with(Default::default).middle_barlines = wanted;
+            continue;
+        }
+        // where each goes: (the said line, the index after its note)
+        let mut places: Vec<((u8, u8), usize, &'static str)> = Vec::new();
+        let mut unplaced = None;
+        for (q, staff, style) in &wanted {
+            match middle_place(score, pi, bi, *q, *staff, &places) {
+                Some((vk, at)) => places.push((vk, at, style)),
+                None => {
+                    unplaced = Some((*q, *staff));
+                    break;
+                }
+            }
+        }
+        if let Some(at) = unplaced {
+            let why = Closed {
+                why: Why::Gap,
+                what: MIDDLE_BARLINE_UNPLACED.to_owned(),
+                at: Some(at),
+            };
+            score.close(pi, bi, why);
+            let m = &mut score.parts[pi].measures[bi];
+            m.given.get_or_insert_with(Default::default).middle_barlines = wanted;
+            continue;
+        }
+        // (each put in, the later places in a line first, so an index stays right)
+        places.sort_by_key(|p| std::cmp::Reverse((p.0, p.1)));
+        for (vk, at, style) in places {
+            let pos = line_q_at(score, pi, bi, vk, at);
+            let id = score.new_mark_id();
+            let line = score.parts[pi].measures[bi]
+                .voices
+                .get_mut(&vk)
+                .expect("found");
+            line.insert(
+                at,
+                Item::Dir(DirEv {
+                    kind: DirKind::Barline(style),
+                    at: pos,
+                    id,
+                }),
+            );
+        }
+    }
+}
+
+/// Where the writer wrote a barline inside the bar at `q` on `staff`: after the first note of
+/// the staff's lines (by voice, as placed) that ends there and is no grace note. `None` where
+/// that is no said line's, or no note ends there; one already taken is passed over.
+fn middle_place(
+    score: &Score,
+    pi: usize,
+    bi: usize,
+    q: Q,
+    staff: u8,
+    taken: &[((u8, u8), usize, &'static str)],
+) -> Option<((u8, u8), usize)> {
+    let p = &score.parts[pi];
+    for (vk, items) in p.voices_placed(bi) {
+        if vk.1 != staff {
+            continue;
+        }
+        let mut pos = Q::ZERO;
+        for (k, it) in items.iter().enumerate() {
+            let Item::Note(n) = it else {
+                continue;
+            };
+            let ev = &score.notes[*n];
+            pos = pos + ev.dur;
+            if pos == q && ev.grace.is_none() {
+                let key = (vk.1, vk.2);
+                if taken.iter().any(|t| t.0 == key && t.1 == k + 1) {
+                    continue;
+                }
+                let said = p.measures[bi].voices.contains_key(&key);
+                return said.then_some((key, k + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Where in its bar a line's item `at` stands (the notes before it).
+fn line_q_at(score: &Score, pi: usize, bi: usize, vk: (u8, u8), at: usize) -> Q {
+    let line = &score.parts[pi].measures[bi].voices[&vk];
+    line[..at]
+        .iter()
+        .filter_map(|i| match i {
+            Item::Note(n) => Some(score.notes[*n].dur),
+            Item::Dir(_) => None,
+        })
+        .fold(Q::ZERO, |a, d| a + d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5695,14 +6074,16 @@ mod tests {
     }
 
     #[test]
-    fn a_curly_apostrophe_in_a_syllable_is_a_straight_one_drawn_curly() {
+    fn a_curly_apostrophe_in_a_syllable_is_said_in_its_text() {
         let ly =
             "<lyric number=\"1\"><syllabic>single</syllabic><text>e\u{2019}er o'er</text></lyric>";
         let x = file(&[&note('C', 4, 8, "whole", ly)]);
         let (s, c) = read_checked(&x);
         assert!(c.is_empty(), "{c:?}");
-        assert_eq!(s.notes[0].lyrics[&1].text, "e'er o'er");
-        assert_eq!(s.given[&0].apostrophes, vec![(1, 0, Apostrophe::Curly)]);
+        assert_eq!(s.notes[0].lyrics[&1].text, "e\u{2019}er o'er");
+        assert!(!s.given.contains_key(&0), "{:?}", s.given);
+        let (text, again) = printed_again(&s);
+        assert_eq!(again.notes[0].lyrics[&1].text, "e\u{2019}er o'er", "{text}");
     }
 
     #[test]
@@ -6667,22 +7048,19 @@ mod tests {
     }
 
     #[test]
-    fn a_syllable_ending_in_a_space_keeps_the_space_as_given() {
+    fn a_syllable_ending_in_a_space_keeps_the_space_in_its_text() {
         let lyric = "<lyric number=\"1\"><syllabic>single</syllabic><text>la\u{a0} </text></lyric>";
         let x = file(&[&note('C', 4, 8, "whole", lyric)]);
         let (s, closed) = read_checked(&x);
         assert!(closed.is_empty(), "{closed:?}");
-        assert_eq!(s.notes[0].lyrics[&1].text, "la");
-        assert_eq!(
-            s.given[&0].blanks,
-            vec![(1, vec![Blank::NoBreak, Blank::Space])]
-        );
+        assert_eq!(s.notes[0].lyrics[&1].text, "la\u{a0} ");
+        assert!(!s.given.contains_key(&0), "{:?}", s.given);
         let back = crate::musicxml::write(&s).unwrap();
         assert!(back.contains("<text>la\u{a0} </text>"), "{back}");
     }
 
     #[test]
-    fn a_syllable_ending_in_a_line_break_keeps_it_as_given() {
+    fn a_syllable_ending_in_a_line_break_keeps_it_in_its_text() {
         let lyric = |t: &str| {
             format!("<lyric number=\"1\"><syllabic>single</syllabic><text>{t}</text></lyric>")
         };
@@ -6698,14 +7076,14 @@ mod tests {
         )]);
         let (mut s, closed) = read_checked(&x);
         assert!(closed.is_empty(), "{closed:?}");
-        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer");
-        assert_eq!(s.given[&0].blanks, vec![(1, vec![Blank::LineBreak])]);
+        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer\n");
+        assert!(!s.given.contains_key(&0), "{:?}", s.given);
         s.set_anew(0, 0);
         assert!(splice::write(&s).unwrap().contains(
             "<text>Schmer
 </text>"
         ));
-        // (a line break, then an empty text: Finale's; both given)
+        // (a line break, then an empty text: Finale's; the break said, the empty text given)
         let x = file(&[&note(
             'C',
             4,
@@ -6715,7 +7093,7 @@ mod tests {
         )]);
         let (mut s, closed) = read_checked(&x);
         assert!(closed.is_empty(), "{closed:?}");
-        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer");
+        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer\n");
         assert_eq!(s.given[&0].empty_texts, vec![1]);
         s.set_anew(0, 0);
         assert!(splice::write(&s)
@@ -6778,14 +7156,15 @@ All</rights></identification>
     }
 
     #[test]
-    fn a_barline_inside_the_bar_is_drawn_there_as_given() {
+    fn a_barline_inside_the_bar_is_said_after_the_note_ending_there() {
         let mid = "<barline location=\"middle\"><bar-style>dotted</bar-style></barline>";
         let half = |s: char| note(s, 4, 4, "half", "");
         let x = file(&[&format!("{}{mid}{}", half('C'), half('D'))]);
         let (mut s, closed) = read_checked(&x);
         assert!(closed.is_empty(), "{closed:?}");
-        let g = s.parts[0].measures[0].given.clone().unwrap();
-        assert_eq!(g.middle_barlines, vec![(Q::new(2, 1), 1, "dotted")]);
+        assert!(s.parts[0].measures[0].given.is_none());
+        let (text, _) = printed_again(&s);
+        assert!(text.contains(r"c4/2 \barline:dotted d4"), "{text}");
         s.set_anew(0, 0);
         let anew = splice::write(&s).unwrap();
         let at = anew.find(mid).expect("written");
@@ -7274,13 +7653,14 @@ All</rights></identification>
         let x = file(&[&format!("{a}{b}")]);
         let (s, c) = read_checked(&x);
         assert!(c.is_empty(), "{c:?}");
-        // (a rest that is not printed: said as a rest, drawn so by a given hint)
-        assert!(s.given[&1].rest_hidden);
+        // (a rest that is not printed: said so, `-hidden` first of its marks)
+        assert_eq!(s.notes[1].articulations[0], "hidden");
+        assert!(!s.given.contains_key(&1), "{:?}", s.given);
         let (text, again) = printed_again(&s);
-        assert!(text.contains("c4/2( r)-fermata"), "{text}");
+        assert!(text.contains("c4/2( r)-hidden-fermata"), "{text}");
         assert!(crate::musicxml::write(&again)
             .unwrap()
-            .contains("<note><rest/>"));
+            .contains("<note print-object=\"no\"><rest/>"));
         let xml = crate::musicxml::write(&s).unwrap();
         assert!(
             xml.contains("<note print-object=\"no\"><rest/>")
@@ -7976,7 +8356,7 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
     }
 
     #[test]
-    fn a_chord_symbols_offset_and_fretboard_diagram_are_drawn_as_given() {
+    fn a_chord_symbols_offset_is_drawn_as_given_and_its_fretboard_diagram_said() {
         // (a chord at beat 3 under a whole note, with its diagram)
         let framed = "<harmony><root><root-step>G</root-step></root><kind>dominant</kind><frame unplayed=\"\" height=\"60\"><frame-strings>6</frame-strings><frame-frets>4</frame-frets><first-fret location=\"right\">3</first-fret><frame-note><string>6</string><fret>3</fret><fingering>2</fingering><barre type=\"start\"/></frame-note><frame-note><string>1</string><fret>1</fret><barre type=\"stop\"/></frame-note></frame><offset>4</offset><staff>1</staff></harmony>";
         let x = file(&[&format!("{framed}{}", whole('C'))]);
@@ -7984,7 +8364,8 @@ P.2/2: gf2/16 df3/16 gf3/8 c3/4
         assert!(closed.is_empty(), "{closed:?}");
         let g = s.given_marks.values().next().expect("a hint");
         assert_eq!(g.offset, Some((Q::new(2, 1), false)));
-        let f = g.frame.as_ref().expect("a diagram");
+        assert_eq!(g.frame, None);
+        let f = s.fretboards.values().next().expect("a diagram");
         assert_eq!((f.strings, f.frets, f.notes.len()), (6, 4, 2));
         assert_eq!(f.unplayed.as_deref(), Some(""));
         assert_eq!(
