@@ -330,6 +330,9 @@ struct Foreign {
 /// The most parts a file may have to be read: no score has nearly as many.
 const MOST_PARTS: usize = 256;
 
+/// The most the ratios of the tuplets a note is in may multiply to (actual or normal).
+const NESTED_TUPLETS: u64 = 1 << 20;
+
 /// The score of a MusicXML text the strict reader refused.
 pub(super) fn read(text: &str) -> R<Score> {
     let mut x = xml::read_lenient(text)?;
@@ -2195,6 +2198,7 @@ impl Foreign {
             }
             let mut started: Vec<bool> = vec![false; st.tuplets.len()];
             let mut bad = false;
+            let kept = st.tuplets.len();
             for (number, given_ratio) in &tuplet_starts {
                 let r = match given_ratio {
                     Some(r) => *r,
@@ -2210,6 +2214,17 @@ impl Foreign {
                 let _ = number;
                 st.tuplets.push(r);
                 started.push(true);
+                // (tuplets nested until their ratios multiplied pass 2^20: the product of them
+                // overflowed where it was taken. A gap, and the ones the note starts dropped)
+                let product = st.tuplets.iter().fold((1u64, 1u64), |(a, n), t| {
+                    (a.saturating_mul(t.0 as u64), n.saturating_mul(t.1 as u64))
+                });
+                if product.0.max(product.1) > NESTED_TUPLETS {
+                    st.tuplets.truncate(kept);
+                    started.truncate(kept);
+                    bad = true;
+                    break;
+                }
             }
             let mut stopped = vec![false; st.tuplets.len()];
             for number in &tuplet_stops {
@@ -8328,6 +8343,21 @@ V: \> \! e5/1
             1,
         );
         assert!(crate::musicxml::read::read(&x).is_err());
+    }
+
+    #[test]
+    fn tuplets_nested_past_any_ratio_are_a_gap() {
+        // (thirty 3:2 tuplets started on one note: their ratios multiplied overflowed)
+        let start = "<tuplet type=\"start\"><tuplet-actual><tuplet-number>3</tuplet-number></tuplet-actual><tuplet-normal><tuplet-number>2</tuplet-number></tuplet-normal></tuplet>";
+        let n = format!(
+            "<note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>whole</type><notations>{}</notations></note>",
+            start.repeat(30)
+        );
+        let s = read_safely(&file(&[&n, &whole('D')]));
+        assert_eq!(
+            closed_why(&s, 0),
+            Some((Why::Gap, "tuplet bracket fmn cannot write".to_owned()))
+        );
     }
 
     #[test]

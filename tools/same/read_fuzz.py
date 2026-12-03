@@ -13,8 +13,8 @@ catalogue). A kept-back set is never a seed.
 
 The example is built with overflow checks and debug assertions on (a profile `fuzz` that inherits
 `release`, set by the environment: nothing in Cargo.toml), so that arithmetic that would wrap in a
-release build is a panic here. The default run (3,000 inputs at seed 1 over GOLDEN's texts) takes
-well under 60 s once built.
+release build is a panic here. The default run (20,000 inputs at seed 1 over GOLDEN's texts) takes about
+30 s once built.
 """
 import os, subprocess, sys, tempfile
 
@@ -30,7 +30,7 @@ def lines_of(path):
 
 def main():
     args = sys.argv[1:]
-    count, seeds = "3000", "1"
+    count, seeds = "20000", "1"
     rest = []
     i = 0
     while i < len(args):
