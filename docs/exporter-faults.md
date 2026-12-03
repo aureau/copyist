@@ -17,6 +17,7 @@ into a second ending), or it only looks lone to a reader that pairs too simply.
 
 How the reader treats one (stage 3): it keeps its best reading of the bar and marks the bar
 doubted, never closed; `.fmn` says the end alone with `:open` / `:end` (see `docs/transcribing.md`).
+A slur with `continue`s and no stop is read as ending on the last note that carries its `continue`.
 
 Every case below is one of three classes, kept apart throughout:
 
@@ -364,7 +365,35 @@ tie 16, system break 7, plain tie 3); `fresh2` 276 files, 88, 658 (time order 32
 number reuse 72, other 58, system break 34, plain tie 24, respelt tie 8, tie between pitches 4,
 octave tie 2, start of part 1).
 
-The reader's own doubted-bar counts go beside these when the stage-3 reader lands.
+### The reader's own count of doubted bars
+
+The reader (`fm_score::musicxml::foreign`, stage 3) pairs by time and across voices, so class (c)
+never reaches it, and an end whose partner is in a bar it closed is not doubted. What is left it
+reads as best it can and doubts (`Score::doubts`, `tools/same/facts_check.py`'s "Doubted" section):
+a bar is doubted, never closed, for a span end with no partner. A lone tie end is doubted only where
+no convention explains it (a seam of the playing order, a tie left to ring). Pedal marks are not
+spans to the reader. Counted on 3 Dec:
+
+| corpus | files | bars | doubted bars | doubts | by kind (doubts) |
+|---|---|---|---|---|---|
+| catalogue, MuseScore 4.5.2 | 1,355 | 75,302 | 63 (0.08%) | 97 | hairpin 57, dashes 24, tie 11, ottava 4, trill line 1 |
+| catalogue, MuseScore Studio 4.6.x | 103 | 5,455 | 165 (3.02%) | 199 | hairpin 188, dashes 11 |
+| gen truth files, MuseScore Studio 4.7.7 | 298 | 15,725 | 23 (0.15%) | 36 | hairpin 17, tie 14, ottava 3, slur 2 |
+| open real, Soundslice (r11, r14) | 2 | 144 | 1 | 1 | slur 1 (r11 m65: stop missing, ended on its last `continue`) |
+| open real, Finale 25 (r00, r02) | 2 | 73 | 0 | 0 | |
+| open real, Dorico 6.2 (r07) | 1 | 30 | 0 | 0 | |
+| held real (12 files, counts only) | 12 | 668 | 9 | 10 | hairpin, stop missing 9; tie, stop missing 1 (r08 1, r09 1, r10 3, r15 3, r16 1 bars) |
+
+Catalogue by kind and missing end (bars / doubts): hairpin, stop missing 142 / 166; hairpin, start
+missing 67 / 79; dashes, stop missing 13 / 18; dashes, start missing 12 / 17; tie, start missing
+7 / 9; tie, stop missing 2 / 2; ottava, stop missing 3 / 3; ottava, start missing 1 / 1; trill
+line, start missing 1 / 1. No slur end in the catalogue is doubted. Of the catalogue's 21 tie ends
+the reader says alone, 11 are doubted and 10 are explained by a convention.
+
+The reader's counts are lower than the scanner's "truly lone" column: the scanner counts ends, the
+reader bars; the reader pairs hairpins by time where the scanner pairs by number in document order;
+ends in bars closed for another reason are not doubted (the bar is already closed); and pedal ends
+are not counted.
 
 ## Uncertain
 
