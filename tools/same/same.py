@@ -27,7 +27,9 @@ What is compared:
             written anew is the same, the general front-end hears every text as the strict reader does,
             and the catalogue (GOLDEN/../catalogue/xml, 1,458 MusicXML files) reads with every file
             read, R1 and R3 holding and no more bars closed than tools/same/baseline.tsv records
-            (said, and the check goes on, where there is no catalogue).
+            (said, and the check goes on, where there is no catalogue); and the two fuzzers' short
+            runs at fixed seeds (read_fuzz.py, 5,000 inputs; ops_fuzz.py): no panic, no hang, and
+            every committed edit holding law E. Each says its line and its time.
             What the laws know and do not hold to is in tools/same/baseline.tsv, and is said on a line
             of its own when it is used (a `known exception`): the check is SAME with it, saying so.
 
@@ -186,7 +188,9 @@ def laws(golden, said):
     SAME or DIFFERENT: the MusicXML reader (xml, and read once it is there), deriving as a pass of
     its own (derive), the `.fmn` printer (print), the general front-end (foreign), and the catalogue
     through the reader (facts: its tool is run with `--law`). A tool may say lines of `note: ...`,
-    which are printed (a known exception, a catalogue that is not there)."""
+    which are printed (a known exception, a catalogue that is not there). Then the two fuzzers'
+    short runs at their fixed seeds (`read_fuzz`, 5,000 inputs; `ops_fuzz`, its default run), each
+    holding or failing on its last line, which is printed with its time."""
     here = os.path.dirname(os.path.abspath(__file__))
     for name in ["xml", "derive", "print", "read", "edit", "sound", "foreign", "facts"]:
         tool = os.path.join(here, name + "_check.py")
@@ -208,6 +212,20 @@ def laws(golden, said):
                       f"  {name}_check: holds on the catalogue ({secs})", flush=True)
         else:
             said.append(f"{name}_check: " + " | ".join(l.strip() for l in out[-12:]) or "it did not run")
+    for name, more in [("read_fuzz", ["--count", "5000"]), ("ops_fuzz", [])]:
+        tool = os.path.join(here, name + ".py")
+        if not os.path.exists(tool):
+            continue
+        t0 = time.time()
+        r = run([sys.executable, tool, golden] + more, capture=True)
+        out = r.stdout.decode("utf-8", "replace").strip().splitlines()
+        secs = f"{time.time() - t0:.0f} s"
+        last = out[-1].strip() if out else ""
+        if r.returncode == 0 and last.startswith(name + ": holds"):
+            print(f"  {last} ({secs} with its build)", flush=True)
+        else:
+            err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+            said.append(" | ".join(l.strip() for l in (out or err)[-12:]) or f"{name}: it did not run")
 
 
 def main():
