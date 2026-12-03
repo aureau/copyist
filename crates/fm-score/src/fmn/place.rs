@@ -1190,7 +1190,7 @@ pub(crate) fn hairpins_in(
 ) -> Result<()> {
     let number = doc.bars[bi].number;
     let marks = marks_of(doc, bi, |vk, _, d| match d.kind {
-        // (one alone, `\<:open` `\!:alone`, pairs with nothing)
+        // (one alone, `\<:open` `\!:end`, pairs with nothing)
         DirKind::Wedge(w, k) if k > 0 => Some((vk.0.clone(), vk.1, k, w, d.id)),
         _ => None,
     });

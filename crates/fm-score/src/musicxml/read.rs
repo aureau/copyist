@@ -2288,6 +2288,16 @@ impl<'t> Reader<'t> {
         crate::sort_stable(&mut ends, |a, b| by_time(&a.when, &b.when));
         let mut open: BTreeMap<(usize, Line, u8), End> = BTreeMap::new();
         for e in ends {
+            // (a start numbered 16 or a stop numbered 15: the compiler's end said alone, its
+            // other end not written, `:open` or `:end`)
+            let lone = match e.start {
+                true => e.number == crate::musicxml::LONE_START,
+                false => e.number == crate::musicxml::LONE_END,
+            };
+            if lone {
+                self.alone(&e);
+                continue;
+            }
             let k = (e.part, e.line, e.number);
             if e.start {
                 if let Some(was) = open.insert(k, e.clone()) {
@@ -2410,6 +2420,47 @@ impl<'t> Reader<'t> {
         }
         self.name_hairpins();
         Ok(())
+    }
+
+    /// A span's end said alone (`:open`, `:end`): a slur's, a trill line's or a glissando's on
+    /// its note ([`Score::lone_notes`]), a line of dashes' or an ottava line's on its mark
+    /// ([`Score::lone_marks`]), a hairpin's as its kind (numbered 0). It pairs with nothing.
+    fn alone(&mut self, e: &End) {
+        match (e.line, e.anchor.clone()) {
+            (Line::Slur | Line::Trill | Line::Glissando, Anchor::Note(n)) => {
+                let l = self.score.lone_notes.entry(n).or_default();
+                match (e.line, e.start) {
+                    (Line::Slur, true) => l.slur_opens += 1,
+                    (Line::Slur, false) => l.slur_ends += 1,
+                    (Line::Trill, true) => l.trill_open = true,
+                    (Line::Trill, false) => l.trill_end = true,
+                    (_, true) => l.gliss_open = true,
+                    (_, false) => l.gliss_end = true,
+                }
+            }
+            (Line::Dashes | Line::Ottava, Anchor::Mark(id)) => {
+                self.score.lone_marks.insert(id);
+            }
+            (Line::Hairpin, Anchor::Mark(id)) => {
+                let (pi, bi, vk, ii) = self.marks[&id];
+                let item = self.score.parts[pi].measures[bi]
+                    .voices
+                    .get_mut(&vk)
+                    .and_then(|l| l.get_mut(ii));
+                if let Some(Item::Dir(d)) = item {
+                    if let DirKind::Wedge(w, _) = d.kind {
+                        d.kind = DirKind::Wedge(w, 0);
+                    }
+                }
+                // (one never closed, `\<:open`, ends nowhere, as the parser has it)
+                if e.start {
+                    self.score
+                        .spans
+                        .push_open(SpanKind::Hairpin, Anchor::Mark(id));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Where a tie's note stops sounding: its bar, and its place there (the next bar's start
@@ -2913,7 +2964,7 @@ P2.2: c3/2
     }
 
     /// A hairpin's end alone, the compiler's numbers 16 (a start) and 15 (a stop): `\<:open`
-    /// and `\>:open` a hairpin never closed, `\!:alone` a close that closes none, each beside
+    /// and `\>:open` a hairpin never closed, `\!:end` a close that closes none, each beside
     /// a hairpin paired on its staff: read back by the strict reader as itself.
     #[test]
     fn a_hairpins_end_alone_is_read_as_itself() {
@@ -2933,10 +2984,10 @@ P2.2: c3/2
         assert!(x.contains("number=\"16\""), "{x}");
         assert!(x.contains("number=\"15\""), "{x}");
         let text = fmn::print(&read).expect("printed");
-        for said in [r"\<:open", r"\>:open", r"\!:alone"] {
+        for said in [r"\<:open", r"\>:open", r"\!:end"] {
             assert!(text.contains(said), "{said}\n{text}");
         }
-        assert_eq!(text.matches(r"\!:alone").count(), 2, "{text}");
+        assert_eq!(text.matches(r"\!:end").count(), 2, "{text}");
     }
 
     /// A tie's end alone, `~:open` from a note to none, `~:end` into one from none, a chord's

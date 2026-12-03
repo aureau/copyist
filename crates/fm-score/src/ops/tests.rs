@@ -1446,3 +1446,110 @@ fn a_score_not_whole_refuses_every_operation() {
         })
         .is_err());
 }
+
+/// What is said of a mark by its id and of a note by the note (a line of dashes' bracket and
+/// name, a chord symbol's fretboard, a line said alone, a slur's end said alone): a staff
+/// replaced by its own lines keeps it on the marks and the notes that keep their ids.
+#[test]
+fn a_staff_replaced_by_its_own_lines_keeps_what_is_said_of_its_marks_and_notes() {
+    let text = format!(
+        "{PIANO}bar 1\nV: \\chord:G \\frame:6x5:3,2,0,0,0,3 _\"cresc.\"--:open ^\"rit.\"--:solid:down c5/4(:open \\--:up d5\nP.1: \\8va:open c4/2\nP.2: c3/2\nbar 2\nV: _\"x\"-- e5/8):end _\"y\"--2 f5 \\-- g5 \\--2 a5\nP.1: \\loco:end c4/2\nP.2: c3/2 \\--:end\n"
+    );
+    let side = |s: &Score| {
+        format!(
+            "{:?}\n{:?}\n{:?}\n{:?}",
+            s.brackets, s.fretboards, s.lone_marks, s.lone_notes
+        )
+    };
+    let before = compiled(&text);
+    assert!(!before.brackets.is_empty() && !before.fretboards.is_empty());
+    assert!(!before.lone_marks.is_empty() && !before.lone_notes.is_empty());
+    let mut s = before.clone();
+    let mut e = s.edit();
+    for b in 0..2 {
+        for p in &before.parts {
+            for st in 1..=p.staves {
+                let fmn = fmn::print_staff(e.score(), b, &p.id, st).unwrap();
+                let staff = StaffRef {
+                    part: p.id.clone(),
+                    staff: st,
+                };
+                e.apply(Op::ReplaceVoices { bar: b, staff, fmn })
+                    .unwrap_or_else(|r| panic!("bar {b}: {r}"));
+            }
+        }
+    }
+    e.commit().unwrap();
+    assert_eq!(side(&s), side(&before));
+    assert_eq!(said::dump(&s), said::dump(&before));
+    // (the lines of dashes' names, which the printer may say anew, on marks that are there)
+    let ids: Vec<MarkId> = s.dash_names.keys().copied().collect();
+    assert!(!ids.is_empty());
+    for id in ids {
+        assert!(crate::ops::find::find_mark(&s, id).is_some(), "{id:?}");
+    }
+    // a staff's bar replaced by nothing: what was said of its marks and notes goes with them
+    let mut e = s.edit();
+    e.apply(Op::ReplaceVoices {
+        bar: 0,
+        staff: voice(e.score()),
+        fmn: String::new(),
+    })
+    .unwrap();
+    let after = e.score();
+    let gone: Vec<MarkId> = before.parts[0].measures[0].voices[&(1, 1)]
+        .iter()
+        .filter_map(|it| match it {
+            Item::Dir(d) => Some(d.id),
+            Item::Note(_) => None,
+        })
+        .collect();
+    for id in gone {
+        assert!(!after.brackets.contains_key(&id) && !after.fretboards.contains_key(&id));
+        assert!(!after.lone_marks.contains(&id) && !after.dash_names.contains_key(&id));
+    }
+    assert!(!after.lone_notes.contains_key(&note(&before, 0, 0)));
+}
+
+/// A mark taken away takes what is said of it by its id.
+#[test]
+fn a_mark_taken_away_takes_what_is_said_of_it() {
+    let mut s = compiled(&format!(
+        "{HEAD}bar 1\nV: \\chord:G \\frame:6x5:3,2,0,0,0,3 c5/2\n"
+    ));
+    let id = match &s.parts[0].measures[0].voices[&(1, 1)][0] {
+        Item::Dir(d) => d.id,
+        Item::Note(_) => panic!("a mark first"),
+    };
+    assert!(s.fretboards.contains_key(&id));
+    let mut e = s.edit();
+    e.apply(Op::RemoveDirection { dir: id }).unwrap();
+    e.commit().unwrap();
+    assert!(s.fretboards.is_empty());
+}
+
+/// A slur taken away from a rest not printed that carried only its end leaves time with
+/// nothing written (`s`): `.fmn` has no hidden rest that carries nothing.
+#[test]
+fn a_slur_taken_from_a_hidden_rest_leaves_time_with_nothing_written() {
+    let text = format!("{HEAD}bar 1\nV: c5/4( r/4-hidden)\n");
+    let mut s = compiled(&text);
+    let mut e = s.edit();
+    let id = spans(e.score(), SpanKind::Slur)[0];
+    e.apply(Op::RemoveSpan { span: id }).unwrap();
+    e.commit().unwrap();
+    let want = compiled(&format!("{HEAD}bar 1\nV: c5/4 s/4\n"));
+    assert_eq!(said::dump(&s), said::dump(&want));
+    // so with its last mark taken off
+    let mut s = compiled(&format!("{HEAD}bar 1\nV: c5/4 r/4-hidden-fermata\n"));
+    let mut e = s.edit();
+    let n = note(e.score(), 0, 1);
+    e.apply(Op::Mark {
+        ev: n,
+        mark: MarkKind("fermata".into()),
+        on: false,
+    })
+    .unwrap();
+    e.commit().unwrap();
+    assert_eq!(said::dump(&s), said::dump(&want));
+}

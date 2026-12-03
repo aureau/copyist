@@ -4,7 +4,7 @@
 use super::find::*;
 use super::joins::only_tied;
 use super::{refused, MarkKind, Place, Record};
-use crate::fmn::parse::{lyric_text, parse_music, straight_apostrophes};
+use crate::fmn::parse::{lyric_text, parse_music};
 use crate::fmn::print::{dir_token, lyric_token, marks_text};
 use crate::model::*;
 use crate::refusal::{Edit as Refused, Result};
@@ -143,6 +143,8 @@ pub(super) fn note_mark(
     }
     rec.touch(s, loc.part, loc.bar)?;
     s.notes[ev].articulations = n.articulations;
+    // (a rest not printed whose last mark went: time with nothing written)
+    super::find::unhide_bare(s, ev);
     Ok(())
 }
 
@@ -280,7 +282,7 @@ pub(super) fn set_syllable(
     }
     let token = lyric_token(&text).ok();
     let says = token.as_deref().map(lyric_text);
-    if straight_apostrophes(&text) != text || says != Some((text.clone(), false)) {
+    if says != Some((text.clone(), false)) {
         let said = format!("'{typed}' cannot be said as a syllable in .fmn");
         return Err(at_note(refused(Refused::Syllable, said), s, &loc, ev));
     }
@@ -475,5 +477,6 @@ pub(super) fn remove_direction(s: &mut Score, rec: &mut Record, dir: MarkId) -> 
     rec.touch(s, loc.part, loc.bar)?;
     remove_at(s, &loc)?;
     drop_if_empty(s, loc.part, loc.bar, loc.line);
+    super::find::forget_mark(s, dir);
     Ok(())
 }

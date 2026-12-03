@@ -14,9 +14,7 @@
 use super::find::*;
 use super::joins::only_tied;
 use super::{refused, Lost, Record, StaffRef};
-use crate::fmn::parse::{
-    lyric_text, parse_line, parse_target, straight_apostrophes, strip_comment, OpenBar, Words,
-};
+use crate::fmn::parse::{lyric_text, parse_line, parse_target, strip_comment, OpenBar, Words};
 use crate::model::*;
 use crate::refusal::{Edit as Refused, Refusal, Result};
 use crate::Q;
@@ -244,6 +242,11 @@ pub(super) fn replace_voices(
                         .map(|(o, _)| *o);
                     if let Some(o) = old {
                         s.notes[o] = s.notes[*n].clone();
+                        // (its span ends said alone with it)
+                        match s.lone_notes.remove(n) {
+                            Some(l) => s.lone_notes.insert(o, l),
+                            None => s.lone_notes.remove(&o),
+                        };
                         if let Some(d) = s.derived.get(*n).cloned() {
                             if let Some(slot) = s.derived.get_mut(o) {
                                 *slot = d;
@@ -282,9 +285,11 @@ pub(super) fn replace_voices(
                         })
                         .map(|(o, _)| *o);
                     if let Some(o) = old {
+                        let new = d.id;
                         if let Item::Dir(d) = item_mut(s, &here)? {
                             d.id = o;
                         }
+                        super::find::rename_mark(s, new, o);
                     }
                 }
             }
@@ -313,6 +318,10 @@ pub(super) fn replace_voices(
         .into_iter()
         .filter(|(_, l)| l.line.0 == st)
         .collect();
+    // (the marks gone: what is said of them by their ids goes with them)
+    for o in old_marks.keys().filter(|o| !here_marks.contains_key(o)) {
+        super::find::forget_mark(s, *o);
+    }
     let j = Joins {
         bar,
         old_notes: old_notes.keys().copied().collect(),
@@ -766,7 +775,7 @@ impl Joins {
 
     /// Hairpins, lines of dashes and ottava lines: by their marks.
     fn marked(&self, s: &mut Score, rec: &mut Record, kind: SpanKind) -> Result<()> {
-        // (a hairpin alone, `\<:open` `\!:alone`, pairs with nothing: an open one's span ends
+        // (a hairpin alone, `\<:open` `\!:end`, pairs with nothing: an open one's span ends
         // nowhere, a close of none has no span)
         let opens = |k: &DirKind| match kind {
             SpanKind::Hairpin => matches!(k, DirKind::Wedge(w, n) if *w != "stop" && *n > 0),
@@ -812,6 +821,8 @@ impl Joins {
             .keys()
             .copied()
             .filter(|m| !used.contains(m))
+            // (a line said alone pairs with nothing)
+            .filter(|m| !s.lone_marks.contains(m))
             .collect();
         crate::sort_stable(&mut marks, |a, b| order(s, &at(a), &at(b)));
         let mut left_opens: Vec<MarkId> = Vec::new();
@@ -1137,7 +1148,7 @@ fn lyrics(
                     s.notes[n].lyrics.insert(
                         verse,
                         Syllable {
-                            text: straight_apostrophes(&text),
+                            text,
                             continues: cont,
                             extend,
                             lang: lang.clone(),

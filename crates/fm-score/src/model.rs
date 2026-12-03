@@ -227,7 +227,7 @@ pub enum DirKind {
     Dynamic(String),
     /// A hairpin opens (`crescendo`, `diminuendo`) or closes (`stop`); its number among the
     /// hairpins open at once on its staff (1, unless written `\<2`). 0: alone, paired with
-    /// nothing: `\<:open` a hairpin never closed (its span ends nowhere), `\!:alone` a close
+    /// nothing: `\<:open` a hairpin never closed (its span ends nowhere), `\!:end` a close
     /// that closes none (a file's stop with no start).
     Wedge(&'static str, u8),
     Words {
@@ -1666,9 +1666,9 @@ pub struct MarkGiven {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoneNote {
     /// Slurs from the note to nothing (`c4/4(:open`).
-    pub slur_opens: u8,
+    pub slur_opens: u32,
     /// Slurs into the note from nothing (`c4/4):end`).
-    pub slur_ends: u8,
+    pub slur_ends: u32,
     /// Its trill's wavy line runs to nothing (`-trstart:open`, with [`NoteEv::wavy_start`]).
     pub trill_open: bool,
     /// A trill's wavy line from nothing ends on it (`-trstop:end`, with

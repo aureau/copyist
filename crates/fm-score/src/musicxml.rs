@@ -1213,7 +1213,7 @@ pub(crate) fn write_dir(
             );
         }
         DirKind::Wedge(w, k) => {
-            // (one alone, `\<:open` `\!:alone`, numbered apart from every pair and from each
+            // (one alone, `\<:open` `\!:end`, numbered apart from every pair and from each
             // other: an open one 16, a close of none 15, so no reader pairs them)
             let alone = if *w == "stop" { 15 } else { 16 };
             let k = number.unwrap_or(if *k == 0 { alone } else { *k });

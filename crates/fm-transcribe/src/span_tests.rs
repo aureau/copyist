@@ -72,7 +72,6 @@ fn a_slur_alone_is_a_start_or_a_stop_with_no_other_end() {
 }
 
 #[test]
-#[ignore = "the strict reader (musicxml/read.rs) does not yet read a slur alone"]
 fn a_slur_alone_reads_back() {
     reads_back(&ok(SLURS));
 }
@@ -98,7 +97,6 @@ fn a_line_of_dashes_alone() {
 }
 
 #[test]
-#[ignore = "the strict reader (musicxml/read.rs) does not yet read a line of dashes alone"]
 fn a_line_of_dashes_alone_reads_back() {
     reads_back(&ok(DASHES));
 }
@@ -164,7 +162,6 @@ fn an_ottava_line_alone() {
 }
 
 #[test]
-#[ignore = "the strict reader (musicxml/read.rs) does not yet read an ottava line alone"]
 fn an_ottava_line_alone_reads_back() {
     reads_back(&ok(OTTAVA));
 }
@@ -189,7 +186,6 @@ fn a_trill_line_alone() {
 }
 
 #[test]
-#[ignore = "the strict reader (musicxml/read.rs) does not yet read a trill line alone"]
 fn a_trill_line_alone_reads_back() {
     reads_back(&ok(TRILL));
 }
@@ -209,7 +205,6 @@ fn a_glissando_alone() {
 }
 
 #[test]
-#[ignore = "the strict reader (musicxml/read.rs) does not yet read a glissando alone"]
 fn a_glissando_alone_reads_back() {
     reads_back(&ok(GLISS));
 }
@@ -219,6 +214,15 @@ fn a_hairpins_end_alone_is_said_end_as_every_kind_and_alone_as_before() {
     let x = ok("bar 1\nP.1: \\!:end c4/1\n");
     let y = ok("bar 1\nP.1: \\!:alone c4/1\n");
     assert_eq!(x, y);
+    // (printed in the rule's spelling)
+    let p = printed("bar 1\nP.1: \\!:alone c4/1\n");
+    assert!(p.contains("P.1: \\!:end c4/1"), "{p}");
+}
+
+#[test]
+fn a_hairpin_alone_reads_back() {
+    reads_back(&ok("bar 1\nP.1: \\!:end c4/1\n"));
+    reads_back(&ok("bar 1\nP.1: \\<:open c4/2 \\< d4 \\!\n"));
 }
 
 /// A closed measure (one the reader could not say) prints as nothing, its staves resting the
