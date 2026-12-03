@@ -124,8 +124,9 @@ fn open_view(score: &Score) -> Option<Score> {
     let mut s = score.clone();
     let mut notes: BTreeSet<EventId> = BTreeSet::new();
     let mut marks: BTreeSet<MarkId> = BTreeSet::new();
-    for p in &mut s.parts {
-        for m in &mut p.measures {
+    let mut closed_marks: ClosedMarks = BTreeMap::new();
+    for (pi, p) in s.parts.iter_mut().enumerate() {
+        for (bi, m) in p.measures.iter_mut().enumerate() {
             if m.closed.is_none() {
                 continue;
             }
@@ -133,7 +134,10 @@ fn open_view(score: &Score) -> Option<Score> {
                 for it in items {
                     match it {
                         Item::Note(n) => notes.insert(*n),
-                        Item::Dir(d) => marks.insert(d.id),
+                        Item::Dir(d) => {
+                            closed_marks.insert(d.id, (pi, bi, d.kind.clone()));
+                            marks.insert(d.id)
+                        }
                     };
                 }
             }
@@ -195,6 +199,7 @@ fn open_view(score: &Score) -> Option<Score> {
                     }
                 }
             }
+            SpanKind::Ottava if reanchor_ottava(&mut s, &sp, &closed_marks) => {}
             SpanKind::Dashes | SpanKind::Ottava => {
                 for a in open_start.into_iter().chain(open_end) {
                     if let Anchor::Mark(id) = a {
@@ -256,6 +261,81 @@ fn open_view(score: &Score) -> Option<Score> {
         }
     }
     Some(s)
+}
+
+/// The marks of the closed measures: each one's part, bar and kind.
+type ClosedMarks = BTreeMap<MarkId, (usize, usize, DirKind)>;
+
+/// An ottava line with one end in a closed measure, its end there moved to the start of the
+/// part's next open bar (a `\loco` there; an `\8va` there for a start, before the end), so the
+/// notes of the open bars sound where they did: said alone, a line out of a closed measure would
+/// shift none, one into it every note after it on its staff. False where there is no such bar.
+fn reanchor_ottava(s: &mut Score, sp: &Span, closed: &ClosedMarks) -> bool {
+    let (Anchor::Mark(a), Some(Anchor::Mark(z))) = (&sp.start, &sp.end) else {
+        return false;
+    };
+    // (the end in the closed measure, the kind its stand-in takes, and the open end's place)
+    let (at, kind, open) = match (closed.get(a), closed.get(z)) {
+        (Some(c), None) => (c, Some(c.2.clone()), *z),
+        (None, Some(c)) => (c, Some(DirKind::Octave(0)), *a),
+        _ => return false,
+    };
+    let (Some(kind), Some((pi, obi, ovk, _))) = (kind, find_mark(s, open)) else {
+        return false;
+    };
+    let (cpi, cbi) = (at.0, at.1);
+    if pi != cpi {
+        return false;
+    }
+    let Some(bi) =
+        (cbi + 1..s.parts[pi].measures.len()).find(|&b| s.parts[pi].measures[b].closed.is_none())
+    else {
+        return false;
+    };
+    // (a start before its end)
+    if closed.contains_key(a) && bi > obi {
+        return false;
+    }
+    let m = &s.parts[pi].measures[bi];
+    let Some(vk) = (m.voices.contains_key(&ovk).then_some(ovk))
+        .or_else(|| m.voices.keys().find(|k| k.0 == ovk.0).copied())
+    else {
+        return false;
+    };
+    let id = s.new_mark_id();
+    let dir = DirEv {
+        kind,
+        at: Q::ZERO,
+        id,
+    };
+    if let Some(items) = s.parts[pi].measures[bi].voices.get_mut(&vk) {
+        items.insert(0, Item::Dir(dir));
+    }
+    let (start, end) = if closed.contains_key(a) {
+        (Anchor::Mark(id), Anchor::Mark(*z))
+    } else {
+        (Anchor::Mark(*a), Anchor::Mark(id))
+    };
+    s.spans.push(SpanKind::Ottava, start, end);
+    true
+}
+
+/// Where the mark `id` is written in an open measure: its part, bar and voice, and its kind.
+fn find_mark(s: &Score, id: MarkId) -> Option<(usize, usize, (u8, u8), DirKind)> {
+    for (pi, p) in s.parts.iter().enumerate() {
+        for (bi, m) in p.measures.iter().enumerate() {
+            for (vk, items) in &m.voices {
+                for it in items {
+                    if let Item::Dir(d) = it {
+                        if d.id == id {
+                            return Some((pi, bi, *vk, d.kind.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The ends of ties out of a closed measure said alone (`~:end`), but for one a reader would

@@ -236,13 +236,43 @@ fn a_closed_measure_prints_as_rests_and_its_spans_alone() {
 
 /// `body` parsed, its bar 2 closed, printed.
 fn closed_bar_2(body: &str) -> String {
+    closed_bar_2_of(body, 0)
+}
+
+/// `body` parsed, part `part`'s bar 2 closed, printed.
+fn closed_bar_2_of(body: &str, part: usize) -> String {
     let (mut s, _) = fmn::parse(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
-    s.parts[0].measures[1].closed = Some(fm_score::model::Closed {
+    s.parts[part].measures[1].closed = Some(fm_score::model::Closed {
         why: fm_score::model::Why::Gap,
         what: "a test".into(),
         at: None,
     });
     fmn::print(&s).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+/// An ottava line with one end in a closed measure: that end moved to the start of the next
+/// open bar, so the notes of the open bars sound where they did.
+#[test]
+fn an_ottava_line_into_or_out_of_a_closed_measure_ends_at_the_next_open_bar() {
+    let out = "bar 1\nP.1: c5/1\nbar 2\nP.1: \\8va c5/1\nbar 3\nP.1: c5/2 \\loco c5/2\n";
+    let p = closed_bar_2_of(out, 1);
+    assert!(p.contains("P.1: \\8va c5/2 \\loco c5\n"), "{p}");
+    let x = crate::compile_text(&p)
+        .unwrap_or_else(|e| panic!("{e:#}\n{p}"))
+        .musicxml;
+    super::tests::keep(&p, &x);
+    assert_eq!(x.matches("<octave>6</octave>").count(), 1, "{x}");
+    let into = "bar 1\nP.1: \\8va c5/1\nbar 2\nP.1: c5/2 \\loco c5/2\nbar 3\nP.1: c5/1\n";
+    let p = closed_bar_2_of(into, 1);
+    assert!(
+        p.contains("P.1: \\8va c5/1\n") && p.contains("P.1: \\loco c5/1\n"),
+        "{p}"
+    );
+    let x = crate::compile_text(&p)
+        .unwrap_or_else(|e| panic!("{e:#}\n{p}"))
+        .musicxml;
+    super::tests::keep(&p, &x);
+    assert_eq!(x.matches("<octave>6</octave>").count(), 1, "{x}");
 }
 
 /// A tie into the closed measure and one out of it on the same pitch: the end alone would be
