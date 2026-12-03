@@ -1038,8 +1038,11 @@ The whole check now also runs the laws: `xml_check`, `derive_check`, `print_chec
 `edit_check` (beside `same.py`, each over the same frozen texts; a kept-back set is reported by
 counts and file names only).
 
-Stage 2 (2026-12-02 and 03, on `main`, not pushed). Each branch ended with the whole check
-identical to the frozen one: `SAME`, working set 99.80% right (103 wrong of 50,673).
+Stage 2 (2026-12-02 and 03, on `main`). Not every merge was green on its own: `fmn/consistent`
+failed one test until `fmn/tidy` fixed it, and `fmn/tidy` and `fix/slur-stops` left one `edit_check`
+failure (a bar of lone glissando and trill ends replaced by itself) until `fix/replace-lone`. The
+stage ends with the whole check identical to the frozen one: `SAME`, working set 99.80% right
+(103 wrong of 50,673).
 
 - **Laws.** `same.py` now also runs `foreign_check`, a catalogue `facts_check` against
   `tools/same/baseline.tsv` (the closed counts may not rise above it; R1 0, R3 0), `read_fuzz` and
