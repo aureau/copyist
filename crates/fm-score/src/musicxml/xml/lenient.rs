@@ -1103,6 +1103,18 @@ fn time(cx: &mut Cx, n: Node) -> Option<Time> {
         cx.missing(n, "beats");
         return None;
     }
+    // (a number of beats or a beat's type past any time's: a gap, not a bar of 2^31 beats)
+    let numbers = t
+        .signatures
+        .iter()
+        .flat_map(|(b, bt)| b.split('+').chain(bt.split('+')));
+    if let Some(v) = numbers
+        .filter_map(whole)
+        .find(|i| !(0..=limits::TIME_NUMBER).contains(i))
+    {
+        cx.gap(n, format!("a time of {v} beats or beat type"));
+        return None;
+    }
     Some(t)
 }
 

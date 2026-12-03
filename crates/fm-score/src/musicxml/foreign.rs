@@ -8241,8 +8241,26 @@ V: \> \! e5/1
         let s = read_safely(&x);
         assert_eq!(
             closed_why(&s, 0),
+            Some((
+                Why::Gap,
+                "a time of 2147483647 beats or beat type".to_owned()
+            ))
+        );
+        // (past the lenient reader's bound but not the front-end's: still a gap)
+        let x = file(&[&whole('C'), &whole('D')]).replace("<beats>4</beats>", "<beats>256</beats>");
+        let s = read_safely(&x);
+        assert_eq!(
+            closed_why(&s, 0),
             Some((Why::Gap, TIME_SIGNATURE.to_owned()))
         );
+        // (a beat's type of 2^31 - 1: the strict reader took it, and deriving the bar's beams
+        // overflowed; the lenient reader now makes it a gap, so neither reader takes it)
+        let x = file(&[&whole('C'), &whole('D')]).replace(
+            "<beat-type>4</beat-type>",
+            "<beat-type>2147483647</beat-type>",
+        );
+        let s = crate::musicxml::read::read(&x).expect("read");
+        assert!(s.gaps().iter().any(|g| g.0 == 0 && g.1 == 0));
     }
 
     #[test]

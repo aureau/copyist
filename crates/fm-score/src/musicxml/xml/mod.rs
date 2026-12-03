@@ -42,6 +42,8 @@ pub mod limits {
     pub const OCTAVE: i64 = 9;
     /// A repeat's `times`.
     pub const REPEAT_TIMES: i64 = 99;
+    /// The most beats of a time signature, or the largest beat type.
+    pub const TIME_NUMBER: i64 = 1024;
 }
 
 /// `text` parsed as XML (a DTD allowed: MusicXML files carry one), unless it is nested too
