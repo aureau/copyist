@@ -131,6 +131,24 @@ fn int(s: &str, what: &str) -> Result<i64, String> {
         .map_err(|_| format!("{what} {s:?} is not a whole number"))
 }
 
+/// A length in divisions: a whole number as [`int`] takes one, or a decimal (MusicXML's
+/// divisions are decimals: `7.5`), exactly, as Python's `Fraction` takes it.
+fn divs(s: &str, what: &str) -> Result<Q, String> {
+    if let Ok(i) = int(s, what) {
+        return Ok(Q::new(i, 1));
+    }
+    let bad = || format!("{what} {s:?} is not a whole number");
+    let t = s.trim().replace('_', "");
+    let t = t.strip_prefix('+').unwrap_or(&t);
+    let (w, f) = t.split_once('.').ok_or_else(bad)?;
+    let digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    if !digits(w) || !digits(f) || (w.is_empty() && f.is_empty()) || f.len() > 9 || w.len() > 9 {
+        return Err(bad());
+    }
+    let n: i64 = format!("{w}{f}").parse().map_err(|_| bad())?;
+    Ok(Q::new(n, 10i64.pow(f.len() as u32)))
+}
+
 fn tag<'a>(n: Node<'a, '_>) -> &'a str {
     n.tag_name().name()
 }
@@ -214,11 +232,11 @@ pub fn of_measure(
     // (barfacts says nothing of the first measure's key, time and clefs: they are the
     // score's, not a change)
     let here = !cx.first;
-    let of = |d: i64, div: i64| -> Result<Q, String> {
+    let of = |d: Q, div: i64| -> Result<Q, String> {
         if div == 0 {
             return Err("divisions of 0".into());
         }
-        Ok(Q::new(d, div))
+        Ok(d * Q::new(1, div))
     };
     for el in elements(m) {
         let at = t + drift;
@@ -270,7 +288,7 @@ pub fn of_measure(
             }
             "backup" => {
                 let d = find_text(el, "duration").ok_or("a <backup> with no <duration>")?;
-                let d = of(int(&d, "duration")?, div)?;
+                let d = of(divs(&d, "duration")?, div)?;
                 // (by the score's bar: back from where the voice is)
                 t = match scale {
                     Some(k) => t + drift + minus(d * k),
@@ -280,7 +298,7 @@ pub fn of_measure(
             }
             "forward" => {
                 let d = find_text(el, "duration").ok_or("a <forward> with no <duration>")?;
-                let d = of(int(&d, "duration")?, div)?;
+                let d = of(divs(&d, "duration")?, div)?;
                 t = t + scale.map_or(d, |k| d * k);
             }
             "note" => note(
@@ -410,10 +428,10 @@ fn with_measure<T>(
     f(m)
 }
 
-/// An element's `<duration>` in quarters in `div`, where it is a whole number.
+/// An element's `<duration>` in quarters in `div`, where it is a number.
 fn duration_of(n: Node, div: i64) -> Option<Q> {
-    let d = find_text(n, "duration")?.trim().parse::<i64>().ok()?;
-    (div > 0).then(|| Q::new(d, div))
+    let d = divs(&find_text(n, "duration")?, "duration").ok()?;
+    (div > 0).then(|| d * Q::new(1, div))
 }
 
 /// What one part's measure says of its bar's length as the file writes it, as the reader
@@ -528,7 +546,7 @@ fn note(
             if div == 0 {
                 return Err("divisions of 0".into());
             }
-            Q::new(int(d, "duration")?, div)
+            divs(d, "duration")? * Q::new(1, div)
         }
         _ => Q::ZERO,
     };

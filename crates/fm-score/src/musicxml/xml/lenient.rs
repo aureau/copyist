@@ -16,6 +16,7 @@
 
 use super::layout::{is_layout_attribute, is_layout_element};
 use super::*;
+use crate::Q;
 use roxmltree::Node;
 
 // the values of MusicXML's open or larger sets, where the compiler's own are smaller
@@ -342,6 +343,39 @@ fn int<T: TryFrom<i64>>(cx: &mut Cx, n: Node, of: &str, v: &str) -> Option<T> {
         cx.gap(n, format!("value {v:?} of {of}"));
     }
     i
+}
+
+/// A length in divisions as written (MusicXML's `positive-divisions`, a decimal): a whole
+/// number as [`whole`] takes one, or a decimal of at most six places, read exactly (`7.5` is
+/// fifteen halves).
+pub(crate) fn divs(v: &str) -> Option<Q> {
+    if let Some(i) = whole(v) {
+        return Some(Q::new(i, 1));
+    }
+    let v = v.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    let (whole_part, frac) = v.split_once('.')?;
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole_part)
+        || !digits(frac)
+        || frac.is_empty()
+        || frac.len() > 6
+        || whole_part.len() > 12
+    {
+        return None;
+    }
+    let n: i64 = format!("{whole_part}{frac}").parse().ok()?;
+    Some(Q::new(n, 10i64.pow(frac.len() as u32)))
+}
+
+/// A leaf whose text is a length in divisions ([`divs`]).
+fn divs_leaf(cx: &mut Cx, n: Node) -> Option<Q> {
+    let t = leaf(cx, n);
+    let d = divs(&t);
+    if d.is_none() {
+        cx.gap(n, format!("value {t:?} of {}", n.tag_name().name()));
+    }
+    d
 }
 
 /// A leaf whose text is a whole number.
@@ -787,7 +821,7 @@ fn backup(cx: &mut Cx, n: Node) -> Option<What> {
     no_attrs(cx, n);
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
-            "duration" => duration = int_leaf(cx, k),
+            "duration" => duration = divs_leaf(cx, k),
             _ => return false,
         }
         true
@@ -803,7 +837,7 @@ fn forward(cx: &mut Cx, n: Node) -> Option<What> {
     no_attrs(cx, n);
     kids(cx, n, |cx, k| {
         match k.tag_name().name() {
-            "duration" => duration = int_leaf(cx, k),
+            "duration" => duration = divs_leaf(cx, k),
             "voice" => voice = Some(leaf(cx, k)),
             "staff" => staff = int_leaf(cx, k),
             _ => return false,
@@ -1235,7 +1269,7 @@ fn note(cx: &mut Cx, n: Node) -> Option<What> {
             "rest" => sounding = Some(Some(rest(cx, k))),
             "duration" => {
                 duration_seen = true;
-                x.duration = int_leaf(cx, k).filter(|d: &i64| *d >= 0);
+                x.duration = divs_leaf(cx, k).filter(|d| !d.lt(Q::ZERO));
             }
             "tie" => {
                 let mut kind = None;
@@ -1317,6 +1351,10 @@ fn note(cx: &mut Cx, n: Node) -> Option<What> {
     // (a note written with its value and no duration lasts its value: the reader times it)
     if x.duration.is_none() && x.grace.is_none() && !duration_seen && x.kind.is_some() {
         x.duration_unwritten = true;
+    } else if x.duration.is_none() && x.grace.is_none() && !duration_seen {
+        // (no length stated at all: a gap, heard as a quarter, which the reader times)
+        x.length_unstated = true;
+        cx.gap(n, LENGTH_UNSTATED.into());
     } else if x.duration.is_none() && (x.grace.is_none() || duration_seen) {
         cx.fatal(n, "no usable <duration>".into());
     }

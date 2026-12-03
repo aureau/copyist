@@ -221,6 +221,10 @@ struct PFrame {
     fermata_once: bool,
     /// No fermata over this part's barline where another part's has one.
     fermata_unwritten: bool,
+    /// Its fermatas, staff by staff, where the writer would draw others (a given); and as
+    /// the file draws them, where the writer draws them so.
+    fermatas_drawn: Option<Vec<&'static str>>,
+    fermata_kinds: Vec<&'static str>,
     /// Barlines inside the bar: where, on which staff, of what style.
     middle: Vec<(Q, u8, &'static str)>,
     /// (number, printed text, hidden)
@@ -237,8 +241,9 @@ struct PFrame {
     clefs: Vec<Option<Clef>>,
     tempo: Option<Tempo>,
     /// The jumps: what is played, where, on which staff, the words drawn where they are not
-    /// the writer's, and whether the file leaves its sound out (a sign with no `<sound>`).
-    jumps: Vec<(Jump, Q, u8, Option<String>, bool)>,
+    /// the writer's, whether the file leaves its sound out (a sign with no `<sound>`), and
+    /// whether it draws nothing (a `<sound>` of its own, outside a direction).
+    jumps: Vec<(Jump, Q, u8, Option<String>, bool, bool)>,
     /// Where its lines end (none before they are made).
     end: Option<Q>,
     hidden: Vec<(Sign, Option<u8>)>,
@@ -246,6 +251,10 @@ struct PFrame {
     sounds: Vec<(Q, SoundGiven)>,
     /// The frame's tempo written after this many of the marks at the bar's start.
     tempo_after: u8,
+    /// Some length is written as a decimal of the divisions in force (`7.5`).
+    decimals: bool,
+    /// The divisions it leaves in force, where it changes those it found.
+    leave: Option<i64>,
 }
 
 /// A voice's tuplets open, and the value of its last note (a whole bar's rest with no type
@@ -401,15 +410,19 @@ pub(super) fn read(text: &str) -> R<Score> {
                             div = d;
                         }
                     }
+                    // (no length stated: heard as a quarter, the note a gap)
+                    What::Note(n) if n.length_unstated => {
+                        n.duration = Some(Q::new(div, 1));
+                    }
                     What::Note(n) if n.duration_unwritten => {
                         let base = n.kind.as_ref().map_or(0, |k| base_of(k.value));
                         let mut v = written(base, n.dots);
                         if let Some(tm) = &n.time_modification {
                             v = v.mul(Q::new(tm.normal.max(1) as i64, tm.actual.max(1) as i64));
                         }
-                        let d = v.mul(Q::new(div, 1));
-                        if base != 0 && d.d() == 1 {
-                            n.duration = Some(d.n());
+                        // (in divisions, exactly: a decimal where they do not divide it)
+                        if base != 0 {
+                            n.duration = Some(v.mul(Q::new(div, 1)));
                         } else {
                             f.unreadable(pi, bi, "no usable <duration>");
                         }
@@ -427,6 +440,9 @@ pub(super) fn read(text: &str) -> R<Score> {
         for (bi, m) in p.measures.iter().enumerate() {
             let at_start = f.div;
             f.measure(pi, bi, m);
+            if bi > 0 && f.div != at_start {
+                f.frames[pi][bi].leave = Some(f.div);
+            }
             into.push(if bi == 0 { f.div } else { at_start });
         }
         f.into.push(into);
@@ -463,6 +479,12 @@ impl Foreign {
 
     fn q(&self, d: i64) -> Q {
         Q::new(d, self.div.max(1))
+    }
+
+    /// A length in divisions as the file writes it (a `<duration>`, a decimal read exactly), in
+    /// quarters.
+    fn qd(&self, d: Q) -> Q {
+        d.mul(Q::new(1, self.div.max(1)))
     }
 
     /// The measure closed for a gap (the first reason found is said).
@@ -605,6 +627,12 @@ impl Foreign {
             clefs: vec![None; staves as usize],
             ..PFrame::default()
         };
+        f.decimals = xm.items.iter().any(|it| match &it.what {
+            What::Note(n) => n.duration.is_some_and(|d| d.d() != 1) && !n.duration_unwritten,
+            What::Backup(d) => d.d() != 1,
+            What::Forward(fw) => fw.duration.d() != 1,
+            _ => false,
+        });
         for g in &xm.gaps {
             if g.fatal {
                 self.unreadable(pi, bi, g.what.clone());
@@ -641,7 +669,7 @@ impl Foreign {
                     if !n.chord {
                         *sum = sum.add(want);
                     }
-                    Q::new(d, div.max(1)) == want && sum.le(own)
+                    d.mul(Q::new(1, div.max(1))) == want && sum.le(own)
                 }
                 _ => true,
             })
@@ -696,7 +724,7 @@ impl Foreign {
                 What::Attributes(a) => self.attributes(pi, bi, a, t, &mut f, &mut pend),
                 What::Note(n) => {
                     if !n.chord && n.grace.is_none() {
-                        ft = ft.add(n.duration.map_or(Q::ZERO, |d| self.q(d)));
+                        ft = ft.add(n.duration.map_or(Q::ZERO, |d| self.qd(d)));
                     }
                     let seq = self.next_seq();
                     self.note(
@@ -716,9 +744,9 @@ impl Foreign {
                     // from where the voice's values have put it, in its own time)
                     let (from, back) = match scaled {
                         Some((own, score)) => {
-                            (t, self.q(*d).mul(own).mul(Q::new(score.d(), score.n())))
+                            (t, self.qd(*d).mul(own).mul(Q::new(score.d(), score.n())))
                         }
-                        None => (ft, self.q(*d)),
+                        None => (ft, self.qd(*d)),
                     };
                     ft = sub(from, back);
                     if ft.lt(Q::ZERO) {
@@ -734,10 +762,10 @@ impl Foreign {
                     }
                     let d = match scaled {
                         Some((own, score)) => self
-                            .q(fw.duration)
+                            .qd(fw.duration)
                             .mul(own)
                             .mul(Q::new(score.d(), score.n())),
-                        None => self.q(fw.duration),
+                        None => self.qd(fw.duration),
                     };
                     t = t.add(d);
                     ft = ft.add(d);
@@ -777,6 +805,15 @@ impl Foreign {
                     }
                     if !s.instrument_changes.is_empty() {
                         self.gap(pi, bi, INSTRUMENT_CHANGE);
+                    }
+                    // (a jump played with nothing drawn for it, as a direction's `<sound>`
+                    // says one: the frame's, on the first part)
+                    if let Some(j) = jump_meant(s, None) {
+                        if pi == 0 {
+                            f.jumps.push((j, t, 1, None, false, true));
+                        } else {
+                            self.gap(pi, bi, "jump mark on a part but the first");
+                        }
                     }
                 }
                 What::Listening(_) => self.gap(pi, bi, "element listening"),
@@ -1182,12 +1219,24 @@ impl Foreign {
                 kinds.len() == b.fermatas.len()
                     && (kinds == crate::musicxml::barline_fermatas(k, staves) || kinds == [*k])
             });
-            match (b.location.unwrap_or("right"), said) {
-                ("right", Some(k)) => {
+            // (plain fermatas, one a staff at most, drawn otherwise than the writer draws
+            // them: the first's kind the bar's, how they are drawn a given)
+            let drawn = (kinds.len() == b.fermatas.len() && kinds.len() <= staves as usize)
+                .then(|| kinds.first().copied())
+                .flatten();
+            match (b.location.unwrap_or("right"), said, drawn) {
+                ("right", Some(k), _) => {
                     f.fermata = Some(k);
                     f.fermata_once = staves > 1 && kinds.len() == 1;
                 }
+                ("right", None, Some(k)) => {
+                    f.fermata = Some(k);
+                    f.fermatas_drawn = Some(kinds.clone());
+                }
                 _ => self.gap(pi, bi, BARLINE_FERMATA),
+            }
+            if f.fermata.is_some() && f.fermatas_drawn.is_none() {
+                f.fermata_kinds = kinds;
             }
         }
         if b.segno.is_some() || b.coda.is_some() {
@@ -1731,7 +1780,7 @@ impl Foreign {
         let mut dur = if grace {
             Q::ZERO
         } else {
-            n.duration.map_or(Q::ZERO, |d| self.q(d))
+            n.duration.map_or(Q::ZERO, |d| self.qd(d))
         };
         // (in a part in a time of its own, a whole bar's rest lasts its own bar, and a rest
         // with no type what its duration is in its own time: the file has them by the score's)
@@ -1799,9 +1848,11 @@ impl Foreign {
             None if kind == Kind::BarRest => {
                 (ev.base, ev.dots) = st.value.unwrap_or((1, 0));
             }
-            // (the value its duration lasts, out of a tuplet: drawn so, written with no type)
+            // (the value its duration lasts, out of a tuplet: drawn so, written with no type;
+            // a length no one value lasts, a quarter that lasts so many quarters, as time with
+            // nothing written is: `r/4*5/4`)
             None if kind != Kind::Space => {
-                if n.time_modification.is_none() && crate::derive::spell(dur).is_some() {
+                if n.time_modification.is_none() && Q::ZERO.lt(dur) {
                     given.type_unwritten = true;
                 } else {
                     self.gap(pi, bi, "note with no type");
@@ -1954,7 +2005,15 @@ impl Foreign {
                                     _ => {}
                                 }
                             } else if m.name == "other-articulation" {
-                                self.gap(pi, bi, LOOSE_SYMBOL);
+                                // (a SMuFL glyph by its name alone, drawn as an
+                                // articulation: `-sym:NAME`, so drawn a given)
+                                match &m.smufl {
+                                    Some(g) if m.text.is_empty() && glyph(g) => {
+                                        arts.push(format!("symbol:{g}"));
+                                        given.symbols_articulated.push(g.clone());
+                                    }
+                                    _ => self.gap(pi, bi, LOOSE_SYMBOL),
+                                }
                             } else {
                                 self.gap(pi, bi, "articulation fmn has no name for");
                             }
@@ -2349,10 +2408,17 @@ impl Foreign {
                 given.hidden_lyrics.push(verse);
             }
             file.syllabic.push((verse, first.syllabic));
+            // (an empty text after the syllable, of no elision, draws nothing: a given)
+            let mut syllables = &l.syllables[..];
+            if let [before @ .., last] = syllables {
+                if !before.is_empty() && last.text.is_empty() && last.elision.is_none() {
+                    given.empty_texts.push(verse);
+                    syllables = before;
+                }
+            }
             file.extends
                 .push((verse, l.extend.then(|| l.extend_type.unwrap_or(""))));
-            let text: Vec<String> = l
-                .syllables
+            let text: Vec<String> = syllables
                 .iter()
                 .map(|s| s.text.replace('_', LYRIC_UNDERSCORE))
                 .collect();
@@ -3195,7 +3261,7 @@ impl Foreign {
             self.gap(pi, bi, "jump mark on a part but the first");
             return;
         }
-        f.jumps.push((j, t, staff, words, !sounded));
+        f.jumps.push((j, t, staff, words, !sounded, false));
         for text in beside {
             let seq = self.next_seq();
             pend.push(Pending {
@@ -3318,9 +3384,14 @@ impl Foreign {
                     self.frames[pi][bi].fermata_unwritten = f.is_none();
                 }
             } else {
+                // (of two kinds: the first part's drawing it the bar's, each other kind as
+                // the part draws it, a given)
+                frame.fermata = Some(drawn[0]);
                 for (pi, f) in fermatas.iter().enumerate() {
-                    if f.is_some() {
-                        self.gap(pi, bi, BARLINE_FERMATA);
+                    let pf = &mut self.frames[pi][bi];
+                    pf.fermata_unwritten = f.is_none();
+                    if f.is_some_and(|k| k != drawn[0]) && pf.fermatas_drawn.is_none() {
+                        pf.fermatas_drawn = Some(std::mem::take(&mut pf.fermata_kinds));
                     }
                 }
             }
@@ -3335,7 +3406,7 @@ impl Foreign {
             // sign at the start and words at the end, and where the file drew one at the
             // other, or with words of its own, that is given
             let mut jumps_drawn: Vec<JumpDrawn> = Vec::new();
-            for (j, at, staff, words, unsounded) in &f0.jumps {
+            for (j, at, staff, words, unsounded, undrawn) in &f0.jumps {
                 let end = f0.end.unwrap_or(Q::ZERO);
                 let at_start = if *at == Q::ZERO && *at == end {
                     None
@@ -3352,12 +3423,13 @@ impl Foreign {
                     continue;
                 }
                 frame.jumps.push(*j);
-                if words.is_some() || at_start.is_some() || *unsounded {
+                if words.is_some() || at_start.is_some() || *unsounded || *undrawn {
                     jumps_drawn.push(JumpDrawn {
                         jump: *j,
                         words: words.clone(),
                         at_start,
                         unsounded: *unsounded,
+                        undrawn: *undrawn,
                     });
                 }
             }
@@ -3499,7 +3571,10 @@ impl Foreign {
                 }
                 g.fermata_once = f.fermata_once && frame.fermata.is_some();
                 g.fermata_unwritten = f.fermata_unwritten;
+                g.fermatas_drawn = f.fermatas_drawn.clone().filter(|_| frame.fermata.is_some());
                 g.middle_barlines = f.middle.clone();
+                g.decimal_lengths = f.decimals;
+                g.divisions_after = f.leave;
                 g.repeat_start_style = f.left_style;
                 g.repeat_end_style = f.right_style;
                 g.sounds = f.sounds.clone();
@@ -3637,12 +3712,12 @@ impl Foreign {
                             }
                         }
                         What::Backup(d) => {
-                            said[bi].push(Q::new(*d, div));
-                            t = sub(t, Q::new(*d, div));
+                            said[bi].push(d.mul(Q::new(1, div)));
+                            t = sub(t, d.mul(Q::new(1, div)));
                         }
-                        What::Forward(fw) => t = t.add(Q::new(fw.duration, div)),
+                        What::Forward(fw) => t = t.add(fw.duration.mul(Q::new(1, div))),
                         What::Note(n) if !n.chord && n.grace.is_none() => {
-                            let d = n.duration.map_or(Q::ZERO, |d| Q::new(d, div));
+                            let d = n.duration.map_or(Q::ZERO, |d| d.mul(Q::new(1, div)));
                             t = t.add(d);
                             let v = voices
                                 .entry((n.staff.unwrap_or(1), n.voice.clone().unwrap_or_default()))
@@ -4451,6 +4526,9 @@ impl Foreign {
         let voices = self.file_voices.clone();
         let file_voice = |n: EventId| voices.get(&n).cloned();
         let mut done = vec![false; stops.len()];
+        // (the starts and stops paired, by index; the stops no start reaches)
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut lone_stops: Vec<usize> = Vec::new();
         let passes = [
             (true, Some(true)),
             (true, Some(false)),
@@ -4534,12 +4612,13 @@ impl Foreign {
                 }
                 let Some((i, _)) = best else {
                     if last_pass {
-                        self.gap(z.part, z.when.bar, TIE_ONE_END);
+                        lone_stops.push(zi);
                     }
                     continue;
                 };
                 done[zi] = true;
                 used[i] = true;
+                pairs.push((i, zi));
                 let a = &starts[i];
                 // (a tie onto a note with a syllable of its own is held, `~~`: the note it lands on
                 // is sung, and takes a lyric token; onto its voice's next note, the same note, where
@@ -4647,13 +4726,104 @@ impl Foreign {
                 }
             }
         }
+        // a tie's end alone, its other end missing (into a second ending, before a repeat, onto
+        // another octave): `~:end`, `~:open`, where the file draws it plain (its sound and its
+        // curve) and no other tie of its pitch could be read as reaching it or from it; else a
+        // gap
+        let alone = {
+            // (drawn plain: its curve, with its sound or without)
+            let plain = |t: &TieEnd| {
+                self.tie_drawn
+                    .get(&(t.note, t.sounding, t.start))
+                    .is_some_and(|g| {
+                        SpanGiven {
+                            tie_unsounded: (false, false),
+                            ..*g
+                        } == SpanGiven::default()
+                    })
+            };
+            let unsounded = |t: &TieEnd| {
+                self.tie_drawn
+                    .get(&(t.note, t.sounding, t.start))
+                    .is_some_and(|g| g.tie_unsounded.0)
+            };
+            let le = |x: (usize, Q), y: (usize, Q)| x.0 < y.0 || (x.0 == y.0 && x.1.le(y.1));
+            let on = |t: &TieEnd| (t.when.bar, t.when.at);
+            let kin = |x: &TieEnd, y: &TieEnd| x.part == y.part && x.sounding == y.sounding;
+            // (a stop: no start of its pitch ends where it is or before, still open there)
+            let stop_alone = |z: &TieEnd| {
+                plain(z)
+                    && !starts.iter().enumerate().any(|(i, a)| {
+                        kin(a, z)
+                            && le(self.end_of(a), on(z))
+                            && (!used[i]
+                                || pairs
+                                    .iter()
+                                    .any(|&(j, zj)| j == i && le(on(z), on(&stops[zj]))))
+                    })
+            };
+            // (a start: no tie of its pitch ends before it ends and lands after, and no stop of
+            // its pitch left alone after it, which a reader would take it to)
+            let start_alone = |a: &TieEnd| {
+                plain(a)
+                    && !lone_stops
+                        .iter()
+                        .any(|&zi| kin(a, &stops[zi]) && le(self.end_of(a), on(&stops[zi])))
+                    && !pairs.iter().any(|&(j, zj)| {
+                        let (b, z) = (&starts[j], &stops[zj]);
+                        kin(a, b) && le(self.end_of(b), self.end_of(a)) && le(self.end_of(a), on(z))
+                    })
+            };
+            let stops_alone: Vec<(usize, bool)> = lone_stops
+                .iter()
+                .map(|&zi| (zi, stop_alone(&stops[zi])))
+                .collect();
+            let starts_alone: Vec<bool> = starts
+                .iter()
+                .enumerate()
+                .map(|(i, a)| !used[i] && start_alone(a))
+                .collect();
+            // (the notes whose lone ends are drawn without their sound)
+            let mut quiet: Vec<EventId> = Vec::new();
+            for (zi, ok) in &stops_alone {
+                if *ok && unsounded(&stops[*zi]) {
+                    quiet.push(stops[*zi].note);
+                }
+            }
+            for (i, a) in starts.iter().enumerate() {
+                if starts_alone[i] && unsounded(a) {
+                    quiet.push(a.note);
+                }
+            }
+            (stops_alone, starts_alone, quiet)
+        };
+        for n in &alone.2 {
+            self.score.given.entry(*n).or_default().lone_ties_unsounded = true;
+        }
+        for (zi, ok) in alone.0 {
+            let z = &stops[zi];
+            if !ok {
+                self.gap(z.part, z.when.bar, TIE_ONE_END);
+                continue;
+            }
+            let to = self.score.written_key(z.note, z.sounding);
+            if let Kind::Pitches(ps) = &mut self.score.notes[z.note].kind {
+                for p in ps.iter_mut().filter(|p| p.key() == to) {
+                    p.tie_end = true;
+                }
+            }
+        }
         for (i, a) in starts.iter().enumerate() {
-            if !used[i] {
+            if !used[i] && !alone.1[i] {
                 self.gap(a.part, a.when.bar, TIE_ONE_END);
             }
             let from = self.score.written_key(a.note, a.sounding);
             if let Kind::Pitches(ps) = &mut self.score.notes[a.note].kind {
                 for p in ps.iter_mut().filter(|p| p.key() == from) {
+                    if alone.1[i] {
+                        p.tie_open = true;
+                        continue;
+                    }
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
                     p.respelt |= respelt.contains(&(a.note, from));
@@ -5025,6 +5195,9 @@ impl Foreign {
                 && g.extends.is_empty()
                 && g.cents.iter().all(Option::is_none)
                 && g.blanks.is_empty()
+                && g.empty_texts.is_empty()
+                && !g.lone_ties_unsounded
+                && g.symbols_articulated.is_empty()
                 && !g.notations_hidden
                 && !g.rest_hidden
                 && g.duration.is_none()
@@ -5060,7 +5233,7 @@ fn values_fill(xm: &xml::XMeasure, own: Q, score: Q, mut div: i64) -> bool {
                 }
             }
             What::Forward(fw) => {
-                let d = Q::new(fw.duration, div.max(1))
+                let d = (fw.duration.mul(Q::new(1, div.max(1))))
                     .mul(own)
                     .mul(Q::new(score.d(), score.n()));
                 let sum = sums.entry(fw.voice.clone()).or_insert(Q::ZERO);
@@ -5088,7 +5261,7 @@ fn values_fill(xm: &xml::XMeasure, own: Q, score: Q, mut div: i64) -> bool {
                 };
                 // (each such note at its value times its tuplet's actual notes: the ratio's
                 // division left out)
-                let d = n.duration.map(|d| Q::new(d, div.max(1)));
+                let d = n.duration.map(|d| d.mul(Q::new(1, div.max(1))));
                 if !rest && d != Some(want) {
                     let actual = n
                         .time_modification
@@ -5533,11 +5706,60 @@ mod tests {
             1,
             "{anew}"
         );
+        // (two kinds of it: the first part's the bar's, the other's as drawn a given; two
+        // upright over a part of two staves, where the writer draws the lower inverted: given)
         let down = "<fermata type=\"inverted\"/>";
         let x = file_parts(&[&[&bar(up)], &[&bar(down)]]);
-        let (_, c) = read_checked(&x);
-        assert_eq!(c.len(), 2, "{c:?}");
-        assert_eq!(c[0].3, BARLINE_FERMATA);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.bars[0].fermata, Some("upright"));
+        assert_eq!(g(&s, 1).fermatas_drawn, Some(vec!["inverted"]));
+        s.set_anew(0, 0);
+        s.set_anew(1, 0);
+        let anew = splice::write(&s).unwrap();
+        assert_eq!(
+            (anew.matches(up).count(), anew.matches(down).count()),
+            (1, 1),
+            "{anew}"
+        );
+        let two = |f: &str| {
+            format!(
+                "<attributes><staves>2</staves><clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>{}<barline location=\"right\">{f}</barline>",
+                whole('C')
+            )
+        };
+        let x = file(&[&two(&format!("{up}{up}"))]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(g(&s, 0).fermatas_drawn, Some(vec!["upright", "upright"]));
+        s.set_anew(0, 0);
+        let anew = splice::write(&s).unwrap();
+        assert_eq!(
+            (anew.matches(up).count(), anew.matches(down).count()),
+            (2, 0),
+            "{anew}"
+        );
+    }
+
+    /// A glyph drawn as an articulation (`<other-articulation smufl>`) is the note's symbol,
+    /// `-sym:NAME`, drawn so as given.
+    #[test]
+    fn a_glyph_drawn_as_an_articulation_is_a_symbol() {
+        let art = "<notations><articulations><other-articulation placement=\"above\" smufl=\"guitarVolumeSwell\"></other-articulation></articulations></notations>";
+        let x = file(&[&note('C', 4, 8, "whole", art)]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(
+            s.notes[0].articulations,
+            vec!["symbol:guitarVolumeSwell".to_string()]
+        );
+        s.set_anew(0, 0);
+        let w = splice::write(&s).expect("written");
+        assert!(
+            w.contains("<other-articulation smufl=\"guitarVolumeSwell\"/>")
+                && !w.contains("other-notation"),
+            "{w}"
+        );
     }
 
     #[test]
@@ -5954,6 +6176,194 @@ mod tests {
         assert!(w.contains("<duration>6</duration>"), "{w}");
     }
 
+    /// A `<duration>` of a decimal (MusicXML's divisions are decimals: `7.5` in 6 to the
+    /// quarter is a quarter and a quarter of one) is read exactly; written anew, the measure
+    /// stays in the file's divisions and writes it as the file did.
+    #[test]
+    fn a_decimal_duration_is_read_exactly_and_written_as_the_file_wrote_it() {
+        let body = format!(
+            "<note><rest/><duration>7.5</duration><voice>1</voice></note>{}{}{}",
+            note('D', 4, 3, "eighth", ""),
+            note('E', 4, 6, "quarter", ""),
+            note('F', 4, 6, "quarter", "").replace("<duration>6<", "<duration>7.5<"),
+        );
+        let x = file(&[&note('C', 4, 24, "whole", ""), &body])
+            .replace("<divisions>2</divisions>", "<divisions>6</divisions>");
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let durs: Vec<Q> = s.parts[0]
+            .voices_placed(1)
+            .flat_map(|(_, items)| items)
+            .filter_map(|i| match i {
+                Item::Note(n) => Some(s.notes[*n].dur),
+                Item::Dir(_) => None,
+            })
+            .collect();
+        let q = |n, d| Q::new(n, d);
+        assert_eq!(durs, vec![q(5, 4), q(1, 2), q(1, 1), q(5, 4)]);
+        let (text, _) = printed_again(&s);
+        assert!(text.contains("r/4*5/4 d4/8 e4/4 f4/4*5/4"), "{text}");
+        s.parts[0].measures[1].anew = true;
+        let w = splice::write(&s).expect("written");
+        assert_eq!(w.matches("<divisions>").count(), 1, "{w}");
+        assert_eq!(w.matches("<duration>7.5</duration>").count(), 2, "{w}");
+    }
+
+    /// A measure's own `<sound>` (outside a direction) is read as a direction's: a Fine, a D.C.
+    /// it plays is the bar's jump, drawn as nothing; its loudness and tempo are kept.
+    #[test]
+    fn a_measures_own_sound_plays_its_jumps_and_draws_nothing() {
+        let x = file(&[
+            &format!("<sound tempo=\"72\"/>{}", whole('C')),
+            &format!("<sound fine=\"yes\" dynamics=\"80\"/>{}", whole('D')),
+            &format!("{}<sound dacapo=\"yes\"/>", whole('E')),
+        ]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.bars[1].jumps, vec![Jump::Fine]);
+        assert_eq!(s.bars[2].jumps, vec![Jump::DaCapo("")]);
+        let g = s.parts[0].measures[1].given.as_ref().expect("given");
+        assert_eq!(g.jumps.len(), 1);
+        assert!(g.jumps[0].undrawn);
+        assert_eq!(g.sounds, vec![(Q::ZERO, SoundGiven::Dynamics(80.0))]);
+        assert!(s.parts[0].measures[2].given.as_ref().unwrap().jumps[0].undrawn);
+        for m in &mut s.parts[0].measures {
+            m.anew = true;
+        }
+        let w = splice::write(&s).expect("written");
+        assert!(w.contains("<sound fine=\"yes\"/>"), "{w}");
+        assert!(w.contains("<sound dacapo=\"yes\"/>"), "{w}");
+        assert!(!w.contains("<words>"), "{w}");
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("jump fine"), "{text}");
+        assert_eq!(back.bars[2].jumps, vec![Jump::DaCapo("")]);
+    }
+
+    /// A measure that changes the divisions for the measures after it, written anew, leaves
+    /// them changed: the measure after it, its bytes, is read as before.
+    #[test]
+    fn a_measure_changing_the_divisions_written_anew_leaves_them_changed() {
+        let x = file(&[
+            &whole('C'),
+            &format!("<attributes><divisions>6</divisions></attributes>{}", note('D', 4, 24, "whole", "")),
+            "<note><rest/><duration>7.5</duration><voice>1</voice></note><note><rest/><duration>16.5</duration><voice>1</voice></note>",
+        ]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let lengths = |s: &Score| -> Vec<Q> {
+            (0..3)
+                .flat_map(|bi| {
+                    s.parts[0]
+                        .voices_placed(bi)
+                        .flat_map(|(_, i)| i.clone())
+                        .collect::<Vec<_>>()
+                })
+                .filter_map(|i| match i {
+                    Item::Note(n) => Some(s.notes[n].dur),
+                    Item::Dir(_) => None,
+                })
+                .collect()
+        };
+        let before = lengths(&s);
+        assert_eq!(before[2], Q::new(5, 4));
+        s.parts[0].measures[1].anew = true;
+        let w = splice::write(&s).expect("written");
+        let again = read(&w).expect("read again");
+        assert_eq!(lengths(&again), before, "{w}");
+    }
+
+    /// A note with neither `<type>` nor `<duration>` states no length: its measure is closed
+    /// for that gap, and the note is heard as a quarter (each after the one before).
+    #[test]
+    fn a_note_with_no_length_stated_is_a_gap_heard_as_a_quarter() {
+        let x = "<score-partwise><part-list><score-part id=\"P1\"><part-name>Voice</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><note><pitch><step>C</step><octave>4</octave></pitch><lyric><syllabic>single</syllabic><text>si</text></lyric></note><note><pitch><step>D</step><octave>4</octave></pitch><lyric><syllabic>begin</syllabic><text>jo</text></lyric></note><note><pitch><step>E</step><octave>4</octave></pitch><lyric><syllabic>end</syllabic><text>lie</text></lyric></note></measure></part></score-partwise>";
+        let s = read(x).expect("read");
+        let gaps = s.gaps();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(
+            (gaps[0].2.why, gaps[0].2.what.as_str()),
+            (Why::Gap, xml::LENGTH_UNSTATED)
+        );
+        let heard: Vec<(Q, Q)> = s.parts[0]
+            .voices_placed(0)
+            .flat_map(|(_, items)| items)
+            .filter_map(|i| match i {
+                Item::Note(n) => Some((s.notes[*n].onset, s.notes[*n].dur)),
+                Item::Dir(_) => None,
+            })
+            .collect();
+        let q = |n| Q::new(n, 1);
+        assert_eq!(heard, vec![(q(0), q(1)), (q(1), q(1)), (q(2), q(1))]);
+    }
+
+    /// A tie whose other end is missing (here onto another octave) is its ends alone, `~:open`
+    /// and `~:end`, written back as the file has them; a start and a stop a reader could pair
+    /// (here three bars apart) stay gaps.
+    #[test]
+    fn a_ties_end_alone_is_read_as_one_where_nothing_would_pair_it() {
+        let start = "<tie type=\"start\"/>";
+        let stop = "<tie type=\"stop\"/>";
+        let tied = |k: &str| format!("<notations><tied type=\"{k}\"/></notations>");
+        let x = file(&[
+            &note('B', 4, 8, "whole", &format!("{start}{}", tied("start"))),
+            &note('B', 3, 8, "whole", &format!("{stop}{}", tied("stop"))),
+        ]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let text = crate::fmn::print(&s).expect("printed");
+        assert!(text.contains("b4/1~:open"), "{text}");
+        assert!(text.contains("b3/1~:end"), "{text}");
+        let w = splice::write(&s).expect("written");
+        assert_eq!(w.matches(start).count(), 1, "{w}");
+        assert_eq!(w.matches("<tied type=\"stop\"/>").count(), 1, "{w}");
+        // (its curve alone, no sound, as Finale draws one before a repeat: given)
+        let x = file(&[&note('B', 4, 8, "whole", &tied("start"))]);
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert!(s.given[&0].lone_ties_unsounded);
+        s.set_anew(0, 0);
+        let w = splice::write(&s).expect("written");
+        assert_eq!(
+            (
+                w.matches(start).count(),
+                w.matches("<tied type=\"start\"/>").count()
+            ),
+            (0, 1),
+            "{w}"
+        );
+        // (E4 from bar 1, E4 into bar 4: as written, a tie)
+        let x = file(&[
+            &note('E', 4, 8, "whole", &format!("{start}{}", tied("start"))),
+            &whole('C'),
+            &whole('D'),
+            &note('E', 4, 8, "whole", &format!("{stop}{}", tied("stop"))),
+        ]);
+        let (_, c) = read_checked(&x);
+        let why: Vec<(usize, &str)> = c.iter().map(|c| (c.1, c.3.as_str())).collect();
+        assert_eq!(why, vec![(0, TIE_ONE_END), (3, TIE_ONE_END)]);
+    }
+
+    /// A whole bar's rest of a decimal duration lasts it, exactly.
+    #[test]
+    fn a_whole_bars_rest_of_a_decimal_duration_lasts_it() {
+        let x = file(&[
+            &note('C', 4, 24, "whole", ""),
+            "<note><rest measure=\"yes\"/><duration>7.5</duration><voice>1</voice></note>",
+        ])
+        .replace("<divisions>2</divisions>", "<divisions>6</divisions>");
+        let (mut s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        let (_, items) = s.parts[0].voices_placed(1).next().expect("a voice");
+        let Item::Note(r) = items[0] else {
+            panic!("a rest")
+        };
+        assert_eq!(s.notes[r].dur, Q::new(5, 4));
+        s.parts[0].measures[1].anew = true;
+        let w = splice::write(&s).expect("written");
+        assert!(w.contains("<duration>7.5</duration>"), "{w}");
+        assert_eq!(w.matches("<divisions>").count(), 1, "{w}");
+    }
+
     /// A `<forward>` between two notes of a tuplet is a space in it: one tuplet, as the file's.
     #[test]
     fn a_forward_inside_a_tuplet_is_a_space_in_it() {
@@ -6100,6 +6510,22 @@ mod tests {
             "<text>Schmer
 </text>"
         ));
+        // (a line break, then an empty text: Finale's; both given)
+        let x = file(&[&note(
+            'C',
+            4,
+            8,
+            "whole",
+            &lyric("Schmer\n").replace("</text>", "</text><text/>"),
+        )]);
+        let (mut s, closed) = read_checked(&x);
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(s.notes[0].lyrics[&1].text, "Schmer");
+        assert_eq!(s.given[&0].empty_texts, vec![1]);
+        s.set_anew(0, 0);
+        assert!(splice::write(&s)
+            .unwrap()
+            .contains("<text>Schmer\n</text><text></text>"));
         // (a line break alone: a gap)
         let x = file(&[&note(
             'C',
@@ -7105,6 +7531,7 @@ All</rights></identification>
                 words: Some("<b>Da Capo al Fine.</b>".into()),
                 at_start: None,
                 unsounded: false,
+                undrawn: false,
             }]
         );
         assert_eq!(given(2)[0].at_start, Some(true));

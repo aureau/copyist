@@ -228,6 +228,8 @@ fn key_name(k: PitchKey) -> String {
         held: false,
         respelt: false,
         to_grace: false,
+        tie_open: false,
+        tie_end: false,
         drawn: PitchDrawn::default(),
     };
     p.name()
@@ -246,6 +248,8 @@ fn pitch(p: &Pitch) -> String {
         held,
         respelt,
         to_grace,
+        tie_open,
+        tie_end,
         drawn,
     } = *p;
     let mut s = key_name((step, alter, octave));
@@ -267,6 +271,12 @@ fn pitch(p: &Pitch) -> String {
     }
     if to_grace {
         s.push('g');
+    }
+    if tie_end {
+        s.push_str("~:end");
+    }
+    if tie_open {
+        s.push_str("~:open");
     }
     if drawn != PitchDrawn::default() {
         s.push_str(&format!("{drawn:?}"));

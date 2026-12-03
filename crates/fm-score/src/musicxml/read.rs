@@ -430,6 +430,8 @@ fn plain_pitch(step: char, alter: i8, octave: i8) -> Pitch {
         held: false,
         respelt: false,
         to_grace: false,
+        tie_open: false,
+        tie_end: false,
         drawn: PitchDrawn::default(),
     }
 }
@@ -747,8 +749,9 @@ impl<'t> Reader<'t> {
         self.seq
     }
 
-    fn q(&self, d: i64) -> Q {
-        Q::new(d, self.div)
+    /// A length in divisions (`<duration>`), in quarters.
+    fn q(&self, d: Q) -> Q {
+        d.mul(Q::new(1, self.div))
     }
 
     /// The metadata and the parts, from the header.
@@ -2099,8 +2102,15 @@ impl<'t> Reader<'t> {
                     best = Some((i, end));
                 }
             }
+            // (one from no note: `~:end`)
             let Some((i, _)) = best else {
-                return fail(z.part, z.when.bar, "a tie that comes from nowhere");
+                let to = self.score.written_key(z.note, z.sounding);
+                if let Kind::Pitches(ps) = &mut self.score.notes[z.note].kind {
+                    for p in ps.iter_mut().filter(|p| p.key() == to) {
+                        p.tie_end = true;
+                    }
+                }
+                continue;
             };
             used[i] = true;
             let a = &starts[i];
@@ -2109,9 +2119,13 @@ impl<'t> Reader<'t> {
                 && self.score.notes[z.note].grace.is_some()
                 && a.voice == z.voice
                 && self.next_or_grace(a, z.when.bar) == Some(z.note);
+            // (a tie onto a note that sings, whose syllable no other pitch or voice explains, is
+            // held, `~~`, though it lands on its voice's next note: `~` lands on a note that
+            // takes no lyric token, as the general front-end reads it)
+            let sings = !onto_grace && self.sings(z, &stops);
             let way = if a.grace {
                 TieWay::FromGrace
-            } else if onto_grace || self.lands_next(a, z) {
+            } else if onto_grace || (self.lands_next(a, z) && !sings) {
                 TieWay::Next
             } else {
                 TieWay::Held
@@ -2131,11 +2145,15 @@ impl<'t> Reader<'t> {
                 to_grace.push((a.note, from));
             }
         }
-        // every tie's start is said on its pitch, landing or not
-        for a in &starts {
+        // every tie's start is said on its pitch: one landing on no note, `~:open`
+        for (i, a) in starts.iter().enumerate() {
             let from = self.score.written_key(a.note, a.sounding);
             if let Kind::Pitches(ps) = &mut self.score.notes[a.note].kind {
                 for p in ps.iter_mut().filter(|p| p.key() == from) {
+                    if !used[i] {
+                        p.tie_open = true;
+                        continue;
+                    }
                     p.tie = true;
                     p.held |= held.contains(&(a.note, from));
                     p.to_grace |= to_grace.contains(&(a.note, from));
@@ -2195,6 +2213,33 @@ impl<'t> Reader<'t> {
     /// Whether the parser would land a plain tie (`~`) from `a` on `z`: on its voice's next note
     /// (time with nothing written passed over, and bars where the voice has no line), or on
     /// a note of another voice of the part that starts where it ends.
+    /// Whether the note a tie stops on (`z`) sings a syllable of its own: it has one, every
+    /// pitch of it is tied into, and no other voice has a note of the pitch starting with it.
+    fn sings(&self, z: &TieEnd, stops: &[TieEnd]) -> bool {
+        let ev = &self.score.notes[z.note];
+        let Kind::Pitches(ps) = &ev.kind else {
+            return false;
+        };
+        if ev.lyrics.is_empty() || stops.iter().filter(|s| s.note == z.note).count() < ps.len() {
+            return false;
+        }
+        let score = &self.score;
+        let m = &score.parts[z.part].measures[z.when.bar];
+        !m.voices.values().flatten().any(|i| match i {
+            Item::Note(o) if *o != z.note => {
+                let o_ev = &score.notes[*o];
+                o_ev.onset == z.when.at
+                    && match &o_ev.kind {
+                        Kind::Pitches(ps) => {
+                            ps.iter().any(|p| score.sounding_key(*o, p) == z.sounding)
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        })
+    }
+
     fn lands_next(&self, a: &TieEnd, z: &TieEnd) -> bool {
         let end = self.end_of(a);
         if z.voice != a.voice {
@@ -2575,6 +2620,96 @@ P2.2: d3/4 \\loco e3\n";
         let (read, parsed, _) = both(body);
         let (r, p) = (said::dump(&read), said::dump(&parsed));
         assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    /// A held tie (`~~`) onto its voice's next note, which sings a syllable of its own, is read
+    /// held: a plain `~` lands on a note that takes no lyric token.
+    #[test]
+    fn a_held_tie_onto_the_next_note_that_sings_is_read_held() {
+        let body = "bar 1
+P1: b4/4( c5/8)~~ c5/8
+P1 lyrics: bin- _ den
+P2.1: c4/2
+P2.2: c3/2
+";
+        let (read, parsed, _) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    /// A tie's end alone, `~:open` from a note to none, `~:end` into one from none, a chord's
+    /// pitch's or the note's: written as a tie's start or stop, read back as itself.
+    #[test]
+    fn a_ties_end_alone_is_read_as_itself() {
+        let body = "bar 1
+P1: c5/4 e5/4~:open
+P2.1: <c4 e4>/4 <c4 g4~:open>/4
+P2.2: c3/2
+
+bar 2
+P1: e4/4~:end d5/4
+P2.1: <c4 a4~:end>/4~ <c4 a4>/4
+P2.2: c3/2~:end
+";
+        let (read, parsed, x) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+        assert_eq!(x.matches("<tie type=\"start\"/>").count(), 4, "{x}");
+        assert_eq!(x.matches("<tied type=\"stop\"/>").count(), 5, "{x}");
+        let text = fmn::print(&read).expect("printed");
+        assert!(text.contains("e5~:open"), "{text}");
+        assert!(text.contains("<c4~ a4~:end~>/4"), "{text}");
+    }
+
+    /// A tie's end alone where a reader would pair it with another of its pitch is refused:
+    /// written, nothing tells the two from a tie.
+    #[test]
+    fn a_ties_end_alone_a_reader_would_pair_is_refused() {
+        for body in [
+            "bar 1
+P1: e4/4~:open r/4
+P2.1: c4/2
+P2.2: c3/2
+
+bar 2
+P1: e4/4~:end r/4
+P2.1: c4/2
+P2.2: c3/2
+",
+            "bar 1
+P1: e4/8~~ r/8 e4/4~:end
+P2.1: c4/2
+P2.2: c3/2
+
+bar 2
+P1: e4/4 r/4
+P2.1: c4/2
+P2.2: c3/2
+",
+            "bar 1
+P1: c5/2
+P2.1: e4/8~~ r/8 r/4
+P2.1/2: e4/4~:open r/4
+P2.2: c3/2
+
+bar 2
+P1: c5/2
+P2.1: e4/4 r/4
+P2.2: c3/2
+",
+        ] {
+            let text = format!("{HEAD}{body}");
+            let e = fmn::parse(&text)
+                .err()
+                .unwrap_or_else(|| panic!("not refused: {body}"));
+            assert!(
+                matches!(
+                    e.kind,
+                    crate::refusal::Kind::Tie(crate::refusal::Tie::AloneReached { .. })
+                ),
+                "{body}: {e:#}"
+            );
+        }
     }
 
     #[test]

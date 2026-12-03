@@ -80,11 +80,11 @@ fn walk(m: &xml::XMeasure, from: i64) -> Result<(Vec<(char, Q)>, i64), String> {
             }
             xml::What::Note(n) => {
                 if let Some(d) = n.duration {
-                    out.push(('n', Q::new(d, div)));
+                    out.push(('n', d * Q::new(1, div)));
                 }
             }
-            xml::What::Backup(d) => out.push(('b', Q::new(*d, div))),
-            xml::What::Forward(f) => out.push(('f', Q::new(f.duration, div))),
+            xml::What::Backup(d) => out.push(('b', *d * Q::new(1, div))),
+            xml::What::Forward(f) => out.push(('f', f.duration * Q::new(1, div))),
             _ => {}
         }
     }

@@ -215,6 +215,9 @@ pub enum Tie {
         from_bar: i64,
         held: bool,
     },
+    /// A tie's end alone (`~:end`, `~:open`) on `pitch` (as it sounds) in bar `bar`, where a
+    /// reader would pair it with another tie's end of the pitch.
+    AloneReached { pitch: PitchKey, bar: i64 },
 }
 
 /// A slur that does not pair.

@@ -77,6 +77,17 @@ pub(crate) fn jump_xml(jump: Jump) -> String {
 /// A jump mark as MusicXML, drawn as the file drew it: its own words where it has them.
 fn jump_drawn_xml(jump: Jump, drawn: Option<&JumpDrawn>) -> String {
     let mut x = jump_xml(jump);
+    // (nothing drawn: its `<sound>` alone, a measure's child)
+    if drawn.is_some_and(|d| d.undrawn) {
+        if let Some(a) = x.find("<sound ") {
+            let len = x[a..].find("/>").map_or(0, |l| l + 2);
+            return format!(
+                "      {}
+",
+                &x[a..a + len]
+            );
+        }
+    }
     if drawn.is_some_and(|d| d.unsounded) {
         if let Some(a) = x.find("<sound ") {
             let len = x[a..].find("/>").map_or(0, |l| l + 2);
@@ -158,6 +169,57 @@ pub(crate) fn type_name(base: u32) -> &'static str {
         MAXIMA => "maxima",
         _ => "64th",
     }
+}
+
+/// A length in divisions as written: a whole number, or (where a measure is written in the
+/// divisions in force though they do not divide its lengths, as its file wrote it:
+/// `MeasureGiven::decimal_lengths`) a decimal (`7.5`), which MusicXML's divisions allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Len(pub Q);
+
+impl std::fmt::Display for Len {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (n, d) = (self.0.n(), self.0.d());
+        if d == 1 {
+            return write!(f, "{n}");
+        }
+        // (a denominator of twos and fives: so many places)
+        let (mut twos, mut fives, mut r) = (0u32, 0u32, d);
+        while r % 2 == 0 {
+            r /= 2;
+            twos += 1;
+        }
+        while r % 5 == 0 {
+            r /= 5;
+            fives += 1;
+        }
+        let places = twos.max(fives);
+        if r != 1 || places > 12 {
+            // (not written so by the writer: `terminating` is asked first)
+            return write!(f, "{}", n as f64 / d as f64);
+        }
+        let scale = 10i64.pow(places);
+        let v = n * (scale / d);
+        let sign = if v < 0 { "-" } else { "" };
+        let v = v.abs();
+        let (whole, frac) = (v / scale, v % scale);
+        let frac = format!("{frac:0width$}", width = places as usize);
+        write!(f, "{sign}{whole}.{}", frac.trim_end_matches('0'))
+    }
+}
+
+/// Whether every length a whole number of `k`ths can be written as a decimal: `k` of twos and
+/// fives alone.
+fn terminating(mut k: i64) -> bool {
+    if k <= 0 {
+        return false;
+    }
+    for p in [2, 5] {
+        while k % p == 0 {
+            k /= p;
+        }
+    }
+    k == 1
 }
 
 /// The divisions of a quarter note a score is written in: the fewest in which every note's
@@ -371,6 +433,12 @@ fn is_forward(ev: &NoteEv) -> bool {
 ///
 /// The first measure states its divisions whether or not they are `divisions`, and closes as
 /// any other where they are not.
+///
+/// Two given hints change this. A measure whose file changes the divisions for the measures
+/// after it (`MeasureGiven::divisions_after`) closes by stating those, not `divisions`. A
+/// measure whose file wrote its lengths as decimals of the divisions in force
+/// (`MeasureGiven::decimal_lengths`) is written in them, its lengths as decimals (`7.5`),
+/// where every one can be.
 pub fn write_measure(
     x: &mut String,
     doc: &Score,
@@ -379,11 +447,22 @@ pub fn write_measure(
     divisions: i64,
 ) -> Result<()> {
     let (p, bar) = (&doc.parts[pi], &doc.bars[bi]);
+    // what the file drew for the measure, where the writer would draw otherwise
+    let mg = p.measures.get(bi).and_then(|m| m.given.as_deref());
     let own = measure_divisions(doc, pi, bi, divisions);
-    let dur = |q: Q| -> i64 { q.n() * (own / q.d()) };
-    let dur_after = |q: Q| -> i64 { q.n() * (divisions / q.d()) };
+    // (a measure its file wrote in the divisions in force, its lengths that are not whole
+    // numbers of them as decimals: so again, where every one can be)
+    let own = if mg.is_some_and(|g| g.decimal_lengths) && terminating(own / divisions) {
+        divisions
+    } else {
+        own
+    };
+    let dur = |q: Q| Len(q.mul(Q::new(own, 1)));
+    // (the divisions it leaves in force: those it found, or the file's own change of them)
+    let leave = mg.and_then(|g| g.divisions_after).unwrap_or(divisions);
+    let dur_after = |q: Q| Len(q.mul(Q::new(leave, 1)));
     let closing = format!(
-        "      <attributes><divisions>{divisions}</divisions></attributes>
+        "      <attributes><divisions>{leave}</divisions></attributes>
 "
     );
     let header_keys = Held::new(doc.key.clone(), &doc.own_keys);
@@ -402,8 +481,6 @@ pub fn write_measure(
                 .then(|| (('-', 0, None), format!("P{}-I1", pi + 1))),
         )
         .collect();
-    // what the file drew for the measure, where the writer would draw otherwise
-    let mg = p.measures.get(bi).and_then(|m| m.given.as_deref());
     let pickup = mg.and_then(|g| g.implicit).unwrap_or(bar.pickup);
     let implicit = if pickup { " implicit=\"yes\"" } else { "" };
     match mg.and_then(|g| g.number.as_deref()) {
@@ -634,12 +711,12 @@ pub fn write_measure(
     let mut prev_total = Q::ZERO;
     for (vi, (vk, items)) in voices.into_iter().enumerate() {
         // where the closing statement stands in the last voice (before the item of this index)
-        let close_at = (own != divisions && vi == last_voice).then(|| {
+        let close_at = (own != leave && vi == last_voice).then(|| {
             let last_note = items.iter().rposition(|i| matches!(i, Item::Note(_)));
             match last_note {
                 Some(k) => match &items[k] {
                     Item::Note(n)
-                        if is_forward(&doc.notes[*n]) && divisions % doc.notes[*n].dur.d() == 0 =>
+                        if is_forward(&doc.notes[*n]) && leave % doc.notes[*n].dur.d() == 0 =>
                     {
                         k
                     }
@@ -714,7 +791,7 @@ pub fn write_measure(
                 }
                 Item::Note(n) => {
                     let ev = &doc.notes[*n];
-                    let d: &dyn Fn(Q) -> i64 = if closed { &dur_after } else { &dur };
+                    let d: &dyn Fn(Q) -> Len = if closed { &dur_after } else { &dur };
                     let from = x.len();
                     write_note(x, (*n, doc), mv, staff, d, p, &drums)?;
                     pos = pos.add(ev.dur);
@@ -809,7 +886,9 @@ pub fn write_measure(
     {
         Some(k) => {
             let once = mg.is_some_and(|g| g.fermata_once);
-            let fs: String = barline_fermatas(k, if once { 1 } else { p.staves })
+            let drawn = mg.and_then(|g| g.fermatas_drawn.clone());
+            let fs: String = drawn
+                .unwrap_or_else(|| barline_fermatas(k, if once { 1 } else { p.staves }))
                 .iter()
                 .map(|k| format!("<fermata type=\"{k}\"/>"))
                 .collect();
@@ -867,7 +946,7 @@ fn set_attr(s: &mut String, tag: &str, name: &str, value: &str) {
 /// A direction as [`write_dir`] wrote it (`s`), drawn as the file drew it (`g`): its side, its
 /// voice's number, its offset, the sounds beside it, a pedal's line and sign, a hairpin's
 /// niente.
-fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> String {
+fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> Len) -> String {
     if s.contains("<harmony") {
         return given_harmony(s, g, dur);
     }
@@ -969,7 +1048,7 @@ fn given_dir(mut s: String, g: &MarkGiven, mv: u32, dur: &dyn Fn(Q) -> i64) -> S
 
 /// A chord symbol as [`write_dir`] wrote it (`s`), drawn as the file drew it (`g`): its
 /// fretboard diagram and its offset, before its staff.
-fn given_harmony(mut s: String, g: &MarkGiven, dur: &dyn Fn(Q) -> i64) -> String {
+fn given_harmony(mut s: String, g: &MarkGiven, dur: &dyn Fn(Q) -> Len) -> String {
     let mut more = String::new();
     if let Some(f) = &g.frame {
         more.push_str(&frame_xml(f));
@@ -1759,6 +1838,10 @@ fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) ->
             }
             let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
         }
+        // (an empty text after it, the file's)
+        if given.is_some_and(|g| g.empty_texts.contains(verse)) {
+            let _ = write!(s, "<text{lang}></text>");
+        }
         match given.and_then(|g| g.extends.iter().find(|x| x.0 == *verse)) {
             Some((_, Some(""))) => s.push_str("<extend/>"),
             Some((_, Some(t))) => {
@@ -1778,7 +1861,7 @@ pub(crate) fn write_note(
     (n, doc): (usize, &Score),
     mv: u32,
     staff: Option<u8>,
-    dur: &dyn Fn(Q) -> i64,
+    dur: &dyn Fn(Q) -> Len,
     part: &Part,
     // the part's drums by place, the part's own instrument last (empty where it has no drums)
     drums: &[(DrumPlace, String)],
@@ -1940,8 +2023,9 @@ pub(crate) fn write_note(
         }
         let (tie_start, tie_stop) = match written {
             Some(p) => (
-                p.tie && !der.dropped_ties.contains(&p.key()),
-                spans.tied_into(n, p.key(), &[TieWay::Next, TieWay::Held, TieWay::FromGrace]),
+                (p.tie && !der.dropped_ties.contains(&p.key())) || p.tie_open,
+                spans.tied_into(n, p.key(), &[TieWay::Next, TieWay::Held, TieWay::FromGrace])
+                    || p.tie_end,
             ),
             None => (false, false),
         };
@@ -1950,10 +2034,20 @@ pub(crate) fn write_note(
         let start_given = tie_given(doc, n, *written, true).filter(|_| tie_start);
         // (a cue note does not sound, so it has the tie's curve and not its sound; nor a tie
         // whose file leaves its sound out)
-        if tie_stop && !silent && !stop_given.is_some_and(|g| g.tie_unsounded.1) {
+        let lone_unsounded = given.is_some_and(|g| g.lone_ties_unsounded);
+        let (lone_start, lone_stop) = written.map_or((false, false), |p| (p.tie_open, p.tie_end));
+        if tie_stop
+            && !silent
+            && !stop_given.is_some_and(|g| g.tie_unsounded.1)
+            && !(lone_stop && lone_unsounded)
+        {
             s.push_str("<tie type=\"stop\"/>");
         }
-        if tie_start && !silent && !start_given.is_some_and(|g| g.tie_unsounded.0) {
+        if tie_start
+            && !silent
+            && !start_given.is_some_and(|g| g.tie_unsounded.0)
+            && !(lone_start && lone_unsounded)
+        {
             s.push_str("<tie type=\"start\"/>");
         }
         // in a part with drums each note names its instrument: its place's drum, or the part's
@@ -2115,10 +2209,15 @@ pub(crate) fn write_note(
                 .map(String::as_str)
                 .filter(|a| ARTICULATIONS.contains(a))
                 .collect();
-            if !arts.is_empty() {
+            // (a symbol the file draws as an articulation)
+            let articulated = given.map_or(&[][..], |g| &g.symbols_articulated[..]);
+            if !arts.is_empty() || !articulated.is_empty() {
                 no.push_str("<articulations>");
                 for a in arts {
                     no.push_str(&mark_xml(a, given));
+                }
+                for g in articulated {
+                    let _ = write!(no, "<other-articulation smufl=\"{}\"/>", esc(g));
                 }
                 no.push_str("</articulations>");
             }
@@ -2287,6 +2386,7 @@ pub(crate) fn write_note(
                 .articulations
                 .iter()
                 .filter_map(|a| a.strip_prefix("symbol:"))
+                .filter(|g| !given.is_some_and(|x| x.symbols_articulated.iter().any(|s| s == g)))
             {
                 let _ = write!(no, "<other-notation type=\"single\" smufl=\"{}\"/>", esc(g));
             }

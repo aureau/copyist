@@ -33,6 +33,15 @@ pub struct Pitch {
     pub respelt: bool,
     /// Its tie (`~g`) lands on the grace note its voice goes on with, not on the note after.
     pub to_grace: bool,
+    /// A tie's curve from it that lands on no note (`~:open`): drawn to nothing, as into a
+    /// second ending, before a repeat, or where the file's other end is missing. Not
+    /// [`Pitch::tie`]: nothing is tied into, and the note is heard as written.
+    pub tie_open: bool,
+    /// A tie's curve into it from no note (`~:end`): drawn from nothing, as at a second
+    /// ending's start. Its accidental is a tied note's (none shown where the bar's is its
+    /// own, the bar's unchanged); it is struck, the note it would hold on from being in
+    /// another pass, or none.
+    pub tie_end: bool,
     /// Its head drawn otherwise than its note's: in parentheses, or, in a chord, of its own
     /// shape, fill or size (`<c4 e4-head:x>`, `<c4 e4-cue>`).
     pub drawn: PitchDrawn,
@@ -1493,6 +1502,16 @@ pub struct Given {
     /// Each verse's syllable's spaces after its text, which draw nothing (`.fmn` keeps none at
     /// a line's end).
     pub blanks: Vec<(u32, Vec<Blank>)>,
+    /// The verses whose syllable the file ends with an empty `<text/>` of no elision, which
+    /// draws nothing (as Finale ends a syllable it breaks the line after: `Schmer\n`, then
+    /// `<text/>`).
+    pub empty_texts: Vec<u32>,
+    /// Its ties' ends alone (`~:open`, `~:end`) drawn without their sound (`<tied>` and no
+    /// `<tie>`), as Finale writes a curve before a repeat.
+    pub lone_ties_unsounded: bool,
+    /// The glyphs of its symbols (`-sym:NAME`) the file draws as an articulation
+    /// (`<other-articulation smufl>`), not a notation of its own.
+    pub symbols_articulated: Vec<String>,
     /// Its marks sound but are not drawn: every `<notations>` of its elements is
     /// `print-object="no"` (a staccato or an arpeggio for playback only).
     pub notations_hidden: bool,
@@ -1721,6 +1740,10 @@ pub struct MeasureGiven {
     /// The fermata over the bar's end barline (`BarFrame::fermata`) not drawn over this part's
     /// barline: the file draws it over some parts only.
     pub fermata_unwritten: bool,
+    /// The fermatas over the bar's end barline as the file draws them, staff by staff, where
+    /// the writer would draw others: two upright where it draws the lower inverted, or one
+    /// part's inverted where the bar's (`BarFrame::fermata`) is upright.
+    pub fermatas_drawn: Option<Vec<&'static str>>,
     /// Barlines drawn inside the bar (MusicXML's `<barline location="middle">`, a dotted line
     /// between a bar's halves): where (quarters from the bar's start), on which staff (after
     /// the note of its first voice there that ends where it stands), and its style.
@@ -1742,6 +1765,15 @@ pub struct MeasureGiven {
     /// The ending's bracket drawn anew in this bar, the bar before in the same ending (its
     /// own bracket closed there): one ending drawn a bracket a bar.
     pub ending_again: bool,
+    /// The file writes the measure in the divisions in force though they do not divide its
+    /// lengths, those that are not whole numbers of them as decimals (`<duration>7.5</duration>`
+    /// in 6 to the quarter: MusicXML's divisions are decimals); the writer writes them so, where
+    /// it can, not in divisions of the measure's own.
+    pub decimal_lengths: bool,
+    /// The divisions the file's measure leaves in force, where it states others than those it
+    /// found (a change of divisions for the measures after it): written anew, it closes by
+    /// stating these.
+    pub divisions_after: Option<i64>,
 }
 
 /// How a file drew one of a bar's jumps (`MeasureGiven::jumps`): what it plays is the jump's.
@@ -1757,6 +1789,9 @@ pub struct JumpDrawn {
     /// The sign drawn with no `<sound>` saying it (a segno or a coda the player finds by its
     /// sign alone): none is written.
     pub unsounded: bool,
+    /// Nothing drawn for it, the player's alone: a `<sound>` of its own, outside a direction
+    /// (`<sound fine="yes"/>` as a measure's child); that is all that is written.
+    pub undrawn: bool,
 }
 
 /// What a file drew for a span where the writer draws otherwise (`Score::given_spans`).

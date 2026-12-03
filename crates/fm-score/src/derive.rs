@@ -1177,7 +1177,7 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
                     .get(&line)
                     .copied()
                     .unwrap_or_else(|| key_alter(fifths, p.step));
-                let tied_over = doc.spans.tied_into(n, p.key(), TIED) && !respelt[k];
+                let tied_over = (doc.spans.tied_into(n, p.key(), TIED) && !respelt[k]) || p.tie_end;
                 let show = if p.drawn.accidental_hidden {
                     false
                 } else if tied_over {
