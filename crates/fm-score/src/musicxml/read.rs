@@ -3277,7 +3277,8 @@ P2.2: c3/2
 
     /// `OUT_OF_ORDER` with `from` replaced by `to` (each once).
     fn altered(edits: &[(&str, &str)]) -> String {
-        let mut x = OUT_OF_ORDER.to_owned();
+        // A checkout may give the fixture CRLF line ends; the edits are written with LF.
+        let mut x = OUT_OF_ORDER.replace("\r\n", "\n");
         for (from, to) in edits {
             assert_eq!(x.matches(from).count(), 1, "{from}");
             x = x.replace(from, to);
