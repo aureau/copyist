@@ -323,10 +323,15 @@ the file has is on) and the line of the file's element (`xml_line`).
   MusicXML pairs every start with a stop, so the exporter likely dropped one. It is read as
   before: said alone (`(:open`, `\!:end`, `~:open`, ...), or, for a slur whose start is followed
   by `continue`s and never stopped (Soundslice), ended on the last note carrying a `continue`
-  of its own (the continues of its number over a note that the paired slurs of that number
-  open over it do not account for): an ordinary slur whose stop the file writes as a
-  `continue` (`SpanGiven::stop_as_continue`). Every other `continue` is a note's hint
-  (`Given::slur_continues`), written again when its measure is written anew.
+  of its own: an ordinary slur whose stop the file writes as a `continue`
+  (`SpanGiven::stop_as_continue`). Its voice's notes are walked in order; a note's
+  `continue`s of the number that the paired slurs open over it do not account for are the
+  slurs never stopped still open over it, the latest started ending first where they are
+  fewer (they nest), all of them where it has none (a rest is passed over). Every other
+  `continue` is a note's hint (`Given::slur_continues`), written again when its measure is
+  written anew (before, they were dropped and such measures closed as misread). A trill
+  line's, a hairpin's, a line of dashes' or an ottava line's `continue` still closes its bar
+  by name: neither the catalogue nor the open real files have one.
 - **A tie's end alone** is doubted only where no convention explains it: a tie across a seam
   of the playing order (from the note ending the bar before a repeat back, an ending's last
   bar, a jump or the piece's end; onto the note starting the bar after one) and a tie left to
