@@ -114,6 +114,12 @@ The other 12 files (1,798 staves' bars) stay kept back and counts-only. Every pa
 figures from now on are over the remainder of 12 and will not compare with those. `realopen`
 is never a test of the reader: it is studied, and tuned on.
 
+### 3 Dec: golden gained 40 test texts
+
+The frozen golden set gained 40 test texts, additively (13 and 27): the tests' records went from
+323 to 363 and the texts compiled from 1,389 to 1,429. No old line changed. The working set stays
+at 99.80% right, 103 wrong of 50,673.
+
 ## Where it stands (round 9: pedals, slurs and ties; 1 Dec)
 
 | | working | kept back | fresh | fresh2 | real |
