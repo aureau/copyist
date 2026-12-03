@@ -18,6 +18,11 @@
 //! the frozen texts.
 //!
 //! `foreign_check --show PATH`: for one file, what the law says, and where the two first differ.
+//!
+//! `foreign_check --bars LIST`: the files of LIST whose bars the two readers measure differently
+//! (`sound::bar_lengths`: a tie chain's `whole` length runs over them), with how many bars; with
+//! `FOREIGN_CHECK_KIND` set, a line on stderr a bar saying only in what way (longer or shorter,
+//! whether it is its time's length), never what is in it.
 
 use fm_score::fmn;
 use fm_score::musicxml::{self, read};
@@ -96,8 +101,52 @@ fn check(text: &str) -> Result<Said, String> {
     Ok(Said::Ok(closed, first))
 }
 
+/// Where the two readers' bar lengths differ, counted: (parts, bars that differ).
+fn bar_lengths_differ(text: &str) -> Option<usize> {
+    let (s, _) = fmn::parse(text).ok()?;
+    let x = musicxml::write(&s).ok()?;
+    let strict = read::read(&x).ok()?;
+    let foreign = read::read(&renamed(&x)).ok()?;
+    let mut n = 0;
+    for pi in 0..strict.parts.len().min(foreign.parts.len()) {
+        let (a, b) = (
+            sound::bar_lengths(&strict, pi),
+            sound::bar_lengths(&foreign, pi),
+        );
+        n += (0..a.len().max(b.len()))
+            .filter(|&i| a.get(i) != b.get(i))
+            .count();
+        if std::env::var("FOREIGN_CHECK_KIND").is_ok() {
+            for i in (0..a.len().max(b.len())).filter(|&i| a.get(i) != b.get(i)) {
+                let t = |sc: &fm_score::model::Score| {
+                    sc.carries
+                        .get(i)
+                        .map(|c| c.time.of(&sc.parts[pi].id, 1).length())
+                };
+                let (la, lb) = (a.get(i).copied(), b.get(i).copied());
+                eprintln!(
+                    "kind: strict {} foreign (lengths {:?}), strict=its time {}, foreign=its time {}, same bar count {}, last bar {}, first bar {}",
+                    if la.zip(lb).is_some_and(|(x, y)| y.lt(x)) { ">" } else { "<" }, (la.is_some(), lb.is_some()),
+                    la == t(&strict), lb == t(&foreign), a.len() == b.len(), i + 1 == a.len(), i == 0
+                );
+            }
+        }
+    }
+    Some(n)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--bars") {
+        let list = std::fs::read_to_string(args.get(1).expect("usage: --bars LIST")).unwrap();
+        for path in list.lines().filter(|l| !l.trim().is_empty()) {
+            let text = std::fs::read_to_string(path).unwrap();
+            if let Some(n) = bar_lengths_differ(&text).filter(|&n| n > 0) {
+                println!("{path}	{n}");
+            }
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--show") {
         let path = args.get(1).expect("usage: foreign_check --show PATH");
         let text = std::fs::read_to_string(path).expect("reading a .fmn");

@@ -9,6 +9,11 @@ compiles each, reads the MusicXML with the strict reader and, its parts' ids sai
 the general front-end, and checks that `heard` and `playing_order` of the two are the same (see
 the example). The measures the front-end closes are counted, not failed: each is a gap of its own.
 
+KNOWN EXCEPTIONS. A failing file that `baseline.tsv` (beside this tool) lists under `foreign`, with the
+law it fails (`heard`, `order`), is counted and named on a line of its own (`known exception: ...`),
+not hidden, and does not make the check DIFFERENT; any other failure does. A listed file that no
+longer fails is said (`now holds: remove it from baseline.tsv`) and is not a failure.
+
 Printed per set: how many are heard alike, how many are refused by the compiler, how many fail,
 and the measures closed (with the reasons, counted, for the working set and A); for the working
 set and A the failing files with the reasons; for a kept-back set only the failing files' names
@@ -25,6 +30,16 @@ def lines_of(path):
     if not os.path.exists(path):
         return []
     return [l.rstrip("\r\n") for l in open(path, encoding="utf-8") if l.strip()]
+
+
+def known_exceptions():
+    """{(file relative to GOLDEN, law): the reason}, the `foreign` lines of baseline.tsv."""
+    out = {}
+    for l in lines_of(os.path.join(os.path.dirname(os.path.abspath(__file__)), "baseline.tsv")):
+        f = l.split("	")
+        if f[0] == "foreign" and len(f) >= 3 and not l.startswith("#"):
+            out[(f[1], f[2])] = f[3] if len(f) > 3 else ""
+    return out
 
 
 def main():
@@ -57,6 +72,9 @@ def main():
         p, what = l.split("\t", 1)
         said[os.path.normcase(os.path.abspath(p))] = what
     failed_any = False
+    known = known_exceptions()
+    seen = set()
+    excused = []
     for name, open_set, paths in sets:
         ok = refused = closed = 0
         failed = []
@@ -78,7 +96,14 @@ def main():
                 refused += 1
             else:
                 failed.append((rel, what))
-        print(f"  {name}: {ok} heard alike ({closed} measures closed), {refused} refused by the compiler, {len(failed)} failed")
+        # (a failure listed in baseline.tsv: named below, counted apart)
+        law_of = lambda what: what.removeprefix("FAIL ").split(":")[0].strip()
+        for f in [f for f in failed if (f[0], law_of(f[1])) in known]:
+            seen.add((f[0], law_of(f[1])))
+            excused.append((f[0], law_of(f[1])))
+            failed.remove(f)
+        print(f"  {name}: {ok} heard alike ({closed} measures closed), {refused} refused by the compiler, {len(failed)} failed"
+              + (f", {len([e for e in excused if e[0].startswith(name + '/')])} known exceptions" if excused else ""))
         if reasons:
             print("    first closed, by reason: " + ", ".join(f"{n} {k}" for k, n in sorted(reasons.items(), key=lambda kv: -kv[1])))
         if failed and not open_set:
@@ -91,6 +116,10 @@ def main():
         for p, what in failed:
             print(f"    {p}\t{what}" if open_set else f"    {p}")
         failed_any |= bool(failed)
+    for rel, law in excused:
+        print(f"known exception: {rel} fails the law `{law}` (listed in tools/same/baseline.tsv: {known[(rel, law)]})")
+    for rel, law in sorted(set(known) - seen):
+        print(f"now holds: {rel} (law `{law}`) is listed in tools/same/baseline.tsv and no longer fails: remove it")
     print("DIFFERENT" if failed_any else "SAME")
 
 
