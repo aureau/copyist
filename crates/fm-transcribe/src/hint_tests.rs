@@ -273,3 +273,30 @@ fn an_ending_read_from_a_file_over_its_first_part_is_said() {
         "{text}"
     );
 }
+
+#[test]
+fn a_chord_symbol_draws_its_fretboard_diagram() {
+    let x = ok("bar 1\nV: \\chord:G \\frame:6x5:3f2,2f1,0,0,0,3f3 c5/2 \\chord:F \\frame:6x4:1[,3,3,2,1,1]:@3>\"III\":u\"o\" d5\n");
+    assert!(x.contains("<frame><frame-strings>6</frame-strings><frame-frets>5</frame-frets><frame-note><string>6</string><fret>3</fret><fingering>2</fingering></frame-note>"), "{x}");
+    assert!(x.contains("<frame unplayed=\"o\"><frame-strings>6</frame-strings><frame-frets>4</frame-frets><first-fret text=\"III\" location=\"right\">3</first-fret><frame-note><string>6</string><fret>1</fret><barre type=\"start\"/></frame-note>"), "{x}");
+    // a string not played writes no note
+    let x = ok("bar 1\nV: \\chord:D \\frame:6x5:x,x,0,2,3,2 c5/1\n");
+    assert!(
+        x.contains("<frame-frets>5</frame-frets><frame-note><string>4</string><fret>0</fret>"),
+        "{x}"
+    );
+    // one alone, or one not a fret or x a string, is refused
+    assert!(err("bar 1\nV: \\frame:6x5:x,x,0,2,3,2 c5/1\n").contains("follows its chord symbol"));
+    assert!(err("bar 1\nV: \\chord:D \\frame:6x5:0,2,3,2 c5/1\n")
+        .contains("one fret or x for each string"));
+    assert!(
+        err("bar 1\nV: \\chord:D \\frame:6x5:x,x,0,2,3,q c5/1\n").contains("a fret is a number")
+    );
+    // read from a file that draws one
+    let h = "<harmony><root><root-step>G</root-step></root><kind>major</kind><frame><frame-strings>6</frame-strings><frame-frets>5</frame-frets><frame-note><string>6</string><fret>3</fret></frame-note><frame-note><string>1</string><fret>3</fret></frame-note></frame></harmony>";
+    let text = read_foreign(&foreign(&format!("{h}{}", note('C', 32, "whole", ""))));
+    assert!(
+        text.contains("\\chord:G \\frame:6x5:3,x,x,x,x,3 c4/1"),
+        "{text}"
+    );
+}

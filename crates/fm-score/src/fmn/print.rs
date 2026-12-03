@@ -476,6 +476,16 @@ fn voice_line(
                     tok.push_str(&said);
                 }
                 marks.push(tok);
+                // (a chord symbol's fretboard diagram, after it)
+                if let Some(f) = score.fretboards.get(&d.id) {
+                    let Some(said) = crate::fmn::parse::fretboard_said(f) else {
+                        return Err(refuse!(
+                            Refused::Print(Print::Marks),
+                            "a fretboard diagram .fmn does not say (its strings out of order)"
+                        ));
+                    };
+                    marks.push(format!("\\frame:{said}"));
+                }
                 continue;
             }
             Item::Note(n) => *n,

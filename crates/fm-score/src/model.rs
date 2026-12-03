@@ -1004,6 +1004,9 @@ pub struct Score {
     /// with `--:solid:down`) or closes it (`\--:down`): said, as the mark's own shape. A mark
     /// with none is drawn as dashes.
     pub brackets: BTreeMap<MarkId, BracketDrawn>,
+    /// A chord symbol's fretboard diagram, by the symbol's mark (`\chord:G
+    /// \frame:6x5:3,2,0,0,0,3`): said.
+    pub fretboards: BTreeMap<MarkId, Fretboard>,
     /// What deriving worked out for the marks ([`DerivedMark`]), by id, as far as they are
     /// derived.
     pub derived_marks: BTreeMap<MarkId, DerivedMark>,

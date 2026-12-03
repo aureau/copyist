@@ -778,12 +778,20 @@ pub fn write_measure(
                         _ => span.map(|s| given_number.unwrap_or(s.number)),
                     };
                     let drawn = doc.brackets.get(&d.id).copied();
+                    let board = doc.fretboards.get(&d.id);
                     match doc.given_marks.get(&d.id) {
-                        None if drawn.is_none() => write_dir(x, d, derived, mv, staff, number),
+                        None if drawn.is_none() && board.is_none() => {
+                            write_dir(x, d, derived, mv, staff, number)
+                        }
                         None => {
                             let mut one = String::new();
                             write_dir(&mut one, d, derived, mv, staff, number);
-                            bracket_xml(&mut one, drawn.expect("drawn"));
+                            if let Some(b) = drawn {
+                                bracket_xml(&mut one, b);
+                            }
+                            if let Some(f) = board {
+                                fretboard_xml(&mut one, f);
+                            }
                             x.push_str(&one);
                         }
                         Some(g) => {
@@ -791,6 +799,9 @@ pub fn write_measure(
                             write_dir(&mut one, d, derived, mv, staff, number);
                             if let Some(b) = drawn {
                                 bracket_xml(&mut one, b);
+                            }
+                            if let Some(f) = board {
+                                fretboard_xml(&mut one, f);
                             }
                             let one = given_dir(one, g, mv, &dur);
                             if !(g.joined && join_direction(x, &one)) {
@@ -1084,6 +1095,13 @@ fn given_harmony(mut s: String, g: &MarkGiven, dur: &dyn Fn(Q) -> Len) -> String
         s.insert_str(at, &more);
     }
     s
+}
+
+/// A chord symbol as [`write_dir`] wrote it (`s`) with its fretboard diagram, before its staff.
+fn fretboard_xml(s: &mut String, f: &crate::model::Fretboard) {
+    if let Some(at) = s.find("<staff>").or_else(|| s.find("</harmony>")) {
+        s.insert_str(at, &frame_xml(f));
+    }
 }
 
 /// A fretboard diagram as MusicXML's `<frame>`.

@@ -1219,11 +1219,27 @@ impl<'t> Reader<'t> {
                 }
                 What::Harmony(h) => {
                     let sym = harmony_text(h);
-                    if harmony_xml(&sym, staff).ok().as_deref() != Some(self.slice(&it.range)) {
+                    // (with its fretboard diagram, where it has one .fmn says)
+                    let board = h.frame.clone();
+                    if board
+                        .as_ref()
+                        .is_some_and(|f| crate::fmn::parse::fretboard_said(f).is_none())
+                    {
+                        return fail(pi, bi, "a fretboard diagram .fmn does not say");
+                    }
+                    let mut want = harmony_xml(&sym, staff).ok();
+                    if let (Some(w), Some(f)) = (want.as_mut(), &board) {
+                        super::fretboard_xml(w, f);
+                    }
+                    if want.as_deref() != Some(self.slice(&it.range)) {
                         return fail(pi, bi, format!("the chord symbol {sym:?}"));
                     }
                     let kind = DirKind::Harmony(sym);
-                    line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
+                    let mark = self.mark(kind, pos, (pi, bi, key, line.len()));
+                    if let Some(f) = board {
+                        self.score.fretboards.insert(mark.id, f);
+                    }
+                    line.push(Item::Dir(mark));
                 }
                 What::FiguredBass(f) => {
                     let figs: Vec<String> = f.figures.iter().map(figure_text).collect();

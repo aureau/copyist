@@ -14,6 +14,7 @@ pub(super) fn lift(score: &mut Score) {
     middle_barlines(score);
     hidden_rests(score);
     brackets(score);
+    fretboards(score);
     endings(score);
     tidy(score);
 }
@@ -112,6 +113,21 @@ fn brackets(score: &mut Score) {
                 g.bracket = None;
             }
             _ => {}
+        }
+    }
+    score.given_marks.retain(|_, g| *g != MarkGiven::default());
+}
+
+/// A chord symbol's fretboard diagram (`MarkGiven::frame`): said, `\frame:6x5:3,2,0,0,0,3`
+/// after it (`Score::fretboards`), where `.fmn` says it (its strings in order, from the lowest).
+fn fretboards(score: &mut Score) {
+    for (id, g) in score.given_marks.iter_mut() {
+        if g.frame
+            .as_ref()
+            .is_some_and(|f| crate::fmn::parse::fretboard_said(f).is_some())
+        {
+            let f = g.frame.take().expect("a frame");
+            score.fretboards.insert(*id, f);
         }
     }
     score.given_marks.retain(|_, g| *g != MarkGiven::default());

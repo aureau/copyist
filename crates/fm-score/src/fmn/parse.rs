@@ -118,6 +118,151 @@ pub(crate) fn bracket_said(b: &BracketDrawn) -> Option<String> {
     }
 }
 
+/// A chord symbol's fretboard diagram as said after `\frame:` (`\frame:6x5:3,2,0,0,0,3`):
+/// its strings `x` its frets; then each string from the lowest (the highest number) to string
+/// 1: `x` not played, else the fret stopped (`0` open), with the finger after `f` (`2f3`) and
+/// a barre's start `[` or stop `]`; then, each where said, `:@3` the first fret (`:@3>` drawn
+/// on the right, `:@3<` the left, `:@3"III"` its text) and `:u"o"` what is drawn over a
+/// string not played (`:u""` nothing).
+pub(crate) fn fretboard(spec: &str, t: &str) -> Result<Fretboard> {
+    let bad = |what: &str| {
+        refuse!(
+            Refused::Syntax(Syntax::Mark),
+            "{t}: {what} (a fretboard is `\\frame:6x5:3,2,0,0,0,3`, its strings x its frets, \
+             then a fret or x a string from the lowest)"
+        )
+    };
+    let (size, rest) = spec.split_once(':').ok_or_else(|| bad("no strings"))?;
+    let (s, f) = size.split_once('x').ok_or_else(|| bad("no frets"))?;
+    let strings: u8 = s.parse().map_err(|_| bad("its strings are a number"))?;
+    let frets: u8 = f.parse().map_err(|_| bad("its frets are a number"))?;
+    let (cells, mut opts) = rest.split_once(':').unwrap_or((rest, ""));
+    let cells: Vec<&str> = cells.split(',').collect();
+    if strings == 0 || cells.len() != strings as usize {
+        return Err(bad("one fret or x for each string"));
+    }
+    let mut b = Fretboard {
+        strings,
+        frets,
+        ..Fretboard::default()
+    };
+    for (k, c) in cells.iter().enumerate() {
+        if *c == "x" {
+            continue;
+        }
+        let mut c = *c;
+        let mut barre = None;
+        if let Some(r) = c.strip_suffix('[') {
+            (c, barre) = (r, Some(true));
+        } else if let Some(r) = c.strip_suffix(']') {
+            (c, barre) = (r, Some(false));
+        }
+        let (fret, finger) = match c.split_once('f') {
+            Some((n, f)) if finger_word(f) => (n, Some(f.to_owned())),
+            Some(_) => return Err(bad("a finger after `f`")),
+            None => (c, None),
+        };
+        b.notes.push(FretNote {
+            string: strings - k as u8,
+            fret: fret.parse().map_err(|_| bad("a fret is a number"))?,
+            fingering: finger,
+            barre,
+        });
+    }
+    while !opts.is_empty() {
+        if let Some(r) = opts.strip_prefix('@') {
+            let n = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+            let mut ff = FirstFret {
+                fret: r[..n]
+                    .parse()
+                    .map_err(|_| bad("the first fret is a number"))?,
+                ..FirstFret::default()
+            };
+            let mut r = &r[n..];
+            if let Some(x) = r.strip_prefix('>') {
+                (r, ff.right) = (x, Some(true));
+            } else if let Some(x) = r.strip_prefix('<') {
+                (r, ff.right) = (x, Some(false));
+            }
+            if r.starts_with('"') {
+                let (text, after) = quoted(r)?;
+                (r, ff.text) = (after, Some(text));
+            }
+            if b.first_fret.replace(ff).is_some() {
+                return Err(bad("the first fret said twice"));
+            }
+            opts = r;
+        } else if let Some(r) = opts.strip_prefix('u') {
+            let (text, after) = quoted(r)?;
+            if b.unplayed.replace(text).is_some() {
+                return Err(bad("the mark of a string not played said twice"));
+            }
+            opts = after;
+        } else {
+            return Err(bad("unknown"));
+        }
+        opts = match opts.strip_prefix(':') {
+            Some(r) if !r.is_empty() => r,
+            None if opts.is_empty() => opts,
+            _ => return Err(bad("`:` between its parts")),
+        };
+    }
+    Ok(b)
+}
+
+/// A finger as `\frame:` says it after `f`: letters and digits.
+fn finger_word(f: &str) -> bool {
+    !f.is_empty() && f.chars().all(|c| c.is_alphanumeric())
+}
+
+/// [`fretboard`]'s words for a diagram: `None` where they do not say it (its notes not one a
+/// string, from the lowest; a finger not of letters and digits).
+pub(crate) fn fretboard_said(b: &Fretboard) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut cells = Vec::new();
+    let mut notes = b.notes.iter().peekable();
+    for s in (1..=b.strings).rev() {
+        let Some(n) = notes.next_if(|n| n.string == s) else {
+            cells.push("x".to_owned());
+            continue;
+        };
+        let mut c = n.fret.to_string();
+        if let Some(f) = &n.fingering {
+            if !finger_word(f) {
+                return None;
+            }
+            c.push('f');
+            c.push_str(f);
+        }
+        match n.barre {
+            Some(true) => c.push('['),
+            Some(false) => c.push(']'),
+            None => {}
+        }
+        cells.push(c);
+    }
+    if notes.next().is_some() || b.strings == 0 {
+        return None;
+    }
+    let mut x = format!("{}x{}:{}", b.strings, b.frets, cells.join(","));
+    if let Some(ff) = &b.first_fret {
+        let _ = write!(x, ":@{}", ff.fret);
+        match ff.right {
+            Some(true) => x.push('>'),
+            Some(false) => x.push('<'),
+            None => {}
+        }
+        if let Some(t) = &ff.text {
+            x.push_str(&crate::fmn::print::quote(t));
+        }
+    }
+    if let Some(u) = &b.unplayed {
+        x.push_str(":u");
+        x.push_str(&crate::fmn::print::quote(u));
+    }
+    Some(x)
+}
+
 /// [`middle_style`]'s name for a `<bar-style>`.
 pub(crate) fn middle_style_name(style: &str) -> &str {
     match style {
@@ -1308,6 +1453,30 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 let level = tuplets.len();
                 doc.notes[last].tuplets[level].3 = true;
             }
+            continue;
+        }
+        if let Some(f) = t.strip_prefix("\\frame:") {
+            // a chord symbol's fretboard diagram, after the symbol: `\chord:G \frame:6x5:...`
+            let Some(Item::Dir(DirEv {
+                kind: DirKind::Harmony(_),
+                id,
+                ..
+            })) = items.last()
+            else {
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Mark),
+                    "{t}: a fretboard diagram follows its chord symbol (`\\chord:G \\frame:...`)"
+                ));
+            };
+            let id = *id;
+            if doc.fretboards.contains_key(&id) {
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Twice),
+                    "{t}: a chord symbol has one fretboard diagram"
+                ));
+            }
+            let b = fretboard(f, t)?;
+            doc.fretboards.insert(id, b);
             continue;
         }
         if let Some(d) = t.strip_prefix('\\') {
