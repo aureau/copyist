@@ -2291,7 +2291,8 @@ impl<'t> Reader<'t> {
                     continue;
                 }
                 let end = self.end_of(a);
-                let reaches = end.0 < z.when.bar || (end.0 == z.when.bar && end.1.le(z.when.at));
+                let at = self.stop_at(z);
+                let reaches = end.0 < at.0 || (end.0 == at.0 && end.1.le(at.1));
                 if !reaches {
                     continue;
                 }
@@ -2392,6 +2393,21 @@ impl<'t> Reader<'t> {
             (a.when.bar + 1, Q::ZERO)
         } else {
             (a.when.bar, end)
+        }
+    }
+
+    /// Where a tie's stop stands, as [`Reader::end_of`] has a note's end: its bar and place,
+    /// the next bar's start for a grace note written at its voice's bar's end (after a note
+    /// that fills the bar, which ends there).
+    fn stop_at(&self, z: &TieEnd) -> (usize, Q) {
+        let total = self.frames[z.part][z.when.bar]
+            .totals
+            .get(&z.voice)
+            .copied();
+        if z.grace && Some(z.when.at) == total {
+            (z.when.bar + 1, Q::ZERO)
+        } else {
+            (z.when.bar, z.when.at)
         }
     }
 
@@ -2825,6 +2841,28 @@ P2.2: d3/4 \\loco e3\n";
         let (read, parsed, _) = both(body);
         let (r, p) = (said::dump(&read), said::dump(&parsed));
         assert_eq!(differences(&r, &p), Vec::<String>::new());
+    }
+
+    /// A tie onto a grace note written at the bar's end, after a note that fills its voice's
+    /// bar (`c5/2~g g:c5/8`): the grace note is the tie's end, not a tie's end alone.
+    #[test]
+    fn a_tie_onto_a_grace_note_at_the_bars_end_is_read_as_one() {
+        let body = "bar 1
+P1: c5/2~g g:c5/8
+P2.1: c4/2
+P2.2: c3/2
+
+bar 2
+P1: d5/2
+P2.1: c4/2
+P2.2: c3/2
+";
+        let (read, parsed, _) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+        let text = fmn::print(&read).expect("printed");
+        assert!(text.contains("c5/2~g g:c5/8"), "{text}");
+        assert!(!text.contains(":open") && !text.contains(":end"), "{text}");
     }
 
     /// A held tie (`~~`) onto its voice's next note, which sings a syllable of its own, is read
