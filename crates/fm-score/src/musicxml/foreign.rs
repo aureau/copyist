@@ -4765,13 +4765,15 @@ impl Foreign {
                 // before: a tie is from a note to one that starts where it ends, or held over what
                 // follows into the next bar at most; or onto its own voice's next note, however
                 // many bars the voice is silent between)
+                // (where the stop is: a grace note at its bar's end, the next bar's start)
+                let zat = self.stop_at(z);
                 let reaches = |a: &TieEnd| {
                     let end = self.end_of(a);
-                    let at = end.0 == z.when.bar && end.1 == z.when.at;
+                    let at = end == zat;
                     if exact {
                         return at;
                     }
-                    let before = end.0 < z.when.bar || (end.0 == z.when.bar && end.1.le(z.when.at));
+                    let before = end.0 < zat.0 || (end.0 == zat.0 && end.1.le(zat.1));
                     before
                         && (z.when.bar <= end.0 + 1
                             || (a.voice == z.voice
@@ -4959,7 +4961,7 @@ impl Foreign {
                     .is_some_and(|g| g.tie_unsounded.0)
             };
             let le = |x: (usize, Q), y: (usize, Q)| x.0 < y.0 || (x.0 == y.0 && x.1.le(y.1));
-            let on = |t: &TieEnd| (t.when.bar, t.when.at);
+            let on = |t: &TieEnd| self.stop_at(t);
             let kin = |x: &TieEnd, y: &TieEnd| x.part == y.part && x.sounding == y.sounding;
             // (a stop: no start of its pitch ends where it is or before, still open there)
             let stop_alone = |z: &TieEnd| {
@@ -5087,6 +5089,18 @@ impl Foreign {
         };
         found.pitch = (on(s.end.when.seq, true), on(e.end.when.seq, false));
         Some(found)
+    }
+
+    /// Where a tie's stop stands, as [`Foreign::end_of`] has a note's end: its bar and place,
+    /// the next bar's start for a grace note written at its voice's bar's end (after a note
+    /// that fills the bar, which ends there).
+    fn stop_at(&self, z: &TieEnd) -> (usize, Q) {
+        let total = self.totals.get(&(z.part, z.when.bar, z.voice)).copied();
+        if z.grace && Some(z.when.at) == total {
+            (z.when.bar + 1, Q::ZERO)
+        } else {
+            (z.when.bar, z.when.at)
+        }
     }
 
     /// Where a tie's note stops sounding: its bar, and its place there (the next bar's start
@@ -7571,6 +7585,25 @@ All</rights></identification>
         let text = crate::fmn::print(s).expect("printed");
         let (back, _) = crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         (text, back)
+    }
+
+    /// A tie onto a grace note written at the bar's end, after a note that fills the bar
+    /// (as Sibelius writes it): one tie, `~g`, the grace note not struck again.
+    #[test]
+    fn a_tie_onto_a_grace_note_at_the_bars_end_is_one() {
+        let start = "<tie type=\"start\"/><notations><tied type=\"start\"/></notations>";
+        let a = note('C', 5, 8, "whole", start);
+        let g = "<note><grace/><pitch><step>C</step><octave>5</octave></pitch><tie type=\"stop\"/><voice>1</voice><type>eighth</type><notations><tied type=\"stop\"/></notations></note>";
+        let x = file(&[&format!("{a}{g}"), &whole('D')]);
+        let (s, c) = read_checked(&x);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(splice::write(&s).unwrap(), x);
+        let (text, back) = printed_again(&s);
+        assert!(text.contains("c5/1~g g:c5/8"), "{text}");
+        assert!(!text.contains(":open") && !text.contains(":end"), "{text}");
+        let heard = crate::sound::heard(&back);
+        assert_eq!(heard.iter().filter(|h| h.midi == 72).count(), 2);
+        assert!(heard.iter().any(|h| h.grace.is_some() && h.tied_into.is_some()), "{heard:?}");
     }
 
     #[test]
