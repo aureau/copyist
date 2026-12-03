@@ -227,7 +227,7 @@ pub enum DirKind {
     Dynamic(String),
     /// A hairpin opens (`crescendo`, `diminuendo`) or closes (`stop`); its number among the
     /// hairpins open at once on its staff (1, unless written `\<2`). 0: alone, paired with
-    /// nothing: `\<:open` a hairpin never closed (its span ends nowhere), `\!:alone` a close
+    /// nothing: `\<:open` a hairpin never closed (its span ends nowhere), `\!:end` a close
     /// that closes none (a file's stop with no start).
     Wedge(&'static str, u8),
     Words {

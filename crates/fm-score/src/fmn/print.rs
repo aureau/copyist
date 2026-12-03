@@ -1259,10 +1259,9 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
                 _ => "!",
             };
             if *k == 0 {
-                // (alone: a hairpin never closed, a close that closes none. `\!:end` is the
-                // rule's spelling, and parses; `\!:alone` is printed until the foreign reader's
-                // test of it says `\!:end`)
-                let alone = if sign == "!" { "alone" } else { "open" };
+                // (alone: a hairpin never closed, `:open`, a close that closes none, `:end`;
+                // the old spelling `\!:alone` still parses)
+                let alone = if sign == "!" { "end" } else { "open" };
                 format!("\\{sign}:{alone}")
             } else if *k > 1 {
                 format!("\\{sign}{k}")

@@ -4426,7 +4426,7 @@ impl Foreign {
         }
     }
 
-    /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:alone`).
+    /// The hairpin mark `id` made one alone, paired with nothing (`\<:open`, `\!:end`).
     fn wedge_alone(&mut self, id: MarkId) {
         if let Some((pi, bi, vk, ii)) = self.mark_place(id) {
             let item = self.score.parts[pi].measures[bi]
@@ -4507,7 +4507,7 @@ impl Foreign {
                     }
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
-                    // (a hairpin's end, from nowhere: a close that closes none, `\!:alone`)
+                    // (a hairpin's end, from nowhere: a close that closes none, `\!:end`)
                     Line::Hairpin => {
                         if let Anchor::Mark(id) = e.end.anchor {
                             self.wedge_alone(id);
@@ -6548,7 +6548,7 @@ mod tests {
         assert!(
             text.contains(r"\<:open c4/2 \< d4 \!")
                 && text.contains(r"\>:open e4/1")
-                && text.contains(r"\!:alone f4/1"),
+                && text.contains(r"\!:end f4/1"),
             "{text}"
         );
         // (the marks and the spans read back as read: the file's key states no mode)

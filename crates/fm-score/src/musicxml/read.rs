@@ -2964,7 +2964,7 @@ P2.2: c3/2
     }
 
     /// A hairpin's end alone, the compiler's numbers 16 (a start) and 15 (a stop): `\<:open`
-    /// and `\>:open` a hairpin never closed, `\!:alone` a close that closes none, each beside
+    /// and `\>:open` a hairpin never closed, `\!:end` a close that closes none, each beside
     /// a hairpin paired on its staff: read back by the strict reader as itself.
     #[test]
     fn a_hairpins_end_alone_is_read_as_itself() {
@@ -2984,10 +2984,10 @@ P2.2: c3/2
         assert!(x.contains("number=\"16\""), "{x}");
         assert!(x.contains("number=\"15\""), "{x}");
         let text = fmn::print(&read).expect("printed");
-        for said in [r"\<:open", r"\>:open", r"\!:alone"] {
+        for said in [r"\<:open", r"\>:open", r"\!:end"] {
             assert!(text.contains(said), "{said}\n{text}");
         }
-        assert_eq!(text.matches(r"\!:alone").count(), 2, "{text}");
+        assert_eq!(text.matches(r"\!:end").count(), 2, "{text}");
     }
 
     /// A tie's end alone, `~:open` from a note to none, `~:end` into one from none, a chord's

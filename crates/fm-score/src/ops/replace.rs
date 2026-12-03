@@ -766,7 +766,7 @@ impl Joins {
 
     /// Hairpins, lines of dashes and ottava lines: by their marks.
     fn marked(&self, s: &mut Score, rec: &mut Record, kind: SpanKind) -> Result<()> {
-        // (a hairpin alone, `\<:open` `\!:alone`, pairs with nothing: an open one's span ends
+        // (a hairpin alone, `\<:open` `\!:end`, pairs with nothing: an open one's span ends
         // nowhere, a close of none has no span)
         let opens = |k: &DirKind| match kind {
             SpanKind::Hairpin => matches!(k, DirKind::Wedge(w, n) if *w != "stop" && *n > 0),
