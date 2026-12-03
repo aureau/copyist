@@ -1855,25 +1855,7 @@ fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) ->
         } else {
             let _ = write!(s, "<lyric number=\"{number}\">");
         }
-        // (the apostrophes the file draws curly)
-        let mut text = l.text.clone();
-        if let Some(g) = given.filter(|g| g.apostrophes.iter().any(|a| a.0 == *verse)) {
-            let mut k = 0u32;
-            text = text
-                .chars()
-                .map(|c| {
-                    if c != '\'' {
-                        return c;
-                    }
-                    k += 1;
-                    g.apostrophes
-                        .iter()
-                        .find(|a| a.0 == *verse && a.1 == k - 1)
-                        .map_or(c, |a| a.2.glyph())
-                })
-                .collect();
-        }
-        let parts: Vec<&str> = text.split('_').collect();
+        let parts: Vec<&str> = l.text.split('_').collect();
         for (i, t) in parts.iter().enumerate() {
             if i > 0 {
                 s.push_str("<elision>\u{203F}</elision>");
@@ -1890,14 +1872,7 @@ fn lyrics_xml(doc: &Score, n: EventId, lang: Option<&str>, take: impl Fn(u32) ->
                     }
                 }
             }
-            let mut t = t.replace(LYRIC_UNDERSCORE, "_");
-            // (the spaces after it the file has)
-            if i + 1 == parts.len() {
-                let blanks = given.and_then(|g| g.blanks.iter().find(|x| x.0 == *verse));
-                if let Some((_, b)) = blanks {
-                    t.extend(b.iter().map(|b| b.glyph()));
-                }
-            }
+            let t = t.replace(LYRIC_UNDERSCORE, "_");
             let _ = write!(s, "<text{lang}>{}</text>", esc(&t));
         }
         // (an empty text after it, the file's)
@@ -2001,8 +1976,8 @@ pub(crate) fn write_note(
         let sounding = written.map(|p| doc.sounding(n, p));
         let p = sounding.as_ref();
         let mut s = String::from("      <note>");
-        // (a rest not printed, `-hidden`; or given so by `foreign.rs`, until it says it)
-        if crate::fmn::parse::is_hidden(ev) || given.is_some_and(|g| g.rest_hidden) {
+        // (a rest not printed, `-hidden`)
+        if crate::fmn::parse::is_hidden(ev) {
             set_attr(&mut s, "note", "print-object", "no");
         }
         if let Some(g) = given {
