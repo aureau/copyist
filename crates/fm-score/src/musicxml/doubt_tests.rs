@@ -71,8 +71,11 @@ fn line_of(x: &str, what: &str, k: usize) -> u32 {
     1 + x[..at].matches('\n').count() as u32
 }
 
+/// A note's first step and octave.
+type At = (char, i8);
+
 /// The slurs as (the start's note's step and octave, the stop's), in order.
-fn slurs(s: &Score) -> Vec<((char, i8), Option<(char, i8)>)> {
+fn slurs(s: &Score) -> Vec<(At, Option<At>)> {
     let at = |a: &Anchor| {
         let n = a.note().expect("on a note");
         match &s.notes[n].kind {
