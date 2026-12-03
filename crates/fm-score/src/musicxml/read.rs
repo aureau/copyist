@@ -368,6 +368,11 @@ struct Frame {
     repeat_start: bool,
     ending_start: Option<String>,
     ending_stop: Option<String>,
+    /// The ending's start's printed text, its stop's kind (`stop`: a hook), and whether either
+    /// is not printed.
+    ending_text: Option<String>,
+    ending_hook: Option<bool>,
+    ending_hidden: bool,
     right: Option<&'static str>,
     keys: Vec<Option<(i8, String)>>,
     times: Vec<Option<Time>>,
@@ -1031,7 +1036,12 @@ impl<'t> Reader<'t> {
                     _ => return fail(pi, bi, "a left barline"),
                 }
                 if let Some(e) = &b.ending {
+                    if e.kind != "start" {
+                        return fail(pi, bi, "an ending's stop at the bar's start");
+                    }
                     frame.ending_start = Some(e.number.clone());
+                    frame.ending_text = Some(e.text.clone());
+                    frame.ending_hidden |= e.print_object == Some(false);
                 }
             }
             Some("right") => {
@@ -1045,7 +1055,12 @@ impl<'t> Reader<'t> {
                     _ => return fail(pi, bi, "a right barline"),
                 };
                 if let Some(e) = &b.ending {
+                    if e.kind == "start" {
+                        return fail(pi, bi, "an ending's start at the bar's end");
+                    }
                     frame.ending_stop = Some(e.number.clone());
+                    frame.ending_hook = Some(e.kind == "stop");
+                    frame.ending_hidden |= e.print_object == Some(false);
                 }
             }
             _ => return fail(pi, bi, "a barline in the middle"),
@@ -1903,6 +1918,29 @@ impl<'t> Reader<'t> {
         let mut ending: Option<String> = None;
         for bi in 0..bars {
             let f0 = self.frames[0][bi].clone();
+            // (the ending's marks as the parts that draw them have them: every part, or those
+            // said, `ending 1 over=V`)
+            let marked = |f: &Frame| f.ending_start.is_some() || f.ending_stop.is_some();
+            let drawn: Vec<usize> = (0..parts)
+                .filter(|pi| marked(&self.frames[*pi][bi]))
+                .collect();
+            let fe = drawn
+                .first()
+                .map_or(f0.clone(), |pi| self.frames[*pi][bi].clone());
+            let ending_of = |f: &Frame| {
+                (
+                    f.ending_start.clone(),
+                    f.ending_stop.clone(),
+                    f.ending_text.clone(),
+                    f.ending_hook,
+                    f.ending_hidden,
+                )
+            };
+            for &pi in &drawn {
+                if ending_of(&self.frames[pi][bi]) != ending_of(&fe) {
+                    return fail(pi, bi, "an ending drawn otherwise than over the first part");
+                }
+            }
             for pi in 1..parts {
                 let f = &self.frames[pi][bi];
                 let same = (
@@ -1917,8 +1955,7 @@ impl<'t> Reader<'t> {
                     f0.new_page,
                     f0.new_system,
                     f0.repeat_start,
-                ) && f.right == f0.right
-                    && (&f.ending_start, &f.ending_stop) == (&f0.ending_start, &f0.ending_stop);
+                ) && f.right == f0.right;
                 if !same {
                     return fail(pi, bi, "a bar's frame other than the first part's");
                 }
@@ -1944,12 +1981,24 @@ impl<'t> Reader<'t> {
                 jumps: f0.jumps.clone(),
                 ..BarFrame::default()
             };
-            if let Some(n) = &f0.ending_start {
+            if let Some(n) = &fe.ending_start {
+                // (drawn anew where the bar before is in the same ending: `again`)
+                frame.ending_again = bi > 0 && self.score.bars[bi - 1].ending.as_ref() == Some(n);
                 ending = Some(n.clone());
+                if fe.ending_text.as_deref() != Some(&format!("{n}.")) {
+                    frame.ending_text = fe.ending_text.clone();
+                }
             }
             frame.ending = ending.clone();
-            if f0.ending_stop.is_some() {
+            if let Some(hook) = fe.ending_hook {
+                if hook != (f0.right == Some("repeat-end")) {
+                    frame.ending_hook = Some(hook);
+                }
                 ending = None;
+            }
+            frame.ending_hidden = fe.ending_hidden;
+            if !drawn.is_empty() && drawn.len() < parts {
+                frame.ending_over = Some(drawn.iter().map(|pi| ids[*pi].clone()).collect());
             }
             if bi == 0 {
                 let Some(key) = key else {
@@ -2003,6 +2052,20 @@ impl<'t> Reader<'t> {
                 }
             }
             self.score.bars.push(frame);
+        }
+        // an ending whose end no part draws (`ending 1 unended`): it ends where the bar after
+        // is in another, or at the score's end
+        for bi in 0..bars {
+            let here = &self.score.bars[bi].ending;
+            let next = self.score.bars.get(bi + 1);
+            let ends = here.is_some() && next.is_none_or(|n| n.ending != *here || n.ending_again);
+            let stopped = (0..parts).any(|pi| self.frames[pi][bi].ending_stop.is_some());
+            if ends && !stopped {
+                if (0..parts).any(|pi| self.frames[pi][bi].ending_start.is_some()) {
+                    return fail(0, bi, "an ending left open in the bar it starts in");
+                }
+                self.score.bars[bi].ending_over = Some(Vec::new());
+            }
         }
         // a bar whose voices do not fill its time, where nothing else says so
         let t = self.score.time.expect("read");

@@ -912,6 +912,20 @@ pub struct BarFrame {
     pub jumps: Vec<Jump>,
     /// The ending (volta) the bar is in, as its numbers (`ending 1`, `ending 1,2`).
     pub ending: Option<String>,
+    /// The ending's printed text where it is not its numbers' (`ending 1,2,3 "1.-3."`): said
+    /// on the bar it starts in.
+    pub ending_text: Option<String>,
+    /// The ending's bracket not printed (`ending 1 hidden`), where it starts or ends in the bar.
+    pub ending_hidden: bool,
+    /// The ending closed with a hook (`ending 1 hook`, `Some(true)`) or left open (`ending 1
+    /// open`), on the bar it ends in, where the rule draws the other (a hook where it repeats).
+    pub ending_hook: Option<bool>,
+    /// The ending's bracket drawn anew in this bar, the bar before in the same ending, its
+    /// bracket ended there (`ending 1 again`): one ending, drawn a bracket a bar.
+    pub ending_again: bool,
+    /// The parts the ending's bracket is drawn over in this bar, where not every part
+    /// (`ending 1 over=V`); none (`ending 1 unended`): its end not drawn, the ending left open.
+    pub ending_over: Option<Vec<String>>,
 }
 
 /// A jump mark (`jump NAME` in a bar): where the music goes on a later pass.

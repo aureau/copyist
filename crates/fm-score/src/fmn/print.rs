@@ -350,7 +350,29 @@ fn bar_text(
         let _ = writeln!(x, "tempo {}", tempo_line(t));
     }
     if let Some(e) = &f.ending {
-        let _ = writeln!(x, "ending {}", e.replace(' ', ""));
+        let mut line = format!("ending {}", e.replace(' ', ""));
+        if let Some(t) = &f.ending_text {
+            let _ = write!(line, " {}", quote(t));
+        }
+        if f.ending_hidden {
+            line.push_str(" hidden");
+        }
+        match f.ending_hook {
+            Some(true) => line.push_str(" hook"),
+            Some(false) => line.push_str(" open"),
+            None => {}
+        }
+        if f.ending_again {
+            line.push_str(" again");
+        }
+        match f.ending_over.as_deref() {
+            Some([]) => line.push_str(" unended"),
+            Some(over) => {
+                let _ = write!(line, " over={}", over.join(","));
+            }
+            None => {}
+        }
+        let _ = writeln!(x, "{line}");
     }
     let fermata = f.fermata.map(|k| {
         if k == "inverted" {

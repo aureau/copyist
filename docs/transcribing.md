@@ -699,6 +699,18 @@ the third pass goes on to `ending 3`. As played: after a D.S. or D.C. the
 repeats are not taken again (the last ending of each is), up to the coda,
 whose own repeats are.
 
+**An ending drawn otherwise.** After its numbers, the `ending` line says
+how its bracket is drawn where the print does not follow the rule, on a
+bar the bracket starts or ends in: `ending 1,2,3 "1.-3."` its printed text
+(where it starts); `hidden` the bracket not printed; `hook` or `open` its
+end closed with a hook or left open (where it ends), against the rule;
+`again` the bracket drawn anew in this bar, the bar before in the same
+ending (one ending, a bracket a bar); `over=V,P` drawn over those parts
+alone (MuseScore draws one over the top part); `unended` its end not drawn
+at all, in its last bar (the ending left open). Said where nothing of it is
+drawn, each is refused. MusicXML's `<ending>` text, `print-object="no"`,
+`type="stop"` or `"discontinue"`.
+
 **A key or a time of a part's own.** `key -2 major` and `time 2/4` are the
 whole score's. A transposing part, a staff printed with no signature beside
 staves with three flats, a piano in 6/8 under a voice in 2/4: `key P -3

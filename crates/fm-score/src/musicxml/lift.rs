@@ -14,6 +14,7 @@ pub(super) fn lift(score: &mut Score) {
     middle_barlines(score);
     hidden_rests(score);
     brackets(score);
+    endings(score);
     tidy(score);
 }
 
@@ -114,6 +115,95 @@ fn brackets(score: &mut Score) {
         }
     }
     score.given_marks.retain(|_, g| *g != MarkGiven::default());
+}
+
+/// How an ending is drawn (`MeasureGiven::ending_*`): said on the bar (`ending 1 "1.-3."
+/// hidden open again over=V`), where every part that draws its bracket there draws it alike.
+/// `ending_again` stays a hint too: `sound.rs` reads it.
+fn endings(score: &mut Score) {
+    let parts = score.parts.len();
+    let bars = score.bars.len();
+    let hint = |score: &Score, pi: usize, bi: usize| -> MeasureGiven {
+        score.parts[pi]
+            .measures
+            .get(bi)
+            .and_then(|m| m.given.as_deref())
+            .cloned()
+            .unwrap_or_default()
+    };
+    // (drawn anew: as the writer has it, before what it decides)
+    for bi in 0..bars {
+        if score.bars[bi].ending.is_some() && hint(score, 0, bi).ending_again {
+            score.bars[bi].ending_again = true;
+        }
+    }
+    for bi in 0..bars {
+        let Some(here) = score.bars[bi].ending.clone() else {
+            continue;
+        };
+        if (0..parts).any(|pi| score.closed(pi, bi).is_some()) {
+            continue;
+        }
+        let again = |b: usize| score.bars.get(b).is_some_and(|f| f.ending_again);
+        let starts = bi == 0 || score.bars[bi - 1].ending.as_ref() != Some(&here) || again(bi);
+        let ends = score
+            .bars
+            .get(bi + 1)
+            .is_none_or(|n| n.ending.as_ref() != Some(&here))
+            || again(bi + 1);
+        let gs: Vec<MeasureGiven> = (0..parts).map(|pi| hint(score, pi, bi)).collect();
+        let drawn: Vec<usize> = (0..parts).filter(|pi| !gs[*pi].ending_none).collect();
+        let marks = starts || ends;
+        // the parts drawn over
+        let over = if !marks || drawn.len() == parts {
+            Some(None)
+        } else if drawn.is_empty() && starts {
+            // (an ending that starts and is never drawn: the file's)
+            None
+        } else {
+            let ids = drawn.iter().map(|pi| score.parts[*pi].id.clone()).collect();
+            Some(Some(ids))
+        };
+        let Some(over) = over else {
+            continue;
+        };
+        // what every part drawing it draws alike
+        let alike = |f: &dyn Fn(&MeasureGiven) -> String| {
+            drawn.windows(2).all(|w| f(&gs[w[0]]) == f(&gs[w[1]]))
+        };
+        let text = alike(&|g| format!("{:?}", g.ending_text));
+        let hidden = alike(&|g| format!("{:?}", g.ending_hidden));
+        let hook = alike(&|g| format!("{:?}", g.ending_hook));
+        let first = drawn.first().map(|pi| gs[*pi].clone()).unwrap_or_default();
+        let f = &mut score.bars[bi];
+        f.ending_over = over;
+        // (where a part draws it)
+        let drawing = !drawn.is_empty();
+        if text && starts && drawing {
+            f.ending_text = first.ending_text.clone();
+        }
+        if hidden && marks && drawing {
+            f.ending_hidden = first.ending_hidden;
+        }
+        if hook && ends && drawing {
+            f.ending_hook = first.ending_hook;
+        }
+        for pi in 0..parts {
+            let Some(g) = score.parts[pi].measures[bi].given.as_deref_mut() else {
+                continue;
+            };
+            g.ending_none = false;
+            if text {
+                g.ending_text = None;
+            }
+            if hidden {
+                g.ending_hidden = false;
+            }
+            if hook {
+                g.ending_hook = None;
+            }
+        }
+    }
 }
 
 /// A measure's hints that are all said now gone.

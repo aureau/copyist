@@ -499,24 +499,31 @@ pub fn write_measure(
     // an ending starts where the bar before is in no ending or another,
     // and ends where the bar after is
     // (or where the file drew its bracket anew, the bar before in the same ending)
+    // (compat: the foreign reader's hints, beside what the bar says)
     let again = |b: usize| {
-        p.measures
-            .get(b)
-            .and_then(|m| m.given.as_deref())
-            .is_some_and(|g| g.ending_again)
+        doc.bars.get(b).is_some_and(|f| f.ending_again)
+            || p.measures
+                .get(b)
+                .and_then(|m| m.given.as_deref())
+                .is_some_and(|g| g.ending_again)
     };
     let ending_starts =
         bar.ending.is_some() && (bi == 0 || doc.bars[bi - 1].ending != bar.ending || again(bi));
     let ending_ends = bar.ending.is_some()
         && (doc.bars.get(bi + 1).is_none_or(|n| n.ending != bar.ending) || again(bi + 1));
-    let ending_hidden = if mg.is_some_and(|g| g.ending_hidden) {
+    let ending_hidden = if bar.ending_hidden || mg.is_some_and(|g| g.ending_hidden) {
         " print-object=\"no\""
     } else {
         ""
     };
-    let ending_none = mg.is_some_and(|g| g.ending_none);
+    let ending_none = mg.is_some_and(|g| g.ending_none)
+        || bar
+            .ending_over
+            .as_ref()
+            .is_some_and(|over| !over.contains(&p.id));
+    let ending_text = (bar.ending_text.as_deref()).or(mg.and_then(|g| g.ending_text.as_deref()));
     let start_mark = match (&bar.ending, ending_starts && !ending_none) {
-        (Some(n), true) => match mg.and_then(|g| g.ending_text.as_deref()) {
+        (Some(n), true) => match ending_text {
             Some(text) => format!(
                 "<ending number=\"{n}\" type=\"start\"{ending_hidden}>{}</ending>",
                 esc(text)
@@ -865,8 +872,8 @@ pub fn write_measure(
     // an ending closed with a hook where it repeats, open where it does not
     let end_mark = match (&bar.ending, ending_ends && !ending_none) {
         (Some(n), true) => {
-            let hook = mg
-                .and_then(|g| g.ending_hook)
+            let hook = (bar.ending_hook)
+                .or(mg.and_then(|g| g.ending_hook))
                 .unwrap_or(bar.right == Some("repeat-end"));
             let kind = if hook { "stop" } else { "discontinue" };
             format!("<ending number=\"{n}\" type=\"{kind}\"{ending_hidden}/>")

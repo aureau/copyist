@@ -409,6 +409,56 @@ pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()>
     if doc.bars.is_empty() {
         return Err(refuse!(Refused::Syntax(Syntax::NoBars), "no bars"));
     }
+    endings_drawn(doc)
+}
+
+/// How an ending is drawn is said on a bar its bracket starts or ends in, as what is drawn
+/// there: its text where it starts, its hook where it ends, `again` where the bar before is in
+/// it, `unended` where it ends and does not start.
+fn endings_drawn(doc: &Score) -> Result<()> {
+    let bars = &doc.bars;
+    for (bi, f) in bars.iter().enumerate() {
+        let Some(here) = &f.ending else {
+            continue;
+        };
+        let again = |b: usize| bars.get(b).is_some_and(|f| f.ending_again);
+        let before = bi.checked_sub(1).and_then(|b| bars[b].ending.as_ref());
+        let starts = before != Some(here) || f.ending_again;
+        let ends = bars
+            .get(bi + 1)
+            .is_none_or(|n| n.ending.as_ref() != Some(here))
+            || again(bi + 1);
+        let bad = |what: &str| {
+            Err(refuse!(
+                Refused::Syntax(Syntax::Ending),
+                "bar {}: ending {}: {what}",
+                f.number,
+                here.replace(' ', "")
+            ))
+        };
+        if f.ending_again && before != Some(here) {
+            return bad("`again` where the bar before is not in the ending");
+        }
+        if f.ending_text.is_some() && !starts {
+            return bad("its text is said on the bar it starts in");
+        }
+        if f.ending_hook.is_some() && !ends {
+            return bad("`hook` and `open` are said on the bar it ends in");
+        }
+        if (f.ending_hidden || f.ending_over.is_some()) && !starts && !ends {
+            return bad("`hidden`, `over=` and `unended` are said on a bar it starts or ends in");
+        }
+        match f.ending_over.as_deref() {
+            Some([]) if starts => return bad("`unended` in the bar it starts in draws nothing"),
+            Some([]) if f.ending_hook.is_some() || f.ending_hidden => {
+                return bad("an ending `unended` has no end drawn to hook or hide")
+            }
+            Some(over) if over.len() >= doc.parts.len() => {
+                return bad("`over=` names every part: say nothing")
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -837,7 +887,55 @@ pub fn parse_line(
                     "ending goes inside a bar"
                 )
             })?;
-            let nums: Vec<u32> = rest
+            // (its numbers, then how it is drawn: `ending 1,2,3 "1.-3." hidden open again
+            // over=V`)
+            let (nums_said, mut opts) = match rest.trim().split_once(char::is_whitespace) {
+                Some((n, o)) => (n, o.trim_start()),
+                None => (rest.trim(), ""),
+            };
+            let bad_opt = |o: &str| {
+                refuse!(
+                    Refused::Syntax(Syntax::Ending),
+                    "unknown ending option {o:?} (\"TEXT\", hidden, hook, open, again, \
+                     over=PART,PART, unended)"
+                )
+            };
+            while !opts.is_empty() {
+                if opts.starts_with('"') {
+                    let (text, after) = quoted(opts)?;
+                    if b.frame.ending_text.replace(text).is_some() {
+                        return Err(bad_opt(opts));
+                    }
+                    opts = after.trim_start();
+                    continue;
+                }
+                let (w, after) = opts.split_once(char::is_whitespace).unwrap_or((opts, ""));
+                match w {
+                    "hidden" => b.frame.ending_hidden = true,
+                    "hook" => b.frame.ending_hook = Some(true),
+                    "open" => b.frame.ending_hook = Some(false),
+                    "again" => b.frame.ending_again = true,
+                    "unended" => b.frame.ending_over = Some(Vec::new()),
+                    w => match w.strip_prefix("over=") {
+                        Some(ps) if !ps.is_empty() => {
+                            let mut over = Vec::new();
+                            for p in ps.split(',') {
+                                if doc.part(p).is_none() {
+                                    return Err(refuse!(
+                                        Refused::Syntax(Syntax::UnknownPart { id: p.to_owned() }),
+                                        "ending over={ps}: no part {p}"
+                                    ));
+                                }
+                                over.push(p.to_owned());
+                            }
+                            b.frame.ending_over = Some(over);
+                        }
+                        _ => return Err(bad_opt(w)),
+                    },
+                }
+                opts = after.trim_start();
+            }
+            let nums: Vec<u32> = nums_said
                 .split(',')
                 .map(|n| n.trim().parse::<u32>())
                 .collect::<Result<_, _>>()

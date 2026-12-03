@@ -204,3 +204,73 @@ fn a_read_reports_its_reader_and_why_the_strict_one_refused() {
     assert!(r.compiler_mark);
     assert!(r.own_file_refused().is_some(), "{:?}", r.strict_refusal);
 }
+
+#[test]
+fn an_ending_says_how_its_bracket_is_drawn() {
+    let bar = |n: u32, frame: &str| format!("bar {n}\n{frame}V: c5/1\nP.1: R\nP.2: R\n");
+    let body = [
+        bar(1, "ending 1,2,3 \"1.-3.\" hidden\n"),
+        bar(2, "ending 1,2,3 open\nbarline repeat-end\n"),
+        bar(3, "ending 4 hook over=V\n"),
+        bar(4, "ending 4 again\n"),
+        bar(5, "ending 4 unended\n"),
+        bar(6, "ending 5\n"),
+    ]
+    .concat();
+    let x = ok(&body);
+    assert!(
+        x.contains("<ending number=\"1, 2, 3\" type=\"start\" print-object=\"no\">1.-3.</ending>"),
+        "{x}"
+    );
+    assert!(
+        x.contains("<ending number=\"1, 2, 3\" type=\"discontinue\"/><repeat"),
+        "{x}"
+    );
+    // (over the voice alone, a hook where it does not repeat, drawn anew in the next bar)
+    assert_eq!(
+        x.matches("<ending number=\"4\" type=\"stop\"/>").count(),
+        1,
+        "{x}"
+    );
+    assert_eq!(
+        x.matches("<ending number=\"4\" type=\"start\">4.</ending>")
+            .count(),
+        3,
+        "{x}"
+    );
+    assert_eq!(x.matches("<ending number=\"4\"").count(), 4, "{x}");
+    // what is said where nothing of it is drawn is refused
+    let e = err(&[bar(1, "ending 1\n"), bar(2, "ending 1 \"x\"\n")].concat());
+    assert!(
+        e.contains("its text is said on the bar it starts in"),
+        "{e}"
+    );
+    let e = err(&[bar(1, "ending 1 unended\n"), bar(2, "")].concat());
+    assert!(e.contains("draws nothing"), "{e}");
+    let e = err(&[bar(1, "ending 1 again\n")].concat());
+    assert!(e.contains("not in the ending"), "{e}");
+    assert!(err(&bar(1, "ending 1 over=Q\n")).contains("no part Q"));
+    assert!(err(&bar(1, "ending 1 wavy\n")).contains("unknown ending option"));
+}
+
+#[test]
+fn an_ending_read_from_a_file_over_its_first_part_is_said() {
+    let attrs = "<attributes><divisions>8</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>";
+    let whole = note('C', 32, "whole", "");
+    let ending = "<barline location=\"left\"><ending number=\"1, 2, 3\" type=\"start\" print-object=\"no\">1.-3.</ending></barline>";
+    let stop = "<barline location=\"right\"><ending number=\"1, 2, 3\" type=\"discontinue\" print-object=\"no\"/></barline>";
+    let part = |id: &str, marks: bool| {
+        let (a, b) = if marks { (ending, stop) } else { ("", "") };
+        format!("<part id=\"{id}\"><measure number=\"1\">{a}{attrs}{whole}{b}</measure><measure number=\"2\">{whole}</measure></part>")
+    };
+    let x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>A</part-name></score-part><score-part id=\"P2\"><part-name>B</part-name></score-part></part-list>{}{}</score-partwise>\n",
+        part("P1", true),
+        part("P2", false)
+    );
+    let text = read_foreign(&x);
+    assert!(
+        text.contains("ending 1,2,3 \"1.-3.\" hidden over=P1\n"),
+        "{text}"
+    );
+}
