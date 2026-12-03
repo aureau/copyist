@@ -477,5 +477,6 @@ pub(super) fn remove_direction(s: &mut Score, rec: &mut Record, dir: MarkId) -> 
     rec.touch(s, loc.part, loc.bar)?;
     remove_at(s, &loc)?;
     drop_if_empty(s, loc.part, loc.bar, loc.line);
+    super::find::forget_mark(s, dir);
     Ok(())
 }

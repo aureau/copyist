@@ -246,7 +246,7 @@ pub(crate) fn new_note(s: &mut Score, ev: NoteEv) -> EventId {
 }
 
 /// A note gone from every line: its slot stays (an id is never given again) and lasts nothing,
-/// so nothing counts it.
+/// so nothing counts it; its span ends said alone ([`Score::lone_notes`]) go with it.
 pub(crate) fn tombstone(s: &mut Score, n: EventId) {
     if let Some(ev) = s.notes.get_mut(n) {
         ev.onset = Q::ZERO;
@@ -269,6 +269,33 @@ pub(crate) fn unhide_bare(s: &mut Score, n: EventId) {
     if hidden && ev.kind == Kind::Rest && !lone && !crate::fmn::parse::hidden_carries(ev) {
         ev.articulations.retain(|a| a != "hidden");
         ev.kind = Kind::Space;
+    }
+}
+
+/// A mark gone from the score: what is said of it by its id goes with it (its bracket, its
+/// fretboard, its being said alone, its name).
+pub(crate) fn forget_mark(s: &mut Score, id: MarkId) {
+    s.brackets.remove(&id);
+    s.fretboards.remove(&id);
+    s.lone_marks.remove(&id);
+    s.dash_names.remove(&id);
+}
+
+/// What is said of mark `from` by its id, said of mark `to` instead (a mark of a text parsed
+/// anew that takes the id of the mark that was there).
+pub(crate) fn rename_mark(s: &mut Score, from: MarkId, to: MarkId) {
+    forget_mark(s, to);
+    if let Some(b) = s.brackets.remove(&from) {
+        s.brackets.insert(to, b);
+    }
+    if let Some(f) = s.fretboards.remove(&from) {
+        s.fretboards.insert(to, f);
+    }
+    if s.lone_marks.remove(&from) {
+        s.lone_marks.insert(to);
+    }
+    if let Some(k) = s.dash_names.remove(&from) {
+        s.dash_names.insert(to, k);
     }
 }
 

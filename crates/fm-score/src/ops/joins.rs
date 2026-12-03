@@ -678,6 +678,7 @@ pub(super) fn remove(s: &mut Score, rec: &mut Record, id: SpanId) -> Result<()> 
     for a in [Some(&span.start), span.end.as_ref()].into_iter().flatten() {
         if let Anchor::Mark(m) = a {
             take_mark(s, rec, *m)?;
+            forget_mark(s, *m);
         }
     }
     Ok(())
