@@ -8320,6 +8320,6 @@ V: \> \! e5/1
         let x = file_parts(&vec![one; MOST_PARTS + 1]);
         let Err(e) = read(&x) else { panic!("read") };
         assert!(e.what.contains("parts"), "{e}");
-        assert!(read(&file_parts(&vec![one; 3])).is_ok());
+        assert!(read(&file_parts(&[one; 3])).is_ok());
     }
 }
