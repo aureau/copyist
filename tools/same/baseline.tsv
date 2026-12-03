@@ -1,6 +1,6 @@
 # Figures the laws of same.py hold to: what is known and recorded, nothing more. Tab-separated.
 # facts: the closed counts of tools/same/facts_check.py --law on the catalogue must not be above these.
 # foreign: a file (relative to GOLDEN) known to fail a law of foreign_check.py; counted and named, not hidden.
-facts	gap	963
+facts	gap	977
 facts	misread	0
 facts	unreadable	3

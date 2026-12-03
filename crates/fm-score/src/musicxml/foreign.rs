@@ -61,6 +61,9 @@ const CHORD_DIFFERS: &str =
 const NON_ARPEGGIATE: &str = "non-arpeggiate bracket";
 const SLUR_OTHER_PART: &str = "slur from one part into another";
 const SLUR_AT_ONCE: &str = "slur from a note to another voice's note at the same time";
+/// A bar whose voices last otherwise than `.fmn` lets them (parts of different lengths in a
+/// bar no time fixes, as the compiler's fill check finds them).
+const VOICES_UNEVEN: &str = "voices of different lengths in a bar";
 const ENDING_OPEN: &str = "ending left open in a bar it starts in";
 const NOTATIONS_HIDDEN: &str = "notations not printed on some notes of a chord, or with a tuplet";
 const QUARTER_TONE: &str = "quarter-tone accidental";
@@ -595,7 +598,45 @@ pub(super) fn read(text: &str) -> R<Score> {
         score.close(pi, bi, c);
     }
     say(&mut score, said);
+    close_uneven(&mut score);
     Ok(score)
+}
+
+/// Each part's measure of a bar whose voices the compiler's fill check refuses
+/// ([`derive::fill`]) closed: the bar's printed text would not compile. (A staff in a time of
+/// its own padded to the bar, which the check takes, is left open.)
+fn close_uneven(score: &mut Score) {
+    let Ok(mut carry) = derive::Carry::new(score) else {
+        return;
+    };
+    let mut uneven: Vec<(usize, usize)> = Vec::new();
+    for bi in 0..score.bars.len() {
+        for f in derive::fill(score, bi, &carry) {
+            if f.has != f.wants {
+                if let Some(pi) = score.parts.iter().position(|p| p.id == f.voice.0) {
+                    uneven.push((pi, bi));
+                }
+            }
+        }
+        match score.carries.get(bi) {
+            Some(c) => carry = c.clone(),
+            None => break,
+        }
+    }
+    for (pi, bi) in uneven {
+        if score.closed(pi, bi).is_none() {
+            let what = VOICES_UNEVEN.to_owned();
+            score.close(
+                pi,
+                bi,
+                Closed {
+                    why: Why::Gap,
+                    what,
+                    at: None,
+                },
+            );
+        }
+    }
 }
 
 impl Foreign {
@@ -7222,6 +7263,31 @@ mod tests {
         assert_eq!(why, vec![(0, TIE_ONE_END), (3, TIE_ONE_END)]);
     }
 
+    /// Parts of different lengths in a bar the file does not mark (here the first part a
+    /// quarter short in 4/4): the bar's printed text would not compile, so the bar is closed
+    /// by name in the part the fill check names; a bar every part fills is open.
+    #[test]
+    fn a_bar_whose_parts_last_differently_is_closed_by_name() {
+        let three = format!(
+            "{}{}{}",
+            note('C', 4, 2, "quarter", ""),
+            note('D', 4, 2, "quarter", ""),
+            note('E', 4, 2, "quarter", "")
+        );
+        let x = file_parts(&[&[&whole('C'), &three], &[&whole('E'), &whole('F')]]);
+        let (s, c) = read_checked(&x);
+        // (read as a short bar, the second part's whole note is longer than the first's three
+        // quarters: the compiler refuses `bar 2: P2.1/1 lasts 4 quarter(s), other voices 3`)
+        let t = crate::fmn::print(&s).expect("printed");
+        assert!(crate::fmn::parse(&t).is_err(), "{t}");
+        let c: Vec<_> = c.iter().map(|c| (c.0, c.1, c.3.as_str())).collect();
+        assert_eq!(c, [(1, 1, VOICES_UNEVEN)]);
+        // every part filling the bar: open
+        let full = file_parts(&[&[&whole('C'), &whole('D')], &[&whole('E'), &whole('F')]]);
+        assert!(read_checked(&full).1.is_empty());
+        assert_eq!(splice::write(&s).unwrap(), x);
+    }
+
     /// A whole bar's rest of a decimal duration lasts it, exactly.
     #[test]
     fn a_whole_bars_rest_of_a_decimal_duration_lasts_it() {
@@ -7230,8 +7296,10 @@ mod tests {
             "<note><rest measure=\"yes\"/><duration>7.5</duration><voice>1</voice></note>",
         ])
         .replace("<divisions>2</divisions>", "<divisions>6</divisions>");
-        let (mut s, c) = read_checked(&x);
-        assert!(c.is_empty(), "{c:?}");
+        // (a bar of 5/4 in 4/4 the file does not call short: its printed text, `R/1*5/16`
+        // in a full bar, would not compile, so it is closed; what the model holds of it is
+        // still tested)
+        let mut s = read_closed_for(&x, VOICES_UNEVEN);
         let (_, items) = s.parts[0].voices_placed(1).next().expect("a voice");
         let Item::Note(r) = items[0] else {
             panic!("a rest")
