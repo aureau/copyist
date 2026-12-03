@@ -42,6 +42,7 @@
 //! a held syllable's first `_` falls; a verse's language (`lang=`) on the first line of the bar
 //! its syllables change to it in.
 
+use crate::fmn::place::{in_order, marks_of, Order};
 use crate::model::*;
 use crate::refusal::{refuse, Kind as Refused, Print, Result};
 use crate::tables::{is_dynamic, BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MARKS, MAXIMA};
@@ -54,6 +55,9 @@ pub fn print(score: &Score) -> Result<String> {
     if let Some(g) = score.header_gaps().first() {
         return Err(refuse!(Refused::Print(Print::HeaderGap), "header gap: {g}"));
     }
+    // (a score with closed measures: printed as its open measures say it, see [`open_view`])
+    let view = open_view(score);
+    let score = view.as_ref().unwrap_or(score);
     let mut out = header(score)?;
     for bar in bars(score, score.bars.len())? {
         out.push('\n');
@@ -100,10 +104,144 @@ pub fn print_staff(score: &Score, bar: usize, part: &str, staff: u8) -> Result<S
 /// The texts of the first `upto` bars.
 fn bars(score: &Score, upto: usize) -> Result<Vec<String>> {
     let slurs = plan_slurs(score)?;
+    let dashes = plan_dashes(score);
     let mut words = WordsSaid::default();
     (0..upto)
-        .map(|bi| bar_text(score, bi, &slurs, &mut words))
+        .map(|bi| bar_text(score, bi, &slurs, &dashes, &mut words))
         .collect()
+}
+
+/// A score with closed measures as its open measures say it, or `None` where it has none. A
+/// closed part-measure is printed as nothing (each of its staves rests the bar, with no line):
+/// what the model holds of it is not what the file says, and its text would not compile. A span
+/// with one end in it is printed alone at its other end, a start whose end is not written
+/// (`:open`) or an end whose start is not (`:end`); one with both ends in it is not printed. So
+/// the open bars around a closed measure compile, and say what the file says there.
+fn open_view(score: &Score) -> Option<Score> {
+    if score.gaps().is_empty() {
+        return None;
+    }
+    let mut s = score.clone();
+    let mut notes: BTreeSet<EventId> = BTreeSet::new();
+    let mut marks: BTreeSet<MarkId> = BTreeSet::new();
+    for p in &mut s.parts {
+        for m in &mut p.measures {
+            if m.closed.is_none() {
+                continue;
+            }
+            for items in m.voices.values().chain(m.implied.values()) {
+                for it in items {
+                    match it {
+                        Item::Note(n) => notes.insert(*n),
+                        Item::Dir(d) => marks.insert(d.id),
+                    };
+                }
+            }
+            m.voices.clear();
+        }
+    }
+    let closed = |a: &Anchor| match a {
+        Anchor::Mark(id) => marks.contains(id),
+        a => a.note().is_some_and(|n| notes.contains(&n)),
+    };
+    let crossing: Vec<(SpanId, Span)> = s
+        .spans
+        .with_ids()
+        .filter(|(_, sp)| closed(&sp.start) || sp.end.as_ref().is_some_and(closed))
+        .map(|(id, sp)| (id, sp.clone()))
+        .collect();
+    for (id, sp) in crossing {
+        s.spans.remove(id);
+        let open_start = (!closed(&sp.start)).then_some(&sp.start);
+        let open_end = sp.end.as_ref().filter(|e| !closed(e));
+        match sp.kind {
+            SpanKind::Slur => {
+                if let Some(n) = open_start.and_then(Anchor::note) {
+                    s.lone_notes.entry(n).or_default().slur_opens += 1;
+                }
+                if let Some(n) = open_end.and_then(Anchor::note) {
+                    s.lone_notes.entry(n).or_default().slur_ends += 1;
+                }
+            }
+            SpanKind::Tie(_) => {
+                let pitch = |s: &mut Score, a: &Anchor| -> Option<(EventId, PitchKey)> {
+                    match a {
+                        Anchor::Pitch(n, k) => Some((*n, *k)),
+                        _ => None,
+                    }
+                    .filter(|(n, _)| matches!(s.notes[*n].kind, Kind::Pitches(_)))
+                };
+                if let Some((n, k)) = open_start.and_then(|a| pitch(&mut s, a)) {
+                    if let Kind::Pitches(ps) = &mut s.notes[n].kind {
+                        for p in ps.iter_mut().filter(|p| p.key() == k) {
+                            (p.tie, p.held, p.respelt, p.to_grace) = (false, false, false, false);
+                            p.tie_open = true;
+                        }
+                    }
+                }
+                if let Some((n, k)) = open_end.and_then(|a| pitch(&mut s, a)) {
+                    if let Kind::Pitches(ps) = &mut s.notes[n].kind {
+                        for p in ps.iter_mut().filter(|p| p.key() == k) {
+                            p.tie_end = true;
+                        }
+                    }
+                }
+            }
+            SpanKind::Hairpin => {
+                for a in open_start.into_iter().chain(open_end) {
+                    if let Anchor::Mark(id) = a {
+                        set_mark(&mut s, *id, |k| {
+                            if let DirKind::Wedge(w, _) = k {
+                                *k = DirKind::Wedge(w, 0);
+                            }
+                        });
+                    }
+                }
+            }
+            SpanKind::Dashes | SpanKind::Ottava => {
+                for a in open_start.into_iter().chain(open_end) {
+                    if let Anchor::Mark(id) = a {
+                        s.lone_marks.insert(*id);
+                        s.dash_names.remove(id);
+                    }
+                }
+            }
+            SpanKind::TrillLine => {
+                if let Some(n) = open_start.and_then(Anchor::note) {
+                    s.lone_notes.entry(n).or_default().trill_open = true;
+                }
+                if let Some(n) = open_end.and_then(Anchor::note) {
+                    s.lone_notes.entry(n).or_default().trill_end = true;
+                }
+            }
+            SpanKind::Glissando => {
+                if let Some(n) = open_start.and_then(Anchor::note) {
+                    s.lone_notes.entry(n).or_default().gliss_open = true;
+                }
+                if let Some(n) = open_end.and_then(Anchor::note) {
+                    s.lone_notes.entry(n).or_default().gliss_end = true;
+                }
+            }
+        }
+    }
+    Some(s)
+}
+
+/// The mark `id`'s kind changed by `f`, wherever it is in a voice's line.
+fn set_mark(s: &mut Score, id: MarkId, f: impl Fn(&mut DirKind)) {
+    for p in &mut s.parts {
+        for m in &mut p.measures {
+            for items in m.voices.values_mut() {
+                for it in items.iter_mut() {
+                    if let Item::Dir(d) = it {
+                        if d.id == id {
+                            f(&mut d.kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -315,6 +453,7 @@ fn bar_text(
     score: &Score,
     bi: usize,
     slurs: &BTreeMap<EventId, SlurMarks>,
+    dashes: &BTreeMap<MarkId, u8>,
     words: &mut WordsSaid,
 ) -> Result<String> {
     let f = &score.bars[bi];
@@ -392,7 +531,7 @@ fn bar_text(
         let mut langs = verse_langs(score, &p.id, m, &words.langs, f.number)?;
         for (&(staff, voice), items) in &m.voices {
             let who = target(score, &p.id, staff, voice);
-            let line = voice_line(score, items, slurs).map_err(|e| {
+            let line = voice_line(score, items, slurs, dashes).map_err(|e| {
                 let said = format!("bar {}, {who}: {e}", f.number);
                 let vk = (p.id.clone(), staff, voice);
                 e.said_as(said).bar(f.number).voice(vk)
@@ -445,6 +584,7 @@ fn voice_line(
     score: &Score,
     items: &[Item],
     slurs: &BTreeMap<EventId, SlurMarks>,
+    dashes: &BTreeMap<MarkId, u8>,
 ) -> Result<String> {
     let notes: Vec<EventId> = items
         .iter()
@@ -464,6 +604,20 @@ fn voice_line(
         let n = match item {
             Item::Dir(d) => {
                 let mut tok = dir_token(d)?;
+                // (a line of dashes by its name, `--2` `\--2`; a mark said alone, `--:open`
+                // `\--:end` `\8va:open` `\loco:end`)
+                if let Some(k) = dashes.get(&d.id) {
+                    let _ = write!(tok, "{k}");
+                }
+                if score.lone_marks.contains(&d.id) {
+                    match d.kind {
+                        DirKind::DashesStop | DirKind::Octave(0) => tok.push_str(":end"),
+                        DirKind::Words { dashes: true, .. }
+                        | DirKind::Octave(_)
+                        | DirKind::OctaveVoice(_) => tok.push_str(":open"),
+                        _ => {}
+                    }
+                }
                 // (a line of dashes drawn as a bracket: `--:solid:down`, `\--:down`)
                 if let Some(b) = score.brackets.get(&d.id) {
                     let Some(said) = crate::fmn::parse::bracket_said(b) else {
@@ -534,10 +688,12 @@ fn voice_line(
             }
         }
         let none = SlurMarks::default();
+        let alone = score.lone_notes.get(&n).copied().unwrap_or_default();
         toks.push(note_token(
             ev,
             &mut run,
             slurs.get(&n).unwrap_or(&none),
+            alone,
             &beams,
         )?);
         k += 1;
@@ -553,6 +709,7 @@ fn note_token(
     ev: &NoteEv,
     run: &mut Option<Value>,
     slur: &SlurMarks,
+    alone: LoneNote,
     beams: &str,
 ) -> Result<String> {
     let mut s = String::new();
@@ -650,6 +807,8 @@ fn note_token(
     }
     s.push_str(lone);
     s.push_str(ties);
+    // (slurs said alone: into it from nothing, from it to nothing)
+    s.push_str(&"):end".repeat(alone.slur_ends as usize));
     for k in &slur.named_stops {
         let _ = write!(s, "){k}");
     }
@@ -669,6 +828,7 @@ fn note_token(
             s.push('>');
         }
     }
+    s.push_str(&"(:open".repeat(alone.slur_opens as usize));
     s.push_str(beams);
     if !ev.fingers.is_empty() {
         s.push_str("-f");
@@ -676,7 +836,14 @@ fn note_token(
             let _ = write!(s, "{f}");
         }
     }
+    let at = s.len();
     marks_text(ev, &mut s)?;
+    // (a trill's line to nothing: `-trstart:open`, before the accidental over the trill)
+    if alone.trill_open && ev.wavy_start {
+        if let Some(i) = s[at..].find("-trstart") {
+            s.insert_str(at + i + "-trstart".len(), ":open");
+        }
+    }
     match ev.tremolo {
         Some((k, "single")) => {
             let _ = write!(s, "-trem{k}");
@@ -710,10 +877,21 @@ fn note_token(
         s.push_str("-cue:silent");
     }
     if ev.wavy_stop {
-        s.push_str("-trstop");
+        s.push_str(if alone.trill_end {
+            "-trstop:end"
+        } else {
+            "-trstop"
+        });
+    }
+    if alone.gliss_end {
+        s.push_str("-gliss:end");
     }
     if ev.gliss_start {
-        s.push_str("-gliss");
+        s.push_str(if alone.gliss_open {
+            "-gliss:open"
+        } else {
+            "-gliss"
+        });
     }
     if let Some(st) = ev.on_staff {
         let _ = write!(s, "@{st}");
@@ -895,7 +1073,9 @@ pub(crate) fn dir_token(d: &DirEv) -> Result<String> {
                 _ => "!",
             };
             if *k == 0 {
-                // (alone: a hairpin never closed, a close that closes none)
+                // (alone: a hairpin never closed, a close that closes none. `\!:end` is the
+                // rule's spelling, and parses; `\!:alone` is printed until the foreign reader's
+                // test of it says `\!:end`)
                 let alone = if sign == "!" { "alone" } else { "open" };
                 format!("\\{sign}:{alone}")
             } else if *k > 1 {
@@ -1187,6 +1367,107 @@ fn plan_slurs(score: &Score) -> Result<BTreeMap<EventId, SlurMarks>> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines of dashes
+
+/// The lines of dashes said by a name, by their two marks: plain (`--` ... `\--`) where the
+/// compiler's rule pairs the line so (`pair_dashes`: one line open at a time in a voice, and
+/// `\--` ends its own voice's, else one another voice of its staff opened), named (`--2` ...
+/// `\--2`, the lowest name free in its part as it opens) where the rule would pair it
+/// otherwise: a line that opens while its voice has one open, or one the rule's `\--` would not
+/// end. Naming a line takes it out of the plain ones, which changes no earlier pairing.
+fn plan_dashes(score: &Score) -> BTreeMap<MarkId, u8> {
+    // each line with both ends on marks: its marks, by index
+    let mut ends: Vec<(MarkId, MarkId)> = Vec::new();
+    let mut span_of: BTreeMap<MarkId, usize> = BTreeMap::new();
+    for sp in score.spans.iter().filter(|s| s.kind == SpanKind::Dashes) {
+        if let (Anchor::Mark(a), Some(Anchor::Mark(z))) = (&sp.start, &sp.end) {
+            span_of.insert(*a, ends.len());
+            span_of.insert(*z, ends.len());
+            ends.push((*a, *z));
+        }
+    }
+    let mut out = BTreeMap::new();
+    if ends.is_empty() {
+        return out;
+    }
+    type Plain = BTreeMap<VoiceKey, usize>;
+    let closed_by = |vk: &VoiceKey, open: &Plain| -> Option<VoiceKey> {
+        let staff = |k: &&VoiceKey| k.0 == vk.0 && k.1 == vk.1;
+        let own = open.contains_key(vk).then(|| vk.clone());
+        own.or_else(|| open.keys().find(staff).cloned())
+    };
+    let mut named = vec![false; ends.len()];
+    // (until the rule pairs every plain line as its span does: the first it pairs otherwise
+    // is named, and the rule taken again)
+    'again: loop {
+        let mut state: (Plain, Option<usize>) = (BTreeMap::new(), None);
+        for bi in 0..score.bars.len() {
+            let marks = marks_of(score, bi, |vk, _, d| {
+                let s = *span_of.get(&d.id)?;
+                (!named[s]).then(|| (vk.clone(), s, d.id == ends[s].1))
+            });
+            let _ = in_order(
+                Order::ByTime,
+                marks,
+                &mut state,
+                |m, st| m.2 && closed_by(&m.0, &st.0).is_some(),
+                |(vk, s, stop), st| {
+                    if st.1.is_some() {
+                        return Ok(());
+                    }
+                    if !stop {
+                        match st.0.entry(vk) {
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                e.insert(s);
+                            }
+                            std::collections::btree_map::Entry::Occupied(_) => st.1 = Some(s),
+                        }
+                    } else {
+                        match closed_by(&vk, &st.0) {
+                            Some(v) if st.0.get(&v) == Some(&s) => {
+                                st.0.remove(&v);
+                            }
+                            _ => st.1 = Some(s),
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if let Some(s) = state.1 {
+                named[s] = true;
+                continue 'again;
+            }
+        }
+        break;
+    }
+    // the names: the lowest free in the part as each named line opens
+    let mut open: BTreeMap<(String, u8), usize> = BTreeMap::new();
+    for bi in 0..score.bars.len() {
+        let mut marks = marks_of(score, bi, |vk, _, d| {
+            let s = *span_of.get(&d.id)?;
+            named[s].then(|| (vk.0.clone(), s, d.id == ends[s].1))
+        });
+        // (by time, and at one moment the ends first)
+        marks.sort_by(|a, b| {
+            let t = (a.0.n() * b.0.d()).cmp(&(b.0.n() * a.0.d()));
+            t.then(b.2 .2.cmp(&a.2 .2))
+        });
+        for (_, _, (part, s, stop)) in marks {
+            if stop {
+                if let Some(k) = open.iter().find(|(_, v)| **v == s).map(|(k, _)| k.clone()) {
+                    open.remove(&k);
+                    out.insert(ends[s].1, k.1);
+                }
+            } else if let Some(k) = (1..=9u8).find(|k| !open.contains_key(&(part.clone(), *k))) {
+                open.insert((part, k), s);
+                out.insert(ends[s].0, k);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------

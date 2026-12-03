@@ -28,6 +28,8 @@ mod hint_tests;
 pub mod keep;
 mod rewrite;
 #[cfg(test)]
+mod span_tests;
+#[cfg(test)]
 mod tests;
 pub use checker::Checker;
 pub use fm_score::musicxml::is_chord_symbol;

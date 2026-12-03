@@ -14,7 +14,7 @@
 //! an insert. The `.fmn` text's line numbers are beside the score ([`TextMap`]).
 
 use crate::Q;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pitch {
@@ -1007,6 +1007,20 @@ pub struct Score {
     /// A chord symbol's fretboard diagram, by the symbol's mark (`\chord:G
     /// \frame:6x5:3,2,0,0,0,3`): said.
     pub fretboards: BTreeMap<MarkId, Fretboard>,
+    /// The marks that open or close a line said alone, its other end not written (`.fmn`'s
+    /// `:open` and `:end`): words whose line of dashes runs to nothing (`_"cresc."--:open`), a
+    /// line of dashes' end from nothing (`\--:end`), an ottava line opened and never closed
+    /// (`\8va:open`, `\8va:voice:open`), a `\loco` that closes none (`\loco:end`). Which end a
+    /// mark is, its kind says. Neither pairs with anything: no span is made of it. (A hairpin
+    /// alone is its own kind, [`DirKind::Wedge`] numbered 0; a tie's ends alone are its
+    /// pitches', [`Pitch::tie_open`] and [`Pitch::tie_end`].)
+    pub lone_marks: BTreeSet<MarkId>,
+    /// The span ends said alone on a note, by the note ([`LoneNote`]): slurs, a trill's line,
+    /// a glissando.
+    pub lone_notes: BTreeMap<EventId, LoneNote>,
+    /// The lines of dashes said by a name (`_"dim."--2` ... `\--2`), by the mark that opens or
+    /// ends each: ended by the mark of its name, whatever else is open in its staff.
+    pub dash_names: BTreeMap<MarkId, u8>,
     /// What deriving worked out for the marks ([`DerivedMark`]), by id, as far as they are
     /// derived.
     pub derived_marks: BTreeMap<MarkId, DerivedMark>,
@@ -1643,6 +1657,33 @@ pub struct MarkGiven {
     /// A line of dashes drawn as a bracket (MusicXML's `<bracket>`, MuseScore's text line): at
     /// its start (on its words) and at its end (on its `\--`).
     pub bracket: Option<BracketDrawn>,
+}
+
+/// A note's span ends said alone (`Score::lone_notes`): the start of a span whose end is not
+/// written (`:open`), the end of one whose start is not (`:end`). MusicXML has each as a start
+/// or a stop with no other end; a reader pairs it with nothing. As heard, a slur or a trill's
+/// line alone is drawn only; a glissando alone slides to nothing (from nothing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoneNote {
+    /// Slurs from the note to nothing (`c4/4(:open`).
+    pub slur_opens: u8,
+    /// Slurs into the note from nothing (`c4/4):end`).
+    pub slur_ends: u8,
+    /// Its trill's wavy line runs to nothing (`-trstart:open`, with [`NoteEv::wavy_start`]).
+    pub trill_open: bool,
+    /// A trill's wavy line from nothing ends on it (`-trstop:end`, with
+    /// [`NoteEv::wavy_stop`]).
+    pub trill_end: bool,
+    /// Its glissando lands on nothing (`-gliss:open`, with [`NoteEv::gliss_start`]).
+    pub gliss_open: bool,
+    /// A glissando from nothing lands on it (`-gliss:end`).
+    pub gliss_end: bool,
+}
+
+impl LoneNote {
+    pub fn is_empty(&self) -> bool {
+        *self == LoneNote::default()
+    }
 }
 
 /// How a line of dashes is drawn as a bracket (`Score::brackets`, said; `MarkGiven::bracket`

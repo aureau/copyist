@@ -18,7 +18,8 @@
 //! - what a score read from a file keeps of it: the file ([`Score::source`]), the measures
 //!   written anew and the closed ones ([`Score::gaps`]), and the next mark id;
 //! - the counts by which `.fmn` says slurs (`slur_starts`, `slur_stops`, the named slurs'
-//!   names): a placed score has a span for every slur they say, and the spans are in.
+//!   names) and the names of lines of dashes ([`Score::dash_names`]): a placed score has a span
+//!   for every slur and line they say, and the spans are in.
 //!
 //! Kept although they say spans: a pitch's tie (`~`, held `~~`) and a note's glissando start.
 //! Each says something no span does in some score: a grace note's tie that lands on no note
@@ -53,6 +54,9 @@ pub fn dump(score: &Score) -> String {
         spans: _,
         brackets: _,
         fretboards: _,
+        lone_marks: _,
+        lone_notes: _,
+        dash_names: _,
         derived: _,
         derived_marks: _,
         carries: _,
@@ -79,6 +83,9 @@ pub fn dump(score: &Score) -> String {
                     match item {
                         Item::Note(n) => {
                             let _ = writeln!(x, "  {ii} {}", note(&score.notes[*n]));
+                            if let Some(l) = score.lone_notes.get(n).filter(|l| !l.is_empty()) {
+                                let _ = writeln!(x, "  {ii} alone {l:?}");
+                            }
                             notes.insert(*n, at);
                         }
                         Item::Dir(d) => {
@@ -89,6 +96,9 @@ pub fn dump(score: &Score) -> String {
                             };
                             if let Some(f) = score.fretboards.get(id) {
                                 let _ = writeln!(x, "  {ii} fretboard {f:?}");
+                            }
+                            if score.lone_marks.contains(id) {
+                                let _ = writeln!(x, "  {ii} alone");
                             }
                             marks.insert(*id, at);
                         }

@@ -106,6 +106,55 @@ pub(crate) fn bracket_drawn(spec: &str, t: &str) -> Result<BracketDrawn> {
     Ok(b)
 }
 
+/// What follows `--` on a line of dashes' words or its end (`\--`): its name where said (`--2`,
+/// 1 to 9: the line that `\--2` ends, whatever else is open in its staff), whether it is alone
+/// (`--:open` on the words, a line to nothing; `\--:end`, an end from nothing), and how it is
+/// drawn as a bracket (`--:solid:down`), in that order: `--2:solid:down`, `--:open:down`.
+pub(crate) fn dashes_tail(
+    rest: &str,
+    alone_word: &str,
+    t: &str,
+) -> Result<(Option<u8>, bool, Option<BracketDrawn>)> {
+    let mut r = rest;
+    let mut name = None;
+    if let Some(k) = r.chars().next().and_then(|c| c.to_digit(10)) {
+        if k == 0 {
+            return Err(refuse!(
+                Refused::Syntax(Syntax::Mark),
+                "{t}: a line of dashes' name is 1 to 9"
+            ));
+        }
+        name = Some(k as u8);
+        r = &r[1..];
+    }
+    let mut alone = false;
+    if let Some(after) = r.strip_prefix(':').and_then(|a| a.strip_prefix(alone_word)) {
+        if after.is_empty() || after.starts_with(':') {
+            alone = true;
+            r = after;
+        }
+    }
+    if alone && name.is_some() {
+        return Err(refuse!(
+            Refused::Syntax(Syntax::Mark),
+            "{t}: a line said alone pairs with nothing, and takes no name"
+        ));
+    }
+    let drawn = match r {
+        "" => None,
+        _ => match r.strip_prefix(':') {
+            Some(b) => Some(bracket_drawn(b, t)?),
+            None => {
+                return Err(refuse!(
+                    Refused::Syntax(Syntax::Mark),
+                    "{t}: after `--` come its name (1 to 9), `:{alone_word}`, then how it is drawn (`:solid:down`)"
+                ))
+            }
+        },
+    };
+    Ok((name, alone, drawn))
+}
+
 /// [`bracket_drawn`]'s words for a bracket: its line where it has one, and its end. `None`
 /// for one with no end, which `.fmn` does not say (nor MusicXML).
 pub(crate) fn bracket_said(b: &BracketDrawn) -> Option<String> {
@@ -1499,8 +1548,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     Ok(v.to_owned())
                 }
             };
-            // (a line of dashes' end drawn as a bracket: `\--:down`)
-            let mut drawn = None;
+            // (a line of dashes' end drawn as a bracket: `\--:down`; named, `\--2`; and a mark
+            // said alone, `\--:end`, `\8va:open`, `\loco:end`)
+            let (mut drawn, mut name, mut alone) = (None, None, false);
             let kind = match d {
                 "<" => DirKind::Wedge("crescendo", 1),
                 ">" => DirKind::Wedge("diminuendo", 1),
@@ -1513,8 +1563,8 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 // with nothing (a file's hairpin left open, a stop with no start)
                 "<:open" => DirKind::Wedge("crescendo", 0),
                 ">:open" => DirKind::Wedge("diminuendo", 0),
-                "!:alone" => DirKind::Wedge("stop", 0),
-                "--" => DirKind::DashesStop,
+                // (`\!:alone`: the old spelling of `\!:end`)
+                "!:end" | "!:alone" => DirKind::Wedge("stop", 0),
                 "ped" => DirKind::Pedal("start"),
                 "ped^" => DirKind::Pedal("change"),
                 "ped*" => DirKind::Pedal("stop"),
@@ -1529,6 +1579,23 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 "15ma:voice" => DirKind::OctaveVoice(2),
                 "8vb:voice" => DirKind::OctaveVoice(-1),
                 "15mb:voice" => DirKind::OctaveVoice(-2),
+                // an ottava line opened that is never closed, and a `\loco` that closes none
+                "8va:open" | "15ma:open" | "8vb:open" | "15mb:open" | "8va:voice:open"
+                | "15ma:voice:open" | "8vb:voice:open" | "15mb:voice:open" | "loco:end" => {
+                    alone = true;
+                    let o = match d.split(':').next() {
+                        Some("8va") => 1,
+                        Some("15ma") => 2,
+                        Some("8vb") => -1,
+                        Some("15mb") => -2,
+                        _ => 0,
+                    };
+                    if d.contains(":voice") {
+                        DirKind::OctaveVoice(o)
+                    } else {
+                        DirKind::Octave(o)
+                    }
+                }
                 _ if is_dynamic(d) => DirKind::Dynamic(d.to_owned()),
                 _ => {
                     let unknown = || {
@@ -1578,8 +1645,10 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     } else if let Some(g) = d.strip_prefix("sym:") {
                         // a symbol placed by itself: a SMuFL glyph by its name
                         DirKind::Symbol(glyph_name(g, t)?.to_owned())
-                    } else if let Some(b) = d.strip_prefix("--:") {
-                        drawn = Some(bracket_drawn(b, t)?);
+                    } else if let Some(r) = d.strip_prefix("--") {
+                        // `\--`, named `\--2`, alone `\--:end`, drawn `\--:down`
+                        let (k, lone, b) = dashes_tail(r, "end", t)?;
+                        (name, alone, drawn) = (k, lone, b);
                         DirKind::DashesStop
                     } else if let Some(b) = d.strip_prefix("barline:") {
                         // a barline inside the bar, where it stands: `\barline:dotted`
@@ -1620,6 +1689,12 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             if let Some(b) = drawn {
                 doc.brackets.insert(id, b);
             }
+            if let Some(k) = name {
+                doc.dash_names.insert(id, k);
+            }
+            if alone {
+                doc.lone_marks.insert(id);
+            }
             items.push(Item::Dir(DirEv {
                 kind,
                 at: Q::ZERO,
@@ -1631,20 +1706,26 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
             if w.starts_with('"') {
                 let (text, rest) = quoted(w)?;
                 // `--` after the words: a line of dashes runs on from them, to `\--`; drawn as
-                // a bracket, `--:bracket`, `--:solid:down`
-                let drawn = match rest.strip_prefix("--:") {
-                    Some(b) => Some(bracket_drawn(b, t)?),
-                    None => None,
+                // a bracket, `--:solid:down`; named, `--2` (to `\--2`); to nothing, `--:open`
+                let (name, alone, drawn) = match rest.strip_prefix("--") {
+                    Some(r) => dashes_tail(r, "open", t)?,
+                    None if rest.is_empty() => (None, false, None),
+                    None => {
+                        return Err(refuse!(
+                            Refused::Syntax(Syntax::Quote),
+                            "text after the closing quote of {t}"
+                        ))
+                    }
                 };
-                if !rest.is_empty() && rest != "--" && drawn.is_none() {
-                    return Err(refuse!(
-                        Refused::Syntax(Syntax::Quote),
-                        "text after the closing quote of {t}"
-                    ));
-                }
                 let id = doc.new_mark_id();
                 if let Some(b) = drawn {
                     doc.brackets.insert(id, b);
+                }
+                if let Some(k) = name {
+                    doc.dash_names.insert(id, k);
+                }
+                if alone {
+                    doc.lone_marks.insert(id);
                 }
                 items.push(Item::Dir(DirEv {
                     kind: DirKind::Words {
@@ -1817,6 +1898,8 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         let mut ends_manual = false;
         // (a grace note before its note whose slur begins `(>`)
         let mut early = false;
+        // (the ends of spans said alone on it: `(:open`, `):end`, `-trstart:open`, ...)
+        let mut alone = LoneNote::default();
         while !cs.is_empty() {
             // (`~:end`, `~:open`: a tie's curve into it from no note, from it to none)
             let lone = ["~:end", "~:open"].into_iter().find(|w| cs.starts_with(w));
@@ -1860,6 +1943,13 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     .or_else(|| r.strip_prefix('='))
                     .or_else(|| r.strip_prefix('g').filter(|_| to_grace))
                     .unwrap_or(r);
+            } else if let Some(r) = cs.strip_prefix("(:open") {
+                // (a slur from it to nothing, and one into it from nothing: paired with none)
+                alone.slur_opens += 1;
+                cs = r;
+            } else if let Some(r) = cs.strip_prefix("):end") {
+                alone.slur_ends += 1;
+                cs = r;
             } else if let Some(r) = cs
                 .strip_prefix("(>")
                 .filter(|_| ev.grace.is_some() && !after && !early)
@@ -2089,6 +2179,19 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                     "-trstart" => ev.wavy_start = true,
                     _ => ev.wavy_stop = true,
                 }
+                // (a line to nothing, `-trstart:open`; one from nothing, `-trstop:end`)
+                let (r, by_itself) = match w {
+                    "-trstart" => r.strip_prefix(":open").map_or((r, false), |r| (r, true)),
+                    "-trstop" => r.strip_prefix(":end").map_or((r, false), |r| (r, true)),
+                    _ => (r, false),
+                };
+                if by_itself {
+                    if w == "-trstart" {
+                        alone.trill_open = true;
+                    } else {
+                        alone.trill_end = true;
+                    }
+                }
                 if (ev.wavy_whole && ev.wavy_start) || (w != "-trstop" && has_trill(&ev)) {
                     return Err(refuse!(
                         Refused::Syntax(Syntax::Mark),
@@ -2105,9 +2208,20 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                         .push(crate::tables::ornament_accidental("trill-mark", v));
                     cs = &cs[len..];
                 }
+            } else if let Some(r) = cs.strip_prefix("-gliss:end") {
+                // (a glissando into it from nothing)
+                alone.gliss_end = true;
+                cs = r;
             } else if let Some(r) = cs.strip_prefix("-gliss") {
                 ev.gliss_start = true;
-                cs = r;
+                // (`-gliss:open`: one to nothing)
+                cs = match r.strip_prefix(":open") {
+                    Some(r) => {
+                        alone.gliss_open = true;
+                        r
+                    }
+                    None => r,
+                };
             } else if let Some(r) = cs
                 .strip_prefix("-hidden")
                 .filter(|r| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
@@ -2391,10 +2505,27 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 tp.3 = Some(idx);
             }
         }
+        if !alone.is_empty() && !matches!(ev.kind, Kind::Pitches(_) | Kind::Rest | Kind::BarRest) {
+            return Err(refuse!(
+                Refused::Syntax(Syntax::Mark),
+                "{t}: time with nothing written takes no mark"
+            ));
+        }
+        if (alone.trill_open || alone.trill_end || alone.gliss_open || alone.gliss_end)
+            && !matches!(ev.kind, Kind::Pitches(_))
+        {
+            return Err(refuse!(
+                Refused::Syntax(Syntax::Mark),
+                "{t}: a trill's line and a glissando start and end on a note"
+            ));
+        }
         doc.notes.push(ev);
         doc.text.notes.push(ln);
         if early {
             doc.text.early_slurs.insert(idx);
+        }
+        if !alone.is_empty() {
+            doc.lone_notes.insert(idx, alone);
         }
         items.push(Item::Note(idx));
         if ends_manual {

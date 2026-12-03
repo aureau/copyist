@@ -775,6 +775,8 @@ pub fn write_measure(
                     let number = match d.kind {
                         // (a hairpin alone: the file's number, else one nothing pairs it by)
                         DirKind::Wedge(_, 0) => given_number,
+                        // (a line said alone: as a hairpin alone, a start 16 and an end 15)
+                        _ if doc.lone_marks.contains(&d.id) => Some(lone_number(&d.kind)),
                         _ => span.map(|s| given_number.unwrap_or(s.number)),
                     };
                     let drawn = doc.brackets.get(&d.id).copied();
@@ -1783,6 +1785,19 @@ fn mark_xml(a: &str, given: Option<&Given>) -> String {
     t
 }
 
+/// The number a span's end said alone is written with (`:open`, `:end`): 16 a start, 15 an end,
+/// apart from every span paired and from each other, so that no reader pairs it with anything.
+pub(crate) const LONE_START: u8 = 16;
+pub(crate) const LONE_END: u8 = 15;
+
+/// A mark said alone's number ([`LONE_START`], [`LONE_END`]): which end it is, its kind says.
+fn lone_number(kind: &DirKind) -> u8 {
+    match kind {
+        DirKind::DashesStop | DirKind::Octave(0) | DirKind::Wedge("stop", _) => LONE_END,
+        _ => LONE_START,
+    }
+}
+
 /// The number of the last of these spans, or 1 with none: of a note's glissandos or trill lines
 /// only one starts on it and one ends on it, and its marks carry that one's number.
 fn last_number<'a>(doc: &Score, spans: impl Iterator<Item = (SpanId, &'a Span)>) -> u8 {
@@ -2205,6 +2220,7 @@ pub(crate) fn write_note(
         }
         // notations
         let mut no = String::new();
+        let alone = doc.lone_notes.get(&n).copied().unwrap_or_default();
         if tie_stop && !stop_given.is_some_and(|g| g.tie_undrawn.1) {
             no.push_str(&tied("stop", stop_given));
         }
@@ -2220,6 +2236,9 @@ pub(crate) fn write_note(
                 Some(g) => no.push_str(&tuplet_marks_shown(ev, &g.tuplets)),
                 None => no.push_str(&tuplet_marks(ev)),
             }
+            if alone.gliss_end {
+                let _ = write!(no, "<glissando type=\"stop\" number=\"{LONE_END}\"/>");
+            }
             if der.gliss_stop {
                 let _ = write!(
                     no,
@@ -2228,10 +2247,13 @@ pub(crate) fn write_note(
                 );
             }
             if ev.gliss_start {
+                let k = match alone.gliss_open {
+                    true => LONE_START,
+                    false => last_number(doc, spans.starting_ids(n, SpanKind::Glissando)),
+                };
                 let _ = write!(
                     no,
-                    "<glissando type=\"start\" number=\"{}\" line-type=\"wavy\">gliss.</glissando>",
-                    last_number(doc, spans.starting_ids(n, SpanKind::Glissando))
+                    "<glissando type=\"start\" number=\"{k}\" line-type=\"wavy\">gliss.</glissando>"
                 );
             }
         }
@@ -2240,6 +2262,12 @@ pub(crate) fn write_note(
             let g = doc.given_spans.get(id);
             g.map_or(0, |g| if start { g.pitch.0 } else { g.pitch.1 }) as usize == k
         };
+        // (a slur's end said alone, `):end`, and its start, `(:open`: numbered apart)
+        if k == 0 {
+            for _ in 0..alone.slur_ends {
+                let _ = write!(no, "<slur type=\"stop\" number=\"{LONE_END}\"/>");
+            }
+        }
         for (id, sp) in spans.ending_ids(n, SpanKind::Slur) {
             if on(&id, false) {
                 no.push_str(&slur("stop", sp, doc.given_spans.get(&id)));
@@ -2248,6 +2276,11 @@ pub(crate) fn write_note(
         for (id, sp) in spans.starting_ids(n, SpanKind::Slur) {
             if on(&id, true) {
                 no.push_str(&slur("start", sp, doc.given_spans.get(&id)));
+            }
+        }
+        if k == 0 {
+            for _ in 0..alone.slur_opens {
+                let _ = write!(no, "<slur type=\"start\" number=\"{LONE_START}\"/>");
             }
         }
         if k == 0 {
@@ -2282,7 +2315,9 @@ pub(crate) fn write_note(
             // a trill's wavy line: the end of one from an earlier note first, then after the
             // trill sign the start of this note's, and its end where it is this note's alone
             let wavy = |ty: &str, k: u8| format!("<wavy-line type=\"{ty}\" number=\"{k}\"/>");
-            let wavy_end = if ev.wavy_stop {
+            let wavy_end = if ev.wavy_stop && alone.trill_end {
+                wavy("stop", LONE_END)
+            } else if ev.wavy_stop {
                 wavy(
                     "stop",
                     last_number(doc, spans.ending_ids(n, SpanKind::TrillLine)),
@@ -2300,7 +2335,9 @@ pub(crate) fn write_note(
                 // an accidental-mark belongs to the ornament before it: the turn's go right after the turn
                 for a in orns {
                     no.push_str(&mark_xml(a, given));
-                    if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
+                    if a == "trill-mark" && ev.wavy_start && alone.trill_open {
+                        no.push_str(&wavy("start", LONE_START));
+                    } else if a == "trill-mark" && (ev.wavy_start || ev.wavy_whole) {
                         no.push_str(&wavy(
                             "start",
                             last_number(doc, spans.starting_ids(n, SpanKind::TrillLine)),
