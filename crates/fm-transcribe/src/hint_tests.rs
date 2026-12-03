@@ -1,0 +1,312 @@
+//! What a file drew that was once only a given hint of the reader's, and is now `.fmn`: each
+//! form compiled (and kept by the `keep` hook), read back by the strict reader to the same
+//! bytes, printed and compiled again to the same bytes; and the same thing in a file the
+//! compiler did not write, read by the foreign reader, said in the printed text.
+
+use super::compile;
+use fm_score::musicxml::read::{read_reporting, ReadBy};
+use fm_score::{fmn, musicxml};
+
+const HEAD: &str =
+    "title: Test\npart V \"Voice\" voice\npart P \"Piano\" piano\nkey 0 major\ntime 4/4\n";
+
+/// A body compiled (and kept), and its laws: read back strictly it is the same file, printed
+/// it compiles to the same bytes.
+fn ok(body: &str) -> String {
+    let text = format!("{HEAD}{body}");
+    let c = compile(&text).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    super::tests::keep(&text, &c.musicxml);
+    let (read, report) = read_reporting(&c.musicxml).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        report.reader,
+        ReadBy::Strict,
+        "{:?}\n{}",
+        report.strict_refusal,
+        c.musicxml
+    );
+    assert_eq!(musicxml::write(&read).unwrap(), c.musicxml, "read back");
+    let printed = fmn::print(&read).unwrap_or_else(|e| panic!("{e:#}"));
+    let again = crate::compile_text(&printed).unwrap_or_else(|e| panic!("{e:#}\n{printed}"));
+    assert_eq!(again.musicxml, c.musicxml, "printed:\n{printed}");
+    c.musicxml
+}
+
+fn err(body: &str) -> String {
+    match crate::compile_text(&format!("{HEAD}{body}")) {
+        Ok(_) => panic!("compiled: {body}"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// A file of one part of one staff in 4/4, its one measure's notes as given (8 divisions a
+/// quarter), as an exporter writes it.
+fn foreign(measure: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>V</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes><divisions>8</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>{measure}</measure></part></score-partwise>\n"
+    )
+}
+
+fn note(step: char, dur: u32, kind: &str, more: &str) -> String {
+    format!("<note><pitch><step>{step}</step><octave>4</octave></pitch><duration>{dur}</duration><voice>1</voice><type>{kind}</type>{more}</note>")
+}
+
+/// A foreign file read: the reader that read it, its printed text, and the printed text
+/// compiled and read again.
+fn read_foreign(x: &str) -> String {
+    let (s, report) = read_reporting(x).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(report.reader, ReadBy::Foreign);
+    assert!(s.gaps().is_empty(), "{:?}", s.gaps());
+    fmn::print(&s).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+#[test]
+fn an_apostrophe_drawn_curly_is_escaped_and_written_so() {
+    let x =
+        ok("bar 1\nV: c5/4 d5 e5 f5\nV lyrics: s\\\u{2019}io l\\\u{02BC}ho ch'io e\u{2019}er\n");
+    assert!(x.contains("<text>s\u{2019}io</text>"), "{x}");
+    assert!(x.contains("<text>l\u{02BC}ho</text>"), "{x}");
+    assert!(x.contains("<text>ch'io</text>"), "{x}");
+    // (one not escaped is straight, as ever)
+    assert!(x.contains("<text>e'er</text>"), "{x}");
+    // read from a file that draws it so
+    let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>e\u{2019}er</text></lyric>";
+    let text = read_foreign(&foreign(&note('C', 32, "whole", ly)));
+    assert!(text.contains("P1 lyrics: e\\\u{2019}er"), "{text}");
+}
+
+#[test]
+fn a_blank_at_a_syllables_end_is_written_by_its_code_point() {
+    let x = ok("bar 1\nV: c5/2 d5\nV lyrics: la\\u{A0} der\\u{20}\\u{A}\n");
+    assert!(x.contains("<text>la\u{a0}</text>"), "{x}");
+    assert!(x.contains("<text>der \n</text>"), "{x}");
+    // `\u{..}` is any character, a space inside a syllable still `\ `
+    let x = ok("bar 1\nV: c5/2 d5\nV lyrics: \\u{e9}t\\u{E9} to\\ the\n");
+    assert!(x.contains("<text>\u{e9}t\u{e9}</text>"), "{x}");
+    assert!(x.contains("<text>to the</text>"), "{x}");
+    // read from a file whose syllable ends in a no-break space and a space
+    let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>la\u{a0} </text></lyric>";
+    let text = read_foreign(&foreign(&note('C', 32, "whole", ly)));
+    assert!(text.contains("P1 lyrics: la\\u{A0}\\u{20}"), "{text}");
+}
+
+#[test]
+fn a_backslash_u_not_of_a_code_point_is_a_u_as_ever() {
+    let x = ok("bar 1\nV: c5/2 d5\nV lyrics: \\u{zz} \\u\n");
+    assert!(x.contains("<text>u{zz}</text>"), "{x}");
+    assert!(x.contains("<text>u</text>"), "{x}");
+    let _ = err;
+}
+
+#[test]
+fn a_barline_inside_the_bar_stands_where_it_is_written() {
+    let x = ok("bar 1\nV: c5/2 \\barline:dotted d5\nP.1: c4/4 d4 \\barline:double e4 f4\n");
+    let mid = "<barline location=\"middle\"><bar-style>dotted</bar-style></barline>";
+    let at = x.find(mid).expect("written");
+    assert!(x[..at].contains("<step>C</step>") && !x[..at].contains("<step>D</step>"));
+    assert!(x.contains("<barline location=\"middle\"><bar-style>light-light</bar-style></barline>"));
+    // (a style no bar's end has is refused)
+    assert!(
+        err("bar 1\nV: c5/2 \\barline:wavy d5\n").contains("a barline inside the bar is one of")
+    );
+    // read from a file that draws one
+    let mid = "<barline location=\"middle\"><bar-style>dotted</bar-style></barline>";
+    let half = |s: char| note(s, 16, "half", "");
+    let text = read_foreign(&foreign(&format!("{}{mid}{}", half('C'), half('D'))));
+    assert!(text.contains("P1: c4/2 \\barline:dotted d4"), "{text}");
+}
+
+#[test]
+fn a_rest_not_printed_carries_its_marks() {
+    let x = ok("bar 1\nV: c5/2( r)-hidden-fermata\nbar 2\nV: R-hidden-fermata\n");
+    assert!(x.contains("<note print-object=\"no\"><rest/><duration>2</duration><voice>1</voice><type>half</type><notations><slur type=\"stop\" number=\"1\"/><fermata type=\"upright\"/></notations></note>"), "{x}");
+    assert!(
+        x.contains("<note print-object=\"no\"><rest measure=\"yes\"/>"),
+        "{x}"
+    );
+    // (in a tuplet too)
+    let x = ok("bar 1\nV: 3:2{ c5/4( d5 r)-hidden } c5/2\n");
+    assert!(x.contains("<note print-object=\"no\"><rest/>"), "{x}");
+    // one with no mark is `s`; a note is not hidden
+    assert!(err("bar 1\nV: c5/2 r-hidden\n").contains("one with none is `s`"));
+    assert!(err("bar 1\nV: c5/2 d5-hidden\n").contains("only a rest is not printed"));
+    // read from a file that hides a rest with a slur's end and a fermata on it
+    let a = note(
+        'C',
+        16,
+        "half",
+        "<notations><slur type=\"start\" number=\"1\"/></notations>",
+    );
+    let b = "<note print-object=\"no\"><rest/><duration>16</duration><voice>1</voice><type>half</type><notations><slur type=\"stop\" number=\"1\"/><fermata type=\"upright\"/></notations></note>";
+    let text = read_foreign(&foreign(&format!("{a}{b}")));
+    assert!(text.contains("P1: c4/2( r)-hidden-fermata"), "{text}");
+}
+
+#[test]
+fn a_line_of_dashes_drawn_as_a_bracket_says_its_line_and_ends() {
+    let x = ok("bar 1\nV: _\"rit.\"--:solid:none c5/2 \\--:down d5\nP.1: ^\"a\"--:up c4/1\nbar 2\nP.1: \\--:dashed:none c4/1\nV: c5/1\n");
+    assert!(
+        x.contains("<bracket type=\"start\" number=\"1\" line-end=\"none\" line-type=\"solid\"/>"),
+        "{x}"
+    );
+    assert!(
+        x.contains("<bracket type=\"stop\" number=\"1\" line-end=\"down\"/>"),
+        "{x}"
+    );
+    // (its end alone; a line at the stop too)
+    assert!(
+        x.contains("<bracket type=\"start\" number=\"1\" line-end=\"up\"/>"),
+        "{x}"
+    );
+    assert!(
+        x.contains("<bracket type=\"stop\" number=\"1\" line-end=\"none\" line-type=\"dashed\"/>"),
+        "{x}"
+    );
+    // plain dashes stay dashes
+    let x = ok("bar 1\nV: _\"cresc.\"-- c5/2 \\-- d5\n");
+    assert!(
+        x.contains("<dashes type=\"start\"") && !x.contains("<bracket"),
+        "{x}"
+    );
+    // a word that is no line or end, two ends, or no end (MusicXML's is required) is refused
+    assert!(err("bar 1\nV: _\"a\"--:wiggly c5/2 \\-- d5\n").contains("a bracket is"));
+    assert!(err("bar 1\nV: _\"a\"--:solid c5/2 \\-- d5\n").contains("a bracket is"));
+    assert!(err("bar 1\nV: _\"a\"--:up:down c5/2 \\-- d5\n").contains("a bracket is"));
+    // read from a file that draws one
+    let start = "<direction placement=\"below\"><direction-type><words font-style=\"italic\">rit.</words></direction-type><direction-type><bracket type=\"start\" number=\"1\" line-end=\"none\" line-type=\"solid\"/></direction-type></direction>";
+    let stop = "<direction><direction-type><bracket type=\"stop\" number=\"1\" line-end=\"down\"/></direction-type></direction>";
+    let half = |s: char| note(s, 16, "half", "");
+    let text = read_foreign(&foreign(&format!(
+        "{start}{}{stop}{}",
+        half('C'),
+        half('D')
+    )));
+    assert!(text.contains("--:solid:none c4/2 \\--:down d4"), "{text}");
+}
+
+#[test]
+fn a_read_reports_its_reader_and_why_the_strict_one_refused() {
+    let c = compile(&format!("{HEAD}bar 1\nV: c5/1\n")).unwrap();
+    let (_, r) = read_reporting(&c.musicxml).unwrap();
+    assert_eq!(r.reader, ReadBy::Strict);
+    assert!(r.compiler_mark && r.strict_refusal.is_none() && r.own_file_refused().is_none());
+    // a file another program wrote: read by the foreign reader, the strict one's refusal kept
+    let (_, r) = read_reporting(&foreign(&note('C', 32, "whole", ""))).unwrap();
+    assert_eq!(r.reader, ReadBy::Foreign);
+    assert!(!r.compiler_mark && r.strict_refusal.is_some() && r.own_file_refused().is_none());
+    // the compiler's own file changed by hand where the strict reader reads no further: said
+    let bold = "<direction><direction-type><words font-weight=\"bold\">x</words></direction-type></direction>";
+    let at = c.musicxml.find("<note>").unwrap();
+    let mut x = c.musicxml.clone();
+    x.insert_str(at, bold);
+    let (_, r) = read_reporting(&x).unwrap();
+    assert_eq!(r.reader, ReadBy::Foreign);
+    assert!(r.compiler_mark);
+    assert!(r.own_file_refused().is_some(), "{:?}", r.strict_refusal);
+}
+
+#[test]
+fn an_ending_says_how_its_bracket_is_drawn() {
+    let bar = |n: u32, frame: &str| format!("bar {n}\n{frame}V: c5/1\nP.1: R\nP.2: R\n");
+    let body = [
+        bar(1, "ending 1,2,3 \"1.-3.\" hidden\n"),
+        bar(2, "ending 1,2,3 open\nbarline repeat-end\n"),
+        bar(3, "ending 4 hook over=V\n"),
+        bar(4, "ending 4 again\n"),
+        bar(5, "ending 5\n"),
+    ]
+    .concat();
+    let x = ok(&body);
+    assert!(
+        x.contains("<ending number=\"1, 2, 3\" type=\"start\" print-object=\"no\">1.-3.</ending>"),
+        "{x}"
+    );
+    assert!(
+        x.contains("<ending number=\"1, 2, 3\" type=\"discontinue\"/><repeat"),
+        "{x}"
+    );
+    // (over the voice alone, a hook where it does not repeat, drawn anew in the next bar)
+    assert_eq!(
+        x.matches("<ending number=\"4\" type=\"stop\"/>").count(),
+        1,
+        "{x}"
+    );
+    assert_eq!(
+        x.matches("<ending number=\"4\" type=\"start\">4.</ending>")
+            .count(),
+        3,
+        "{x}"
+    );
+    assert_eq!(x.matches("<ending number=\"4\"").count(), 6, "{x}");
+    // what is said where nothing of it is drawn is refused
+    let e = err(&[bar(1, "ending 1\n"), bar(2, "ending 1 \"x\"\n")].concat());
+    assert!(
+        e.contains("its text is said on the bar it starts in"),
+        "{e}"
+    );
+    let e = err(&bar(1, "ending 1 over=V,P\n"));
+    assert!(e.contains("names every part"), "{e}");
+    let e = err(&[bar(1, "ending 1 again\n")].concat());
+    assert!(e.contains("not in the ending"), "{e}");
+    assert!(err(&bar(1, "ending 1 over=Q\n")).contains("no part Q"));
+    assert!(err(&bar(1, "ending 1 wavy\n")).contains("unknown ending option"));
+}
+
+#[test]
+fn an_ending_read_from_a_file_over_its_first_part_is_said() {
+    let attrs = "<attributes><divisions>8</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>";
+    let whole = note('C', 32, "whole", "");
+    let ending = "<barline location=\"left\"><ending number=\"1, 2, 3\" type=\"start\" print-object=\"no\">1.-3.</ending></barline>";
+    let stop = "<barline location=\"right\"><ending number=\"1, 2, 3\" type=\"discontinue\" print-object=\"no\"/></barline>";
+    let part = |id: &str, marks: bool| {
+        let (a, b) = if marks { (ending, stop) } else { ("", "") };
+        format!("<part id=\"{id}\"><measure number=\"1\">{a}{attrs}{whole}{b}</measure><measure number=\"2\">{whole}</measure></part>")
+    };
+    let x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>A</part-name></score-part><score-part id=\"P2\"><part-name>B</part-name></score-part></part-list>{}{}</score-partwise>\n",
+        part("P1", true),
+        part("P2", false)
+    );
+    let text = read_foreign(&x);
+    assert!(
+        text.contains("ending 1,2,3 \"1.-3.\" hidden over=P1\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_chord_symbol_draws_its_fretboard_diagram() {
+    let x = ok("bar 1\nV: \\chord:G \\frame:6x5:3f2,2f1,0,0,0,3f3 c5/2 \\chord:F \\frame:6x4:1[,3,3,2,1,1]:@3>\"III\":u\"o\" d5\n");
+    assert!(x.contains("<frame><frame-strings>6</frame-strings><frame-frets>5</frame-frets><frame-note><string>6</string><fret>3</fret><fingering>2</fingering></frame-note>"), "{x}");
+    assert!(x.contains("<frame unplayed=\"o\"><frame-strings>6</frame-strings><frame-frets>4</frame-frets><first-fret text=\"III\" location=\"right\">3</first-fret><frame-note><string>6</string><fret>1</fret><barre type=\"start\"/></frame-note>"), "{x}");
+    // a string not played writes no note
+    let x = ok("bar 1\nV: \\chord:D \\frame:6x5:x,x,0,2,3,2 c5/1\n");
+    assert!(
+        x.contains("<frame-frets>5</frame-frets><frame-note><string>4</string><fret>0</fret>"),
+        "{x}"
+    );
+    // one alone, or one not a fret or x a string, is refused
+    assert!(err("bar 1\nV: \\frame:6x5:x,x,0,2,3,2 c5/1\n").contains("follows its chord symbol"));
+    assert!(err("bar 1\nV: \\chord:D \\frame:6x5:0,2,3,2 c5/1\n")
+        .contains("one fret or x for each string"));
+    assert!(
+        err("bar 1\nV: \\chord:D \\frame:6x5:x,x,0,2,3,q c5/1\n").contains("a fret is a number")
+    );
+    // read from a file that draws one
+    let h = "<harmony><root><root-step>G</root-step></root><kind>major</kind><frame><frame-strings>6</frame-strings><frame-frets>5</frame-frets><frame-note><string>6</string><fret>3</fret></frame-note><frame-note><string>1</string><fret>3</fret></frame-note></frame></harmony>";
+    let text = read_foreign(&foreign(&format!("{h}{}", note('C', 32, "whole", ""))));
+    assert!(
+        text.contains("\\chord:G \\frame:6x5:3,x,x,x,x,3 c4/1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_syllable_with_two_apostrophes_drawn_curly_keeps_both() {
+    let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>Heav\u{2019}n's ne\u{2019}er</text></lyric>";
+    let text = read_foreign(&foreign(&note('C', 32, "whole", ly)));
+    assert!(
+        text.contains("P1 lyrics: Heav\\\u{2019}n's\\ ne\\\u{2019}er"),
+        "{text}"
+    );
+}

@@ -266,6 +266,10 @@ pub enum DirKind {
     /// MusicXML's `<other-direction smufl>`. A note's is its articulation `symbol:NAME`
     /// (`-sym:NAME`, `<other-notation type="single" smufl>`).
     Symbol(String),
+    /// A barline drawn inside the bar, where it stands in its voice's line (`\barline:dotted`):
+    /// MusicXML's `<barline location="middle">` of this `<bar-style>`, written after the note
+    /// before it. It divides nothing: the bar's time is the bar's.
+    Barline(&'static str),
 }
 
 /// What is worked out for a mark from what the score says of it and of the marks around it
@@ -908,6 +912,20 @@ pub struct BarFrame {
     pub jumps: Vec<Jump>,
     /// The ending (volta) the bar is in, as its numbers (`ending 1`, `ending 1,2`).
     pub ending: Option<String>,
+    /// The ending's printed text where it is not its numbers' (`ending 1,2,3 "1.-3."`): said
+    /// on the bar it starts in.
+    pub ending_text: Option<String>,
+    /// The ending's bracket not printed (`ending 1 hidden`), where it starts or ends in the bar.
+    pub ending_hidden: bool,
+    /// The ending closed with a hook (`ending 1 hook`, `Some(true)`) or left open (`ending 1
+    /// open`), on the bar it ends in, where the rule draws the other (a hook where it repeats).
+    pub ending_hook: Option<bool>,
+    /// The ending's bracket drawn anew in this bar, the bar before in the same ending, its
+    /// bracket ended there (`ending 1 again`): one ending, drawn a bracket a bar.
+    pub ending_again: bool,
+    /// The parts the ending's bracket is drawn over in this bar, where not every part
+    /// (`ending 1 over=V`).
+    pub ending_over: Option<Vec<String>>,
 }
 
 /// A jump mark (`jump NAME` in a bar): where the music goes on a later pass.
@@ -982,6 +1000,13 @@ pub struct Score {
     pub derived: Vec<Derived>,
     /// What starts in one place and ends in another, as far as the bars are placed.
     pub spans: Spans,
+    /// A line of dashes drawn as a bracket (a text line), by the mark that opens it (words
+    /// with `--:solid:down`) or closes it (`\--:down`): said, as the mark's own shape. A mark
+    /// with none is drawn as dashes.
+    pub brackets: BTreeMap<MarkId, BracketDrawn>,
+    /// A chord symbol's fretboard diagram, by the symbol's mark (`\chord:G
+    /// \frame:6x5:3,2,0,0,0,3`): said.
+    pub fretboards: BTreeMap<MarkId, Fretboard>,
     /// What deriving worked out for the marks ([`DerivedMark`]), by id, as far as they are
     /// derived.
     pub derived_marks: BTreeMap<MarkId, DerivedMark>,
@@ -1620,7 +1645,8 @@ pub struct MarkGiven {
     pub bracket: Option<BracketDrawn>,
 }
 
-/// How a line of dashes is drawn as a bracket (`MarkGiven::bracket`): MusicXML's `line-end`
+/// How a line of dashes is drawn as a bracket (`Score::brackets`, said; `MarkGiven::bracket`
+/// as the foreign reader still gives it): MusicXML's `line-end`
 /// (`none`, `up`, `down`, `both`, `arrow`) and, at its start, its `line-type` (`solid`,
 /// `dashed`, `dotted`, `wavy`), each as the file writes it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

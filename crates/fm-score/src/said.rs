@@ -51,6 +51,8 @@ pub fn dump(score: &Score) -> String {
         bars: _,
         notes: _,
         spans: _,
+        brackets: _,
+        fretboards: _,
         derived: _,
         derived_marks: _,
         carries: _,
@@ -81,7 +83,13 @@ pub fn dump(score: &Score) -> String {
                         }
                         Item::Dir(d) => {
                             let DirEv { kind, at: _, id } = d;
-                            let _ = writeln!(x, "  {ii} mark {kind:?}");
+                            let _ = match score.brackets.get(id) {
+                                None => writeln!(x, "  {ii} mark {kind:?}"),
+                                Some(b) => writeln!(x, "  {ii} mark {kind:?} drawn {b:?}"),
+                            };
+                            if let Some(f) = score.fretboards.get(id) {
+                                let _ = writeln!(x, "  {ii} fretboard {f:?}");
+                            }
                             marks.insert(*id, at);
                         }
                     }

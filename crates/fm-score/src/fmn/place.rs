@@ -1510,7 +1510,7 @@ pub(crate) fn place_lyrics(
                     doc.notes[n].lyrics.insert(
                         verse,
                         Syllable {
-                            text: straight_apostrophes(&text),
+                            text,
                             continues: cont,
                             extend,
                             lang: langs.get(&(part.clone(), verse)).cloned(),

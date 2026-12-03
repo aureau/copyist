@@ -26,6 +26,7 @@
 use super::source::Source;
 use super::xml::{self, DirMark, Notation, Ornament, Technical, What};
 use crate::derive::{self, beams_of, spell, written};
+use crate::fmn::parse::middle_style_name;
 use crate::model::*;
 use crate::musicxml::{figure_xml, harmony_xml, write_measure};
 use crate::tables::{BREVE, CLEFS, LONG, LYRIC_UNDERSCORE, MAXIMA, META_KEYS};
@@ -128,15 +129,77 @@ fn fail_score<T>(what: impl Into<String>) -> R<T> {
 /// A file the compiler did not write is read by the general front-end (`foreign`) instead:
 /// as far as the model can say it, every measure it cannot closed (`Score::gaps`). Only a text
 /// that is not a partwise score, or whose parts have measures of different counts, is refused.
+///
+/// Which reader read it, and why the strict reader refused it, [`read_reporting`] says.
 pub fn read(text: &str) -> R<Score> {
+    read_reporting(text).map(|(score, _)| score)
+}
+
+/// Which reader read a file ([`read_reporting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadBy {
+    /// The strict reader: the compiler's own MusicXML, every measure its bytes again.
+    Strict,
+    /// The general front-end (`foreign`): a file the strict reader refused.
+    Foreign,
+}
+
+/// How a file was read: by which reader, and why the strict reader refused it where it did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadReport {
+    pub reader: ReadBy,
+    /// The strict reader's refusal, where the file went to the foreign reader.
+    pub strict_refusal: Option<ReadError>,
+    /// The file says the compiler wrote it ([`COMPILER_MARK`] in its `<encoding>`).
+    pub compiler_mark: bool,
+}
+
+impl ReadReport {
+    /// The strict reader's refusal of a file that says the compiler wrote it: the compiler's own
+    /// file that the strict reader cannot read back (a fault of the reader or of the writer, or
+    /// a file edited since). The score is still read, by the foreign reader; this says so.
+    pub fn own_file_refused(&self) -> Option<&ReadError> {
+        self.strict_refusal.as_ref().filter(|_| self.compiler_mark)
+    }
+}
+
+/// The mark the writer puts in every file it writes ([`crate::musicxml::write`]'s
+/// `<encoding>`).
+pub const COMPILER_MARK: &str = "<software>fermata-cli transcribe</software>";
+
+/// [`read`], saying which reader read the file and why the strict reader refused it, where it
+/// did. A file the strict reader refuses is read by the foreign reader as ever; a caller that
+/// must know when the compiler's own file was refused asks [`ReadReport::own_file_refused`].
+pub fn read_reporting(text: &str) -> R<(Score, ReadReport)> {
+    let compiler_mark = text.contains(COMPILER_MARK);
     match read_strict(text) {
-        Ok(score) => Ok(score),
-        Err(_) => foreign::read(text),
+        Ok(score) => {
+            let report = ReadReport {
+                reader: ReadBy::Strict,
+                strict_refusal: None,
+                compiler_mark,
+            };
+            Ok((score, report))
+        }
+        Err(refusal) => {
+            let mut score = foreign::read(text)?;
+            // (what the foreign reader still gives as a hint and `.fmn` now says, said)
+            lift::lift(&mut score);
+            let report = ReadReport {
+                reader: ReadBy::Foreign,
+                strict_refusal: Some(refusal),
+                compiler_mark,
+            };
+            Ok((score, report))
+        }
     }
 }
 
 #[path = "foreign.rs"]
 mod foreign;
+
+#[path = "lift.rs"]
+mod lift;
 
 /// The strict reader: a file the compiler wrote, or a refusal.
 fn read_strict(text: &str) -> R<Score> {
@@ -305,6 +368,11 @@ struct Frame {
     repeat_start: bool,
     ending_start: Option<String>,
     ending_stop: Option<String>,
+    /// The ending's start's printed text, its stop's kind (`stop`: a hook), and whether either
+    /// is not printed.
+    ending_text: Option<String>,
+    ending_hook: Option<bool>,
+    ending_hidden: bool,
     right: Option<&'static str>,
     keys: Vec<Option<(i8, String)>>,
     times: Vec<Option<Time>>,
@@ -883,6 +951,14 @@ impl<'t> Reader<'t> {
                     frame.new_page = p.new_page == Some(true);
                     frame.new_system = p.new_system == Some(true) && !frame.new_page;
                 }
+                // (a barline inside the bar: its voice's, where it stands)
+                What::Barline(b) if b.location == Some("middle") => {
+                    began = true;
+                    if voices.is_empty() {
+                        voices.push(Vec::new());
+                    }
+                    voices.last_mut().expect("one").push(it);
+                }
                 What::Barline(b) => self.barline(pi, bi, b, &mut frame)?,
                 What::Attributes(a) if !began && Self::is_frame(bi, a) => {
                     began = true;
@@ -960,7 +1036,12 @@ impl<'t> Reader<'t> {
                     _ => return fail(pi, bi, "a left barline"),
                 }
                 if let Some(e) = &b.ending {
+                    if e.kind != "start" {
+                        return fail(pi, bi, "an ending's stop at the bar's start");
+                    }
                     frame.ending_start = Some(e.number.clone());
+                    frame.ending_text = Some(e.text.clone());
+                    frame.ending_hidden |= e.print_object == Some(false);
                 }
             }
             Some("right") => {
@@ -974,7 +1055,12 @@ impl<'t> Reader<'t> {
                     _ => return fail(pi, bi, "a right barline"),
                 };
                 if let Some(e) = &b.ending {
+                    if e.kind == "start" {
+                        return fail(pi, bi, "an ending's start at the bar's end");
+                    }
                     frame.ending_stop = Some(e.number.clone());
+                    frame.ending_hook = Some(e.kind == "stop");
+                    frame.ending_hidden |= e.print_object == Some(false);
                 }
             }
             _ => return fail(pi, bi, "a barline in the middle"),
@@ -1133,11 +1219,27 @@ impl<'t> Reader<'t> {
                 }
                 What::Harmony(h) => {
                     let sym = harmony_text(h);
-                    if harmony_xml(&sym, staff).ok().as_deref() != Some(self.slice(&it.range)) {
+                    // (with its fretboard diagram, where it has one .fmn says)
+                    let board = h.frame.clone();
+                    if board
+                        .as_ref()
+                        .is_some_and(|f| crate::fmn::parse::fretboard_said(f).is_none())
+                    {
+                        return fail(pi, bi, "a fretboard diagram .fmn does not say");
+                    }
+                    let mut want = harmony_xml(&sym, staff).ok();
+                    if let (Some(w), Some(f)) = (want.as_mut(), &board) {
+                        super::fretboard_xml(w, f);
+                    }
+                    if want.as_deref() != Some(self.slice(&it.range)) {
                         return fail(pi, bi, format!("the chord symbol {sym:?}"));
                     }
                     let kind = DirKind::Harmony(sym);
-                    line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
+                    let mark = self.mark(kind, pos, (pi, bi, key, line.len()));
+                    if let Some(f) = board {
+                        self.score.fretboards.insert(mark.id, f);
+                    }
+                    line.push(Item::Dir(mark));
                 }
                 What::FiguredBass(f) => {
                     let figs: Vec<String> = f.figures.iter().map(figure_text).collect();
@@ -1150,6 +1252,23 @@ impl<'t> Reader<'t> {
                         return fail(pi, bi, format!("the figures {figs:?}"));
                     }
                     let kind = DirKind::Figures(figs);
+                    line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
+                }
+                What::Barline(b)
+                    if b.location == Some("middle")
+                        && b.ending.is_none()
+                        && b.repeat.is_none()
+                        && b.fermatas.is_empty()
+                        && b.segno.is_none()
+                        && b.coda.is_none() =>
+                {
+                    let style = b
+                        .style
+                        .and_then(|s| crate::fmn::parse::middle_style(middle_style_name(s)));
+                    let Some(style) = style else {
+                        return fail(pi, bi, "a barline in the middle");
+                    };
+                    let kind = DirKind::Barline(style);
                     line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
                 }
                 What::Print(_) | What::Barline(_) | What::Backup(_) => {
@@ -1189,6 +1308,8 @@ impl<'t> Reader<'t> {
         let bad = || fail(pi, bi, format!("a direction {:?}", d.types));
         let types: Vec<&[DirMark]> = d.types.iter().map(Vec::as_slice).collect();
         let mut line: Option<(Line, bool, u8)> = None;
+        // (a line of dashes drawn as a bracket: `--:solid:down`, `\--:down`)
+        let mut drawn: Option<BracketDrawn> = None;
         let kind = match types.as_slice() {
             [[DirMark::Dynamics(ds)]] => match ds.as_slice() {
                 [xml::Dynamic::Mark(m)] => DirKind::Dynamic((*m).to_owned()),
@@ -1221,6 +1342,19 @@ impl<'t> Reader<'t> {
                         line = Some((Line::Dashes, true, number.unwrap_or(1)));
                         true
                     }
+                    [[DirMark::Bracket {
+                        kind: "start",
+                        number,
+                        line_end,
+                        line_type,
+                    }]] => {
+                        line = Some((Line::Dashes, true, number.unwrap_or(1)));
+                        drawn = Some(BracketDrawn {
+                            line_end: *line_end,
+                            line_type: *line_type,
+                        });
+                        true
+                    }
                     _ => return bad(),
                 };
                 DirKind::Words {
@@ -1234,6 +1368,19 @@ impl<'t> Reader<'t> {
                 number,
             }]] => {
                 line = Some((Line::Dashes, false, number.unwrap_or(1)));
+                DirKind::DashesStop
+            }
+            [[DirMark::Bracket {
+                kind: "stop",
+                number,
+                line_end,
+                line_type,
+            }]] => {
+                line = Some((Line::Dashes, false, number.unwrap_or(1)));
+                drawn = Some(BracketDrawn {
+                    line_end: *line_end,
+                    line_type: *line_type,
+                });
                 DirKind::DashesStop
             }
             [[DirMark::OctaveShift { kind, size, number }]] => {
@@ -1263,6 +1410,12 @@ impl<'t> Reader<'t> {
             },
         };
         let mark = self.mark(kind, pos, place);
+        if let Some(b) = drawn {
+            if crate::fmn::parse::bracket_said(&b).is_none() {
+                return fail(pi, bi, "a bracket with no end");
+            }
+            self.score.brackets.insert(mark.id, b);
+        }
         if let Some((line, start, number)) = line {
             let seq = self.next_seq();
             self.ends.push(End {
@@ -1564,6 +1717,15 @@ impl<'t> Reader<'t> {
             }
         }
         ev.articulations = arts;
+        // a rest not printed that carries a mark (a slur's end, a fermata) is `-hidden`; with
+        // none it is time with nothing written
+        let slurred = lines.iter().any(|l| matches!(l.0, Line::Slur));
+        if !print && pitch.is_none() && (!ev.articulations.is_empty() || slurred) {
+            if ev.kind == Kind::Space {
+                ev.kind = Kind::Rest;
+            }
+            ev.articulations.insert(0, "hidden".to_owned());
+        }
         // the notehead (a chord's first note says it for all)
         if let Some(h) = &n.notehead {
             ev.head_fill = h.filled;
@@ -1772,6 +1934,29 @@ impl<'t> Reader<'t> {
         let mut ending: Option<String> = None;
         for bi in 0..bars {
             let f0 = self.frames[0][bi].clone();
+            // (the ending's marks as the parts that draw them have them: every part, or those
+            // said, `ending 1 over=V`)
+            let marked = |f: &Frame| f.ending_start.is_some() || f.ending_stop.is_some();
+            let drawn: Vec<usize> = (0..parts)
+                .filter(|pi| marked(&self.frames[*pi][bi]))
+                .collect();
+            let fe = drawn
+                .first()
+                .map_or(f0.clone(), |pi| self.frames[*pi][bi].clone());
+            let ending_of = |f: &Frame| {
+                (
+                    f.ending_start.clone(),
+                    f.ending_stop.clone(),
+                    f.ending_text.clone(),
+                    f.ending_hook,
+                    f.ending_hidden,
+                )
+            };
+            for &pi in &drawn {
+                if ending_of(&self.frames[pi][bi]) != ending_of(&fe) {
+                    return fail(pi, bi, "an ending drawn otherwise than over the first part");
+                }
+            }
             for pi in 1..parts {
                 let f = &self.frames[pi][bi];
                 let same = (
@@ -1786,8 +1971,7 @@ impl<'t> Reader<'t> {
                     f0.new_page,
                     f0.new_system,
                     f0.repeat_start,
-                ) && f.right == f0.right
-                    && (&f.ending_start, &f.ending_stop) == (&f0.ending_start, &f0.ending_stop);
+                ) && f.right == f0.right;
                 if !same {
                     return fail(pi, bi, "a bar's frame other than the first part's");
                 }
@@ -1813,12 +1997,24 @@ impl<'t> Reader<'t> {
                 jumps: f0.jumps.clone(),
                 ..BarFrame::default()
             };
-            if let Some(n) = &f0.ending_start {
+            if let Some(n) = &fe.ending_start {
+                // (drawn anew where the bar before is in the same ending: `again`)
+                frame.ending_again = bi > 0 && self.score.bars[bi - 1].ending.as_ref() == Some(n);
                 ending = Some(n.clone());
+                if fe.ending_text.as_deref() != Some(&format!("{n}.")) {
+                    frame.ending_text = fe.ending_text.clone();
+                }
             }
             frame.ending = ending.clone();
-            if f0.ending_stop.is_some() {
+            if let Some(hook) = fe.ending_hook {
+                if hook != (f0.right == Some("repeat-end")) {
+                    frame.ending_hook = Some(hook);
+                }
                 ending = None;
+            }
+            frame.ending_hidden = fe.ending_hidden;
+            if !drawn.is_empty() && drawn.len() < parts {
+                frame.ending_over = Some(drawn.iter().map(|pi| ids[*pi].clone()).collect());
             }
             if bi == 0 {
                 let Some(key) = key else {
@@ -1872,6 +2068,15 @@ impl<'t> Reader<'t> {
                 }
             }
             self.score.bars.push(frame);
+        }
+        // an ending whose end no part draws: the compiler draws every ending's end
+        for bi in 0..bars {
+            let here = &self.score.bars[bi].ending;
+            let next = self.score.bars.get(bi + 1);
+            let ends = here.is_some() && next.is_none_or(|n| n.ending != *here || n.ending_again);
+            if ends && !(0..parts).any(|pi| self.frames[pi][bi].ending_stop.is_some()) {
+                return fail(0, bi, "an ending left open");
+            }
         }
         // a bar whose voices do not fill its time, where nothing else says so
         let t = self.score.time.expect("read");
