@@ -1666,9 +1666,9 @@ pub struct MarkGiven {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoneNote {
     /// Slurs from the note to nothing (`c4/4(:open`).
-    pub slur_opens: u8,
+    pub slur_opens: u32,
     /// Slurs into the note from nothing (`c4/4):end`).
-    pub slur_ends: u8,
+    pub slur_ends: u32,
     /// Its trill's wavy line runs to nothing (`-trstart:open`, with [`NoteEv::wavy_start`]).
     pub trill_open: bool,
     /// A trill's wavy line from nothing ends on it (`-trstop:end`, with
