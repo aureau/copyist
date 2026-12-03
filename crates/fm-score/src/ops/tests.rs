@@ -1200,3 +1200,249 @@ fn a_syllable_set_ending_in_an_underscore_draws_its_extender() {
     e.commit().unwrap();
     assert_eq!(said::dump(&s), said::dump(&compiled(&hand)));
 }
+
+// -- crash safety: what an operation cannot do it refuses, and what it does reads back --
+
+/// The score of `text` read from the MusicXML the compiler writes for it.
+fn read_compiled(text: &str) -> Score {
+    read(&musicxml::write(&compiled(text)).unwrap()).unwrap()
+}
+
+/// `s` (committed) written and read back says what it says.
+fn reads_back(s: &Score) {
+    let again = read(&splice::write(s).unwrap()).unwrap();
+    assert_eq!(said::dump(&again), said::dump(s), "read back");
+}
+
+#[test]
+fn a_step_octave_or_pitch_out_of_any_range_is_refused_not_overflowed() {
+    let text = format!("{HEAD}bar 1\nV: c4/4 <d4 f4>/4\n");
+    let mut s = read_compiled(&text);
+    let (a, b) = (note(&s, 0, 0), note(&s, 0, 1));
+    for op in [
+        Op::Step {
+            ev: a,
+            note: None,
+            by: i32::MAX,
+        },
+        Op::Step {
+            ev: a,
+            note: None,
+            by: i32::MIN,
+        },
+        Op::Octave { ev: a, by: i8::MAX },
+        Op::Octave { ev: a, by: i8::MIN },
+        Op::Alter {
+            ev: a,
+            note: None,
+            by: i8::MAX,
+        },
+        Op::Alter {
+            ev: a,
+            note: None,
+            by: i8::MIN,
+        },
+        // (a pitch 256 of a chord of two)
+        Op::Step {
+            ev: b,
+            note: Some(u8::MAX),
+            by: 1,
+        },
+        Op::Tie {
+            ev: b,
+            note: Some(u8::MAX),
+            on: true,
+        },
+        Op::RemoveNote {
+            ev: b,
+            note: u8::MAX,
+        },
+    ] {
+        refused_with(&mut s, op);
+    }
+}
+
+#[test]
+fn a_step_in_a_key_no_scale_has_is_refused() {
+    let text = format!(
+        "{HEAD}bar 1
+V: c4/4 d4/4
+"
+    );
+    let mut s = read_compiled(&text);
+    let a = note(&s, 0, 0);
+    // (as a reader might leave it: the rule's table of keys has none such)
+    s.key.0 = 9;
+    let r = refused_with(
+        &mut s,
+        Op::Step {
+            ev: a,
+            note: None,
+            by: 1,
+        },
+    );
+    assert!(r.to_string().contains("no scale"), "{r}");
+}
+
+#[test]
+fn words_with_a_control_character_are_refused() {
+    let text = format!("{HEAD}bar 1\nV: c4/4 d4/4\nV lyrics: la la\n");
+    let mut s = read_compiled(&text);
+    let a = note(&s, 0, 0);
+    for t in ["\u{0}", "a\u{7}b", "x\ny"] {
+        refused_with(
+            &mut s,
+            Op::SetSyllable {
+                ev: a,
+                verse: 1,
+                text: t.into(),
+            },
+        );
+        let dir = DirKind::Words {
+            text: t.into(),
+            above: true,
+            dashes: false,
+        };
+        refused_with(
+            &mut s,
+            Op::AddDirection {
+                at: Place::Before(a),
+                dir,
+            },
+        );
+    }
+}
+
+#[test]
+fn a_mark_on_a_space_or_one_a_rest_cannot_take_is_refused() {
+    let text = format!("{HEAD}bar 1\nV: s/4 r/4\n");
+    let mut s = read_compiled(&text);
+    let (sp, r) = (note(&s, 0, 0), note(&s, 0, 1));
+    let on = |ev, m: &str| Op::Mark {
+        ev,
+        mark: MarkKind(m.into()),
+        on: true,
+    };
+    refused_with(&mut s, on(sp, "."));
+    refused_with(&mut s, on(r, "stopped"));
+    // (a fermata a rest takes, and it reads back)
+    let mut e = s.edit();
+    e.apply(on(r, "fermata")).unwrap();
+    e.commit().unwrap();
+    reads_back(&s);
+}
+
+#[test]
+fn a_slur_to_or_from_a_space_is_refused() {
+    let text = format!("{HEAD}bar 1\nV: c4/8( d4) s/8 e4/8\n");
+    let mut s = read_compiled(&text);
+    let (c, sp, e4) = (note(&s, 0, 0), note(&s, 0, 2), note(&s, 0, 3));
+    refused_with(
+        &mut s,
+        Op::AddSpan {
+            kind: NewSpan::Slur,
+            from: Anchor::Note(sp),
+            to: Anchor::Note(e4),
+        },
+    );
+    let slur = spans(&s, SpanKind::Slur)[0];
+    refused_with(
+        &mut s,
+        Op::MoveEnd {
+            span: slur,
+            which: End::Stop,
+            to: Anchor::Note(sp),
+        },
+    );
+    let _ = c;
+}
+
+#[test]
+fn a_slur_the_texts_pairing_would_pair_otherwise_is_refused() {
+    // c to e, and d to f: the text's slurs nest, and would pair c to f and d to e
+    let text = format!(
+        "{HEAD}bar 1
+V: c4/8( d4 e4) f4
+"
+    );
+    let mut s = read_compiled(&text);
+    let (d, f) = (note(&s, 0, 1), note(&s, 0, 3));
+    refused_with(
+        &mut s,
+        Op::AddSpan {
+            kind: NewSpan::Slur,
+            from: Anchor::Note(d),
+            to: Anchor::Note(f),
+        },
+    );
+}
+
+#[test]
+fn a_tie_made_in_a_chord_is_ordered_as_the_file_reads_it() {
+    // c4 tied to the chord after the grace note, f4 to the grace note: the file reads the tie
+    // that ends first first
+    let text = format!("{PIANO}bar 1\nP.1: <c4 f4~g>/4 g:f4/16 <c4 f4>/4\n");
+    let mut s = read_compiled(&text);
+    let chord = note_of(&s, 1, 0, (1, 1), 0);
+    let mut e = s.edit();
+    e.apply(Op::Tie {
+        ev: chord,
+        note: Some(0),
+        on: true,
+    })
+    .unwrap();
+    e.commit().unwrap();
+    reads_back(&s);
+}
+
+#[test]
+fn a_tie_to_a_grace_note_taken_off_is_off_and_one_over_an_ottava_edge_is_refused() {
+    let text = format!("{HEAD}bar 1\nV: f4/4~g g:f4/16 f4/4\n");
+    let mut s = read_compiled(&text);
+    let (a, g, b) = (note(&s, 0, 0), note(&s, 0, 1), note(&s, 0, 2));
+    // an ottava line from the grace note: the tie's ends would be written an octave apart
+    refused_with(
+        &mut s,
+        Op::AddSpan {
+            kind: NewSpan::Ottava(-1),
+            from: Anchor::Note(g),
+            to: Anchor::Note(b),
+        },
+    );
+    let mut e = s.edit();
+    e.apply(Op::Tie {
+        ev: a,
+        note: None,
+        on: false,
+    })
+    .unwrap();
+    e.commit().unwrap();
+    reads_back(&s);
+}
+
+#[test]
+fn a_score_not_whole_refuses_every_operation() {
+    let text = format!("{HEAD}bar 1\nV: c4/4 d4/4\nbar 2\nV: e4/4 f4/4\n");
+    let mut s = read_compiled(&text);
+    let a = note(&s, 0, 0);
+    s.parts[0].measures.pop();
+    let mut e = s.edit();
+    assert!(e
+        .apply(Op::Step {
+            ev: a,
+            note: None,
+            by: 1
+        })
+        .is_err());
+    assert!(e.commit().is_err());
+    let mut s = read_compiled(&text);
+    s.derived.pop();
+    let mut e = s.edit();
+    assert!(e
+        .apply(Op::Step {
+            ev: a,
+            note: None,
+            by: 1
+        })
+        .is_err());
+}
