@@ -2912,6 +2912,33 @@ P2.2: c3/2
         assert_eq!(differences(&r, &p), Vec::<String>::new());
     }
 
+    /// A hairpin's end alone, the compiler's numbers 16 (a start) and 15 (a stop): `\<:open`
+    /// and `\>:open` a hairpin never closed, `\!:alone` a close that closes none, each beside
+    /// a hairpin paired on its staff: read back by the strict reader as itself.
+    #[test]
+    fn a_hairpins_end_alone_is_read_as_itself() {
+        let body = r"bar 1
+P1: \<:open c5/4 \< d5/4 \!
+P2.1: c4/4 \>:open d4/4
+P2.2: \!:alone c3/4 \> d3/4 \!
+
+bar 2
+P1: e5/2
+P2.1: \!:alone c4/2
+P2.2: c3/2
+";
+        let (read, parsed, x) = both(body);
+        let (r, p) = (said::dump(&read), said::dump(&parsed));
+        assert_eq!(differences(&r, &p), Vec::<String>::new());
+        assert!(x.contains("number=\"16\""), "{x}");
+        assert!(x.contains("number=\"15\""), "{x}");
+        let text = fmn::print(&read).expect("printed");
+        for said in [r"\<:open", r"\>:open", r"\!:alone"] {
+            assert!(text.contains(said), "{said}\n{text}");
+        }
+        assert_eq!(text.matches(r"\!:alone").count(), 2, "{text}");
+    }
+
     /// A tie's end alone, `~:open` from a note to none, `~:end` into one from none, a chord's
     /// pitch's or the note's: written as a tie's start or stop, read back as itself.
     #[test]
