@@ -1303,6 +1303,15 @@ impl<'t> Reader<'t> {
                     let kind = DirKind::Barline(style);
                     line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
                 }
+                // (a loudness with nothing printed, `\loud:72`: in the voice it is written in)
+                What::Sound(snd) => {
+                    let l = snd.dynamics.as_deref().and_then(Loudness::parse);
+                    let Some(l) = l else {
+                        return fail(pi, bi, "a sound in a voice");
+                    };
+                    let kind = DirKind::Loudness(l);
+                    line.push(Item::Dir(self.mark(kind, pos, (pi, bi, key, line.len()))));
+                }
                 What::Print(_) | What::Barline(_) | What::Backup(_) => {
                     return fail(pi, bi, "a frame's element inside a voice");
                 }
@@ -1441,7 +1450,18 @@ impl<'t> Reader<'t> {
                 None => return bad(),
             },
         };
+        // (a dynamic's loudness, where it is not its own: `\mf:72`)
+        let loud = match (&kind, d.sound.as_ref().and_then(|s| s.dynamics.as_deref())) {
+            (DirKind::Dynamic(_), Some(v)) => match Loudness::parse(v) {
+                Some(l) => Some(l),
+                None => return fail(pi, bi, format!("a loudness {v:?}")),
+            },
+            _ => None,
+        };
         let mark = self.mark(kind, pos, place);
+        if let Some(l) = loud {
+            self.score.loudness.insert(mark.id, l);
+        }
         if let Some(b) = drawn {
             if crate::fmn::parse::bracket_said(&b).is_none() {
                 return fail(pi, bi, "a bracket with no end");

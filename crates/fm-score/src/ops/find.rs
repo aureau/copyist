@@ -273,12 +273,13 @@ pub(crate) fn unhide_bare(s: &mut Score, n: EventId) {
 }
 
 /// A mark gone from the score: what is said of it by its id goes with it (its bracket, its
-/// fretboard, its being said alone, its name).
+/// fretboard, its being said alone, its name, a dynamic's loudness).
 pub(crate) fn forget_mark(s: &mut Score, id: MarkId) {
     s.brackets.remove(&id);
     s.fretboards.remove(&id);
     s.lone_marks.remove(&id);
     s.dash_names.remove(&id);
+    s.loudness.remove(&id);
 }
 
 /// What is said of mark `from` by its id, said of mark `to` instead (a mark of a text parsed
@@ -296,6 +297,9 @@ pub(crate) fn rename_mark(s: &mut Score, from: MarkId, to: MarkId) {
     }
     if let Some(k) = s.dash_names.remove(&from) {
         s.dash_names.insert(to, k);
+    }
+    if let Some(l) = s.loudness.remove(&from) {
+        s.loudness.insert(to, l);
     }
 }
 

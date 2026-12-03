@@ -310,3 +310,101 @@ fn a_syllable_with_two_apostrophes_drawn_curly_keeps_both() {
         "{text}"
     );
 }
+
+/// A dynamic's loudness (`<sound dynamics>`): where it is the dynamic's own it is derived (none
+/// written, nothing said); another is said after the dynamic, `\mf:72`, and on words as a
+/// dynamic, `\dyn:"più f":100`; one with nothing printed is a mark of its own, `\loud:72`.
+#[test]
+fn a_dynamics_loudness_is_said_where_it_is_not_its_own() {
+    let x = ok("bar 1\nV: \\mf:72 c5/4 \\p:61.11 d5 \\dyn:\"più f\":100 e5 \\dyn:dolce:50 f5\n");
+    for w in [
+        "<dynamics><mf/></dynamics></direction-type><voice>1</voice><sound dynamics=\"72\"/></direction>",
+        "<dynamics><p/></dynamics></direction-type><voice>1</voice><sound dynamics=\"61.11\"/></direction>",
+        "<other-dynamics>più f</other-dynamics></dynamics></direction-type><voice>1</voice><sound dynamics=\"100\"/></direction>",
+        "<other-dynamics>dolce</other-dynamics></dynamics></direction-type><voice>1</voice><sound dynamics=\"50\"/></direction>",
+    ] {
+        assert!(x.contains(w), "{w}\n{x}");
+    }
+    // a loudness alone: a `<sound>` of the measure's, where it stands
+    let x = ok("bar 1\nV: c5/4 \\loud:72 d5 e5 \\loud:0.5 f5\n");
+    assert_eq!(x.matches("<sound dynamics=").count(), 2, "{x}");
+    let (at, d) = (
+        x.find("<sound dynamics=\"72\"/>").unwrap(),
+        x.find("<step>D").unwrap(),
+    );
+    assert!(at < d && x[..at].contains("<step>C"), "{x}");
+    assert!(x.contains("<sound dynamics=\"0.5\"/>"), "{x}");
+    // (on a staff of a part of two)
+    let x = ok("bar 1\nV: c5/1\nP.1: \\loud:72 c4/2 \\f e4/2\nP.2: c3/2 \\loud:30.5 g3/2\n");
+    assert!(x.contains("<sound dynamics=\"30.5\"/>"), "{x}");
+    // the dynamic's own, said, is derived: nothing written, and it prints as the dynamic alone
+    let own = ok("bar 1\nV: \\p:54.44 c5/1\n");
+    assert!(!own.contains("<sound"), "{own}");
+    assert_eq!(own, ok("bar 1\nV: \\p c5/1\n"));
+    assert_eq!(
+        ok("bar 1\nV: \\f:106.670 c5/1\n"),
+        ok("bar 1\nV: \\f c5/1\n")
+    );
+    // (a trailing zero is the same loudness: `72.50` is `72.5`)
+    assert!(ok("bar 1\nV: \\mf:72.50 c5/1\n").contains("<sound dynamics=\"72.5\"/>"));
+    // what is not a plain decimal is refused
+    for bad in [
+        "\\mf:7.2.1",
+        "\\mf:.5",
+        "\\mf:5.",
+        "\\loud:x",
+        "\\loud:-3",
+        "\\loud:",
+    ] {
+        assert!(
+            err(&format!("bar 1\nV: {bad} c5/1\n")).contains("loudness")
+                || err(&format!("bar 1\nV: {bad} c5/1\n")).contains("unknown mark"),
+            "{bad}"
+        );
+    }
+}
+
+/// The same read from a file another exporter wrote: a loudness the dynamic's own is derived
+/// (MuseScore's `p` 54.44), another said (Finale's `p` 67), on the first of a direction's
+/// dynamics that has one of its own (`più` `f`); one standing alone is `\loud:`; one that is no
+/// plain decimal closes its bar by name.
+#[test]
+fn a_files_loudness_is_derived_said_or_closes_its_bar() {
+    let dir = |inner: &str, v: &str| {
+        format!("<direction placement=\"below\"><direction-type><dynamics>{inner}</dynamics></direction-type><sound dynamics=\"{v}\"/></direction>")
+    };
+    let q = |c| note(c, 8, "quarter", "");
+    let m = format!(
+        "{}{}{}{}{}{}<sound dynamics=\"33.5\"/>{}{}",
+        dir("<p/>", "54.44"),
+        q('C'),
+        dir("<p/>", "67"),
+        q('D'),
+        dir("<other-dynamics>più </other-dynamics><f/>", "100"),
+        q('E'),
+        q('F'),
+        ""
+    );
+    let text = read_foreign(&foreign(&m));
+    assert!(
+        text.contains("\\p c4/4 \\p:67 d4 \\dyn:\"più \" \\f:100 e4 \\loud:33.5 f4"),
+        "{text}"
+    );
+    // and compiled, written as read
+    let x = crate::compile_text(&text).unwrap().musicxml;
+    assert!(x.contains("<sound dynamics=\"67\"/>"), "{x}");
+    assert!(x.contains("<sound dynamics=\"33.5\"/>"), "{x}");
+    assert!(!x.contains("54.44"), "{x}");
+    // one that is no plain decimal closes its bar
+    for v in ["-5", "1e2", "NaN"] {
+        let (s, _) = read_reporting(&foreign(&format!("{}{}", dir("<p/>", v), q('C'))))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let gaps = s.gaps();
+        assert_eq!(gaps.len(), 1, "{v}");
+        assert!(
+            format!("{:?}", gaps[0].2).contains("loudness"),
+            "{v} {:?}",
+            gaps[0].2
+        );
+    }
+}

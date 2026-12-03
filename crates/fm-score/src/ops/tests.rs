@@ -1511,6 +1511,54 @@ fn a_staff_replaced_by_its_own_lines_keeps_what_is_said_of_its_marks_and_notes()
     assert!(!after.lone_notes.contains_key(&note(&before, 0, 0)));
 }
 
+/// A dynamic's loudness said (`\mf:72`) stays with its mark: a staff replaced by its own lines
+/// keeps it, its words set to another dynamic keep it (but where it is now that dynamic's own:
+/// derived), the mark taken away takes it.
+#[test]
+fn a_dynamics_loudness_stays_with_its_mark() {
+    let text = format!("{HEAD}bar 1\nV: \\mf:72 c5/8 \\p:106.67 d5 \\loud:30 e5/4\n");
+    let before = compiled(&text);
+    let loud = |s: &Score| format!("{:?}", s.loudness);
+    assert_eq!(before.loudness.len(), 2);
+    let mut s = before.clone();
+    let mut e = s.edit();
+    let fmn = fmn::print_staff(e.score(), 0, "V", 1).unwrap();
+    assert!(
+        fmn.contains("\\mf:72 c5/8 \\p:106.67 d5 \\loud:30 e5/4"),
+        "{fmn}"
+    );
+    e.apply(Op::ReplaceVoices {
+        bar: 0,
+        staff: voice(e.score()),
+        fmn,
+    })
+    .unwrap();
+    e.commit().unwrap();
+    assert_eq!(loud(&s), loud(&before));
+    assert_eq!(said::dump(&s), said::dump(&before));
+    let ids: Vec<MarkId> = s.loudness.keys().copied().collect();
+    // set to `f`, whose own 106.67 is: derived; set to `ff`, 72 stays said
+    let mut e = s.edit();
+    e.apply(Op::SetWords {
+        dir: ids[1],
+        text: "f".into(),
+    })
+    .unwrap();
+    e.apply(Op::SetWords {
+        dir: ids[0],
+        text: "ff".into(),
+    })
+    .unwrap();
+    e.commit().unwrap();
+    assert_eq!(s.loudness.keys().copied().collect::<Vec<_>>(), [ids[0]]);
+    let printed = fmn::print_staff(&s, 0, "V", 1).unwrap();
+    assert!(printed.contains("\\ff:72 c5/8 \\f d5"), "{printed}");
+    let mut e = s.edit();
+    e.apply(Op::RemoveDirection { dir: ids[0] }).unwrap();
+    e.commit().unwrap();
+    assert!(s.loudness.is_empty());
+}
+
 /// A mark taken away takes what is said of it by its id.
 #[test]
 fn a_mark_taken_away_takes_what_is_said_of_it() {
