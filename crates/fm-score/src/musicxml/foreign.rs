@@ -8255,9 +8255,7 @@ All</rights></identification>
                 "<direction placement=\"below\"><direction-type>{t}</direction-type></direction>"
             )
         };
-        let words = format!(
-            "<direction placement=\"below\"><direction-type><words font-style=\"italic\">cresc.</words></direction-type><direction-type><dashes type=\"start\" number=\"1\"/></direction-type></direction>"
-        );
+        let words = "<direction placement=\"below\"><direction-type><words font-style=\"italic\">cresc.</words></direction-type><direction-type><dashes type=\"start\" number=\"1\"/></direction-type></direction>";
         let slur = |t: &str| format!("<notations><slur type=\"{t}\" number=\"1\"/></notations>");
         let trill = "<notations><ornaments><trill-mark/><wavy-line type=\"start\" number=\"1\"/></ornaments></notations>";
         let x = file(&[
