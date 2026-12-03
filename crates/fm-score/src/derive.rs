@@ -1087,13 +1087,16 @@ pub(crate) fn numbers_for(
 /// The alteration the key gives a step.
 pub(crate) fn key_alter(fifths: i8, step: char) -> i8 {
     const SHARPS: [char; 7] = ['F', 'C', 'G', 'D', 'A', 'E', 'B'];
+    // (a key of more than seven: its every line, as far as it goes; the readers close such a
+    // measure, so nothing derived from it is written)
+    let k = (fifths.unsigned_abs() as usize).min(SHARPS.len());
     if fifths > 0 {
-        if SHARPS[..fifths as usize].contains(&step) {
+        if SHARPS[..k].contains(&step) {
             return 1;
         }
     } else if fifths < 0 {
         let flats: Vec<char> = SHARPS.iter().rev().copied().collect();
-        if flats[..(-fifths) as usize].contains(&step) {
+        if flats[..k].contains(&step) {
             return -1;
         }
     }
@@ -1163,6 +1166,14 @@ pub(crate) fn place_accidentals(doc: &mut Score, bi: usize, keys: &mut Held<i8>)
             let Kind::Pitches(ps) = &ev.kind else {
                 continue;
             };
+            if fifths.unsigned_abs() > 7 {
+                let number = doc.bars[bi].number;
+                return Err(refuse!(
+                    Refused::Internal,
+                    "bar {number}: a key of {fifths} fifths has no accidentals to derive"
+                )
+                .bar(number));
+            }
             let der = &mut doc.derived[n];
             if der.unpitched {
                 continue;
