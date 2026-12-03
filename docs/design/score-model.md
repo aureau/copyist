@@ -1164,7 +1164,8 @@ apostrophe commit for the 2 texts it changes until the one re-freeze.
   PDFs are open too; the 12 held are compiled and measured only; a set of kind `open` is named with
   its reasons by the laws and not scored. No file of either is committed.
 - **Fermata** (`score-reader`): `ENGRAVING_VERSION` 34 and `fm_diction::VERSION` 13, for the parts'
-  order.
+  order; the view reads loudness from the model, and the side by side's `slur-never-closed` covers
+  a slur ended on its last `continue`. `cargo xtask ci` on this `main`: `ci: ok`.
 
 ### Where the code differs from this design
 
@@ -1222,7 +1223,7 @@ apostrophe commit for the 2 texts it changes until the one re-freeze.
 - **Content hints that still open or close bars for want of syntax:**
   - `sound_dynamics` is said now (stage 3): a dynamic's loudness equal to its own (a table,
     MuseScore's) is derived, another is `\mf:72`, one alone `\loud:72`; `fm_score::sound`
-    answers the loudness in force. Fermata's playback is still to read it.
+    answers the loudness in force. Fermata's view reads the said loudness and the table.
   - Breath and caesura shapes, sounds with nothing printed (tempo, swing), notations not
     printed, repeat times, a note's own loudness, a tempo mark not played, a syllable not printed,
     quarter-tones, niente, grace timing, an ending left open.
@@ -1248,8 +1249,9 @@ apostrophe commit for the 2 texts it changes until the one re-freeze.
     bars doubted) deserve a pairing rule of their own instead of a doubt.
 - **R4 on the catalogue:** 579 files differ, 517 only where a hint draws otherwise; unprintable 0,
   refused 0.
-- **Fermata shows no doubt and plays no said loudness yet**: `Score::doubts()` and
-  `sound::loudness_at` are there to wire.
+- **Fermata shows no doubt yet**: `Score::doubts()` is there to wire. Its view takes a dynamic's
+  loudness from the model (said, or the table's) where the mark gives Fermata no level, as it took
+  the file's before; `sound::loudness_at` itself is not used there.
 - **Delete Fermata's legacy reader** (about 5,600 lines with the side by side): it stays as the
   witness until the real set is clean.
 - **The push and the repin**: `main` is ahead of the pushed 6c882c8 and is not pushed. Push, then
