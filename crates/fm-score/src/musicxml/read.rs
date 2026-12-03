@@ -2053,18 +2053,13 @@ impl<'t> Reader<'t> {
             }
             self.score.bars.push(frame);
         }
-        // an ending whose end no part draws (`ending 1 unended`): it ends where the bar after
-        // is in another, or at the score's end
+        // an ending whose end no part draws: the compiler draws every ending's end
         for bi in 0..bars {
             let here = &self.score.bars[bi].ending;
             let next = self.score.bars.get(bi + 1);
             let ends = here.is_some() && next.is_none_or(|n| n.ending != *here || n.ending_again);
-            let stopped = (0..parts).any(|pi| self.frames[pi][bi].ending_stop.is_some());
-            if ends && !stopped {
-                if (0..parts).any(|pi| self.frames[pi][bi].ending_start.is_some()) {
-                    return fail(0, bi, "an ending left open in the bar it starts in");
-                }
-                self.score.bars[bi].ending_over = Some(Vec::new());
+            if ends && !(0..parts).any(|pi| self.frames[pi][bi].ending_stop.is_some()) {
+                return fail(0, bi, "an ending left open");
             }
         }
         // a bar whose voices do not fill its time, where nothing else says so

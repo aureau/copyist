@@ -706,8 +706,7 @@ bar the bracket starts or ends in: `ending 1,2,3 "1.-3."` its printed text
 end closed with a hook or left open (where it ends), against the rule;
 `again` the bracket drawn anew in this bar, the bar before in the same
 ending (one ending, a bracket a bar); `over=V,P` drawn over those parts
-alone (MuseScore draws one over the top part); `unended` its end not drawn
-at all, in its last bar (the ending left open). Said where nothing of it is
+alone (MuseScore draws one over the top part). Said where nothing of it is
 drawn, each is refused. MusicXML's `<ending>` text, `print-object="no"`,
 `type="stop"` or `"discontinue"`.
 

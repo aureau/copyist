@@ -213,8 +213,7 @@ fn an_ending_says_how_its_bracket_is_drawn() {
         bar(2, "ending 1,2,3 open\nbarline repeat-end\n"),
         bar(3, "ending 4 hook over=V\n"),
         bar(4, "ending 4 again\n"),
-        bar(5, "ending 4 unended\n"),
-        bar(6, "ending 5\n"),
+        bar(5, "ending 5\n"),
     ]
     .concat();
     let x = ok(&body);
@@ -238,15 +237,15 @@ fn an_ending_says_how_its_bracket_is_drawn() {
         3,
         "{x}"
     );
-    assert_eq!(x.matches("<ending number=\"4\"").count(), 4, "{x}");
+    assert_eq!(x.matches("<ending number=\"4\"").count(), 6, "{x}");
     // what is said where nothing of it is drawn is refused
     let e = err(&[bar(1, "ending 1\n"), bar(2, "ending 1 \"x\"\n")].concat());
     assert!(
         e.contains("its text is said on the bar it starts in"),
         "{e}"
     );
-    let e = err(&[bar(1, "ending 1 unended\n"), bar(2, "")].concat());
-    assert!(e.contains("draws nothing"), "{e}");
+    let e = err(&bar(1, "ending 1 over=V,P\n"));
+    assert!(e.contains("names every part"), "{e}");
     let e = err(&[bar(1, "ending 1 again\n")].concat());
     assert!(e.contains("not in the ending"), "{e}");
     assert!(err(&bar(1, "ending 1 over=Q\n")).contains("no part Q"));

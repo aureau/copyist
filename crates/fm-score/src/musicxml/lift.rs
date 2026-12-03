@@ -157,8 +157,8 @@ fn endings(score: &mut Score) {
         // the parts drawn over
         let over = if !marks || drawn.len() == parts {
             Some(None)
-        } else if drawn.is_empty() && starts {
-            // (an ending that starts and is never drawn: the file's)
+        } else if drawn.is_empty() {
+            // (drawn over no part: an ending left open, the file's)
             None
         } else {
             let ids = drawn.iter().map(|pi| score.parts[*pi].id.clone()).collect();

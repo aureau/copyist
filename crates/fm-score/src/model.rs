@@ -924,7 +924,7 @@ pub struct BarFrame {
     /// bracket ended there (`ending 1 again`): one ending, drawn a bracket a bar.
     pub ending_again: bool,
     /// The parts the ending's bracket is drawn over in this bar, where not every part
-    /// (`ending 1 over=V`); none (`ending 1 unended`): its end not drawn, the ending left open.
+    /// (`ending 1 over=V`).
     pub ending_over: Option<Vec<String>>,
 }
 

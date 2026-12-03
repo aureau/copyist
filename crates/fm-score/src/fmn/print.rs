@@ -365,12 +365,8 @@ fn bar_text(
         if f.ending_again {
             line.push_str(" again");
         }
-        match f.ending_over.as_deref() {
-            Some([]) => line.push_str(" unended"),
-            Some(over) => {
-                let _ = write!(line, " over={}", over.join(","));
-            }
-            None => {}
+        if let Some(over) = &f.ending_over {
+            let _ = write!(line, " over={}", over.join(","));
         }
         let _ = writeln!(x, "{line}");
     }

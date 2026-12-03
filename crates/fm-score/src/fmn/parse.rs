@@ -414,7 +414,7 @@ pub fn parse_lines(text: &str, doc: &mut Score, words: &mut Words) -> Result<()>
 
 /// How an ending is drawn is said on a bar its bracket starts or ends in, as what is drawn
 /// there: its text where it starts, its hook where it ends, `again` where the bar before is in
-/// it, `unended` where it ends and does not start.
+/// it.
 fn endings_drawn(doc: &Score) -> Result<()> {
     let bars = &doc.bars;
     for (bi, f) in bars.iter().enumerate() {
@@ -446,13 +446,9 @@ fn endings_drawn(doc: &Score) -> Result<()> {
             return bad("`hook` and `open` are said on the bar it ends in");
         }
         if (f.ending_hidden || f.ending_over.is_some()) && !starts && !ends {
-            return bad("`hidden`, `over=` and `unended` are said on a bar it starts or ends in");
+            return bad("`hidden` and `over=` are said on a bar it starts or ends in");
         }
         match f.ending_over.as_deref() {
-            Some([]) if starts => return bad("`unended` in the bar it starts in draws nothing"),
-            Some([]) if f.ending_hook.is_some() || f.ending_hidden => {
-                return bad("an ending `unended` has no end drawn to hook or hide")
-            }
             Some(over) if over.len() >= doc.parts.len() => {
                 return bad("`over=` names every part: say nothing")
             }
@@ -897,7 +893,7 @@ pub fn parse_line(
                 refuse!(
                     Refused::Syntax(Syntax::Ending),
                     "unknown ending option {o:?} (\"TEXT\", hidden, hook, open, again, \
-                     over=PART,PART, unended)"
+                     over=PART,PART)"
                 )
             };
             while !opts.is_empty() {
@@ -915,7 +911,6 @@ pub fn parse_line(
                     "hook" => b.frame.ending_hook = Some(true),
                     "open" => b.frame.ending_hook = Some(false),
                     "again" => b.frame.ending_again = true,
-                    "unended" => b.frame.ending_over = Some(Vec::new()),
                     w => match w.strip_prefix("over=") {
                         Some(ps) if !ps.is_empty() => {
                             let mut over = Vec::new();
