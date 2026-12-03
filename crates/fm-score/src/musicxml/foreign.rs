@@ -421,7 +421,18 @@ pub(super) fn read(text: &str) -> R<Score> {
     for (pi, p) in x.parts.iter_mut().enumerate() {
         let mut div = f.first_div.unwrap_or(1).max(1);
         for (bi, m) in p.measures.iter_mut().enumerate() {
-            if let Some(why) = unfit(m, &mut div) {
+            let bytes = source.measure(pi, bi).map_or(0, str::len);
+            let why = if bytes > LARGEST_MEASURE {
+                // (the divisions it changes to are still followed)
+                let _ = unfit(m, &mut div);
+                Some(format!(
+                    "a measure of more than {} KB",
+                    LARGEST_MEASURE >> 10
+                ))
+            } else {
+                unfit(m, &mut div)
+            };
+            if let Some(why) = why {
                 f.unreadable(pi, bi, why);
                 m.items.retain(|it| matches!(it.what, What::Attributes(_)));
                 for g in &mut m.gaps {
@@ -5315,6 +5326,12 @@ const BEAT_TYPE: u32 = 128;
 /// 1/480 of one); within them the exact arithmetic of a measure's times stays in range.
 const LONGEST: i128 = 1 << 12;
 const FINEST: i128 = 1 << 24;
+/// The most items a part's measure may have (notes, backups, directions and each mark of a
+/// direction, ...), and the most bytes: the catalogue's fullest has some 140 items in 47 KB,
+/// and writing a measure anew takes time growing faster than its items (a direction of 5,000
+/// dynamics took seconds).
+const FULLEST: usize = 1 << 10;
+const LARGEST_MEASURE: usize = 1 << 18;
 
 /// Why measure `m` cannot be read where its lengths are past [`LONGEST`] or [`FINEST`], in the
 /// divisions `div` in force at its start (left as those in force at its end).
@@ -5325,6 +5342,22 @@ fn unfit(m: &xml::XMeasure, div: &mut i64) -> Option<String> {
         } else {
             gcd(b, a % b)
         }
+    }
+    let items: usize = m
+        .items
+        .iter()
+        .map(|it| match &it.what {
+            What::Direction(d) => d.types.iter().flatten().fold(1, |n, k| {
+                n + match k {
+                    xml::DirMark::Dynamics(v) => v.len().max(1),
+                    _ => 1,
+                }
+            }),
+            _ => 1,
+        })
+        .sum();
+    if items > FULLEST {
+        return Some(format!("a measure of more than {FULLEST} notes and marks"));
     }
     let mut den: i128 = 1;
     let mut fine = |q: Q| -> bool {
@@ -8358,6 +8391,25 @@ V: \> \! e5/1
             closed_why(&s, 0),
             Some((Why::Gap, "tuplet bracket fmn cannot write".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_measure_fuller_than_any_score_is_closed_unread() {
+        // (a direction of 5,000 dynamics: writing the measure anew took seconds)
+        let marks = "<direction-type><dynamics><f/></dynamics></direction-type>".repeat(1100);
+        let full = format!("<direction>{marks}</direction>{}", whole('C'));
+        let s = read_safely(&file(&[&full, &whole('D')]));
+        assert_eq!(
+            closed_why(&s, 0),
+            Some((
+                Why::Unreadable,
+                format!("a measure of more than {FULLEST} notes and marks")
+            ))
+        );
+        assert_eq!(closed_why(&s, 1), None);
+        let large = format!("{}{}", " ".repeat(LARGEST_MEASURE), whole('C'));
+        let s = read_safely(&file(&[&large, &whole('D')]));
+        assert_eq!(closed_why(&s, 0).map(|c| c.0), Some(Why::Unreadable));
     }
 
     #[test]
