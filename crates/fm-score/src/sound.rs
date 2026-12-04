@@ -22,10 +22,12 @@
 //! 90). A printed dynamic sets the loudness said beside it (`\mf:72`, [`Score::loudness`]),
 //! else its own ([`Loudness::of_dynamic`]: `p` 54.44, `f` 106.67, ...); a dynamic with none of
 //! its own and none said (words: `\dyn:dolce`) sets nothing. A loudness alone (`\loud:72`,
-//! [`DirKind::Loudness`]) sets its own. Each holds on its staff from where it stands, in
-//! written order (bar, then time; marks at one time in their lines' order), until the next
-//! one on that staff; before the first, none is in force (the player's own default). A hairpin
-//! is not a loudness here: what it reaches is the next mark's.
+//! [`DirKind::Loudness`]) sets its own. Each holds in its part from where it stands, in
+//! written order (bar, then time; marks at one time in their lines' order), until the part's
+//! next one, whatever staff or voice either is written in: a loudness is its part's, as
+//! MusicXML's `<sound dynamics>` is (a dynamic between a piano's staves is both hands'), and
+//! no part's sets another's. Before a part's first, none is in force (the player's own
+//! default). A hairpin is not a loudness here: what it reaches is the next mark's.
 //!
 //! # Ties, and what each form sounds like
 //!
@@ -638,7 +640,7 @@ pub struct LoudnessMark {
     /// The part, as an index into [`Score::parts`], and the bar, into [`Score::bars`].
     pub part: usize,
     pub bar: usize,
-    /// The line it is written in: (staff, voice). It holds on the staff.
+    /// The line it is written in: (staff, voice). It holds in the whole part, on every staff.
     pub voice: (u8, u8),
     /// Where it stands in its bar.
     pub at: Q,
@@ -689,13 +691,16 @@ pub fn loudness_marks(score: &Score) -> Vec<LoudnessMark> {
     out
 }
 
-/// The loudness in force on staff `staff` of part `part` at time `at` of bar `bar`: that of the
-/// last mark on the staff at or before it in written order ([`loudness_marks`]; one standing
-/// there is in force there), or none where no mark comes before.
-pub fn loudness_at(score: &Score, part: usize, staff: u8, bar: usize, at: Q) -> Option<Loudness> {
+/// The loudness in force in part `part` at time `at` of bar `bar`: that of the part's last
+/// mark at or before it in written order ([`loudness_marks`]; one standing there is in force
+/// there, the last written of several at one time), whatever staff or voice it is written in,
+/// or none where the part has no mark before. A loudness is its part's, as MusicXML's
+/// `<sound dynamics>` is: a dynamic under a piano's upper staff sets the lower staff's too, and
+/// a dynamic in one part never sets another part's.
+pub fn loudness_at(score: &Score, part: usize, bar: usize, at: Q) -> Option<Loudness> {
     loudness_marks(score)
         .into_iter()
-        .filter(|m| m.part == part && m.voice.0 == staff)
+        .filter(|m| m.part == part)
         .take_while(|m| m.bar < bar || (m.bar == bar && !at.lt(m.at)))
         .last()
         .map(|m| m.loudness)
@@ -1119,7 +1124,7 @@ mod tests {
                 s1(2, 1, "106.67", false),
             ]
         );
-        let at = |b, t: i64| loudness_at(&s, 0, 1, b, q(t, 2)).map(|l| l.to_string());
+        let at = |b, t: i64| loudness_at(&s, 0, b, q(t, 2)).map(|l| l.to_string());
         assert_eq!(at(0, 0).as_deref(), Some("54.44"));
         assert_eq!(at(0, 1).as_deref(), Some("54.44"));
         assert_eq!(at(0, 2).as_deref(), Some("72"));
@@ -1127,8 +1132,37 @@ mod tests {
         assert_eq!(at(1, 1).as_deref(), Some("72"));
         assert_eq!(at(1, 2).as_deref(), Some("61.11"));
         assert_eq!(at(2, 3).as_deref(), Some("106.67"));
-        assert_eq!(loudness_at(&s, 0, 2, 2, q(0, 1)), None);
         assert!((loudness_marks(&s)[1].loudness.percent() - 72.0).abs() < 1e-9);
+    }
+
+    /// A loudness is its part's, as MusicXML's `<sound dynamics>` is: a dynamic on one staff
+    /// of a piano sets the other staff's too, the last written of two at one time holding;
+    /// a dynamic in one part sets nothing in another.
+    #[test]
+    fn a_loudness_is_its_parts_whatever_staff_it_is_on() {
+        let s = score(
+            "part V \"Voice\" voice\npart P \"Piano\" piano\n\nkey 0 major\ntime 2/4\n\nbar 1\nV: c5/2\nP.1: \\p c4/4 e4/4\nP.2: c3/4 \\f e3/4\n\nbar 2\nV: \\mf c5/2\nP.1: \\pp c4/2\nP.2: \\ff c3/2\n",
+        );
+        let at = |p, b, t: i64| loudness_at(&s, p, b, q(t, 2)).map(|l| l.to_string());
+        // (the voice has no mark of its own in bar 1: the piano's are not its)
+        assert_eq!(at(0, 0, 0), None);
+        assert_eq!(at(0, 0, 3), None);
+        assert_eq!(at(0, 1, 0).as_deref(), Some("88.89"));
+        // (the piano: the upper staff's `p` is the part's until the lower staff's `f`)
+        assert_eq!(at(1, 0, 0).as_deref(), Some("54.44"));
+        assert_eq!(at(1, 0, 1).as_deref(), Some("54.44"));
+        assert_eq!(at(1, 0, 2).as_deref(), Some("106.67"));
+        assert_eq!(at(1, 0, 3).as_deref(), Some("106.67"));
+        // (two at one time: the last written, the lower staff's line after the upper's; the
+        // voice's `mf` at that time is not the piano's)
+        assert_eq!(at(1, 1, 0).as_deref(), Some("124.44"));
+        // each mark still says the line it is written in
+        let staves: Vec<u8> = loudness_marks(&s)
+            .iter()
+            .filter(|m| m.part == 1)
+            .map(|m| m.voice.0)
+            .collect();
+        assert_eq!(staves, [1, 2, 1, 2]);
     }
 
     #[test]
