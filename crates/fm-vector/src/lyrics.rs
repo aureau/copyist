@@ -30,6 +30,13 @@ pub struct Syl {
     pub ext: bool,
 }
 
+/// Whether a word in the lyrics' band is a mark, not sung: a mark's word (`p`, `cresc.`,
+/// `rit.`, ...), unless it goes on the word before it (`open`: that syllable ends in a hyphen)
+/// and has no abbreviation's dot, or it is the plain word "dim" as printed, with no dot.
+fn is_mark(t: &str, open: bool) -> bool {
+    is_dynamic(t) && !((open && !t.ends_with('.')) || t == "dim")
+}
+
 fn is_dynamic(t: &str) -> bool {
     let l = t.to_lowercase();
     let l = l.trim_end_matches('.');
@@ -135,23 +142,41 @@ pub fn verse_lines(words: Vec<Word>, sp: f64) -> Vec<Vec<Word>> {
 }
 
 /// Marks that are not words left out; punctuation and apostrophes glued to their word.
+///
+/// A mark's word (`rit`, `f`) after a syllable that ends in a hyphen goes on that syllable's
+/// word ("me- rit"): it is sung, not a mark, unless it has an abbreviation's dot (the
+/// "cresc." of "molto - cresc."). One with a hyphen or an extender drawn after it is a syllable
+/// too (the band adds `-` or `_` to its text, and it is then no mark's word). A hyphen
+/// standing alone goes on from the syllable before it, never from a mark left out (the dashes
+/// of "cresc. - - -"). See `is_mark`.
 fn tidy(line: &[Word], sp: f64) -> Vec<Word> {
-    let ws: Vec<Word> = line
-        .iter()
-        .map(|w| Word {
+    // (the last word kept a syllable; the word it is in going on to the next)
+    let (mut syl, mut open) = (false, false);
+    let mut ws: Vec<Word> = Vec::new();
+    for w in line {
+        let w = Word {
             text: w.text.trim().to_string(),
             ..w.clone()
-        })
-        .filter(|w| {
-            !w.text.is_empty()
-                && !is_dynamic(&w.text)
-                && !w
-                    .text
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '(' || c == ')')
-        })
-        .collect();
-    let mut ws = ws;
+        };
+        let t = w.text.as_str();
+        if t.is_empty() {
+            continue;
+        }
+        if is_mark(t, open)
+            || t.chars()
+                .all(|c| c.is_ascii_digit() || c == '(' || c == ')')
+        {
+            (syl, open) = (false, false);
+            continue;
+        }
+        if t.chars().all(|c| DASHES.contains(&c)) {
+            open = syl;
+        } else if !t.chars().all(|c| PUNCT.contains(&c) || APOS.contains(&c)) {
+            syl = true;
+            open = t.trim_end_matches(PUNCT).ends_with(DASHES);
+        }
+        ws.push(w);
+    }
     let mut out: Vec<Word> = Vec::new();
     let mut i = 0;
     while i < ws.len() {
@@ -391,6 +416,73 @@ mod tests {
                 ("ra", false, false),
                 ("mi,", false, true)
             ]
+        );
+    }
+
+    #[test]
+    fn a_word_after_a_hyphen_or_before_one_is_a_syllable_not_a_mark() {
+        let texts = |ws: &[Word]| -> Vec<(String, bool, bool)> {
+            syllables(ws, 5.0)
+                .into_iter()
+                .map(|s| (s.text, s.cont, s.ext))
+                .collect()
+        };
+        let s = |t: &str, cont: bool, ext: bool| (t.to_string(), cont, ext);
+        // after a syllable ending in a hyphen, drawn on it or set apart: the word goes on
+        assert_eq!(
+            texts(&[w("me-", 0.0), w("rit", 40.0)]),
+            [s("me", true, false), s("rit", false, false)]
+        );
+        assert_eq!(
+            texts(&[w("ca", 0.0), w("-", 20.0), w("dim", 40.0)]),
+            [s("ca", true, false), s("dim", false, false)]
+        );
+        assert_eq!(
+            texts(&[w("so-", 0.0), w("f", 40.0), w("ter", 60.0)]),
+            [
+                s("so", true, false),
+                s("f", false, false),
+                s("ter", false, false)
+            ]
+        );
+        // with a hyphen or an extender drawn after it: a syllable
+        assert_eq!(
+            texts(&[w("rit-", 0.0), w("ual", 40.0)]),
+            [s("rit", true, false), s("ual", false, false)]
+        );
+        assert_eq!(texts(&[w("dim_", 0.0)]), [s("dim", false, true)]);
+        // a mark standing alone is still left out, one with its dot after a hyphen, and one
+        // after a mark's dashes
+        assert_eq!(
+            texts(&[w("la", 0.0), w("rit.", 40.0), w("lo", 80.0)]),
+            [s("la", false, false), s("lo", false, false)]
+        );
+        assert_eq!(
+            texts(&[w("molto-", 0.0), w("cresc.", 60.0), w("lo", 90.0)]),
+            [s("molto", true, false), s("lo", false, false)]
+        );
+        assert_eq!(
+            texts(&[w("la", 0.0), w("mf", 40.0)]),
+            [s("la", false, false)]
+        );
+        // the plain word "dim", with no dot, is sung; "dim." and "Dim." are marks
+        assert_eq!(
+            texts(&[
+                w("the", 0.0),
+                w("dim", 30.0),
+                w("Dim.", 60.0),
+                w("dim.", 90.0)
+            ]),
+            [s("the", false, false), s("dim", false, false)]
+        );
+        assert_eq!(
+            texts(&[
+                w("cresc.", 0.0),
+                w("-", 40.0),
+                w("dim.", 60.0),
+                w("lo", 90.0)
+            ]),
+            [s("lo", false, false)]
         );
     }
 
