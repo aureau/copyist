@@ -77,6 +77,18 @@ pub(crate) const DYNAMICS: &[&str] = &[
 /// its file states beside it is said. In a direction of several dynamics (`più` and `f`,
 /// `p` and `dolce`) the file's one loudness is the first of them that is here's (MuseScore
 /// writes that mark's), and is said, if said, on it.
+///
+/// Four entries rest on thin evidence and are accepted as they are (decided 3 Dec 2026), to be
+/// looked at again only if files turn up that say otherwise:
+/// - `pf` 100: the commonest of only 7 directions in 3 files of the catalogue that print it
+///   alone and state a loudness (100 four times, 61.11 twice, 106.67 once);
+/// - `sfpp` 42.22: one direction in one file;
+/// - `s` 106.67: the catalogue prints it alone nowhere; in two directions it follows an `f`
+///   and the direction states 106.67 (the `f`'s own), in one it begins a direction of words
+///   that states 44.44;
+/// - `n` 0: niente as silence; no direction of the catalogue prints it.
+///
+/// A file that states another value for any of them loses nothing: the value is said.
 pub(crate) const LOUDNESS: &[(&str, &str)] = &[
     ("pppppp", "1.11"),
     ("ppppp", "5.56"),
