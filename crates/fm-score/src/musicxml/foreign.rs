@@ -4673,9 +4673,16 @@ impl Foreign {
         }
     }
 
-    /// The hairpin mark of `e` made one alone, paired with nothing (`\<:open`, `\!:end`).
+    /// The hairpin mark of `e` made one alone, paired with nothing (`\<:open`, `\!:end`), and
+    /// doubted.
     fn wedge_alone(&mut self, e: &End) {
         self.doubt_end(e, ReadAs::Alone);
+        self.wedge_unpaired(e);
+    }
+
+    /// The hairpin mark of `e` made one alone (`\!:end`), with no doubt: a stop written again
+    /// after its hairpin has closed (`link_lines`).
+    fn wedge_unpaired(&mut self, e: &End) {
         let Anchor::Mark(id) = e.anchor else {
             return;
         };
@@ -4872,8 +4879,14 @@ impl Foreign {
         let mut open: BTreeMap<(usize, Line, u8), Vec<FEnd>> = BTreeMap::new();
         let mut remove: Vec<MarkId> = Vec::new();
         let mut lone_stops: Vec<FEnd> = Vec::new();
+        // (the hairpins' numbers, by part, whose latest hairpin has closed and none has
+        // started since: a stop of such a number is that hairpin's stop written again)
+        let mut closed: BTreeSet<(usize, u8)> = BTreeSet::new();
         for e in ends {
             let k = (e.end.part, e.end.line, e.end.number);
+            if e.end.line == Line::Hairpin && e.end.start {
+                closed.remove(&(e.end.part, e.end.number));
+            }
             if e.end.start {
                 let starts = open.entry(k).or_default();
                 // (an ottava line opened on a staff while one of its number is open there:
@@ -4956,7 +4969,15 @@ impl Foreign {
                     }
                     Line::Glissando => self.gap(pi, bi, "glissando with one end missing"),
                     Line::Trill => self.gap(pi, bi, "trill line with one end missing"),
-                    // (a hairpin's end, from nowhere: a close that closes none, `\!:end`)
+                    // (a hairpin's stop written again, its hairpin already closed and none of
+                    // its number started since: MuseScore Studio writes a second stop of a
+                    // hairpin, often at its bar's end. It closes none, `\!:end`, and is the
+                    // exporter's noise, not a lost start: no doubt)
+                    Line::Hairpin if closed.contains(&(pi, e.end.number)) => {
+                        self.wedge_unpaired(&e.end)
+                    }
+                    // (a hairpin's end, from nowhere, no hairpin of its number closed before
+                    // it: a close that closes none, `\!:end`, doubted)
                     Line::Hairpin => self.wedge_alone(&e.end),
                     // (a line of dashes' end, from nowhere: said as the file has it; .fmn
                     // closes only what it opened)
@@ -4967,6 +4988,9 @@ impl Foreign {
             let s = starts.remove(i);
             if e.end.line == Line::Slur {
                 slur_pairs.push((e.end.part, e.end.number, s.end.when.seq, e.end.when.seq));
+            }
+            if e.end.line == Line::Hairpin {
+                closed.insert((e.end.part, e.end.number));
             }
             let given = self.span_given_of(&s, &e);
             spans.push((
