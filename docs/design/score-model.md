@@ -1134,7 +1134,7 @@ apostrophe commit for the 2 texts it changes until the one re-freeze.
   mark of its own (`\loud:72`). The value is a decimal kept as written (`Loudness`), never
   compared as a float. In a direction of several dynamics the file's one value belongs to the
   first that has a loudness of its own. `fm_score::sound::loudness_marks` and `loudness_at` answer
-  the loudness in force on a staff. Catalogue: of 29,169 directions that state a loudness, 26,699
+  the loudness in force in a part (by staff until stage 4). Catalogue: of 29,169 directions that state a loudness, 26,699
   (91.5%) are derived; the bars that need the syntax went from 19,753 (every bar with the hint) to
   2,120; none closes because a value cannot be said; the standalone form opens no catalogue bar
   (the 176 bars of "sound with nothing printed" are all tempo or swing). Finale writes another
@@ -1239,14 +1239,22 @@ apostrophe commit for the 2 texts it changes until the one re-freeze.
   - The tie-spelling proposal (`~:held`, `~:respelt`, `~:grace` beside `~~`, `~=`, `~g`) is not
     implemented.
   - `\!:alone` and the other old spellings are kept; to deprecate.
-  - The PDF reader writes a lyric's apostrophe straight whatever is printed; the compiler now
-    keeps what the text has. Whether the reader should keep the printed one is a decision (it
-    changes readings).
-  - The loudness table's thin entries (`pf`, `s`, `sfpp`, `n`), and whether a loudness is a
-    staff's or a part's (`loudness_at` answers by staff; MusicXML's `<sound>` is the part's).
   - A slur's `continue` hints stay on their notes when an edit removes the slur.
-  - Whether MuseScore Studio's hairpins (duplicate stops, numbers that do not match: 3% of its
-    bars doubted) deserve a pairing rule of their own instead of a doubt.
+- **Decided 3 Dec (stage 4):**
+  - `ʼ` (U+02BC) stays exactly as written wherever it appears, never folded.
+  - The PDF reader keeps a printed `’` (and `ʼ`) in a lyric; a left quote or a grave accent
+    standing for an apostrophe is still `'`. Golden's readings re-frozen for it (apostrophes
+    only); the working set's measure unchanged (it compares apostrophes as one).
+  - A slur stopped with `continue` (no stop) stays an ordinary slur in `.fmn`, `(` to `)`, with
+    the span's hint (`SpanGiven::stop_as_continue`) and a typed doubt on its bar
+    (`ReadAs::EndedOnContinue`): no new syntax.
+  - The loudness table's thin entries are accepted as they are (`pf` 100, `s` 106.67, `sfpp`
+    42.22, `n` 0; the evidence in `tables::LOUDNESS`'s comment).
+  - A loudness is its part's, as MusicXML's `<sound>` is: `loudness_at(score, part, bar, at)`.
+  - No performer-version bump beyond Fermata's unlanded 5 to 6.
+  - MuseScore's hairpin stop written again after its hairpin closed is read with no doubt; a stop
+    whose number matches no start is still doubted (`docs/exporter-faults.md`). Catalogue doubted
+    bars 228 to 191.
 - **R4 on the catalogue:** 579 files differ, 517 only where a hint draws otherwise; unprintable 0,
   refused 0.
 - **Fermata shows no doubt yet**: `Score::doubts()` is there to wire. Its view takes a dynamic's
