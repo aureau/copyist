@@ -259,6 +259,31 @@ The reader says 264 truly lone hairpin and dashes ends alone (`:open` / `:end`) 
 and pairs the rest by its own rule (fmn pairs hairpins on a staff); 14 lone hairpin stops it pairs
 silently (e.g. the 0ze7rc9ds0 case). Whether its pairing is the intended one is not checked here.
 
+### (a) Hairpins: a stop written again after its hairpin closed (MuseScore, decided 3 Dec)
+
+The commonest of the lone stops above is a hairpin's stop written a second time: a `stop` of a
+number whose latest hairpin has already closed, none of that number started since. The scanner
+(`dupscan.py`, kept with the stage-4 scratch) finds 51 in the catalogue (MuseScore 4.5.2 16,
+MuseScore Studio 4.6.x 35) and 5 in gen (Studio 4.7.7). Of the catalogue's 51: 32 at their bar's
+very end, after its last note; 19 in the first stop's bar, 15 one bar on, 17 two or more on; 46 on
+the first stop's staff; in 15 crescendos the first stop has no `spread` and the second has one
+(4zthry9666 P1 m3: stop L333, again with `spread` L371 at the bar's end). Sure of the fault; the
+cause inside MuseScore is inferred (a stop written for the hairpin's end both as this bar's end and
+as the next bar's start is our guess).
+
+What the reader does: such a stop closes nothing and loses nothing (its hairpin is already the
+file's, start to first stop), so it is read as the file has it, a close of none (`\!:end`), and
+**not doubted**, whatever exporter wrote it. A stop whose number matches no hairpin that has closed
+(a number no hairpin has had, as `stop number="2"` after `crescendo number="1"`) is still doubted:
+the reader cannot tell which hairpin it meant to close, if any. A start of the number ends the run
+of stops written again: the next stop is the new hairpin's own. Tests: `doubt_tests.rs`,
+`a_hairpin_stopped_again_after_it_closed_is_not_doubted` and
+`a_hairpin_stop_whose_number_matches_no_start_is_still_doubted`.
+
+Effect on the reader's count (below): catalogue doubted bars 228 to 191 (hairpin doubts 245 to 194;
+hairpin, start missing 79 doubts to 28), gen truth files 23 to 20 (36 doubts to 31). A draft report
+to MuseScore, with made-up pitches, is kept with the stage-4 scratch; it has not been sent.
+
 ### (a) Lines of dashes: one number for two lines (MuseScore 4.5.2)
 
 Two lines of dashes that overlap get one number. 3r8ztyracd P1 m31: a tempo text in one language
@@ -371,21 +396,22 @@ The reader (`fm_score::musicxml::foreign`, stage 3) pairs by time and across voi
 never reaches it, and an end whose partner is in a bar it closed is not doubted. What is left it
 reads as best it can and doubts (`Score::doubts`, `tools/same/facts_check.py`'s "Doubted" section):
 a bar is doubted, never closed, for a span end with no partner. A lone tie end is doubted only where
-no convention explains it (a seam of the playing order, a tie left to ring). Pedal marks are not
-spans to the reader. Counted on 3 Dec:
+no convention explains it (a seam of the playing order, a tie left to ring), and a hairpin's stop
+written again after its hairpin closed is not doubted (above). Pedal marks are not spans to the
+reader. Counted on 3 Dec, after the rule for stops written again:
 
 | corpus | files | bars | doubted bars | doubts | by kind (doubts) |
 |---|---|---|---|---|---|
-| catalogue, MuseScore 4.5.2 | 1,355 | 75,302 | 63 (0.08%) | 97 | hairpin 57, dashes 24, tie 11, ottava 4, trill line 1 |
-| catalogue, MuseScore Studio 4.6.x | 103 | 5,455 | 165 (3.02%) | 199 | hairpin 188, dashes 11 |
-| gen truth files, MuseScore Studio 4.7.7 | 298 | 15,725 | 23 (0.15%) | 36 | hairpin 17, tie 14, ottava 3, slur 2 |
+| catalogue, MuseScore 4.5.2 | 1,355 | 75,302 | 54 (0.07%) | 81 | hairpin 41, dashes 24, tie 11, ottava 4, trill line 1 |
+| catalogue, MuseScore Studio 4.6.x | 103 | 5,455 | 137 (2.51%) | 164 | hairpin 153, dashes 11 |
+| gen truth files, MuseScore Studio 4.7.7 | 298 | 15,725 | 20 (0.13%) | 31 | tie 14, hairpin 12, ottava 3, slur 2 |
 | open real, Soundslice (r11, r14) | 2 | 144 | 1 | 1 | slur 1 (r11 m65: stop missing, ended on its last `continue`) |
 | open real, Finale 25 (r00, r02) | 2 | 73 | 0 | 0 | |
 | open real, Dorico 6.2 (r07) | 1 | 30 | 0 | 0 | |
 | held real (12 files, counts only) | 12 | 668 | 9 | 10 | hairpin, stop missing 9; tie, stop missing 1 (r08 1, r09 1, r10 3, r15 3, r16 1 bars) |
 
 Catalogue by kind and missing end (bars / doubts): hairpin, stop missing 142 / 166; hairpin, start
-missing 67 / 79; dashes, stop missing 13 / 18; dashes, start missing 12 / 17; tie, start missing
+missing 24 / 28 (67 / 79 before stops written again went undoubted); dashes, stop missing 13 / 18; dashes, start missing 12 / 17; tie, start missing
 7 / 9; tie, stop missing 2 / 2; ottava, stop missing 3 / 3; ottava, start missing 1 / 1; trill
 line, start missing 1 / 1. No slur end in the catalogue is doubted. Of the catalogue's 21 tie ends
 the reader says alone, 11 are doubted and 10 are explained by a convention.

@@ -273,9 +273,11 @@ fn a_hairpin_never_stopped_and_a_stop_from_nowhere_are_doubted() {
         q('F', 4, ""),
     ]
     .join("\n");
+    // (the stop's number is one no hairpin before it has had: a stop of number 1 here would
+    // be the crescendo's stop written again, which is not doubted)
     let m2 = [
         q('G', 4, ""),
-        wedge("stop", 1),
+        wedge("stop", 3),
         q('A', 4, ""),
         wedge("diminuendo", 2),
         q('B', 4, ""),
@@ -321,6 +323,161 @@ fn a_hairpin_never_stopped_and_a_stop_from_nowhere_are_doubted() {
         text.contains("\\!:end") && text.contains("\\>:open"),
         "{text}"
     );
+}
+
+/// The hairpin doubts of a score as (bar, the end missing, the file's line).
+fn hairpin_doubts(s: &Score) -> Vec<(usize, SpanSide, Option<u32>)> {
+    s.doubts()
+        .iter()
+        .map(|(_, b, d)| {
+            let Doubted::SpanEnd {
+                kind, missing, how, ..
+            } = d.what.clone();
+            assert_eq!((kind, how), (SpanLine::Hairpin, ReadAs::Alone));
+            (*b, missing, d.xml_line)
+        })
+        .collect()
+}
+
+/// MuseScore Studio writes a hairpin's stop a second time, often at its bar's end: a stop of
+/// a number whose hairpin has already closed, none of that number started since. It closes
+/// nothing and nothing is lost, so it is read as the file has it (`\!:end`) and not doubted,
+/// however many times it is written and wherever (the same bar, the bar's end, a later bar).
+#[test]
+fn a_hairpin_stopped_again_after_it_closed_is_not_doubted() {
+    let m1 = [
+        wedge("crescendo", 1),
+        q('C', 4, ""),
+        q('D', 4, ""),
+        wedge("stop", 1),
+        q('E', 4, ""),
+        q('F', 4, ""),
+        wedge("stop", 1),
+    ]
+    .join("\n");
+    let m2 = [
+        q('G', 4, ""),
+        wedge("stop", 1),
+        q('A', 4, ""),
+        q('B', 4, ""),
+        q('C', 5, ""),
+    ]
+    .join("\n");
+    let x = file(&[&m1, &m2], "");
+    let s = read(&x).expect("read");
+    assert!(s.doubts().is_empty(), "{:?}", s.doubts());
+    assert!(s.gaps().is_empty(), "{:?}", s.gaps());
+    // (the hairpin is the file's, from the C to the stop after the D; each stop after it is
+    // said as the file has it, a close of none)
+    let hairpins: Vec<_> = s
+        .spans
+        .iter()
+        .filter(|sp| sp.kind == SpanKind::Hairpin)
+        .collect();
+    assert_eq!(hairpins.len(), 1);
+    assert!(hairpins[0].end.is_some());
+    let text = crate::fmn::print(&s).expect("printed");
+    assert_eq!(text.matches("\\!:end").count(), 2, "{text}");
+    assert!(!text.contains(":open"), "{text}");
+    // R1: written back, the file; written anew, the same facts
+    assert_eq!(splice::write(&s).unwrap(), x);
+    let mut anew = s.clone();
+    for bi in 0..2 {
+        splice::check_measure(&mut anew, 0, bi).expect("the same facts written anew");
+    }
+}
+
+/// A stop is doubted as ever where no hairpin of its number has closed before it: a number
+/// no hairpin has had (MuseScore Studio numbers a stop unlike its start), or one whose
+/// hairpin started again since is paired. A start since ends the stops written again: the
+/// next stop is the new hairpin's own, and a stop after that is written again in turn.
+#[test]
+fn a_hairpin_stop_whose_number_matches_no_start_is_still_doubted() {
+    // bar 1: a crescendo of number 1 stopped by a stop numbered 2 (the stop is from nowhere,
+    // the crescendo never stopped)
+    let m1 = [
+        wedge("crescendo", 1),
+        q('C', 4, ""),
+        q('D', 4, ""),
+        wedge("stop", 2),
+        q('E', 4, ""),
+        q('F', 4, ""),
+    ]
+    .join("\n");
+    // bar 2: a diminuendo of number 3, its stop, and the stop again; then a stop of number 2
+    // again: no hairpin of number 2 ever closed, so it is from nowhere too
+    let m2 = [
+        wedge("diminuendo", 3),
+        q('G', 4, ""),
+        wedge("stop", 3),
+        q('A', 4, ""),
+        wedge("stop", 3),
+        q('B', 4, ""),
+        wedge("stop", 2),
+        q('C', 5, ""),
+    ]
+    .join("\n");
+    // bar 3: number 3 started again and stopped: paired, nothing alone
+    let m3 = [
+        wedge("crescendo", 3),
+        q('C', 4, ""),
+        q('D', 4, ""),
+        q('E', 4, ""),
+        wedge("stop", 3),
+        q('F', 4, ""),
+    ]
+    .join("\n");
+    let x = file(&[&m1, &m2, &m3], "");
+    let s = read(&x).expect("read");
+    assert_eq!(
+        hairpin_doubts(&s),
+        // (in a bar, the lone stop's doubt as it was found, before the start never stopped)
+        vec![
+            (
+                0,
+                SpanSide::Start,
+                Some(line_of(&x, "<wedge type=\"stop\" number=\"2\"", 0))
+            ),
+            (
+                0,
+                SpanSide::Stop,
+                Some(line_of(&x, "<wedge type=\"crescendo\"", 0))
+            ),
+            (
+                1,
+                SpanSide::Start,
+                Some(line_of(&x, "<wedge type=\"stop\" number=\"2\"", 1))
+            ),
+        ]
+    );
+    let closed = s
+        .spans
+        .iter()
+        .filter(|sp| sp.kind == SpanKind::Hairpin && sp.end.is_some())
+        .count();
+    assert_eq!(closed, 2);
+    assert_eq!(splice::write(&s).unwrap(), x);
+}
+
+/// The compiler's own file says a close of none where its `.fmn` did: no doubt there either
+/// way, and a stop written again is read the same.
+#[test]
+fn a_hairpin_stopped_again_in_the_compilers_own_file_is_read_the_same() {
+    let m1 = [
+        wedge("crescendo", 1),
+        q('C', 4, ""),
+        q('D', 4, ""),
+        wedge("stop", 1),
+        q('E', 4, ""),
+        q('F', 4, ""),
+        wedge("stop", 1),
+    ]
+    .join("\n");
+    let x = file(&[&m1], COMPILER_MARK);
+    let s = read(&x).expect("read");
+    assert!(s.doubts().is_empty());
+    let text = crate::fmn::print(&s).expect("printed");
+    assert_eq!(text.matches("\\!:end").count(), 1, "{text}");
 }
 
 fn tied(step: char, ty: &str, value: (u32, &str)) -> String {
