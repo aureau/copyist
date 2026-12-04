@@ -186,7 +186,10 @@ fn a_slur_ended_on_its_continue_prints_compiles_and_reads_back_the_same() {
     // of its own; the only end said alone is the slur of number 2's. What the file wrote is
     // the span's hint and the bar's doubt, in the model)
     assert_eq!(text.matches(":open").count(), 1, "{text}");
-    assert!(!text.contains(":end") && !text.contains("continue"), "{text}");
+    assert!(
+        !text.contains(":end") && !text.contains("continue"),
+        "{text}"
+    );
     let (back, _) = crate::fmn::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(slurs(&back), slurs(&s));
     // (a score from .fmn doubts nothing)
