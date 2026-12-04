@@ -7,7 +7,17 @@ use crate::words::{words_of, Word};
 
 const DASHES: &[char] = &['-', '‐', '‑', '‒', '–', '—', '−', '~'];
 const PUNCT: &[char] = &[',', '.', ';', ':', '!', '?', '"', '“', '”'];
-const APOS: &[char] = &['\'', '’', '‘', '`'];
+const APOS: &[char] = &['\'', '’', 'ʼ', '‘', '`'];
+
+/// An apostrophe as it is written: the one printed where it is the right single quote (`’`) or
+/// the modifier letter (`ʼ`), which the text keeps; a left quote or a grave accent standing for
+/// one is the plain `'`.
+fn apostrophe(c: char) -> char {
+    match c {
+        '’' | 'ʼ' => c,
+        _ => '\'',
+    }
+}
 
 /// A syllable: its text, its middle and left edge, whether the word goes on (`cont`) or the
 /// syllable is held over the notes after (`ext`).
@@ -154,13 +164,15 @@ fn tidy(line: &[Word], sp: f64) -> Vec<Word> {
             continue;
         }
         if t.chars().all(|c| APOS.contains(&c)) {
+            // (as printed: the first of them, where a font draws one in two pieces)
+            let a = t.chars().next().map_or('\'', apostrophe);
             let gl = out.last().map(|p| ws[i].x0 - p.x1).unwrap_or(1e18);
             let gr = ws.get(i + 1).map(|n| n.x0 - ws[i].x1).unwrap_or(1e18);
             let prev_dash = out.last().is_some_and(|p| p.text.ends_with(DASHES));
             if !out.is_empty() && i + 1 < ws.len() && gl < 0.6 * sp && gr < 0.6 * sp && !prev_dash {
                 let n = ws[i + 1].clone();
                 let p = out.last_mut().unwrap();
-                p.text.push('\'');
+                p.text.push(a);
                 p.text.push_str(&n.text);
                 p.x1 = n.x1;
                 i += 2;
@@ -168,10 +180,10 @@ fn tidy(line: &[Word], sp: f64) -> Vec<Word> {
             }
             if i + 1 < ws.len() && gr < 0.6 * sp {
                 let x0 = ws[i].x0;
-                ws[i + 1].text.insert(0, '\'');
+                ws[i + 1].text.insert(0, a);
                 ws[i + 1].x0 = x0;
             } else if let Some(p) = out.last_mut() {
-                p.text.push('\'');
+                p.text.push(a);
             }
             i += 1;
             continue;
@@ -294,12 +306,13 @@ pub fn align(syls: &[Syl], notes_x: &[f64], sp: f64) -> Vec<Option<usize>> {
 }
 
 /// A syllable as a token, as printed: a space inside it and the marks the format reads (`_`,
-/// `*`, `#`, a backslash) each after a backslash (`to\ the`, `\*`).
+/// `*`, `#`, a backslash) each after a backslash (`to\ the`, `\*`). An apostrophe printed `’`
+/// or `ʼ` stays the character it is (the text keeps it); a left quote standing for one is `'`.
 pub fn clean(t: &str) -> String {
     let mut s = String::new();
     for c in t.trim().chars() {
         match c {
-            '’' | '‘' => s.push('\''),
+            '‘' => s.push('\''),
             c if c.is_whitespace() => s.push_str("\\ "),
             '*' | '_' | '#' | '\\' => s.extend(['\\', c]),
             c => s.push(c),
@@ -331,13 +344,36 @@ mod tests {
         assert_eq!(clean("to the"), "to\\ the");
         assert_eq!(clean(" *"), "\\*");
         assert_eq!(clean("a_b#"), "a\\_b\\#");
-        assert_eq!(clean("l’a"), "l'a");
+        // an apostrophe as printed: the right single quote and the modifier letter stay
+        assert_eq!(clean("l’a"), "l’a");
+        assert_eq!(clean("lʼa"), "lʼa");
+        assert_eq!(clean("l'a"), "l'a");
+        assert_eq!(clean("‘ta"), "'ta");
         assert_eq!(clean(" "), "?");
         // and the compiler gives each back as printed
         let fmn = "part V \"V\" voice\nkey 0 major\ntime 2/4\nbar 1\nV: c5/4 d5\nV lyrics: ";
         let line = format!("{fmn}{} {}\n", clean("to the"), clean("a_b#"));
         let xml = fm_transcribe::compile(&line).unwrap().musicxml;
         assert!(xml.contains("<text>to the</text>") && xml.contains("<text>a_b#</text>"));
+        let line = format!("{fmn}{} {}\n", clean("l’a"), clean("tʼa"));
+        let xml = fm_transcribe::compile(&line).unwrap().musicxml;
+        assert!(xml.contains("<text>l’a</text>") && xml.contains("<text>tʼa</text>"));
+    }
+
+    #[test]
+    fn an_apostrophe_set_apart_joins_its_word_as_printed() {
+        let texts = |ws: &[Word]| -> Vec<String> {
+            syllables(ws, 5.0).into_iter().map(|s| s.text).collect()
+        };
+        // between two words set close: one word, the apostrophe the one printed
+        assert_eq!(texts(&[w("l", 0.0), w("’", 6.5), w("a", 13.0)]), ["l’a"]);
+        assert_eq!(texts(&[w("l", 0.0), w("ʼ", 6.5), w("a", 13.0)]), ["lʼa"]);
+        assert_eq!(texts(&[w("l", 0.0), w("'", 6.5), w("a", 13.0)]), ["l'a"]);
+        // a left quote or a grave accent standing for one is the plain apostrophe
+        assert_eq!(texts(&[w("l", 0.0), w("‘", 6.5), w("a", 13.0)]), ["l'a"]);
+        // before a word, and after one
+        assert_eq!(texts(&[w("’", 0.0), w("ta", 6.5)]), ["’ta"]);
+        assert_eq!(texts(&[w("ta", 0.0), w("’", 40.0)]), ["ta’"]);
     }
 
     #[test]

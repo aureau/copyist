@@ -75,6 +75,46 @@ fn an_apostrophe_drawn_curly_is_written_so_escaped_or_not() {
     assert!(text.contains("P1 lyrics: e\\\u{2019}er"), "{text}");
 }
 
+/// The modifier letter apostrophe (U+02BC) stays the character it is wherever it is written: in
+/// a syllable (bare or escaped, inside it or at either end), in words over the staff and in the
+/// title; it is never made the right single quote (U+2019) nor the straight one. So too read
+/// from a file that has it.
+#[test]
+fn the_modifier_letter_apostrophe_stays_wherever_it_is_written() {
+    let m = '\u{02BC}';
+    let x = ok(&format!(
+        "bar 1\nV: ^\"l{m}istesso\" c5/4 d5 e5 f5\nV lyrics: l{m}a t\\{m}a la{m} {m}ta\n"
+    ));
+    for t in ["l{m}a", "t{m}a", "la{m}", "{m}ta"] {
+        let t = t.replace("{m}", "\u{02BC}");
+        assert!(x.contains(&format!("<text>{t}</text>")), "{t}: {x}");
+    }
+    assert!(x.contains("l\u{02BC}istesso</words>"), "{x}");
+    assert_eq!(x.matches(m).count(), 5, "{x}");
+    assert!(
+        !x.contains('\u{2019}') && !x.contains("l'") && !x.contains("'ta"),
+        "{x}"
+    );
+    // the title, and a composer's name
+    let text = format!(
+        "title: L{m}aria\ncomposer: O{m}Nobody\npart V \"Voice\" voice\nkey 0 major\ntime 4/4\nbar 1\nV: c5/1\n"
+    );
+    let c = compile(&text).unwrap_or_else(|e| panic!("{e:#}"));
+    super::tests::keep(&text, &c.musicxml);
+    assert!(c.musicxml.contains("L\u{02BC}aria") && c.musicxml.contains("O\u{02BC}Nobody"));
+    assert!(!c.musicxml.contains('\u{2019}'), "{}", c.musicxml);
+    let (read, _) = read_reporting(&c.musicxml).unwrap_or_else(|e| panic!("{e}"));
+    let printed = fmn::print(&read).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(printed.contains("title: L\u{02BC}aria"), "{printed}");
+    // read from a file that has it: in a syllable and in words
+    let ly = "<lyric number=\"1\"><syllabic>single</syllabic><text>l\u{02BC}a</text></lyric>";
+    let w = "<direction placement=\"above\"><direction-type><words>l\u{02BC}istesso</words></direction-type></direction>";
+    let text = read_foreign(&foreign(&format!("{w}{}", note('C', 32, "whole", ly))));
+    assert!(text.contains("P1 lyrics: l\\\u{02BC}a"), "{text}");
+    assert!(text.contains("l\u{02BC}istesso"), "{text}");
+    assert!(!text.contains('\u{2019}'), "{text}");
+}
+
 #[test]
 fn a_blank_at_a_syllables_end_is_written_by_its_code_point() {
     let x = ok("bar 1\nV: c5/2 d5\nV lyrics: la\\u{A0} der\\u{20}\\u{A}\n");
