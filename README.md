@@ -37,12 +37,12 @@ shapes.
 Measured by engraving songs with MuseScore, reading the PDFs back and comparing each staff's bar
 with what was engraved (each note's start, spelled pitch and length):
 
-| | songs | read right | left unread, and said so | read wrong | of the bars it gives as read, right |
+| | songs | read right | left for you to check | read wrong | of the bars it gives as read, right |
 | --- | --- | --- | --- | --- | --- |
-| never tuned on (fresh2) | 276 | 97.9% | 1.4% | 0.4% | 99.6% |
-| kept back | 197 | 98.2% | 1.3% | 0.5% | 99.5% |
-| kept back, many hiding empty staves (fresh) | 296 | 96.7% | 2.0% | 0.5% | 99.5% |
-| worked on | 298 | 98.8% | 1.0% | 0.2% | 99.8% |
+| never seen (fresh2) | 276 | 97.9% | 1.4% | 0.4% | 99.6% |
+| never seen (kept back) | 197 | 98.2% | 1.3% | 0.5% | 99.5% |
+| never seen, many hiding empty staves (fresh) | 296 | 96.7% | 2.0% | 0.5% | 99.5% |
+| the rules were worked out on these | 298 | 98.8% | 1.0% | 0.2% | 99.8% |
 
 - On 17 real library PDFs with their own MusicXML (Dorico, capella, web exports) it does worse:
   two are refused and one capella score reads a bar too many, which puts its later bars out of
