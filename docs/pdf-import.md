@@ -155,8 +155,8 @@ is the next system's. Accidentals set like a signature that are not one
 leave the staff's key unknown and its bars unread.
 
 It refuses, saying which system and why: a scan, a PDF whose music is
-pictures or bare outlines, a music font it does not know (LilyPond's,
-MuseScore 1's), no barlines found, and more than an eighth of the staves'
+bare outlines or pictures it does not know, a music font it does not know
+(LilyPond's, MuseScore 1's), no barlines found, and more than an eighth of the staves'
 bars unread. Figured bass is not read. A slur, tie or hairpin that pairs with
 nothing (a slur's end with no start, a tie to a note that is not there, a
 hairpin opened over another) is left out with a notice, and the bar kept.
@@ -176,6 +176,24 @@ when each note starts and where it stands.
 Stems and barlines are told apart by width: a barline is wider than the
 page's commonest stem, so an engraver's thin barlines and thick stems both
 read.
+
+**Pictures** (`pictures.rs`). Musicnotes draws each glyph as a small
+600-dpi image (a stencil in its own PDFs; colour with transparency when one
+is printed again through Windows' PDF printer), the same pictures in both.
+Each is measured in its own staff's spaces (a page may set a small staff
+beside full-sized ones) and resampled to 16 by 16, and is the nearest of
+the references in `pictures.txt` (some 260, labelled by eye from the 41 such
+PDFs of a library) that is of its size and within 40 of the 256 cells; it is
+then set as the SMuFL glyph it is, its origin where SMuFL puts it. A filled
+box is told by its size: a ledger line, a thick barline, or a whole or half
+rest (by the line it hangs from or stands on). A brace drawn in two halves
+is one brace; a time signature's 12 drawn as one picture is two digits. A
+picture it does not know is left out, and the ink checks ask about its bar.
+
+A staff is read by its own staff space, not its system's, where the two
+differ by more than a tenth (a cue's or an instrument's small staff above a
+piano's); where they differ less, only by where the lines were rounded to,
+the system's.
 
 Dorico sets Bravura's own alternate noteheads (U+F4BC to F4BE), which are
 read as the standard ones.

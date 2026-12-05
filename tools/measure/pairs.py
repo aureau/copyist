@@ -46,7 +46,9 @@ if os.environ.get("FAMILIES"):
 
 KEYWORD = re.compile(
     r"\((?:[^()]*)\)|\b[A-Ga-g](?:b|#|s|es|is| flat| sharp)?[ ]?(?:major|minor|maj|min|moll|dur|M|m)\b"
-    r"|\b(?:in|key of) [A-G][b#]?\b|\b[A-G][b#]?M\b|\b(?:high|low|medium|med|original|orig|transposed)\b|[-+]\d+\b|\b[A-G][b#]?m?$", re.I)
+    r"|\b(?:in|key of) [A-G][b#]?\b|\b[A-G][b#]?M\b|\b(?:high|low|medium|med|original|orig|transposed)\b|[-+]\d+\b|\b[A-G][b#]?m?$"
+    # (a Musicnotes printing's catalogue number and transposition, MN0150432_U4; a key in brackets)
+    r"|\bMN\d+\b|\b[UD]\d+\b|\[[^\]]*\bkey\b[^\]]*\]", re.I)
 
 
 def title_key(path):

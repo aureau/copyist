@@ -2339,6 +2339,13 @@ fn read_system(
                     e.0
                 ))
             };
+            // (by its own staff space: a system may set a small staff, a cue's or an
+            // instrument's, above full-sized ones; the system's, when they differ only by the
+            // rounding of where the lines were drawn)
+            let sp = match (st.sp() / mine[0].sp() - 1.0).abs() > 0.1 {
+                true => st.sp(),
+                false => mine[0].sp(),
+            };
             let ev = read_staff_bar(pg, &staff_glyphs[i], st, l, r, sp, &clef_runs[i])
                 .and_then(|ev| match ev.is_empty() {
                     true => Err(Untaken::new("a staff with nothing on it")),

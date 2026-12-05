@@ -370,6 +370,15 @@ reader of round 6:
 A difference is one reading's fault or the two printings' (one song's printings differ in their
 clef changes); agreement is no proof.
 
+**Pictures (4 Dec).** Musicnotes draws its glyphs as images, and none of the 42 library PDFs that
+do gave a score; now 41 do (the last draws no pictures: it is bare outlines). Their 49 pairs,
+10,297 staves' bars compared: rhythm 0, step 0, accidental 0, octave 844, unread 28 (91.8% agree).
+Every octave difference looked at is the printings': a song's voice set at F4 in C minor and at A3
+in E minor, under the same treble clef. Reading them found a reader bug that was not theirs: a
+system's bars were read by its first staff's space, so a small staff above full-sized ones (a cue,
+a voice) read every pitch off; each staff is now read by its own where it differs by more than a
+tenth. The MuseScore sets read exactly as before.
+
 ## The review: what is left to a person
 
 A bar left unread can be put to a person with the readings the reader could make of it
