@@ -33,11 +33,12 @@ guesses by hand. The information was in the file the whole time.
 Songs engraved with MuseScore, read back, and compared staff by staff and bar by bar with what was
 engraved (each note's start, spelled pitch and length):
 
-| | songs | of all bars, read right | left unread, and said so | read wrong |
-| --- | --- | --- | --- | --- |
-| never tuned on | 276 | 97.9% | 1.4% | 0.4% |
-| kept back from tuning | 197 | 98.2% | 1.3% | 0.5% |
-| worked on | 298 | 98.8% | 1.0% | 0.2% |
+| | songs | staff bars | read right | left for you to check | read wrong |
+| --- | --- | --- | --- | --- | --- |
+| **never seen, both sets** | **473** | **82,000** | **98.0%** | **1.4%** | **0.4%** |
+| never seen, the newer set | 276 | 50,000 | 97.9% | 1.4% | 0.4% |
+| never seen, kept back | 197 | 32,000 | 98.2% | 1.3% | 0.5% |
+| the rules were worked out on these | 298 | 51,000 | 98.8% | 1.0% | 0.2% |
 
 Of the bars it gives as read, **99.5% to 99.8% are right**, depending on the set.
 

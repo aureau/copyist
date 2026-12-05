@@ -35,14 +35,17 @@ shapes.
 ## How well
 
 Measured by engraving songs with MuseScore, reading the PDFs back and comparing each staff's bar
-with what was engraved (each note's start, spelled pitch and length):
+with what was engraved (each note's start, spelled pitch and length). A staff bar is one bar of one
+staff, so a bar of a song for voice and piano is three. The first row combines the two sets of
+ordinary songs it never saw, each weighted by its staff bars:
 
-| | songs | read right | left for you to check | read wrong | of the bars it gives as read, right |
-| --- | --- | --- | --- | --- | --- |
-| never seen (fresh2) | 276 | 97.9% | 1.4% | 0.4% | 99.6% |
-| never seen (kept back) | 197 | 98.2% | 1.3% | 0.5% | 99.5% |
-| never seen, many hiding empty staves (fresh) | 296 | 96.7% | 2.0% | 0.5% | 99.5% |
-| the rules were worked out on these | 298 | 98.8% | 1.0% | 0.2% | 99.8% |
+| | songs | staff bars | read right | left for you to check | read wrong | of the bars it gives as read, right |
+| --- | --- | --- | --- | --- | --- | --- |
+| **never seen, fresh2 and kept back together** | **473** | **82,000** | **98.0%** | **1.4%** | **0.4%** | |
+| never seen (fresh2) | 276 | 49,748 | 97.9% | 1.4% | 0.4% | 99.6% |
+| never seen (kept back) | 197 | 32,267 | 98.2% | 1.3% | 0.5% | 99.5% |
+| never seen, many hiding empty staves (fresh) | 296 | 57,677 | 96.7% | 2.0% | 0.5% | 99.5% |
+| the rules were worked out on these | 298 | 51,160 | 98.8% | 1.0% | 0.2% | 99.8% |
 
 - On 17 real library PDFs with their own MusicXML (Dorico, capella, web exports) it does worse:
   two are refused and one capella score reads a bar too many, which puts its later bars out of
