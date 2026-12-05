@@ -1,6 +1,13 @@
 # Licence
 
-Not chosen yet. Until a licence is added here, this code is not licensed for use, copying or
-distribution by anyone else: all rights are reserved.
+copyist is licensed under either of
 
-The crates are marked `publish = false` until then.
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>), or
+- the MIT licence ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>),
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+copyist by you, as defined in the Apache-2.0 licence, shall be dual licensed as above, without any
+additional terms or conditions.

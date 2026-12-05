@@ -5,7 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+license.workspace = true
+readme = "README.md"
+keywords = ["music", "musicxml", "notation", "score", "sheet-music"]
+categories = ["multimedia::audio", "parser-implementations"]
 
 [features]
 default = ["read"]

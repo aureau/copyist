@@ -105,6 +105,8 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+impl std::error::Error for Refusal {}
+
 fn refuse(why: impl Into<String>) -> Refusal {
     Refusal {
         system: None,
