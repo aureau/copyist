@@ -350,11 +350,14 @@ Finale). How many give a score:
 | 29 Nov, evening | 451 | 99 | 352 |
 | after round 5 | 464 | 100 | 364 |
 | after round 6 | 519 | 100 | 419 |
+| 5 Dec: ink checks, pictures, outlines | 583 | | |
 
-None takes over five minutes (whole opera anthologies take two to four). Of the 128 refused, 83
-are in a music font the reader has no table for (about 50 drawing music as pictures, 25 as bare
-outlines), 28 have too many unread bars to read without a person (the review reads all of them),
-and the rest a staff without a clef, no barlines or a time signature it cannot make out.
+None takes over five minutes (whole opera anthologies take two to four). On 5 Dec, of the 655
+that are not scans, 583 give a score (520 the survey before; none that read then is refused now).
+Of the 72 refused, 13 are in a music font the reader still has no table for (one is a syllabus, not
+a score), 29 have too many unread bars to read without a person (the review reads all of them), 14
+a staff with no clef found at its start, 7 are not PDFs it can open, 6 have no barlines and 3 a time
+signature it cannot make out.
 
 The older fonts have no answer keys. The same song printed in two keys is compared instead,
 rhythm to rhythm and pitches a constant interval apart (`tools/measure/pairs.py`); with the
