@@ -549,6 +549,9 @@ struct Collect {
     runs: usize,
     /// The closed straight-edged path stroked last, if nothing was drawn since (`Outlined`).
     outlined: Option<Outlined>,
+    /// The upright line filled last, if nothing was drawn since: its box and its place in
+    /// `vfills`. Some LilyPond PDFs fill a stem and then stroke the same box round it.
+    filled_last: Option<(Rect, usize)>,
     pictures: Vec<Picture>,
     /// The small filled curved shapes, as drawn: on a page with no music font, a program that
     /// prints its font's glyphs as bare outlines draws each so (`pictures::of_outline`).
@@ -684,7 +687,10 @@ impl Collect {
                     w: v.w + o.w,
                 });
             }
-            (Some(v), _) => self.vfills.push(v),
+            (Some(v), _) => {
+                self.filled_last = Some((b, self.vfills.len()));
+                self.vfills.push(v);
+            }
             // a beam with a line round it (not a level line drawn as a thin box)
             (None, Some(o)) if b.height() > 2.0 * o.w || b.height() > b.width() => {
                 unstroke(&o);
@@ -693,6 +699,29 @@ impl Collect {
             }
             (None, _) => self.polys.push(pts),
         }
+    }
+
+    /// A closed path of box `b` stroked `w` wide just after an upright line of the same box was
+    /// filled (`filled_last`): the line round that stem (LilyPond's blot, drawn after the fill
+    /// where some versions draw it before), taken into it as [`Collect::filled`] takes one
+    /// stroked first, so it is one stem and not two. Whether it was taken.
+    fn stroked_round(&mut self, b: Rect, w: f64, filled_last: Option<(Rect, usize)>) -> bool {
+        let Some((_, i)) = filled_last.filter(|(f, _)| {
+            (f.x0 - b.x0).abs() < 0.05
+                && (f.x1 - b.x1).abs() < 0.05
+                && (f.y0 - b.y0).abs() < 0.05
+                && (f.y1 - b.y1).abs() < 0.05
+        }) else {
+            return false;
+        };
+        let v = &mut self.vfills[i];
+        if w < v.w {
+            return false;
+        }
+        v.y0 -= w / 2.0;
+        v.y1 += w / 2.0;
+        v.w += w;
+        true
     }
 
     /// Every glyph drawn, as a music glyph or as letters, by its font.
@@ -1074,9 +1103,14 @@ impl<'a> Device<'a> for Collect {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
         let p = props.transform * path.clone();
         let outlined = self.outlined.take();
+        let filled_last = self.filled_last.take();
         match mode {
             DrawMode::Stroke(sp) => {
                 let w = sp.line_width as f64 * scale_of(&props.transform);
+                let closed = matches!(p.elements().last(), Some(PathEl::ClosePath));
+                if closed && self.stroked_round(p.bounding_box(), w, filled_last) {
+                    return;
+                }
                 let before = (self.hlines.len(), self.vlines.len(), self.diagonals.len());
                 let straight = !p
                     .elements()
@@ -1675,6 +1709,34 @@ mod tests {
         dev.filled(corners(beam), beam, round);
         assert_eq!(dev.hlines.len(), 3);
         assert_eq!(dev.polys[2], corners(beam));
+    }
+
+    #[test]
+    fn a_stem_filled_and_then_stroked_round_is_one_stem() {
+        // LilyPond 2.11's stem (Mutopia's Invention 8): `re f`, then the same box `re S` 0.4 wide
+        let mut dev = Collect::default();
+        let stem = Rect::new(147.564, 113.352, 147.813, 133.488);
+        let corners = |r: Rect| vec![(r.x0, r.y1), (r.x1, r.y1), (r.x1, r.y0), (r.x0, r.y0)];
+        dev.filled(corners(stem), stem, None);
+        let last = dev.filled_last.take();
+        assert!(dev.stroked_round(stem, 0.4, last));
+        assert_eq!(dev.vfills.len(), 1);
+        assert!(dev.vlines.is_empty());
+        let v = &dev.vfills[0];
+        assert!(
+            (v.w - 0.649).abs() < 1e-9
+                && (v.y0 - 113.152).abs() < 1e-9
+                && (v.y1 - 133.688).abs() < 1e-9
+        );
+        // another box stroked, or a stroke with nothing filled just before, is a line of its own
+        dev.filled(corners(stem), stem, None);
+        let last = dev.filled_last.take();
+        assert!(!dev.stroked_round(Rect::new(160.0, 113.352, 160.25, 133.488), 0.4, last));
+        assert!(!dev.stroked_round(stem, 0.4, None));
+        // a hairline round a wider fill leaves the fill as it was
+        let last = Some((stem, 1));
+        assert!(!dev.stroked_round(stem, 0.1, last));
+        assert!((dev.vfills[1].w - 0.249).abs() < 1e-9);
     }
 
     fn named(code: u32, x0: f64, y: f64, size: f64) -> Drawn {
