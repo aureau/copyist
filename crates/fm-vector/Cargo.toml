@@ -5,7 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+license.workspace = true
+readme = "README.md"
+keywords = ["music", "pdf", "musicxml", "omr", "sheet-music"]
+categories = ["multimedia::audio", "parser-implementations", "wasm"]
 
 [dependencies]
 fm-transcribe.workspace = true

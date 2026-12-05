@@ -7,10 +7,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 repository = "https://github.com/fermata-music/copyist"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-fm-score = { path = "crates/fm-score" }
-fm-transcribe = { path = "crates/fm-transcribe" }
+fm-score = { path = "crates/fm-score", version = "0.1.0" }
+fm-transcribe = { path = "crates/fm-transcribe", version = "0.1.0" }
 anyhow = "1"
 hayro-interpret = { version = "0.9", default-features = false, features = ["embed-fonts"] }
 # the PDF library's fonts, for the names a font gives its glyphs (LilyPond's have no other)

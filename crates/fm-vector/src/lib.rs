@@ -102,6 +102,13 @@ pub fn pictures_of(bytes: &[u8]) -> Result<Vec<PicturePage>, String> {
 /// Read a PDF's bytes into a score, or say why it cannot be read. A staff's bar it cannot read
 /// is left as a bar's rest and listed in [`Reading::unread`], while those are no more than an
 /// eighth of the staves' bars; past that the PDF is refused for the first of them.
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let reading = fm_vector::read_pdf(&std::fs::read("score.pdf")?)?;
+/// std::fs::write("score.musicxml", reading.musicxml)?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn read_pdf(bytes: &[u8]) -> Result<Reading, Refusal> {
     read_pdf_leaving(bytes, 0.125)
 }

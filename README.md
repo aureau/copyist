@@ -6,6 +6,10 @@ line where the engraver put it. copyist reads those, not pixels: a notehead's pi
 on the staff, a note's length is its head, flags or beams and dots, and the words are the PDF's
 text. Nothing is guessed from a picture, and a scan is refused as a scan.
 
+**Reading a modern PDF score should be free.** copyist is MIT or Apache-2.0, runs where the score
+is, and says so when it is not sure. [WHY.md](WHY.md) says why, with the numbers; try it in
+[Fermata](https://app.fermatissimo.com), which reads a PDF with it in your browser.
+
 It writes the score as `.fmn` (a text format for scores, `docs/transcribing.md`), and every system
 it reads is compiled bar by bar before it is kept. A staff's bar it cannot read (its rhythm does
 not add up, or its notes do not stand where the other staves' say they start) is left as a bar's
@@ -25,7 +29,8 @@ end; systems that leave empty staves out; the words under the voice, verse by ve
 It reads SMuFL music fonts (Bravura, Leland, Petaluma and the like, as MuseScore 4 and Dorico
 set), LilyPond's and MuseScore 1's, and the older ones of Sibelius (Opus, Helsinki, Inkpen),
 Finale (Maestro, Petrucci, Engraver), capella and Doremi, also where a PDF printer has taken the
-font's name away. A PDF whose music is drawn as pictures or bare outlines is refused.
+font's name away, and Musicnotes' glyphs drawn as pictures or as bare outlines, known by their
+shapes.
 
 ## How well
 
@@ -42,7 +47,8 @@ with what was engraved (each note's start, spelled pitch and length):
 - On 17 real library PDFs with their own MusicXML (Dorico, capella, web exports) it does worse:
   two are refused and one capella score reads a bar too many, which puts its later bars out of
   line. Of the other 14, 99.6% of the bars read are right.
-- Of 647 engraved PDFs in a real library, 519 give a score.
+- Of 655 PDFs a program wrote in a real library of about 2,800, 583 give a score (the rest are
+  scans, which it says and stops).
 - A typical song read for review raises 0 to 2 questions.
 
 `docs/quality.md` has how this is measured, every set's figures, how each round of work moved
@@ -68,6 +74,15 @@ refuses.
   and round-tripped through MuseScore.
 
 ```
+cargo add fm-vector
+```
+
+```rust
+let reading = fm_vector::read_pdf(&std::fs::read("score.pdf")?)?;
+std::fs::write("score.musicxml", reading.musicxml)?;
+```
+
+```
 cargo test --workspace
 cargo run --release -p fm-vector --example read_pdf -- SCORE.pdf OUT.fmn
 cargo run --release -p fm-vector --example review -- SCORE.pdf --count
@@ -78,11 +93,12 @@ ones it is measured on are copyrighted.
 
 ## History
 
-`fm-vector` and `fm-transcribe` were written in [Fermata](https://github.com/imedwei/fermata) and moved here with their
+`fm-vector` and `fm-transcribe` were written in Fermata, a score player, and moved here with their
 history. `readback`, which the tests and the `read_pdf` example use to read the compiled
 MusicXML back, is cut from Fermata's MusicXML reader and its repeat expansion: only what those
 checks ask.
 
-## Before this is made public
+## Licence
 
-- Choose a licence (`LICENSE.md`) and take out `publish = false`.
+MIT or Apache-2.0, at your option (`LICENSE.md`). Issues and pull requests are welcome, especially
+a PDF it gets wrong that you are free to share.
