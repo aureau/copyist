@@ -182,7 +182,12 @@ pub struct Picture {
 impl Picture {
     /// The image's pixels (`luma`, `w` by `h`, row 0 its first) as drawn by `t` (from the unit
     /// square over the image to the page), when it is set upright: inked where `inked` says.
-    fn of(t: Affine, w: usize, h: usize, inked: impl Fn(usize) -> bool) -> Option<Picture> {
+    pub(crate) fn of(
+        t: Affine,
+        w: usize,
+        h: usize,
+        inked: impl Fn(usize) -> bool,
+    ) -> Option<Picture> {
         let [a, b, c, d, _, _] = t.as_coeffs();
         // (turned or skewed: not a glyph set upright)
         if b.abs() > 1e-6 || c.abs() > 1e-6 || w == 0 || h == 0 {
@@ -245,7 +250,13 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
         .into_iter()
         .map(|(mut dev, w)| {
             dev.sort_glyphs(&fonts);
+            let outlines = std::mem::take(&mut dev.outlines);
             let mut pg = dev.into_page(w);
+            // a music font drawn as bare outlines, on a page with none of a font: as pictures
+            if pg.size == 0.0 && pg.pictures.is_empty() {
+                pg.pictures
+                    .extend(outlines.iter().filter_map(crate::pictures::of_outline));
+            }
             // a music font drawn as pictures, one to a glyph
             crate::pictures::read(&mut pg);
             pg
@@ -539,6 +550,9 @@ struct Collect {
     /// The closed straight-edged path stroked last, if nothing was drawn since (`Outlined`).
     outlined: Option<Outlined>,
     pictures: Vec<Picture>,
+    /// The small filled curved shapes, as drawn: on a page with no music font, a program that
+    /// prints its font's glyphs as bare outlines draws each so (`pictures::of_outline`).
+    outlines: Vec<BezPath>,
 }
 
 /// A closed straight-edged path as stroked: its box, the stroke's width, and how many level,
@@ -1115,16 +1129,47 @@ impl<'a> Device<'a> for Collect {
                     .iter()
                     .any(|e| matches!(e, PathEl::CurveTo(..) | PathEl::QuadTo(..)))
                 {
+                    let b = p.bounding_box();
+                    if b.width() < 40.0 && b.height() < 40.0 {
+                        self.outlines.push(p.clone());
+                    }
                     self.curves.push(Curve::of(&p));
                     return;
                 }
-                let lines = els
-                    .iter()
-                    .filter(|e| matches!(e, PathEl::LineTo(_)))
-                    .count();
-                if lines >= 3 {
+                // a glyph's many-sided outline, small (a sharp drawn in straight lines)
+                let b = p.bounding_box();
+                if els.len() > 8 && b.width() < 40.0 && b.height() < 40.0 {
+                    self.outlines.push(p.clone());
+                }
+                // each closed part its own shape: some programs fill several beams as one path
+                let parts: Vec<&[PathEl]> =
+                    match els.iter().skip(1).any(|e| matches!(e, PathEl::MoveTo(_))) {
+                        false => vec![els],
+                        true => {
+                            let mut parts = Vec::new();
+                            let mut from = 0;
+                            for (i, e) in els.iter().enumerate().skip(1) {
+                                if matches!(e, PathEl::MoveTo(_)) {
+                                    parts.push(&els[from..i]);
+                                    from = i;
+                                }
+                            }
+                            parts.push(&els[from..]);
+                            parts
+                        }
+                    };
+                let whole = parts.len() == 1;
+                let mut outlined = outlined;
+                for part in parts {
+                    let lines = part
+                        .iter()
+                        .filter(|e| matches!(e, PathEl::LineTo(_)))
+                        .count();
+                    if lines < 3 {
+                        continue;
+                    }
                     let mut pts = Vec::new();
-                    for el in els {
+                    for el in part {
                         match *el {
                             PathEl::MoveTo(a) if pts.is_empty() => pts.push((a.x, a.y)),
                             PathEl::LineTo(b) => pts.push((b.x, b.y)),
@@ -1134,10 +1179,14 @@ impl<'a> Device<'a> for Collect {
                     if let Some(clip) = self.clips.last() {
                         pts = clipped(pts, clip);
                         if pts.len() < 3 {
-                            return;
+                            continue;
                         }
                     }
-                    self.filled(pts, p.bounding_box(), outlined);
+                    let b = match whole {
+                        true => p.bounding_box(),
+                        false => BezPath::from_vec(part.to_vec()).bounding_box(),
+                    };
+                    self.filled(pts, b, outlined.take());
                 }
             }
             DrawMode::Invisible => {}

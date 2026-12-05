@@ -379,6 +379,13 @@ system's bars were read by its first staff's space, so a small staff above full-
 a voice) read every pitch off; each staff is now read by its own where it differs by more than a
 tenth. The MuseScore sets read exactly as before.
 
+**Outlines (4 Dec).** Of the 19 library PDFs that print their music font as bare outlines, none gave
+a score; now 14 do, about 2,500 staves' bars with some 125 (5%) left unread, most as bars that do not
+add up or a key signature not made out. No song among them is printed in two keys, so they have no
+pairs; read by eye, Someone Like You's opening is right note for note. Of the 5 refused, 2 have a
+staff with no clef found (Carmina Burana, an anthology), 2 no music the reader knows, and one too many
+unread bars. They have no words: their text is outlines too.
+
 ## The review: what is left to a person
 
 A bar left unread can be put to a person with the readings the reader could make of it

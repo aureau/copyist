@@ -7,13 +7,100 @@
 //! sets that glyph's origin, so that the rest of the reader does not know the difference (as
 //! with the older fonts of `legacy.rs`). A filled box is told by its size alone: a ledger line, a
 //! thick barline, a whole or half rest. A picture it does not know is left out, and its ink is
-//! then in no note (`doubt::INK_*`).
+//! then in no note (`doubt::INK_*`). Windows' "Print to PDF" may instead print a music font as
+//! bare outlines: on a page with no music font, each small filled outline is drawn as a picture
+//! (`of_outline`) and known the same way.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use hayro_interpret::kurbo::{BezPath, Shape as _};
+
 use crate::page::{Glyph, HLine, Page, Picture, VLine};
 use crate::smufl;
+
+/// Pixels to a point when an outline is drawn as a picture: 600 to the inch, as Musicnotes'
+/// pictures are.
+const OUTLINE_SCALE: f64 = 600.0 / 72.0;
+
+/// A filled outline (in the page's points) drawn as a picture of 600 dots to the inch: a pixel
+/// inked where its middle is inside (the nonzero rule). None for one too small to draw.
+pub(crate) fn of_outline(p: &BezPath) -> Option<Picture> {
+    let b = p.bounding_box();
+    let (w, h) = (
+        (b.width() * OUTLINE_SCALE).ceil() as usize,
+        (b.height() * OUTLINE_SCALE).ceil() as usize,
+    );
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // the outline as straight edges, in pixels from its box's corner
+    let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let (mut start, mut last) = ((0.0, 0.0), (0.0, 0.0));
+    let px = |pt: hayro_interpret::kurbo::Point| {
+        ((pt.x - b.x0) * OUTLINE_SCALE, (pt.y - b.y0) * OUTLINE_SCALE)
+    };
+    hayro_interpret::kurbo::flatten(p.iter(), 0.05 / OUTLINE_SCALE, |el| {
+        use hayro_interpret::kurbo::PathEl::*;
+        match el {
+            MoveTo(a) => {
+                if last != start {
+                    edges.push((last.0, last.1, start.0, start.1));
+                }
+                start = px(a);
+                last = start;
+            }
+            LineTo(a) => {
+                let a = px(a);
+                edges.push((last.0, last.1, a.0, a.1));
+                last = a;
+            }
+            ClosePath => {
+                edges.push((last.0, last.1, start.0, start.1));
+                last = start;
+            }
+            _ => {}
+        }
+    });
+    if last != start {
+        edges.push((last.0, last.1, start.0, start.1));
+    }
+    let mut ink = vec![false; w * h];
+    let mut cross: Vec<(f64, i32)> = Vec::new();
+    for r in 0..h {
+        let y = r as f64 + 0.5;
+        cross.clear();
+        for &(x0, y0, x1, y1) in &edges {
+            if (y0 <= y) != (y1 <= y) {
+                cross.push((
+                    x0 + (y - y0) / (y1 - y0) * (x1 - x0),
+                    if y1 > y0 { 1 } else { -1 },
+                ));
+            }
+        }
+        cross.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut wind = 0;
+        for i in 0..cross.len() {
+            wind += cross[i].1;
+            if wind != 0 && i + 1 < cross.len() {
+                let from = (cross[i].0 - 0.5).ceil().max(0.0) as usize;
+                let to = ((cross[i + 1].0 - 0.5).floor() as i64).min(w as i64 - 1);
+                for c in from as i64..=to {
+                    ink[r * w + c as usize] = true;
+                }
+            }
+        }
+    }
+    Some(Picture {
+        x0: b.x0,
+        y0: b.y0,
+        x1: b.x1,
+        y1: b.y1,
+        w,
+        h,
+        ink,
+    })
+}
 
 /// A picture's inked box and shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,7 +266,7 @@ fn classify(s: &Shape) -> Option<(Kind, f64)> {
         if s.w < 0.75 && s.h > 1.5 {
             return Some((Kind::Thick, 1.0));
         }
-        if (0.35..0.7).contains(&s.h) && (0.8..1.45).contains(&s.w) {
+        if (0.35..0.7).contains(&s.h) && (0.8..1.6).contains(&s.w) {
             return Some((Kind::RestBlock, s.w / 1.16));
         }
     }
@@ -212,8 +299,8 @@ fn origin(code: u32, t: f64, b: f64) -> f64 {
         0xE260 => b - 0.285 * h,
         0xE050 => t + 0.646 * h,
         0xE062 => t + 0.29 * h,
-        0xE240 => t,
-        0xE241 => b,
+        0xE240 | 0xE242 => t,
+        0xE241 | 0xE243 => b,
         0xE4E6 => t + 0.41 * h,
         0xE4E7 => t + 0.264 * h,
         0xE4C0 => b,
@@ -439,6 +526,44 @@ mod tests {
         assert_eq!(classify(&s(1.3, 0.23)).unwrap().0, Kind::Ledger);
         assert_eq!(classify(&s(0.52, 4.0)).unwrap().0, Kind::Thick);
         assert_eq!(classify(&s(1.16, 0.5)).unwrap().0, Kind::RestBlock);
+    }
+
+    #[test]
+    fn an_outline_is_drawn_as_its_inside() {
+        use hayro_interpret::kurbo::Rect;
+        // a square of 3 points: 25 pixels a side, all inked
+        let sq = of_outline(&Rect::new(10.0, 20.0, 13.0, 23.0).to_path(0.01)).unwrap();
+        assert_eq!((sq.w, sq.h), (25, 25));
+        assert!(sq.ink.iter().all(|&i| i));
+        assert_eq!((sq.x0, sq.y0, sq.x1, sq.y1), (10.0, 20.0, 13.0, 23.0));
+        // a frame (a square with a square hole wound the other way): its middle bare
+        let mut frame = BezPath::new();
+        for (i, &(x, y)) in [(40.0, 40.0), (46.0, 40.0), (46.0, 46.0), (40.0, 46.0)]
+            .iter()
+            .enumerate()
+        {
+            if i == 0 {
+                frame.move_to((x, y))
+            } else {
+                frame.line_to((x, y))
+            }
+        }
+        frame.close_path();
+        for (i, &(x, y)) in [(42.0, 42.0), (42.0, 44.0), (44.0, 44.0), (44.0, 42.0)]
+            .iter()
+            .enumerate()
+        {
+            if i == 0 {
+                frame.move_to((x, y))
+            } else {
+                frame.line_to((x, y))
+            }
+        }
+        frame.close_path();
+        let r = of_outline(&frame).unwrap();
+        let at = |x: usize, y: usize| r.ink[y * r.w + x];
+        assert!(!at(r.w / 2, r.h / 2), "the hole");
+        assert!(at(r.w / 2, 3), "the rim");
     }
 
     #[test]
