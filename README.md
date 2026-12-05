@@ -47,8 +47,8 @@ with what was engraved (each note's start, spelled pitch and length):
 - On 17 real library PDFs with their own MusicXML (Dorico, capella, web exports) it does worse:
   two are refused and one capella score reads a bar too many, which puts its later bars out of
   line. Of the other 14, 99.6% of the bars read are right.
-- Of 655 PDFs a program wrote in a real library of about 2,800, 583 give a score (the rest are
-  scans, which it says and stops).
+- In a real library of about 2,800 PDFs, most are scans, which it says and stops. Of the 655 a
+  program wrote, 583 give a score; `docs/quality.md` lists why the other 72 do not.
 - A typical song read for review raises 0 to 2 questions.
 
 `docs/quality.md` has how this is measured, every set's figures, how each round of work moved
