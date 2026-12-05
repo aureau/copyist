@@ -378,6 +378,20 @@ pub const NUMBER_LOOSE: &str = "a tuplet's number no notes were given to";
 /// More than two voices.
 pub const VOICES_MANY: &str = "more than two voices";
 
+// Ink: what is printed in the staff's bar that nothing written uses, the page's other staves'
+// notes counted (`staff::read_staff_bar`). Not kept: a read bar with one is asked in the review
+// (`review`), not unread. On the working set (gen): 3 of its 96 wrong bars, 60 of 46,944 right.
+
+/// A stem standing where a head's own stem would (up from its right, down from its left, the
+/// head at its end), with no head on it: the head was hung from another stem.
+pub const INK_STEM_LEFT: &str = "a stem left bare by the head at its end";
+/// A stem in the staff's band that no head on the page hangs from.
+pub const INK_STEM_BARE: &str = "a stem no head hangs from";
+/// A beam across two or more of the staff's notes' stems that no note took.
+pub const INK_BEAM: &str = "a beam across the staff's stems that no note took";
+/// A flag on no stem of the page, or on a note of the staff's whose length took no flag.
+pub const INK_FLAG: &str = "a flag by no note's stem";
+
 /// The doubts of each staff's bar that are told only with the bar's other staves read: `evs`
 /// each staff's notes and rests as found, `voices` each staff's reading.
 pub fn of_bar(

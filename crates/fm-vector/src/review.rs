@@ -57,7 +57,8 @@ pub struct Question {
     pub bars: Vec<String>,
     /// The staves it settles, as the `.fmn` names them.
     pub staves: Vec<String>,
-    /// `dot`, `tuplet`, `rest-or-longer`, `cross-staff`, `chord-voices`, `part` or `other`.
+    /// `dot`, `tuplet`, `rest-or-longer`, `cross-staff`, `chord-voices`, `part`, `ink` (a read
+    /// bar whose printed stems, beams or flags its reading leaves unused) or `other`.
     pub kind: String,
     /// The question in plain words.
     pub ask: String,
@@ -279,6 +280,17 @@ fn parts_of(fmn: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a staff's bar is asked as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ask {
+    /// Unread: its readings, the reader's first among them.
+    Unread,
+    /// Read, with other readings set aside: shown when a person flags the bar.
+    Latent,
+    /// Read, but some of its printed ink (a stem, a beam, a flag) is in no note: asked.
+    Ink,
+}
+
 struct Build<'a> {
     r: &'a Reading,
     seen: &'a BTreeMap<(i64, String), Seen>,
@@ -301,8 +313,10 @@ impl Build<'_> {
         (page, spot)
     }
 
-    /// A staff's bar's question from its options (`not`: the reading as given, for a read bar).
-    fn one(&self, bar: i64, staff: &str, why: &str, latent: bool) -> Option<Question> {
+    /// A staff's bar's question from its options: for an unread bar, a read bar's other
+    /// readings (latent), or a read bar whose printed ink its reading leaves unused.
+    fn one(&self, bar: i64, staff: &str, why: &str, ask: Ask) -> Option<Question> {
+        let latent = ask != Ask::Unread;
         let s = self.seen.get(&(bar, staff.to_string()));
         let mut opts = match s {
             Some(s) => {
@@ -318,7 +332,7 @@ impl Build<'_> {
                 readings: Vec::new(),
             },
         };
-        if latent {
+        if ask == Ask::Latent {
             opts.without("as read");
         }
         let labels = s.map_or_else(Vec::new, |s| options::labels(s, &opts));
@@ -345,7 +359,7 @@ impl Build<'_> {
             };
             choices.push(Choice { label, rewrite });
         }
-        if latent && choices.is_empty() {
+        if ask == Ask::Latent && choices.is_empty() {
             return None;
         }
         let staves = vec![staff.to_string()];
@@ -354,26 +368,37 @@ impl Build<'_> {
         if !latent && choices.len() == 1 {
             choices.push(leave_as_rest(&staves, &bars));
         }
-        let draft = match (latent, s) {
-            (false, Some(s)) => draft_of(s, staff)
+        let draft = match (ask, s) {
+            (Ask::Unread | Ask::Ink, Some(s)) => draft_of(s, staff)
                 .map(|ls| vec![bar_text(fmn, bar, staff, &ls)])
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        let kind = match latent {
-            true => s.map_or("other", |s| latent_kind(&s.events)),
-            false => kind_of(why),
+        let kind = match ask {
+            Ask::Latent => s.map_or("other", |s| latent_kind(&s.events)),
+            Ask::Ink => "ink",
+            Ask::Unread => kind_of(why),
         };
         let (page, spot) = self.page_and_spot(bar, staff, opts.spot);
         Some(Question {
-            id: format!("{}{bar}-{staff}", if latent { "latent-" } else { "q" }),
+            id: format!(
+                "{}{bar}-{staff}",
+                match ask {
+                    Ask::Unread => "q",
+                    Ask::Latent => "latent-",
+                    Ask::Ink => "ink-",
+                }
+            ),
             bar: bar.to_string(),
             bars,
             staves,
             kind: kind.into(),
-            ask: match latent {
-                true => "Which reading of this bar is right?",
-                false => ask_of(kind),
+            ask: match ask {
+                Ask::Latent => "Which reading of this bar is right?",
+                Ask::Ink => {
+                    "Something printed in this bar is not in its reading. Which reading is right?"
+                }
+                Ask::Unread => ask_of(kind),
             }
             .into(),
             why: reason(why).to_string(),
@@ -571,6 +596,14 @@ fn latent_kind(events: &[Ev]) -> &'static str {
     }
 }
 
+/// The first of a read staff's bar's doubts about ink its reading leaves unused.
+fn ink_of(events: &[Ev]) -> Option<&'static str> {
+    use crate::doubt::{INK_BEAM, INK_FLAG, INK_STEM_BARE, INK_STEM_LEFT};
+    (events.iter())
+        .flat_map(|e| e.doubts.iter().copied())
+        .find(|d| [INK_STEM_LEFT, INK_STEM_BARE, INK_BEAM, INK_FLAG].contains(d))
+}
+
 /// Whether a read staff's bar had something the reader settled one way of several.
 fn had_doubts(events: &[Ev]) -> bool {
     events
@@ -650,7 +683,7 @@ fn review_of(mut reading: Reading, sizes: Vec<[f64; 2]>) -> Review {
                 }
             }
         }
-        if let Some(q) = b.one(u.bar, &u.staff, &u.why, false) {
+        if let Some(q) = b.one(u.bar, &u.staff, &u.why, Ask::Unread) {
             asked.insert((u.bar, u.staff.clone()));
             questions.push(q);
         }
@@ -661,8 +694,13 @@ fn review_of(mut reading: Reading, sizes: Vec<[f64; 2]>) -> Review {
         if unread.contains(&(*bar, staff.clone())) || s.read.is_err() || !had_doubts(&s.events) {
             continue;
         }
+        // printed ink the reading leaves unused: asked, not only offered
+        if let Some(why) = ink_of(&s.events) {
+            questions.extend(b.one(*bar, staff, why, Ask::Ink));
+            continue;
+        }
         let why = "read, with other readings set aside";
-        latent.extend(b.one(*bar, staff, why, true));
+        latent.extend(b.one(*bar, staff, why, Ask::Latent));
     }
     let mut bars: BTreeMap<i64, BarPlace> = BTreeMap::new();
     for ((bar, staff), p) in &reading.places {
@@ -1028,6 +1066,16 @@ P.2/2: c3/1 c3/1
         // none compiles: the bar has no choice to offer, and is not offered
         assert!(latent_of(true).is_empty());
     }
+
+    #[test]
+    fn a_read_bar_with_ink_unused_is_asked_by_its_ink() {
+        let mut e = Ev::new(Vec::new(), None, None);
+        assert_eq!(ink_of(std::slice::from_ref(&e)), None);
+        e.doubts.push(crate::doubt::DOT_UNCLAIMED);
+        e.doubts.push(crate::doubt::INK_FLAG);
+        assert_eq!(ink_of(&[e]), Some(crate::doubt::INK_FLAG));
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn the_reviews_types_go_both_ways_as_data() {

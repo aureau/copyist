@@ -390,6 +390,13 @@ used. For the two thirds of questions whose right reading is not offered, and th
 person finds by ear or eye (about one a song; the choices offered for a flagged bar hold the
 right one 11% of the time), the bar is entered by hand.
 
+A bar given as read is asked too (kind `ink`) when some of its printed ink is in none of its notes:
+a stem no head on the page hangs from, a beam across two of its notes' stems that no note took, a
+flag on no stem or on a note whose length took none (`doubt::INK_*`). On the working set this asks
+63 of 47,040 read staff-bars, 3 of them among its 96 wrong ones: the reader's wrong bars are mostly
+ink read the wrong way (two voices' notes on one stem), not ink left over. It is kept for glyphs
+the reader may not know, where a mark it misses leaves its ink unused.
+
 ## Speed
 
 Most PDFs read in under 150 ms natively (median about 80 ms with the review). Large books take
