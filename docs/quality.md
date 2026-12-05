@@ -350,11 +350,14 @@ Finale). How many give a score:
 | 29 Nov, evening | 451 | 99 | 352 |
 | after round 5 | 464 | 100 | 364 |
 | after round 6 | 519 | 100 | 419 |
+| 5 Dec: ink checks, pictures, outlines | 583 | | |
 
-None takes over five minutes (whole opera anthologies take two to four). Of the 128 refused, 83
-are in a music font the reader has no table for (about 50 drawing music as pictures, 25 as bare
-outlines), 28 have too many unread bars to read without a person (the review reads all of them),
-and the rest a staff without a clef, no barlines or a time signature it cannot make out.
+None takes over five minutes (whole opera anthologies take two to four). On 5 Dec, of the 655
+that are not scans, 583 give a score (520 the survey before; none that read then is refused now).
+Of the 72 refused, 13 are in a music font the reader still has no table for (one is a syllabus, not
+a score), 29 have too many unread bars to read without a person (the review reads all of them), 14
+a staff with no clef found at its start, 7 are not PDFs it can open, 6 have no barlines and 3 a time
+signature it cannot make out.
 
 The older fonts have no answer keys. The same song printed in two keys is compared instead,
 rhythm to rhythm and pitches a constant interval apart (`tools/measure/pairs.py`); with the
@@ -369,6 +372,22 @@ reader of round 6:
 
 A difference is one reading's fault or the two printings' (one song's printings differ in their
 clef changes); agreement is no proof.
+
+**Pictures (4 Dec).** Musicnotes draws its glyphs as images, and none of the 42 library PDFs that
+do gave a score; now 41 do (the last draws no pictures: it is bare outlines). Their 49 pairs,
+10,297 staves' bars compared: rhythm 0, step 0, accidental 0, octave 844, unread 28 (91.8% agree).
+Every octave difference looked at is the printings': a song's voice set at F4 in C minor and at A3
+in E minor, under the same treble clef. Reading them found a reader bug that was not theirs: a
+system's bars were read by its first staff's space, so a small staff above full-sized ones (a cue,
+a voice) read every pitch off; each staff is now read by its own where it differs by more than a
+tenth. The MuseScore sets read exactly as before.
+
+**Outlines (4 Dec).** Of the 19 library PDFs that print their music font as bare outlines, none gave
+a score; now 14 do, about 2,500 staves' bars with some 125 (5%) left unread, most as bars that do not
+add up or a key signature not made out. No song among them is printed in two keys, so they have no
+pairs; read by eye, Someone Like You's opening is right note for note. Of the 5 refused, 2 have a
+staff with no clef found (Carmina Burana, an anthology), 2 no music the reader knows, and one too many
+unread bars. They have no words: their text is outlines too.
 
 ## The review: what is left to a person
 
@@ -389,6 +408,13 @@ bar and the choices did worse (it answered 29% and was right on 62% of those), s
 used. For the two thirds of questions whose right reading is not offered, and the wrong bars a
 person finds by ear or eye (about one a song; the choices offered for a flagged bar hold the
 right one 11% of the time), the bar is entered by hand.
+
+A bar given as read is asked too (kind `ink`) when some of its printed ink is in none of its notes:
+a stem no head on the page hangs from, a beam across two of its notes' stems that no note took, a
+flag on no stem or on a note whose length took none (`doubt::INK_*`). On the working set this asks
+63 of 47,040 read staff-bars, 3 of them among its 96 wrong ones: the reader's wrong bars are mostly
+ink read the wrong way (two voices' notes on one stem), not ink left over. It is kept for glyphs
+the reader may not know, where a mark it misses leaves its ink unused.
 
 ## Speed
 

@@ -49,6 +49,7 @@ pub mod names;
 mod options;
 mod page;
 mod passing;
+mod pictures;
 mod read;
 mod repeats;
 mod review;
@@ -67,12 +68,36 @@ mod words;
 mod write;
 
 pub use audit::{audit_pdf, Audit, BarAudit, SystemAudit};
+#[doc(hidden)]
+pub use page::Picture;
+#[doc(hidden)]
+pub use pictures::{shape as picture_shape, Shape as PictureShape};
 pub use read::{Place, Reading, Refusal, Unread};
 pub use review::{
     bar_text_json, read_pdf_review, reading_json, BarPlace, BarText, Choice, NoteMark, Question,
     Review,
 };
 pub use svg::page_svg;
+
+/// A page's staff space, its staves' lines and the images it draws (`pictures_of`).
+#[doc(hidden)]
+pub type PicturePage = (f64, Vec<[f64; 5]>, Vec<Picture>);
+
+/// The images each page of a PDF draws, as their ink, with the page's staff space (its staves'
+/// median; 0 for a page with none) and its staves' lines, for the `pictures` example.
+#[doc(hidden)]
+pub fn pictures_of(bytes: &[u8]) -> Result<Vec<PicturePage>, String> {
+    Ok(page::read_pages(bytes)?
+        .into_iter()
+        .map(|p| {
+            let staves = p.staves();
+            let mut sps: Vec<f64> = staves.iter().map(|s| s.sp()).collect();
+            sps.sort_by(f64::total_cmp);
+            let sp = sps.get(sps.len() / 2).copied().unwrap_or(0.0);
+            (sp, staves.iter().map(|s| s.lines).collect(), p.pictures)
+        })
+        .collect())
+}
 
 /// Read a PDF's bytes into a score, or say why it cannot be read. A staff's bar it cannot read
 /// is left as a bar's rest and listed in [`Reading::unread`], while those are no more than an

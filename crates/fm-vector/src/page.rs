@@ -8,7 +8,7 @@ use hayro_interpret::font::{Glyph as PdfGlyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
-    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageData,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
 };
 
@@ -160,6 +160,62 @@ pub struct Page {
     /// The most common notehead size: a smaller head is a grace note. 0 when the page has no
     /// SMuFL noteheads (no music, or a music font this reader does not know).
     pub size: f64,
+    /// The images drawn on the page, as the ink they leave: a program that prints its music
+    /// font's glyphs as pictures (Musicnotes, Windows' Print to PDF) draws each glyph so.
+    pub pictures: Vec<Picture>,
+}
+
+/// An image as drawn: its box on the page and where it leaves ink.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    /// Its pixels across and down.
+    pub w: usize,
+    pub h: usize,
+    /// Row by row from the top, left to right: whether the pixel is inked.
+    pub ink: Vec<bool>,
+}
+
+impl Picture {
+    /// The image's pixels (`luma`, `w` by `h`, row 0 its first) as drawn by `t` (from the unit
+    /// square over the image to the page), when it is set upright: inked where `inked` says.
+    pub(crate) fn of(
+        t: Affine,
+        w: usize,
+        h: usize,
+        inked: impl Fn(usize) -> bool,
+    ) -> Option<Picture> {
+        let [a, b, c, d, _, _] = t.as_coeffs();
+        // (turned or skewed: not a glyph set upright)
+        if b.abs() > 1e-6 || c.abs() > 1e-6 || w == 0 || h == 0 {
+            return None;
+        }
+        let p0 = t * Point::new(0.0, 0.0);
+        let p1 = t * Point::new(w as f64, h as f64);
+        let (flip_x, flip_y) = (a < 0.0, d < 0.0);
+        let mut ink = vec![false; w * h];
+        for r in 0..h {
+            for col in 0..w {
+                let (rr, cc) = (
+                    if flip_y { h - 1 - r } else { r },
+                    if flip_x { w - 1 - col } else { col },
+                );
+                ink[rr * w + cc] = inked(r * w + col);
+            }
+        }
+        Some(Picture {
+            x0: p0.x.min(p1.x),
+            y0: p0.y.min(p1.y),
+            x1: p0.x.max(p1.x),
+            y1: p0.y.max(p1.y),
+            w,
+            h,
+            ink,
+        })
+    }
 }
 
 /// The pages of a PDF, read. An error when the file is not a PDF it can open.
@@ -194,7 +250,16 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
         .into_iter()
         .map(|(mut dev, w)| {
             dev.sort_glyphs(&fonts);
-            dev.into_page(w)
+            let outlines = std::mem::take(&mut dev.outlines);
+            let mut pg = dev.into_page(w);
+            // a music font drawn as bare outlines, on a page with none of a font: as pictures
+            if pg.size == 0.0 && pg.pictures.is_empty() {
+                pg.pictures
+                    .extend(outlines.iter().filter_map(crate::pictures::of_outline));
+            }
+            // a music font drawn as pictures, one to a glyph
+            crate::pictures::read(&mut pg);
+            pg
         })
         .collect();
     // the kerning, from all the pages' text
@@ -484,6 +549,10 @@ struct Collect {
     runs: usize,
     /// The closed straight-edged path stroked last, if nothing was drawn since (`Outlined`).
     outlined: Option<Outlined>,
+    pictures: Vec<Picture>,
+    /// The small filled curved shapes, as drawn: on a page with no music font, a program that
+    /// prints its font's glyphs as bare outlines draws each so (`pictures::of_outline`).
+    outlines: Vec<BezPath>,
 }
 
 /// A closed straight-edged path as stroked: its box, the stroke's width, and how many level,
@@ -908,6 +977,7 @@ impl Collect {
             dashed: self.dashed,
             kerned: None,
             size,
+            pictures: self.pictures,
         }
     }
 }
@@ -1059,16 +1129,47 @@ impl<'a> Device<'a> for Collect {
                     .iter()
                     .any(|e| matches!(e, PathEl::CurveTo(..) | PathEl::QuadTo(..)))
                 {
+                    let b = p.bounding_box();
+                    if b.width() < 40.0 && b.height() < 40.0 {
+                        self.outlines.push(p.clone());
+                    }
                     self.curves.push(Curve::of(&p));
                     return;
                 }
-                let lines = els
-                    .iter()
-                    .filter(|e| matches!(e, PathEl::LineTo(_)))
-                    .count();
-                if lines >= 3 {
+                // a glyph's many-sided outline, small (a sharp drawn in straight lines)
+                let b = p.bounding_box();
+                if els.len() > 8 && b.width() < 40.0 && b.height() < 40.0 {
+                    self.outlines.push(p.clone());
+                }
+                // each closed part its own shape: some programs fill several beams as one path
+                let parts: Vec<&[PathEl]> =
+                    match els.iter().skip(1).any(|e| matches!(e, PathEl::MoveTo(_))) {
+                        false => vec![els],
+                        true => {
+                            let mut parts = Vec::new();
+                            let mut from = 0;
+                            for (i, e) in els.iter().enumerate().skip(1) {
+                                if matches!(e, PathEl::MoveTo(_)) {
+                                    parts.push(&els[from..i]);
+                                    from = i;
+                                }
+                            }
+                            parts.push(&els[from..]);
+                            parts
+                        }
+                    };
+                let whole = parts.len() == 1;
+                let mut outlined = outlined;
+                for part in parts {
+                    let lines = part
+                        .iter()
+                        .filter(|e| matches!(e, PathEl::LineTo(_)))
+                        .count();
+                    if lines < 3 {
+                        continue;
+                    }
                     let mut pts = Vec::new();
-                    for el in els {
+                    for el in part {
                         match *el {
                             PathEl::MoveTo(a) if pts.is_empty() => pts.push((a.x, a.y)),
                             PathEl::LineTo(b) => pts.push((b.x, b.y)),
@@ -1078,10 +1179,14 @@ impl<'a> Device<'a> for Collect {
                     if let Some(clip) = self.clips.last() {
                         pts = clipped(pts, clip);
                         if pts.len() < 3 {
-                            return;
+                            continue;
                         }
                     }
-                    self.filled(pts, p.bounding_box(), outlined);
+                    let b = match whole {
+                        true => p.bounding_box(),
+                        false => BezPath::from_vec(part.to_vec()).bounding_box(),
+                    };
+                    self.filled(pts, b, outlined.take());
                 }
             }
             DrawMode::Invisible => {}
@@ -1166,7 +1271,40 @@ impl<'a> Device<'a> for Collect {
         }
     }
 
-    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let t = props.transform;
+        let mut got = None;
+        match image {
+            // a mask painted in the fill colour: inked where it lets the paint through
+            Image::Stencil(s) => s.with_stencil(
+                |m, _| {
+                    let (w, h) = (m.width as usize, m.height as usize);
+                    got = Picture::of(t, w, h, |i| m.data.get(i).is_some_and(|&v| v > 127));
+                },
+                None,
+            ),
+            // a picture: inked where it is dark, and not see-through
+            Image::Raster(r) => r.with_rgba(
+                |img, alpha| {
+                    let (w, h) = (img.width() as usize, img.height() as usize);
+                    let opaque = |i: usize| match &alpha {
+                        Some(a) => a.data.get(i).is_some_and(|&v| v > 127),
+                        None => true,
+                    };
+                    let dark = |i: usize| match &img {
+                        ImageData::Rgb(d) => d
+                            .data
+                            .get(3 * i..3 * i + 3)
+                            .is_some_and(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 3 * 128),
+                        ImageData::Luma(d) => d.data.get(i).is_some_and(|&v| v < 128),
+                    };
+                    got = Picture::of(t, w, h, |i| opaque(i) && dark(i));
+                },
+                None,
+            ),
+        }
+        self.pictures.extend(got);
+    }
     fn pop_clip(&mut self) {
         self.clips.pop();
     }

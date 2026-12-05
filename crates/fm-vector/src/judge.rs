@@ -32,6 +32,11 @@ pub const NAMES: [&str; N] = [
     "d_tie_ends",
     "d_tie_from_unread",
     "d_tie_partial",
+    // ink: what is printed that nothing written uses
+    "d_ink_stem_left",
+    "d_ink_stem_bare",
+    "d_ink_beam",
+    "d_ink_flag",
     // what the bar holds
     "voices",
     "notes",
@@ -89,10 +94,10 @@ pub const NAMES: [&str; N] = [
     "width",
 ];
 
-pub const N: usize = 69;
+pub const N: usize = 73;
 
 /// The doubts of `doubt.rs` in the order of the first features.
-const DOUBTS: [&str; 19] = [
+const DOUBTS: [&str; 23] = [
     doubt::DOT_EITHER,
     doubt::PAD_UNCONFIRMED,
     doubt::PAD_BESIDE,
@@ -112,6 +117,10 @@ const DOUBTS: [&str; 19] = [
     doubt::TIE_ENDS,
     doubt::TIE_FROM_UNREAD,
     doubt::TIE_PARTIAL,
+    doubt::INK_STEM_LEFT,
+    doubt::INK_STEM_BARE,
+    doubt::INK_BEAM,
+    doubt::INK_FLAG,
 ];
 
 /// A reading's rhythm in short: what each voice's notes and rests take, in order. None for a

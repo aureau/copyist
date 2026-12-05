@@ -555,6 +555,126 @@ fn mark_shared_dots(out: &mut [Ev], dots_taken: &[Vec<(u64, u64)>], sp: f64) {
 }
 
 /// The events of one staff between x = `l` and `r`, in order of place: chords and rests.
+/// The note of `out` nearest `x` (with a stem, when `stemmed`), for a doubt about ink there.
+fn nearest_note(out: &mut [Ev], x: f64, stemmed: bool) -> Option<&mut Ev> {
+    out.iter_mut()
+        .filter(|e| !e.heads.is_empty() && (!stemmed || e.stem.is_some()))
+        .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
+}
+
+/// Ink of stems: a stem no head hangs from (`hung`: the stems some head took), and of those,
+/// one standing where a head's own stem would, the head at its end, so that the head was hung
+/// from another stem.
+fn ink_stems(
+    out: &mut [Ev],
+    stems: &[VLine],
+    hung: &BTreeSet<usize>,
+    heads: &[Glyph],
+    page: &[Glyph],
+    sp: f64,
+) {
+    for (si, s) in stems.iter().enumerate() {
+        if hung.contains(&si) {
+            continue;
+        }
+        // a stem with a head at an end that is not this staff's: another staff's note
+        let others = page.iter().any(|h| {
+            smufl::head(h.code).is_some()
+                && !heads.iter().any(|o| o.x0 == h.x0 && o.y == h.y)
+                && ((s.x - h.x0).abs() < 0.25 * sp || (s.x - h.x1).abs() < 0.25 * sp)
+                && ((h.y - s.y0).abs() < 0.6 * sp || (h.y - s.y1).abs() < 0.6 * sp)
+        });
+        if others {
+            continue;
+        }
+        let at_end = heads.iter().find(|h| {
+            smufl::head(h.code).is_some_and(|d| d < Q::int(4))
+                && (((s.x - h.x1).abs() < 0.25 * sp && (h.y - s.y1).abs() < 0.6 * sp)
+                    || ((s.x - h.x0).abs() < 0.25 * sp && (h.y - s.y0).abs() < 0.6 * sp))
+        });
+        let (doubt, x) = match at_end {
+            Some(h) => (crate::doubt::INK_STEM_LEFT, h.x0),
+            None => (crate::doubt::INK_STEM_BARE, s.x),
+        };
+        let holder = at_end.and_then(|h| {
+            out.iter()
+                .position(|e| e.heads.iter().any(|o| o.x0 == h.x0 && o.y == h.y))
+        });
+        let e = match holder {
+            Some(k) => Some(&mut out[k]),
+            None => nearest_note(&mut *out, x, false),
+        };
+        if let Some(e) = e {
+            e.doubts.push(doubt);
+        }
+    }
+}
+
+/// Ink of beams and flags: a beam across two or more of the staff's notes' stems (in its band)
+/// that no note took, and a flag on no stem of the page or on a note whose length took none.
+fn ink_beams_flags(
+    out: &mut [Ev],
+    inside: &[Glyph],
+    beams: &[(usize, &Vec<(f64, f64)>)],
+    page_stems: &[VLine],
+    slashes_on: &dyn Fn(&VLine) -> Vec<usize>,
+    (top, bottom): (f64, f64),
+    sp: f64,
+) {
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    for e in out.iter() {
+        used.extend(e.beam_polys.iter().copied());
+        if let Some(s) = &e.stem {
+            used.extend(slashes_on(s));
+        }
+    }
+    for (i, p) in beams {
+        if used.contains(i) {
+            continue;
+        }
+        let ys = p.iter().map(|q| q.1);
+        let (y0, y1) = ys.fold((f64::MAX, f64::MIN), |a, y| (a.0.min(y), a.1.max(y)));
+        if y1 < top - 6.0 * sp || y0 > bottom + 6.0 * sp {
+            continue;
+        }
+        // only the stems of this staff's notes: a beam across another staff's is that staff's
+        let noted: Vec<VLine> = out.iter().filter_map(|e| e.stem).collect();
+        let met: Vec<&VLine> = noted
+            .iter()
+            .filter(|s| {
+                poly_y_at(p, s.x).is_some_and(|y| s.y0 - 0.6 * sp <= y && y <= s.y1 + 0.6 * sp)
+            })
+            .collect();
+        if met.len() >= 2 {
+            let x = met[0].x;
+            if let Some(e) = nearest_note(&mut *out, x, true) {
+                e.doubts.push(crate::doubt::INK_BEAM);
+            }
+        }
+    }
+    for g in inside.iter().filter(|g| smufl::flag(g.code).is_some()) {
+        // the stems on the page with a tip at the flag
+        let at = |v: &VLine| {
+            (g.x0 - v.x).abs() < 0.5 * sp
+                && ((g.y - v.y0).abs() < 1.0 * sp || (g.y - v.y1).abs() < 1.0 * sp)
+        };
+        let on: Vec<&VLine> = page_stems.iter().filter(|v| at(v)).collect();
+        // unused: on no stem at all, or on one of this staff's notes that took no flag
+        let unused = on.is_empty()
+            || out.iter().any(|e| {
+                e.grace.is_none()
+                    && e.dur >= Q::ONE
+                    && e.stem
+                        .is_some_and(|s| on.iter().any(|v| v.x == s.x && v.y0 == s.y0))
+            });
+        if unused {
+            if let Some(e) = nearest_note(&mut *out, g.x0, true) {
+                e.doubts.push(crate::doubt::INK_FLAG);
+            }
+        }
+    }
+}
+
 pub fn read_staff_bar(
     pg: &Page,
     glyphs: &[Glyph],
@@ -641,6 +761,7 @@ pub fn read_staff_bar(
             _ => loose.push(*h),
         }
     }
+    let hung: BTreeSet<usize> = chords.keys().copied().collect();
     let mut out: Vec<Ev> = Vec::new();
     for (si, hs) in chords {
         let s = stems[si];
@@ -699,6 +820,7 @@ pub fn read_staff_bar(
             out.push(e);
         }
     }
+    ink_stems(&mut out, &stems, &hung, &heads, &pg.glyphs, sp);
     // grace notes: smaller heads, slashed when a stroke crosses the stem
     for c in out.iter_mut() {
         // a music font is set four staff spaces to the em: a head well under that is a grace
@@ -843,6 +965,15 @@ pub fn read_staff_bar(
         }
         c.dur = base;
     }
+    ink_beams_flags(
+        &mut out,
+        &inside,
+        &beams,
+        &pg.vlines,
+        &slashes_on,
+        (top, bottom),
+        sp,
+    );
     // rests
     for g in &inside {
         if let Some(d) = smufl::rest(g.code) {
@@ -4176,6 +4307,71 @@ mod tests {
         VLine { x, y0, y1, w: 0.1 }
     }
 
+    /// A quarter stemmed up at x 5, with `more` ink beside it, read as one staff's bar.
+    fn read_with(more: Vec<Glyph>, more_stems: Vec<VLine>) -> Vec<Ev> {
+        let mut glyphs = vec![head(0xE0A4, 5.0, 22.0)];
+        glyphs.extend(more);
+        let mut vlines = vec![stem(6.2, 18.5, 22.0)];
+        vlines.extend(more_stems);
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: glyphs.clone(),
+            vlines,
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap()
+    }
+
+    fn ink(evs: &[Ev]) -> Vec<&'static str> {
+        (evs.iter())
+            .flat_map(|e| e.doubts.iter().copied())
+            .filter(|d| {
+                d.starts_with("a ")
+                    && (d.contains("stem") || d.contains("flag") || d.contains("beam"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ink_a_note_uses_is_no_doubt() {
+        assert!(ink(&read_with(Vec::new(), Vec::new())).is_empty());
+        // a flag at its stem's tip is the note's: an eighth
+        let evs = read_with(vec![head(0xE240, 6.2, 18.5)], Vec::new());
+        assert_eq!(evs[0].dur, Q::new(1, 2));
+        assert!(ink(&evs).is_empty(), "{:?}", ink(&evs));
+    }
+
+    #[test]
+    fn a_stem_no_head_hangs_from_is_a_doubt_on_the_bar() {
+        let evs = read_with(Vec::new(), vec![stem(15.0, 18.0, 21.5)]);
+        assert_eq!(ink(&evs), vec![crate::doubt::INK_STEM_BARE]);
+    }
+
+    #[test]
+    fn a_stem_with_another_staffs_head_at_its_end_is_not_this_staffs() {
+        // the head is on the page, not among this staff's glyphs
+        let glyphs = vec![head(0xE0A4, 5.0, 22.0)];
+        let pg = Page {
+            width: 600.0,
+            size: 4.0,
+            glyphs: vec![glyphs[0], head(0xE0A4, 13.8, 26.0)],
+            vlines: vec![stem(6.2, 18.5, 22.0), stem(15.0, 22.5, 26.0)],
+            ..Page::default()
+        };
+        let clefs = [(f64::MIN, "treble")];
+        let evs = read_staff_bar(&pg, &glyphs, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
+        assert!(ink(&evs).is_empty(), "{:?}", ink(&evs));
+    }
+
+    #[test]
+    fn a_flag_on_no_stem_is_a_doubt_on_the_bar() {
+        let evs = read_with(vec![head(0xE240, 15.0, 19.0)], Vec::new());
+        assert_eq!(evs[0].dur, Q::ONE);
+        assert_eq!(ink(&evs), vec![crate::doubt::INK_FLAG]);
+    }
+
     #[test]
     fn a_whole_note_touching_another_at_its_place_is_a_unison() {
         // two whole heads at one place, the second set against the first's right: two voices
@@ -4447,9 +4643,10 @@ mod tests {
             ..mixed.clone()
         };
         let ev = read_staff_bar(&one, &unlike, &staff_at_20(), 0.0, 30.0, 1.0, &clefs).unwrap();
-        assert!(ev
-            .iter()
-            .all(|e| e.tremolo.is_none() && e.doubts.is_empty()));
+        assert!(ev.iter().all(|e| e.tremolo.is_none()));
+        // (no tremolo's doubt: but a stroke across two stems that nothing takes is ink unused)
+        let doubts: Vec<&str> = ev.iter().flat_map(|e| e.doubts.iter().copied()).collect();
+        assert_eq!(doubts, vec![crate::doubt::INK_BEAM]);
         // a stroke touching a third stem (another staff's beam) is none either
         let crossed = Page {
             vlines: vec![
