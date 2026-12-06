@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Copyist Piano Reader",
   "mainBinaryName": "piano-reader",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "music.fermata.piano-reader",
   "build": {
     "beforeDevCommand": "npm run dev",

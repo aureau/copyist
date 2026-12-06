@@ -2,7 +2,7 @@
 
 Practice piano from the original sheet-music PDF. Click a printed note to see which keys are held, or play through the score at your own tempo with the page and keyboard in sync.
 
-**[Download for Windows x64](https://github.com/aureau/copyist/releases/download/piano-reader-v0.1.0/piano-reader.exe)** · [Release notes](https://github.com/aureau/copyist/releases/tag/piano-reader-v0.1.0)
+**[Download for Windows x64](https://github.com/aureau/copyist/releases/latest/download/piano-reader.exe)** · [Release notes](https://github.com/aureau/copyist/releases/latest)
 
 ![A score playing at 60 BPM with B4 highlighted and G2 still held on the piano keyboard](apps/piano-reader/docs/playback.png)
 
