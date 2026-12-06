@@ -41,10 +41,23 @@ export class VoiceSchedule {
   }
 }
 
-export class LocalSynth {
+const ROOT_NAMES = ["A", "C", "Ds", "Fs"] as const;
+const ROOT_COUNT = 30;
+const LOW_ROOT = 21;
+
+export function grandSample(midi: number) {
+  const index = Math.max(0, Math.min(ROOT_COUNT - 1, Math.round((midi - LOW_ROOT) / 3)));
+  const root = LOW_ROOT + index * 3;
+  const octave = Math.floor(root / 12) - 1;
+  return { root, file: ROOT_NAMES[index % 4] + octave + ".mp3", rate: 2 ** ((midi - root) / 12) };
+}
+
+export class SampledPiano {
   private readonly context = new AudioContext({ latencyHint: "interactive" });
   private readonly output = this.context.createDynamicsCompressor();
-  private readonly voices = new Set<OscillatorNode>();
+  private readonly voices = new Set<AudioBufferSourceNode>();
+  private buffers = new Map<number, AudioBuffer>();
+  private loading?: Promise<void>;
 
   constructor() {
     this.output.connect(this.context.destination);
@@ -52,35 +65,58 @@ export class LocalSynth {
 
   get now() { return this.context.currentTime; }
 
-  resume() { return this.context.resume(); }
+  async prepare() {
+    const resume = this.context.resume();
+    if (!this.loading) {
+      const directory = new URL("./instruments/grand/", window.location.href);
+      this.loading = Promise.all(Array.from({ length: ROOT_COUNT }, async (_, index) => {
+        const { root, file } = grandSample(LOW_ROOT + index * 3);
+        const response = await fetch(new URL(file, directory));
+        if (!response.ok) throw new Error("Piano sample could not load: " + file);
+        const buffer = await this.context.decodeAudioData(await response.arrayBuffer());
+        return [root, buffer] as const;
+      })).then((samples) => {
+        this.buffers = new Map(samples);
+      }).catch((error: unknown) => {
+        this.loading = undefined;
+        throw error;
+      });
+    }
+    await Promise.all([resume, this.loading]);
+  }
 
   schedule = ({ voice, start, end, resumed }: ScheduledTone) => {
     start = Math.max(start, this.now);
     if (end <= start) return;
-    const oscillator = this.context.createOscillator();
+    const { root, rate } = grandSample(voice.midi);
+    const buffer = this.buffers.get(root);
+    if (!buffer) return;
+
+    const source = this.context.createBufferSource();
     const gain = this.context.createGain();
-    const amplitude = resumed ? 0.045 : 0.075;
-    const fade = Math.min(0.012, (end - start) / 3);
-    oscillator.type = "triangle";
-    oscillator.frequency.value = 440 * 2 ** ((voice.midi - 69) / 12);
+    const amplitude = resumed ? 0.36 : 0.56;
+    const attack = Math.min(resumed ? 0.018 : 0.003, (end - start) / 3);
+    const release = 0.12;
+    source.buffer = buffer;
+    source.playbackRate.value = rate;
     gain.gain.setValueAtTime(0, start);
-    gain.gain.linearRampToValueAtTime(amplitude, start + fade);
-    gain.gain.linearRampToValueAtTime(amplitude * 0.75, end - fade);
-    gain.gain.linearRampToValueAtTime(0, end);
-    oscillator.connect(gain).connect(this.output);
-    this.voices.add(oscillator);
-    oscillator.onended = () => {
-      this.voices.delete(oscillator);
-      oscillator.disconnect();
+    gain.gain.linearRampToValueAtTime(amplitude, start + attack);
+    gain.gain.setValueAtTime(amplitude, end);
+    gain.gain.exponentialRampToValueAtTime(0.001, end + release);
+    source.connect(gain).connect(this.output);
+    this.voices.add(source);
+    source.onended = () => {
+      this.voices.delete(source);
+      source.disconnect();
       gain.disconnect();
     };
-    oscillator.start(start);
-    oscillator.stop(end);
+    source.start(start);
+    source.stop(end + release);
   };
 
   silence() {
     const now = this.now;
-    for (const oscillator of this.voices) oscillator.stop(now);
+    for (const source of this.voices) source.stop(now);
     this.voices.clear();
   }
 

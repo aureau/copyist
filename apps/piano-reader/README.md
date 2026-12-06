@@ -4,7 +4,7 @@ Open a sheet music PDF, select a printed notehead, and inspect the keys held at 
 
 - Set **♩ BPM** and press **Play**. The current measure, printed noteheads, and held keys follow playback together. Space toggles playback when focus is outside a control.
 - Click a notehead to cue playback from that position. Use the position slider to seek while playing or paused, and **Stop** to return to the beginning.
-- Turn on **Sound** for a local keyboard tone. Playback follows written order at the manual quarter-note tempo.
+- Turn on **Sound** for a sampled Yamaha C5 grand piano. [Sample credits](public/instruments/grand/ATTRIBUTION.md) Playback follows written order at the manual quarter-note tempo.
 - Left and Right step through attacks and measure starts. Escape clears the selected notehead.
 
 ## Run on Windows

@@ -189,10 +189,11 @@ export default function App() {
   }, [model, partId, player]);
 
   const togglePlayback = useCallback(() => {
-    if (!player.read().end) return;
-    if (player.read().mode === "playing") {
+    const playback = player.read();
+    if (!playback.end) return;
+    if (playback.mode === "playing") {
       player.pause();
-    } else {
+    } else if (!playback.soundLoading) {
       setReleased(false);
       setInspection(undefined);
       setNotice("");

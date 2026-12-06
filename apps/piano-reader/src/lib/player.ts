@@ -1,4 +1,4 @@
-import { LocalSynth, VoiceSchedule } from "./playback-audio";
+import { SampledPiano, VoiceSchedule } from "./playback-audio";
 import { after, type PlaybackFrame, type PlaybackPlan } from "./playback-plan";
 import { DEFAULT_BPM, TransportClock, type PlaybackMode } from "./transport-clock";
 
@@ -9,6 +9,7 @@ export type PlaybackSnapshot = {
   end: number;
   frame?: PlaybackFrame;
   sound: boolean;
+  soundLoading: boolean;
   soundError: string;
 };
 
@@ -19,14 +20,15 @@ export class Player {
   private plan?: PlaybackPlan;
   private visibilityFrame = 0;
   private audioTimer?: ReturnType<typeof setInterval>;
-  private synth?: LocalSynth;
+  private piano?: SampledPiano;
   private sound = false;
+  private soundLoading = false;
   private usingAudio = false;
   private soundError = "";
   private soundRequest = 0;
   private generation = 0;
   private shownAt = -Infinity;
-  private snapshot: PlaybackSnapshot = { mode: "stopped", q: 0, bpm: DEFAULT_BPM, end: 0, sound: false, soundError: "" };
+  private snapshot: PlaybackSnapshot = { mode: "stopped", q: 0, bpm: DEFAULT_BPM, end: 0, sound: false, soundLoading: false, soundError: "" };
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -44,6 +46,7 @@ export class Player {
   }
 
   play() {
+    if (this.soundLoading) return;
     this.clock.play(this.now());
     this.restart();
   }
@@ -74,6 +77,7 @@ export class Player {
   setSound(enabled: boolean) {
     if (this.sound === enabled) return;
     this.sound = enabled;
+    this.soundLoading = enabled;
     this.soundError = "";
     const request = ++this.soundRequest;
     if (enabled) {
@@ -90,28 +94,30 @@ export class Player {
   dispose() {
     this.soundRequest++;
     this.load();
-    this.synth?.close();
-    this.synth = undefined;
+    this.piano?.close();
+    this.piano = undefined;
     this.usingAudio = false;
   }
 
   private now() {
-    return this.usingAudio && this.synth ? this.synth.now : performance.now() / 1000;
+    return this.usingAudio && this.piano ? this.piano.now : performance.now() / 1000;
   }
 
   private async startAudio(request: number) {
     try {
-      const synth = this.synth ??= new LocalSynth();
-      await synth.resume();
+      const piano = this.piano ??= new SampledPiano();
+      await piano.prepare();
       if (request !== this.soundRequest) return;
       const before = this.now();
+      this.soundLoading = false;
       this.usingAudio = true;
-      this.clock.rebase(before, synth.now);
+      this.clock.rebase(before, piano.now);
       this.restart();
     } catch {
       if (request !== this.soundRequest) return;
       this.sound = false;
-      this.soundError = "Sound is unavailable. Playback can continue silently.";
+      this.soundLoading = false;
+      this.soundError = "The grand piano could not load. Playback can continue silently.";
       this.publish(true);
     }
   }
@@ -122,7 +128,7 @@ export class Player {
     clearInterval(this.audioTimer);
     this.visibilityFrame = 0;
     this.audioTimer = undefined;
-    this.synth?.silence();
+    this.piano?.silence();
     this.publish(true);
     if (this.clock.mode !== "playing" || !this.plan) return;
 
@@ -137,13 +143,13 @@ export class Player {
       this.visibilityFrame = requestAnimationFrame(render);
     };
     this.visibilityFrame = requestAnimationFrame(render);
-    if (this.usingAudio && this.synth) {
-      const synth = this.synth;
+    if (this.usingAudio && this.piano) {
+      const piano = this.piano;
       const plan = this.plan;
       const fill = () => {
         if (generation !== this.generation) return;
-        const now = synth.now;
-        this.scheduler.tick(generation, plan, this.clock.position(now), now, this.clock.bpm, synth.schedule);
+        const now = piano.now;
+        this.scheduler.tick(generation, plan, this.clock.position(now), now, this.clock.bpm, piano.schedule);
       };
       fill();
       this.audioTimer = setInterval(fill, 25);
@@ -158,7 +164,7 @@ export class Player {
     const frame = mode === "stopped" || !frames ? undefined : frames[after(frames, q, (row) => row.q) - 1];
     if (!force && frame === this.snapshot.frame && now - this.shownAt < 1 / 15) return;
     this.shownAt = now;
-    this.snapshot = { mode, q, bpm: this.clock.bpm, end: this.clock.end, frame, sound: this.sound, soundError: this.soundError };
+    this.snapshot = { mode, q, bpm: this.clock.bpm, end: this.clock.end, frame, sound: this.sound, soundLoading: this.soundLoading, soundError: this.soundError };
     for (const listener of this.listeners) listener();
   }
 }

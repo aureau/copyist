@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { readdirSync } from "node:fs";
 import type { Q, ScoreDocument, ScoreNote, WrittenSoundSpan } from "../types";
-import { VoiceSchedule, type ScheduledTone } from "./playback-audio";
+import { grandSample, VoiceSchedule, type ScheduledTone } from "./playback-audio";
 import { buildPlayback, playbackStep, quarterNumber } from "./playback-plan";
 import { heldAt, practiceModel } from "./practice";
 import { decode } from "./time";
@@ -128,4 +129,31 @@ test("a late audio wakeup skips expired notes and plays only remaining duration"
   scheduler.tick(1, plan, 3.5, 1.75, 120, schedule);
   assert.deepEqual(events.map((tone) => [tone.voice.id, tone.start, tone.end]),
     [["bass", 0, 2], ["head", 1.75, 2.5]]);
+});
+
+test("all 88 keys resolve to bundled grand-piano recordings at their written pitch", () => {
+  const files = new Set(readdirSync(new URL("../../public/instruments/grand/", import.meta.url))
+    .filter((filename) => filename.endsWith(".mp3")));
+  const used = new Set<string>();
+  for (let midi = 21; midi <= 108; midi++) {
+    const sample = grandSample(midi);
+    assert(files.has(sample.file), sample.file);
+    assert(Math.abs(midi - sample.root) <= 1);
+    assert(Math.abs(sample.root + 12 * Math.log2(sample.rate) - midi) < epsilon);
+    used.add(sample.file);
+  }
+  assert.equal(used.size, 30);
+  assert.deepEqual(used, files);
+  assert.deepEqual(grandSample(21), { root: 21, file: "A0.mp3", rate: 1 });
+  assert.deepEqual(grandSample(60), { root: 60, file: "C4.mp3", rate: 1 });
+  assert.deepEqual(grandSample(108), { root: 108, file: "C8.mp3", rate: 1 });
+});
+
+test("pitches beyond the piano keyboard retain their MIDI pitch for playback", () => {
+  const low = grandSample(16);
+  const high = grandSample(113);
+  assert.equal(low.file, "A0.mp3");
+  assert.equal(high.file, "C8.mp3");
+  assert(Math.abs(low.root + 12 * Math.log2(low.rate) - 16) < epsilon);
+  assert(Math.abs(high.root + 12 * Math.log2(high.rate) - 113) < epsilon);
 });

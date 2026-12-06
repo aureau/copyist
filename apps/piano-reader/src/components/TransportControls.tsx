@@ -13,7 +13,7 @@ type Props = {
 };
 
 export function TransportControls({ snapshot, measure, onPlay, onStop, onSeek, onTempo, onSound }: Props) {
-  const { mode, q, end, sound, soundError, bpm } = snapshot;
+  const { mode, q, end, sound, soundLoading, soundError, bpm } = snapshot;
   const [tempoInput, setTempoInput] = useState(String(bpm));
   const playing = mode === "playing";
   const enabled = end > 0;
@@ -26,7 +26,7 @@ export function TransportControls({ snapshot, measure, onPlay, onStop, onSeek, o
   }
 
   return <div className="transport" role="group" aria-label="Playback" data-mode={mode}>
-    <button type="button" className="transport-play" disabled={!enabled} onClick={onPlay}>
+    <button type="button" className="transport-play" disabled={!enabled || (soundLoading && !playing)} onClick={onPlay}>
       <span aria-hidden="true">{playing ? "Ⅱ" : "▶"}</span> {playing ? "Pause" : "Play"}
     </button>
     <button type="button" className="transport-stop" disabled={!enabled || (mode === "stopped" && q === 0)} onClick={onStop}>
@@ -42,9 +42,10 @@ export function TransportControls({ snapshot, measure, onPlay, onStop, onSeek, o
         onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
       <span aria-hidden="true">BPM</span>
     </label>
-    <label className="transport-sound">
+    <label className="transport-sound" title="Grand piano sound">
       <input type="checkbox" checked={sound} onChange={(event) => onSound(event.target.checked)} /> Sound
     </label>
+    {soundLoading && <span role="status">Loading grand piano...</span>}
     {soundError && <span className="transport-error caution" role="status">{soundError}</span>}
   </div>;
 }
