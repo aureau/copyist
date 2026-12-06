@@ -10,7 +10,8 @@ Practice piano from the original sheet-music PDF. Click a printed note to see wh
 
 1. Run `piano-reader.exe` and select **Open PDF**. For a first try, download the [sample score](https://raw.githubusercontent.com/aureau/copyist/6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0/crates/fm-vector/tests/fixtures/small.pdf).
 2. Click a note to inspect it on the 88-key keyboard. Use **←** and **→** to step through the score, with held notes and ties carried through.
-3. Set **BPM**, then press **Play**. Turn on **Sound** to hear the sampled Yamaha C5 grand piano. Use the slider to seek and **Stop** to return to the beginning.
+3. Turn on **Crutches** to see small note names beside the notation. Turn off **Keyboard** when you want more room to read. [Score-only example](apps/piano-reader/docs/crutches-score.png)
+4. Set **BPM**, then press **Play**. Turn on **Sound** to hear the sampled Yamaha C5 grand piano. Use the slider to seek and **Stop** to return to the beginning.
 
 The Windows app runs offline. Digitally engraved PDFs work best. Scanned pages can be viewed, and unread passages in engraved scores are marked. Playback follows written order.
 

@@ -66,6 +66,13 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
 .tool-items button:disabled { color: #a09aa9; }
 .tool-items .zoom-value, .page-label { font-size: 12px; font-weight: 650; padding: 1px 5px; min-width: 42px; text-align: center; }
 .page-label span { font-weight: 450; }
+.viewer-options { gap: 6px; }
+.viewer-options button {
+  border: 1px solid var(--line); padding: 4px 9px; font-size: 12px; font-weight: 600;
+}
+.viewer-options button[aria-pressed="true"] {
+  background: #eee6fa; border-color: #d4c2ed; color: #532f89;
+}
 .workbench { flex: 1 1 auto; min-height: 0; position: relative; }
 .score-scroll { overflow: auto; width: 100%; height: 100%; position: relative; overscroll-behavior: contain; }
 .paper-column {
@@ -76,6 +83,16 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
 .canvas-host, .note-overlay { position: absolute; inset: 0; }
 .canvas-host canvas { display: block; }
 .note-overlay { isolation: isolate; }
+.crutches-layer {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  font-family: "Segoe UI", "Segoe UI Symbol", sans-serif;
+}
+.crutch-label, .crutch-leader { position: absolute; }
+.crutch-label {
+  display: grid; place-items: center; color: #57378b; font-weight: 700; line-height: 1;
+  white-space: nowrap; text-shadow: 0 0 1px #fff, -1px 0 #fff, 1px 0 #fff, 0 -1px #fff, 0 1px #fff;
+}
+.crutch-leader { height: 1px; background: #7651ad80; transform-origin: left center; }
 .note-target {
   position: absolute; translate: -50% -50%; width: 31px; height: 31px; padding: 0;
   border: 0; background: transparent; border-radius: 50%;

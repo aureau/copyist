@@ -53,6 +53,8 @@ export default function App() {
   const [inspection, setInspection] = useState<Inspection>();
   const [notice, setNotice] = useState("");
   const [zoom, setZoom] = useState(1);
+  const [crutches, setCrutches] = useState(false);
+  const [showKeyboard, setShowKeyboard] = useState(true);
   const [page, setPage] = useState(0);
   const [target, setTarget] = useState<ScrollTarget | null>(null);
   const [layouts, setLayouts] = useState(new Map<number, boolean>());
@@ -341,6 +343,12 @@ export default function App() {
           <button type="button" aria-label="Next page" onClick={() => changePage(page + 1)}
             disabled={page >= loaded.pdf.numPages - 1}>›</button>
         </div>
+        <div className="tool-items viewer-options" aria-label="Score view">
+          <button type="button" aria-pressed={crutches} title="Show written note names"
+            onClick={() => setCrutches(!crutches)}>Crutches</button>
+          <button type="button" aria-pressed={showKeyboard} title="Show the piano keyboard"
+            onClick={() => setShowKeyboard(!showKeyboard)}>Keyboard</button>
+        </div>
         <div className="tool-items" aria-label="Zoom">
           <button type="button" aria-label="Zoom out" onClick={() => changeZoom(-0.15)} disabled={zoom <= 0.6}>−</button>
           <button type="button" className="zoom-value" title="Reset zoom" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
@@ -352,7 +360,7 @@ export default function App() {
           <button type="button" onClick={() => setError("")} aria-label="Dismiss import error">×</button></div>}
         {loaded
           ? <ScoreViewer key={loaded.handle} pdf={loaded.pdf} pageInfos={loaded.document.pages}
-              model={loaded.model} issues={issues} zoom={zoom} target={target} partId={partId}
+              model={loaded.model} issues={issues} zoom={zoom} crutches={crutches} target={target} partId={partId}
               selectedMarkId={inspection?.markId} activeNoteIds={activeNoteIds}
               playbackFrame={playbackFocus}
               onSelect={onSelect} onPage={setPage} onLayout={onLayout} />
@@ -407,13 +415,13 @@ export default function App() {
         {loaded && <TransportControls snapshot={playback} measure={measure?.label}
           onPlay={togglePlayback} onStop={stopPlayback} onSeek={seekPlayback}
           onTempo={(bpm) => player.tempo(bpm)} onSound={(sound) => player.setSound(sound)} />}
-        <Piano keys={keys} selected={selected} part={part?.part} />
+        {showKeyboard && <Piano keys={keys} selected={selected} part={part?.part} />}
         <div className="piano-caption">
           <div>
-            {part?.part.staffIds.length === 2
+            {showKeyboard && (part?.part.staffIds.length === 2
               ? <><span><i className="upper-swatch" /> Upper staff</span><span><i className="lower-swatch" /> Lower staff</span></>
-              : <span><i className="upper-swatch" /> Held key</span>}
-            <span><i className="selected-swatch" /> Selected note</span>
+              : <span><i className="upper-swatch" /> Held key</span>)}
+            {showKeyboard && <span><i className="selected-swatch" /> Selected note</span>}
           </div>
           {outside.length > 0
             ? <strong className="caution">Outside piano range · {outside.map((m) => midiName(m) + " (MIDI " + m + ")").join(", ")}</strong>

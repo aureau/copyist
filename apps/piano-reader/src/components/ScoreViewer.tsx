@@ -4,6 +4,7 @@ import type { Id, ImportIssue, PageInfo, PageRegion, SourceMark } from "../types
 import { nearest, overlaySupported, pagePoint } from "../lib/pdfCoordinates";
 import type { PlaybackFrame } from "../lib/playback-plan";
 import { selectMark, type PracticeModel } from "../lib/practice";
+import { NoteCrutches } from "./NoteCrutches";
 
 export type ScrollTarget = { page: number; yPt?: number };
 type ViewerProps = {
@@ -12,6 +13,7 @@ type ViewerProps = {
   model: PracticeModel;
   issues: Map<Id, ImportIssue>;
   zoom: number;
+  crutches: boolean;
   target: ScrollTarget | null;
   partId: Id;
   selectedMarkId: Id | undefined;
@@ -177,6 +179,8 @@ function RenderedPage(props: RenderProps) {
       {supported
         ? <Overlay {...props} scale={scale} />
         : <p className="layout-warning">Note selection is unavailable on this page layout.</p>}
+      {supported && props.crutches && <NoteCrutches model={props.model} partId={props.partId} pageIndex={index}
+        width={displayWidth} height={info.heightPt * scale} scale={scale} />}
     </>
   );
 }
