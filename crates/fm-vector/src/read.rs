@@ -795,6 +795,29 @@ fn read_pass(
     for u in &unread {
         notices.push(format!("not read, left as a rest: {}", u.why));
     }
+    if !carry.marks.is_empty() {
+        let (tagged, _) = fm_score::fmn::parse(&done)
+            .map_err(|e| refuse(format!("the score's PDF provenance does not parse: {e}")))?;
+        let mut by_token: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (event, tag) in tagged.text.pdf_sources {
+            by_token.entry(tag).or_default().push(event);
+        }
+        for mark in &mut carry.marks {
+            let pending = std::mem::take(&mut mark.sources);
+            for (tag, pitch) in pending {
+                if let Some(events) = by_token.get(&tag) {
+                    mark.source_ambiguous |= events.len() > 1;
+                    for &id in events {
+                        if matches!(&tagged.notes[id].kind, fm_score::model::Kind::Pitches(p) if pitch < p.len())
+                        {
+                            mark.sources.push((id, pitch));
+                        }
+                    }
+                }
+            }
+        }
+        done = strip_pdf_sources(&done, &all_names);
+    }
     let compiled = fm_transcribe::compile(&done)
         .map_err(|e| refuse(format!("the score as read does not compile: {e:#}")))?;
     Ok(Reading {
@@ -812,6 +835,45 @@ fn read_pass(
         bar_systems: std::mem::take(&mut carry.bar_systems),
         marks: std::mem::take(&mut carry.marks),
     })
+}
+
+// Source tags are written only on generated staff lines, outside quoted directions.
+fn strip_pdf_sources(text: &str, staves: &[String]) -> String {
+    const TAG: &str = "-pdfsrc:";
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let staff_line = line.split_once(':').is_some_and(|(name, _)| {
+            let staff = name.split('/').next().unwrap_or(name);
+            staves.iter().any(|s| s == staff)
+        });
+        if !staff_line || !line.contains(TAG) {
+            out.push_str(line);
+            continue;
+        }
+        let mut chars = line.char_indices().peekable();
+        let mut quoted = false;
+        let mut escaped = false;
+        while let Some((at, ch)) = chars.next() {
+            if !quoted && line[at..].starts_with(TAG) {
+                let end = at
+                    + TAG.len()
+                    + line[at + TAG.len()..]
+                        .bytes()
+                        .take_while(u8::is_ascii_digit)
+                        .count();
+                while chars.peek().is_some_and(|&(i, _)| i < end) {
+                    chars.next();
+                }
+                continue;
+            }
+            if ch == '"' && !escaped {
+                quoted = !quoted;
+            }
+            escaped = quoted && ch == '\\' && !escaped;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Each staff's key through a system (`key::keys`), from what the system before left.
@@ -3587,6 +3649,7 @@ fn read_system(
                     "bar {number}, {name}: read as bar {twin}, where the same notes stand the same way"
                 ));
             }
+            let mut source_tags = BTreeMap::new();
             if options_on {
                 let seen = crate::options::Seen {
                     events: per_bar[b][i].clone(),
@@ -3619,8 +3682,16 @@ fn read_system(
                 carry.seen.insert((number, name.clone()), seen);
                 if crate::review::on() {
                     let fifths = keys.at[i][b].unwrap_or(fifths);
-                    let marks = crate::review::marks_of(&vs, number, name, carry.page, fifths);
+                    let (marks, tags) = crate::review::marks_of(
+                        &vs,
+                        number,
+                        name,
+                        carry.page,
+                        fifths,
+                        carry.marks.len(),
+                    );
                     carry.marks.extend(marks);
+                    source_tags = tags;
                 }
             }
             let mut lines = Vec::new();
@@ -3635,7 +3706,7 @@ fn read_system(
                     fifths,
                     say: voice == vi,
                 });
-                let (line, tied_on, held_on) = crate::write::write_voice_held(
+                let (line, tied_on, held_on) = crate::write::write_voice_sourced(
                     v,
                     keys.at[i][b].unwrap_or(fifths),
                     printed,
@@ -3644,6 +3715,7 @@ fn read_system(
                     &held_in,
                     beat,
                     change,
+                    |ei| source_tags.get(&(vi, ei)).copied(),
                 )?;
                 held_over.entry(name.clone()).or_default().extend(held_on);
                 lines.push(format!(

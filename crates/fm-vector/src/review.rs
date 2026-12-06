@@ -115,6 +115,16 @@ pub struct NoteMark {
     pub pitch: String,
     /// As written in the `.fmn` (`4.`), or `grace`.
     pub length: String,
+    /// Parsed event and pitch slots in the final reading's FMN. Empty when the event
+    /// was abandoned by the reader. Multiple slots can mean an unresolved chord unison.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub sources: Vec<(usize, usize)>,
+    /// A chord's printed glyph could represent more than one slot of the same pitch.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_ambiguous: bool,
 }
 
 /// The notes of a staff's bar as read, where they stand (`read.rs`, during a review).
@@ -124,15 +134,24 @@ pub(crate) fn marks_of(
     staff: &str,
     page: usize,
     fifths: i32,
-) -> Vec<NoteMark> {
-    let mut evs: Vec<&Ev> = (vs.iter().flatten())
-        .filter(|e| e.rest == Rest::None && !e.heads.is_empty())
+    base: usize,
+) -> (Vec<NoteMark>, BTreeMap<(usize, usize), usize>) {
+    let mut evs: Vec<_> = vs
+        .iter()
+        .enumerate()
+        .flat_map(|(vi, voice)| voice.iter().enumerate().map(move |(ei, ev)| (vi, ei, ev)))
+        .filter(|(_, _, e)| e.rest == Rest::None && !e.heads.is_empty())
         .collect();
-    evs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    evs.sort_by(|a, b| a.2.x.total_cmp(&b.2.x));
     // (an accidental holds to the bar's end at its place)
     let mut force: BTreeMap<i32, i32> = BTreeMap::new();
     let mut out = Vec::new();
-    for e in evs {
+    let mut tags = BTreeMap::new();
+    for (vi, ei, e) in evs {
+        let tag = base + out.len();
+        if !e.place_of.is_empty() {
+            tags.insert((vi, ei), tag);
+        }
         for (&p, &(a, _)) in &e.accs {
             force.insert(p, a);
         }
@@ -150,10 +169,18 @@ pub(crate) fn marks_of(
                 at: [(h.x0 + h.x1) / 2.0, h.y],
                 pitch: crate::write::pitch_name(p, alt),
                 length: length.clone(),
+                sources: e
+                    .places
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, place)| **place == p)
+                    .map(|(pitch, _)| (tag, pitch))
+                    .collect(),
+                source_ambiguous: e.places.iter().filter(|place| **place == p).count() > 1,
             });
         }
     }
-    out
+    (out, tags)
 }
 
 /// What a doubt is about, from the reader's reason.

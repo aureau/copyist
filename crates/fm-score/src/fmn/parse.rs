@@ -1941,7 +1941,20 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
         let mut early = false;
         // (the ends of spans said alone on it: `(:open`, `):end`, `-trstart:open`, ...)
         let mut alone = LoneNote::default();
+        let mut pdf_source = None;
         while !cs.is_empty() {
+            if let Some(r) = cs.strip_prefix("-pdfsrc:") {
+                let n = r.bytes().take_while(u8::is_ascii_digit).count();
+                if pdf_source.is_some() || !matches!(ev.kind, Kind::Pitches(_)) {
+                    return Err(refuse!(
+                        Refused::Syntax(Syntax::Mark),
+                        "invalid PDF source tag"
+                    ));
+                }
+                pdf_source = Some(r[..n].parse::<usize>()?);
+                cs = &r[n..];
+                continue;
+            }
             // (`~:end`, `~:open`: a tie's curve into it from no note, from it to none)
             let lone = ["~:end", "~:open"].into_iter().find(|w| cs.starts_with(w));
             if let Some(w) = lone {
@@ -2559,6 +2572,9 @@ pub(crate) fn parse_music(body: &str, ln: usize, doc: &mut Score) -> Result<Vec<
                 Refused::Syntax(Syntax::Mark),
                 "{t}: a trill's line and a glissando start and end on a note"
             ));
+        }
+        if let Some(source) = pdf_source {
+            doc.text.pdf_sources.insert(idx, source);
         }
         doc.notes.push(ev);
         doc.text.notes.push(ln);

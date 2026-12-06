@@ -244,6 +244,11 @@ pub fn chain(score: &Score, note: EventId, pitch: usize) -> Vec<(EventId, usize)
     Ties::of(score).chain((note, pitch))
 }
 
+/// The selected successor of each tied pitch, using the same pairing as [heard].
+pub fn tie_successors(score: &Score) -> HashMap<(EventId, usize), (EventId, usize)> {
+    Ties::of(score).out
+}
+
 /// The times in force in bar `bi` for a part's staff, as far as the bar is derived.
 fn time_in(score: &Score, bi: usize, part: &str, staff: u8) -> Option<Time> {
     match score.carries.get(bi) {

@@ -1441,6 +1441,9 @@ pub struct TextMap {
     /// The grace notes whose slurs were begun `(>`: taken before the marks at their time, so a
     /// slur from one may end on another voice's note at it.
     pub early_slurs: std::collections::BTreeSet<usize>,
+    /// Transient PDF reader source tokens attached to parsed pitched events.
+    #[doc(hidden)]
+    pub pdf_sources: BTreeMap<EventId, usize>,
 }
 
 impl TextMap {

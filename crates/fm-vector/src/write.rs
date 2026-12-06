@@ -265,6 +265,31 @@ pub fn write_voice_held(
     beat: Q,
     change: Option<KeyChange>,
 ) -> Res<(String, Carried, Carried)> {
+    write_voice_sourced(
+        events,
+        fifths,
+        printed,
+        printed_on,
+        ties_in,
+        held_in,
+        beat,
+        change,
+        |_| None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_voice_sourced(
+    events: &[Ev],
+    fifths: i32,
+    printed: &[(Q, i32, i32)],
+    printed_on: &BTreeMap<u8, Vec<(Q, i32, i32)>>,
+    ties_in: &BTreeMap<i32, i32>,
+    held_in: &BTreeMap<i32, i32>,
+    beat: Q,
+    change: Option<KeyChange>,
+    source: impl Fn(usize) -> Option<usize>,
+) -> Res<(String, Carried, Carried)> {
     let mut said = change.is_none_or(|c| !c.say);
     let mut toks: Vec<String> = Vec::new();
     let mut out_ties = BTreeMap::new();
@@ -280,7 +305,7 @@ pub fn write_voice_held(
     }
     let mut open: Vec<usize> = Vec::new(); // the tuplet groups open, outermost first
     let mut next_onset = Q::ZERO;
-    for (e, bm) in events.iter().zip(marks) {
+    for (index, (e, bm)) in events.iter().zip(marks).enumerate() {
         let now = next_onset;
         next_onset += e.takes();
         // a tie from the bar before lands on the bar's first note: a later note at its place
@@ -446,6 +471,9 @@ pub fn write_voice_held(
         t.push_str(&")".repeat(e.slur_close as usize));
         t.push_str(&"(".repeat(e.slur_open as usize));
         t.push_str(&bm);
+        if let Some(tag) = source(index) {
+            t.push_str(&format!("-pdfsrc:{tag}"));
+        }
         toks.push(t);
         toks.extend(e.after.iter().cloned());
     }
