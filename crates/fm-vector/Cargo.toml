@@ -12,6 +12,7 @@ categories = ["multimedia::audio", "parser-implementations", "wasm"]
 
 [dependencies]
 fm-transcribe.workspace = true
+fm-score = { path = "../fm-score", default-features = false }
 # embed-fonts: substitutes for the 14 standard fonts a PDF may leave out (its words in Times or
 # Helvetica, not embedded), so their letters are still read. No images: none are read.
 hayro-font.workspace = true

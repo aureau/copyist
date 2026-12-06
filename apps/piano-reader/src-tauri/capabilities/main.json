@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The local score window uses Rust commands for file selection and PDF snapshots.",
+  "windows": [
+    "main"
+  ],
+  "permissions": []
+}

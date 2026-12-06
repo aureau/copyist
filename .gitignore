@@ -2,6 +2,7 @@
 *.pdf
 # (our own fixtures, engraved from our own .fmn: never a library PDF)
 !crates/fm-vector/tests/fixtures/*.pdf
+!apps/piano-reader/fixtures/*.pdf
 *.musicxml
 # (what MuseScore wrote for tests/shapes/musescore.fmn: the fixture a test reads)
 !crates/fm-transcribe/tests/shapes/*.musicxml
