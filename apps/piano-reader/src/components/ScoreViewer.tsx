@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import type { Id, ImportIssue, PageInfo, PageRegion, SourceMark } from "../types";
 import { nearest, overlaySupported, pagePoint } from "../lib/pdfCoordinates";
+import type { PlaybackFrame } from "../lib/playback-plan";
 import { selectMark, type PracticeModel } from "../lib/practice";
 
 export type ScrollTarget = { page: number; yPt?: number };
@@ -15,12 +16,13 @@ type ViewerProps = {
   partId: Id;
   selectedMarkId: Id | undefined;
   activeNoteIds: Set<Id>;
+  playbackFrame?: PlaybackFrame;
   onSelect(mark: SourceMark): void;
   onPage(page: number): void;
   onLayout(page: number, supported: boolean): void;
 };
 
-export function ScoreViewer(props: ViewerProps) {
+export const ScoreViewer = memo(function ScoreViewer(props: ViewerProps) {
   const { pdf, pageInfos, target, zoom, onPage } = props;
   const root = useRef<HTMLDivElement>(null);
   const pages = useRef(new Map<number, HTMLDivElement>());
@@ -127,7 +129,7 @@ export function ScoreViewer(props: ViewerProps) {
       </div>
     </div>
   );
-}
+});
 
 type RenderProps = ViewerProps & {
   index: number;
@@ -221,9 +223,10 @@ const PageCanvas = memo(function PageCanvas({ page, scale }: { page: PDFPageProx
 });
 
 function Overlay(props: RenderProps & { scale: number }) {
-  const { index, model, issues, scale, partId, selectedMarkId, activeNoteIds, onSelect } = props;
+  const { index, model, issues, scale, partId, selectedMarkId, activeNoteIds, playbackFrame, onSelect } = props;
   const marks = model.marksByPage.get(index) ?? [];
   const regions = model.regionsByPage.get(index) ?? [];
+  const playingIds = new Set(playbackFrame?.noteIds);
   const available = marks.filter((mark) => mark.binding !== "exact" || selectMark(model, mark, partId).length);
   return (
     <div className="note-overlay" onClick={(event) => {
@@ -232,6 +235,8 @@ function Overlay(props: RenderProps & { scale: number }) {
       const mark = nearest(available, event.clientX - box.left, event.clientY - box.top, scale, 16);
       if (mark) onSelect(mark);
     }}>
+      {playbackFrame && regions.filter((r) => !r.issueId && r.measureId === playbackFrame.position.measureId)
+        .map((region, i) => <div key={i} className="playback-measure" style={regionBounds(region, scale)} />)}
       {regions.filter((r) => !!r.issueId).map((region, i) => (
         <ReadingRegion key={i} region={region} scale={scale} issue={issues.get(region.issueId!)} />
       ))}
@@ -241,6 +246,7 @@ function Overlay(props: RenderProps & { scale: number }) {
         const outside = mark.binding === "exact" && pitches.length === 0;
         const selected = selectedMarkId === mark.id;
         const held = pitches.some(({ note }) => activeNoteIds.has(note.id));
+        const playing = pitches.some(({ note }) => playingIds.has(note.id));
         const name = pitches.map(({ note }) => note.writtenPitch).join(" and ");
         const label = mark.binding === "exact" ? (name || "Note in another part")
           : mark.binding === "ambiguous" ? "Ambiguous notehead" : "Unmatched notehead";
@@ -248,11 +254,11 @@ function Overlay(props: RenderProps & { scale: number }) {
           <button
             type="button" key={mark.id}
             className={"note-target " + mark.binding + (selected ? " selected" : "")
-              + (held ? " held" : "") + (outside ? " other-part" : "")}
+              + (held ? " held" : "") + (playing ? " playing" : "") + (outside ? " other-part" : "")}
             style={{ left: at.x, top: at.y }}
             disabled={outside} tabIndex={outside ? -1 : 0}
             title={label} aria-label={label}
-            aria-pressed={selected} data-mark-id={mark.id} data-pitch={name}
+            aria-pressed={selected} data-playing={playing || undefined} data-mark-id={mark.id} data-pitch={name}
             onClick={(event) => { if (event.detail === 0) onSelect(mark); }}
           />
         );
@@ -261,11 +267,15 @@ function Overlay(props: RenderProps & { scale: number }) {
   );
 }
 
-function ReadingRegion({ region, scale, issue }: { region: PageRegion; scale: number; issue?: ImportIssue }) {
+function regionBounds(region: PageRegion, scale: number) {
   const [x, y, endX, endY] = region.boundsPt;
+  return { left: x * scale, top: y * scale, width: (endX - x) * scale, height: (endY - y) * scale };
+}
+
+function ReadingRegion({ region, scale, issue }: { region: PageRegion; scale: number; issue?: ImportIssue }) {
   return <div
     className={"reading-region " + (issue?.code === "unread-bar" ? "unread" : "question")}
     title={issue?.message}
-    style={{ left: x * scale, top: y * scale, width: (endX - x) * scale, height: (endY - y) * scale }}
+    style={regionBounds(region, scale)}
   />;
 }

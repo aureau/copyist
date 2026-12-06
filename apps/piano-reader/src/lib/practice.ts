@@ -4,9 +4,9 @@ import { add, bound, compare, decode, type Time, ZERO } from "./time";
 export type Position = { at: Time; offset: Time; measureId: Id };
 export type NoteAt = { note: ScoreNote; at: Time; offset: Time };
 export type HeldKey = { midi: number; notes: ScoreNote[] };
-type Span = { span: WrittenSoundSpan; notes: NoteAt[] };
+type Span = { span: WrittenSoundSpan; notes: NoteAt[]; start: Time; end: Time };
 type Boundary = { at: Time; active: Span[] };
-type PartPractice = { part: PartInfo; steps: Position[]; boundaries: Boundary[] };
+export type PartPractice = { part: PartInfo; steps: Position[]; boundaries: Boundary[]; spans: Span[] };
 
 export const midiName = (midi: number) =>
   ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"][midi % 12]
@@ -35,13 +35,14 @@ export function practiceModel(doc: ScoreDocument) {
   const spans = indexBy(doc.spans, (span) => span.partId);
   const parts = new Map<Id, PartPractice>();
   for (const part of doc.parts) {
-    const events = (spans.get(part.id) ?? []).flatMap((span) => {
-      const entry: Span = { span, notes: span.noteIds.map((id) => notes.get(id)!) };
-      return [
-        { entry, at: decode(span.startQ), starts: true },
-        { entry, at: decode(span.endQ), starts: false },
-      ];
-    });
+    const partSpans: Span[] = (spans.get(part.id) ?? []).map((span) => ({
+      span, notes: span.noteIds.map((id) => notes.get(id)!),
+      start: decode(span.startQ), end: decode(span.endQ),
+    }));
+    const events = partSpans.flatMap((entry) => [
+      { entry, at: entry.start, starts: true },
+      { entry, at: entry.end, starts: false },
+    ]);
     events.sort((a, b) => compare(a.at, b.at) || Number(a.starts) - Number(b.starts));
     const active = new Set<Span>();
     const boundaries: Boundary[] = [];
@@ -56,6 +57,7 @@ export function practiceModel(doc: ScoreDocument) {
     }
     parts.set(part.id, {
       part,
+      spans: partSpans,
       boundaries,
       steps: (steps.get(part.id) ?? []).map((s) => ({
         at: decode(s.absoluteQ), offset: decode(s.offsetQ), measureId: s.measureId,

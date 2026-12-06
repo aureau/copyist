@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { Id, ImportIssue, ScoreDocument, ScoreNote, SourceMark } from "./types";
 import { adjacent, heldAt, initialPosition, midiName, practiceModel, selectMark, type Position, type PracticeModel } from "./lib/practice";
 import { text } from "./lib/time";
+import { buildPlayback, playbackStep, quarterNumber } from "./lib/playback-plan";
+import { Player } from "./lib/player";
+import { TransportControls } from "./components/TransportControls";
 import { Piano } from "./components/Piano";
 import { ScoreViewer, type ScrollTarget } from "./components/ScoreViewer";
 
@@ -42,7 +45,11 @@ export default function App() {
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState("");
   const [partId, setPartId] = useState<Id>("");
-  const [cursor, setCursor] = useState<Position>();
+  const [manualCursor, setCursor] = useState<Position>();
+  const [released, setReleased] = useState(false);
+  const [player] = useState(() => new Player());
+  const playback = useSyncExternalStore(player.subscribe, player.read);
+  const cursor = playback.frame?.position ?? manualCursor;
   const [inspection, setInspection] = useState<Inspection>();
   const [notice, setNotice] = useState("");
   const [zoom, setZoom] = useState(1);
@@ -54,11 +61,16 @@ export default function App() {
   const part = model?.parts.get(partId);
   const measure = cursor && model?.measures.get(cursor.measureId);
   const contextual = !!loaded?.document.contextAvailable;
-  const keys = useMemo(() => contextual && cursor ? heldAt(part, cursor.at) : [], [contextual, cursor, part]);
+  const stopped = released && playback.mode === "stopped";
+  const keys = useMemo(() => contextual && cursor && !stopped ? heldAt(part, cursor.at) : [],
+    [contextual, cursor, part, stopped]);
+  const playbackFocus = playback.mode === "ended" ? undefined : playback.frame;
   const activeNoteIds = useMemo(() => new Set(keys.flatMap((key) => key.notes.map((n) => n.id))), [keys]);
   const selected = inspection?.notes ?? [];
-  const previous = contextual && cursor ? adjacent(part, cursor.at, -1) : undefined;
-  const next = contextual && cursor ? adjacent(part, cursor.at, 1) : undefined;
+  const previous = playback.frame ? playbackStep(part, playback.q, -1)
+    : contextual && cursor ? adjacent(part, cursor.at, -1) : undefined;
+  const next = playback.frame ? playbackStep(part, playback.q, 1)
+    : contextual && cursor ? adjacent(part, cursor.at, 1) : undefined;
   const issues = useMemo(() => {
     const all = new Map(loaded?.document.issues.map((issue) => [issue.id, issue]));
     for (const [index, supported] of layouts) {
@@ -84,7 +96,25 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    const visibility = () => { if (document.hidden) player.pause(); };
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      player.dispose();
+    };
+  }, [player]);
+
+  useEffect(() => {
+    if (!playbackFocus || !model) return;
+    const mark = playbackFocus.noteIds.map((id) => model.markByNote.get(id)).find(Boolean);
+    const region = model.regionByMeasure.get(playbackFocus.position.measureId)?.[0];
+    if (mark) setTarget({ page: mark.pageIndex, yPt: mark.atPt[1] });
+    else if (region) setTarget({ page: region.pageIndex, yPt: region.boundsPt[1] });
+  }, [model, playbackFocus]);
+
   async function open() {
+    player.pause();
     const job = ++request.current;
     setOpening(true);
     setError("");
@@ -118,7 +148,10 @@ export default function App() {
       task = undefined;
       setLoaded(current);
       setPartId(model.defaultPart);
+      const chosen = model.parts.get(model.defaultPart);
+      player.load(result.document.contextAvailable && chosen ? buildPlayback(model, chosen) : undefined);
       setCursor(initialPosition(model, model.defaultPart));
+      setReleased(false);
       setInspection(undefined);
       setNotice("");
       setTarget(null);
@@ -140,6 +173,8 @@ export default function App() {
 
   const jumpTo = useCallback((position: Position | undefined) => {
     if (!position || !model) return;
+    player.cue(quarterNumber(position.at));
+    setReleased(false);
     setCursor(position);
     setInspection(undefined);
     setNotice("");
@@ -151,7 +186,38 @@ export default function App() {
     const region = model.regionByMeasure.get(position.measureId)?.[0];
     if (mark) setTarget({ page: mark.pageIndex, yPt: mark.atPt[1] });
     else if (region) setTarget({ page: region.pageIndex, yPt: region.boundsPt[1] });
-  }, [model, partId]);
+  }, [model, partId, player]);
+
+  const togglePlayback = useCallback(() => {
+    if (!player.read().end) return;
+    if (player.read().mode === "playing") {
+      player.pause();
+    } else {
+      setReleased(false);
+      setInspection(undefined);
+      setNotice("");
+      player.play();
+    }
+  }, [player]);
+
+  function stopPlayback() {
+    player.stop();
+    setReleased(true);
+    setInspection(undefined);
+    setNotice("");
+    if (!model) return;
+    const position = initialPosition(model, partId);
+    setCursor(position);
+    const beginning = position && model.regionByMeasure.get(position.measureId)?.[0];
+    if (beginning) setTarget({ page: beginning.pageIndex, yPt: beginning.boundsPt[1] });
+  }
+
+  function seekPlayback(q: number) {
+    setReleased(false);
+    setInspection(undefined);
+    setNotice("");
+    player.seek(q);
+  }
 
   useEffect(() => {
     function keyboard(event: KeyboardEvent) {
@@ -161,9 +227,17 @@ export default function App() {
         setNotice("");
         return;
       }
-      if ((event.target as HTMLElement | null)?.closest("input,select,textarea,[contenteditable=true]")) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input,select,textarea,[contenteditable=true]")) return;
+      if (event.code === "Space" && !event.repeat && !target?.closest("button,a") && player.read().end) {
+        event.preventDefault();
+        togglePlayback();
+        return;
+      }
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        const position = event.key === "ArrowLeft" ? previous : next;
+        const direction = event.key === "ArrowLeft" ? -1 : 1;
+        const position = player.read().frame ? playbackStep(part, player.position(), direction)
+          : direction === -1 ? previous : next;
         if (position) {
           event.preventDefault();
           jumpTo(position);
@@ -172,15 +246,16 @@ export default function App() {
     }
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  }, [jumpTo, next, previous]);
+  }, [jumpTo, next, part, player, previous, togglePlayback]);
 
   const onLayout = useCallback((index: number, supported: boolean) => {
     setLayouts((old) => old.get(index) === supported ? old : new Map(old).set(index, supported));
   }, []);
 
-  function onSelect(mark: SourceMark) {
+  const onSelect = useCallback((mark: SourceMark) => {
     if (!model) return;
     if (mark.binding !== "exact") {
+      player.pause();
       setInspection({ markId: mark.id, notes: [] });
       setNotice(mark.binding === "ambiguous"
         ? "This notehead has conflicting source associations."
@@ -190,16 +265,27 @@ export default function App() {
     const note = selectMark(model, mark, partId);
     if (!note.length) return;
     const first = note[0];
+    player.cue(quarterNumber(first.at));
+    setReleased(false);
     setInspection({ markId: mark.id, notes: note.map((n) => n.note) });
     setNotice("");
     setCursor({ at: first.at, offset: first.offset, measureId: first.note.measureId });
-  }
+  }, [model, partId, player]);
 
   function changePart(id: Id) {
     setPartId(id);
     setInspection(undefined);
     setNotice("");
-    if (!cursor && model) setCursor(initialPosition(model, id));
+    if (!model) return;
+    const nextPart = model.parts.get(id);
+    const position = cursor ?? initialPosition(model, id);
+    const q = playback.frame ? player.position() : position ? quarterNumber(position.at) : 0;
+    player.load(contextual && nextPart ? buildPlayback(model, nextPart) : undefined, q);
+    if (playback.frame && playback.mode !== "ended") {
+      player.seek(q);
+      setReleased(false);
+    }
+    setCursor(position);
   }
 
   function changePage(index: number) {
@@ -267,6 +353,7 @@ export default function App() {
           ? <ScoreViewer key={loaded.handle} pdf={loaded.pdf} pageInfos={loaded.document.pages}
               model={loaded.model} issues={issues} zoom={zoom} target={target} partId={partId}
               selectedMarkId={inspection?.markId} activeNoteIds={activeNoteIds}
+              playbackFrame={playbackFocus}
               onSelect={onSelect} onPage={setPage} onLayout={onLayout} />
           : <div className="empty">
               <div className="empty-score" aria-hidden="true"><i /><i /><i /><i /><i /><b>♪</b></div>
@@ -285,7 +372,7 @@ export default function App() {
       </section>
       <section className="practice" aria-label="Piano practice">
         <div className="practice-bar">
-          <div className="practice-position" aria-live="polite">
+          <div className="practice-position" aria-live={playback.mode === "playing" ? "off" : "polite"}>
             <div className="position-title">
               <strong>{measure ? "Measure " + measure.label : "Piano"}</strong>
               {cursor && contextual && <span data-testid="position">+{text(cursor.offset)} quarters</span>}
@@ -312,10 +399,13 @@ export default function App() {
                 </div>
           )}
           <div className="navigation">
-            <button type="button" onClick={() => jumpTo(previous)} disabled={!previous}><span aria-hidden="true">←</span> Previous</button>
-            <button type="button" onClick={() => jumpTo(next)} disabled={!next}>Next <span aria-hidden="true">→</span></button>
+            <button type="button" onClick={() => jumpTo(player.read().frame ? playbackStep(part, player.position(), -1) : previous)} disabled={!previous}><span aria-hidden="true">←</span> Previous</button>
+            <button type="button" onClick={() => jumpTo(player.read().frame ? playbackStep(part, player.position(), 1) : next)} disabled={!next}>Next <span aria-hidden="true">→</span></button>
           </div>
         </div>
+        {loaded && <TransportControls snapshot={playback} measure={measure?.label}
+          onPlay={togglePlayback} onStop={stopPlayback} onSeek={seekPlayback}
+          onTempo={(bpm) => player.tempo(bpm)} onSound={(sound) => player.setSound(sound)} />}
         <Piano keys={keys} selected={selected} part={part?.part} />
         <div className="piano-caption">
           <div>

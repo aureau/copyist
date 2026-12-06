@@ -38,4 +38,14 @@ The three original study PDFs are in `fixtures/` with their LilyPond 2.24.4 sour
 
 The two-page copy of Small resolved 46/0/0 exact, ambiguous, and unmatched marks. The offset-crop copy resolved 23/0/0 in the semantic reader and displayed the PDF with note targets disabled. Rotation and raster/blank previews had zero semantic marks.
 
-Phase 1 follows written order and relies on Copyist’s engraved PDF support. Unsupported glyphs, complex voice layouts, and unread bars can yield incomplete readings. The overlay is conservatively disabled on rotated and offset-crop pages. Simultaneous local meters disable shared written context. Grace performance timing, playback, repeat expansion, and audio remain Phase 2 work.
+The reader relies on Copyist’s engraved PDF support. Unsupported glyphs, complex voice layouts, and unread bars can yield incomplete readings. The overlay is conservatively disabled on rotated and offset-crop pages. Simultaneous local meters disable shared written context.
+
+## Phase 2 playback
+
+The transport follows written order from a clicked notehead, practice position, or seek position. It uses one monotonic clock with an adjustable 20–300 quarter-note BPM. With sound off the clock uses Performance timing. With sound enabled it uses Web Audio’s `AudioContext.currentTime`. Tempo and clock-source changes anchor the current quarter position before continuing. [Web Audio API clock](https://www.w3.org/TR/webaudio/#dom-baseaudiocontext-currenttime)
+
+The playback index includes measure starts, ordinary written noteheads, tie continuations, and the exact span endpoints. The PDF uses mapped source marks at those frames and the keyboard reads the corresponding held spans. The audio scheduler looks ahead 120 ms and gives each span its own oscillator. Pause and Stop release voices. Seek, a live tempo change, and the switch to audio invalidate scheduled voices and start a fresh local tone for any span still held at the new anchor. Changing parts pauses at the current position. Replacing the score stops playback and resets the position.
+
+`npm test` passed 12 tests after the transport changes, and `npm run tauri -- build --no-bundle` rebuilt the Windows release offline. On the packaged app, live pointer and seek actions exercised pause, stop, direct cueing, playback at 120 BPM, live tempo change, natural ending, and replay. The first quarter-note highlight changed 504 ms after Play in one run. A Web Audio analyser observed a generated waveform. The cross-bar tie remained a single voice, and pause and mute silenced the output. The test reopened another PDF and recorded zero remote requests. `playback.png` captures the packaged app during playback.
+
+Repeat and jump expansion, printed tempo maps, measure looping, and performed grace timing remain subsequent work.

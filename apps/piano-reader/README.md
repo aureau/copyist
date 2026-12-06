@@ -1,6 +1,11 @@
 # Copyist Piano Reader
 
-Open a sheet music PDF, select a printed notehead, and inspect the keys held at that written position. Left and Right step through attacks and measure starts. Escape clears the selected notehead.
+Open a sheet music PDF, select a printed notehead, and inspect the keys held at that written position.
+
+- Set **♩ BPM** and press **Play**. The current measure, printed noteheads, and held keys follow playback together. Space toggles playback when focus is outside a control.
+- Click a notehead to cue playback from that position. Use the position slider to seek while playing or paused, and **Stop** to return to the beginning.
+- Turn on **Sound** for a local keyboard tone. Playback follows written order at the manual quarter-note tempo.
+- Left and Right step through attacks and measure starts. Escape clears the selected notehead.
 
 ## Run on Windows
 
@@ -17,6 +22,6 @@ The checked-in Rust toolchain is 1.100.0. The Windows build uses x64 MSVC, the W
 
 Use **Open PDF** to try `crates\fm-vector\tests\fixtures\small.pdf` from the clone root. In measure 1, select the third treble note to see B4 selected with G2 held.
 
-![Windows release with B4 selected and G2 still held](docs/workflow.png)
+![Windows release playing B4 over held G2 at 60 BPM](docs/playback.png)
 
 [Implementation and verification notes](docs/implementation-notes.md)
