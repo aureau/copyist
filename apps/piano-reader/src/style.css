@@ -89,10 +89,10 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
 }
 .crutch-label, .crutch-leader { position: absolute; }
 .crutch-label {
-  display: grid; place-items: center; color: #57378b; font-weight: 700; line-height: 1;
+  display: grid; place-items: center; color: #a91d26; font-weight: 700; line-height: 1;
   white-space: nowrap; text-shadow: 0 0 1px #fff, -1px 0 #fff, 1px 0 #fff, 0 -1px #fff, 0 1px #fff;
 }
-.crutch-leader { height: 1px; background: #7651ad80; transform-origin: left center; }
+.crutch-leader { height: 1px; background: #a91d2680; transform-origin: left center; }
 .note-target {
   position: absolute; translate: -50% -50%; width: 31px; height: 31px; padding: 0;
   border: 0; background: transparent; border-radius: 50%;
