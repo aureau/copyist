@@ -20,7 +20,7 @@ test("isolated names sit beside the note and stay on the page at the edge", () =
   ], page, 1.25, measure);
   assert.equal(labels.length, 2);
   assert.equal(labels[0].left, 56);
-  assert.equal(labels[0].leader, undefined);
+  assert.deepEqual(labels[0].leader, { from: { x: 53.25, y: 40 }, to: { x: 56, y: 40 } });
   assert(labels[1].right < 317);
   assert(labels.every((label) => label.left >= 0 && label.right <= page.width));
 });
@@ -38,6 +38,12 @@ test("a chord and close notes keep separate labels without covering noteheads", 
     assert.equal(labels.length, 4);
     assert(!labels.some(({ id }) => id === "unread"));
     labels.forEach((label, i) => {
+      const head = heads.find(({ id }) => id === label.id)!;
+      const { from, to } = label.leader;
+      assert.equal(label.name, head.name);
+      assert(Math.hypot(from.x - head.x, from.y - head.y) <= Math.max(4, scale * 4) * 0.65 + 1e-9);
+      assert.equal(to.x, Math.max(label.left, Math.min(head.x, label.right)));
+      assert.equal(to.y, Math.max(label.top, Math.min(head.y, label.bottom)));
       assert(!heads.some(({ x, y }) => label.left <= x && x <= label.right
         && label.top <= y && y <= label.bottom), label.id);
       assert(!labels.slice(i + 1).some((other) => label.left < other.right && other.left < label.right
@@ -49,10 +55,10 @@ test("a chord and close notes keep separate labels without covering noteheads", 
 test("phone-scale names stay compact and close to the notehead", () => {
   const scale = 0.6;
   const [label] = placeCrutches([{ id: "sharp", x: 50, y: 40, name: "C♯" }], page, scale, measure);
-  assert.equal(crutchFontSize(scale), 8);
+  assert.equal(crutchFontSize(scale), 7.5);
   assert.equal(label.left, 55);
-  assert.equal(label.bottom - label.top, 9);
-  assert.equal(crutchFontSize(3), 11);
+  assert.equal(label.bottom - label.top, 8.5);
+  assert.equal(crutchFontSize(3), 10.5);
 });
 
 test("out-of-page heads do not take space in the layout", () => {

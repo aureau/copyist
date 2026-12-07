@@ -26,14 +26,14 @@ export const NoteCrutches = memo(function NoteCrutches({ model, partId, pageInde
     (name) => measure?.measureText(name).width ?? name.length * fontSize);
   return (
     <div className="crutches-layer" style={{ fontSize }} aria-hidden="true">
-      {labels.map(({ id, name, left, top, right, bottom, leader }) => (
-        <div key={id} className="crutch">
-          {leader && <i className="crutch-leader" style={{
-            left: leader.x, top: leader.y, width: leader.length, transform: "rotate(" + leader.angle + "rad)",
-          }} />}
-          <span className="crutch-label" data-crutch-mark={id}
-            style={{ left, top, width: right - left, height: bottom - top }}>{name}</span>
-        </div>
+      <svg className="crutch-connectors" width={width} height={height} viewBox={"0 0 " + width + " " + height}>
+        {labels.map(({ id, leader: { from, to } }) => (
+          <line key={id} data-crutch-leader={id} x1={from.x} y1={from.y} x2={to.x} y2={to.y} />
+        ))}
+      </svg>
+      {labels.map(({ id, name, left, top, right, bottom }) => (
+        <span key={id} className="crutch-label" data-crutch-mark={id}
+          style={{ left, top, width: right - left, height: bottom - top }}>{name}</span>
       ))}
     </div>
   );
