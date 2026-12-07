@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { placeCrutches, writtenNoteName, type NamedHead } from "./crutches";
+import { crutchFontSize, placeCrutches, writtenNoteName, type NamedHead } from "./crutches";
 
 const page = { width: 320, height: 180 };
 const measure = (name: string) => name.length * 7;
@@ -19,7 +19,8 @@ test("isolated names sit beside the note and stay on the page at the edge", () =
     { id: "edge", x: 317, y: 40, name: "B♭" },
   ], page, 1.25, measure);
   assert.equal(labels.length, 2);
-  assert(labels[0].left > 55);
+  assert.equal(labels[0].left, 56);
+  assert.equal(labels[0].leader, undefined);
   assert(labels[1].right < 317);
   assert(labels.every((label) => label.left >= 0 && label.right <= page.width));
 });
@@ -32,7 +33,7 @@ test("a chord and close notes keep separate labels without covering noteheads", 
     { id: "follow", x: 88, y: 58, name: "D♯" },
     { id: "unread", x: 100, y: 54 },
   ];
-  for (const scale of [0.9, 1.25, 1.8]) {
+  for (const scale of [0.6, 0.9, 1.25, 1.8]) {
     const labels = placeCrutches(heads, page, scale, measure);
     assert.equal(labels.length, 4);
     assert(!labels.some(({ id }) => id === "unread"));
@@ -43,6 +44,15 @@ test("a chord and close notes keep separate labels without covering noteheads", 
         && label.top < other.bottom && other.top < label.bottom), label.id);
     });
   }
+});
+
+test("phone-scale names stay compact and close to the notehead", () => {
+  const scale = 0.6;
+  const [label] = placeCrutches([{ id: "sharp", x: 50, y: 40, name: "C♯" }], page, scale, measure);
+  assert.equal(crutchFontSize(scale), 8);
+  assert.equal(label.left, 55);
+  assert.equal(label.bottom - label.top, 9);
+  assert.equal(crutchFontSize(3), 11);
 });
 
 test("out-of-page heads do not take space in the layout", () => {
