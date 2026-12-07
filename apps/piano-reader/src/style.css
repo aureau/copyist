@@ -148,6 +148,12 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
 }
 .empty h1 { margin: 5px 0 0; font-size: 27px; font-weight: 650; letter-spacing: -.45px; }
 .empty p { margin: 0 0 7px; max-width: 320px; color: var(--muted); font-size: 14px; }
+.empty-actions { display: flex; align-items: center; gap: 8px; }
+.sample {
+  padding: 8px 13px; color: #513580; border: 1px solid #d0c5df;
+  background: #fbfaff; border-radius: 7px; font-size: 13px; font-weight: 650;
+}
+.web-app .practice { flex-shrink: 0; }
 .empty-score {
   position: relative; width: 91px; height: 79px; background: #fbfaff; color: #664596;
   border: 1px solid #dcd1ed; border-radius: 10px; padding: 18px 13px; box-shadow: 0 4px 18px #46326013;
@@ -234,4 +240,28 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
   .practice-bar { gap: 8px; }
   .note-detail { gap: 5px; }
   .part-name { display: none; }
+}
+@media (max-width: 650px) {
+  .web-app .topbar { flex-wrap: wrap; gap: 5px 8px; min-height: 0; padding-block: 7px; }
+  .web-app .topbar .open { margin-left: auto; min-height: 38px; }
+  .web-app .topbar .top-spacer { display: none; }
+  .web-app .file-name { order: 1; flex: 1 0 40%; min-width: 0; }
+  .web-app .status, .web-app .issue-toggle { order: 2; }
+  .web-app .viewer-tools { padding: 4px 6px; gap: 4px; }
+  .web-app .tool-items { gap: 2px; }
+  .web-app .tool-items button { min-height: 38px; padding-inline: 5px; }
+  .web-app .page-label { padding-inline: 2px; }
+  .web-app .paper-column { padding: 14px 12px 22px; gap: 14px; }
+  .web-app .practice { padding: 7px 8px max(7px, env(safe-area-inset-bottom)); }
+  .web-app .practice-bar { flex-wrap: wrap; margin-bottom: 5px; }
+  .web-app .practice-position { flex-basis: 45%; }
+  .web-app .navigation { gap: 4px; }
+  .web-app .navigation button { min-height: 36px; padding-inline: 6px; }
+  .web-app .transport { flex-wrap: wrap; column-gap: 5px; row-gap: 3px; margin-bottom: 0; }
+  .web-app .transport button { min-height: 36px; padding-inline: 7px; }
+  .web-app .transport .transport-play { min-width: 65px; }
+  .web-app .transport-seek { margin-inline: 2px; }
+  .web-app .transport-tempo input { min-height: 34px; width: 46px; font-size: 16px; }
+  .web-app .transport-sound { min-height: 36px; }
+  .web-app .piano-caption:has(div:empty):not(:has(.caution)) { display: none; }
 }

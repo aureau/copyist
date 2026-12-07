@@ -36,7 +36,10 @@ export const ScoreViewer = memo(function ScoreViewer(props: ViewerProps) {
 
   useEffect(() => {
     const element = root.current!;
-    const observer = new ResizeObserver(() => setWidth(Math.min(820, Math.max(280, element.clientWidth - 52))));
+    const observer = new ResizeObserver(() => {
+      const inset = element.closest(".web-app") && element.clientWidth <= 650 ? 24 : 52;
+      setWidth(Math.min(820, Math.max(280, element.clientWidth - inset)));
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);

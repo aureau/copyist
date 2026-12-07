@@ -6,12 +6,14 @@ import type { Id, ImportIssue, ScoreDocument, ScoreNote, SourceMark } from "./ty
 import { adjacent, heldAt, initialPosition, midiName, practiceModel, selectMark, type Position, type PracticeModel } from "./lib/practice";
 import { text } from "./lib/time";
 import { buildPlayback, playbackStep, quarterNumber } from "./lib/playback-plan";
+import { importBrowserScore } from "./lib/browser-score";
 import { Player } from "./lib/player";
 import { TransportControls } from "./components/TransportControls";
 import { Piano } from "./components/Piano";
 import { ScoreViewer, type ScrollTarget } from "./components/ScoreViewer";
 
 const assetRoot = new URL("./pdfjs/", window.location.href).href;
+const webBuild = import.meta.env.MODE === "web";
 const issueLabels: Record<ImportIssue["code"], string> = {
   "unread-bar": "Unread passage",
   "ambiguous-source-link": "Ambiguous notehead",
@@ -25,7 +27,13 @@ const issueLabels: Record<ImportIssue["code"], string> = {
 };
 
 type Opened = { handle: string; document: ScoreDocument; cacheHit: boolean };
-type Loaded = Opened & { pdf: PDFDocumentProxy; task: PDFDocumentLoadingTask; model: PracticeModel };
+type Loaded = Omit<Opened, "handle"> & {
+  key: number;
+  handle?: string;
+  pdf: PDFDocumentProxy;
+  task: PDFDocumentLoadingTask;
+  model: PracticeModel;
+};
 type Inspection = { markId: Id; notes: ScoreNote[] };
 
 function close(handle: string) {
@@ -40,6 +48,8 @@ function failureMessage(error: unknown) {
 
 export default function App() {
   const request = useRef(Date.now());
+  const fileInput = useRef<HTMLInputElement>(null);
+  const browserImport = useRef<AbortController | undefined>(undefined);
   const latest = useRef<Loaded | null>(null);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [opening, setOpening] = useState(false);
@@ -53,8 +63,8 @@ export default function App() {
   const [inspection, setInspection] = useState<Inspection>();
   const [notice, setNotice] = useState("");
   const [zoom, setZoom] = useState(1);
-  const [crutches, setCrutches] = useState(false);
-  const [showKeyboard, setShowKeyboard] = useState(true);
+  const [crutches, setCrutches] = useState(webBuild);
+  const [showKeyboard, setShowKeyboard] = useState(() => !webBuild || !window.matchMedia("(max-width: 650px)").matches);
   const [page, setPage] = useState(0);
   const [target, setTarget] = useState<ScrollTarget | null>(null);
   const [layouts, setLayouts] = useState(new Map<number, boolean>());
@@ -92,8 +102,9 @@ export default function App() {
 
   useEffect(() => () => {
     request.current++;
+    browserImport.current?.abort();
     if (latest.current) {
-      close(latest.current.handle);
+      if (latest.current.handle) close(latest.current.handle);
       void latest.current.task.destroy().catch(console.warn);
     }
   }, []);
@@ -115,19 +126,48 @@ export default function App() {
     else if (region) setTarget({ page: region.pageIndex, yPt: region.boundsPt[1] });
   }, [model, playbackFocus]);
 
-  async function open() {
+  function choosePdf() {
+    if (webBuild) fileInput.current?.click();
+    else void open();
+  }
+
+  async function open(source?: File | "sample") {
     player.pause();
     const job = ++request.current;
     setOpening(true);
     setError("");
     let handle: string | undefined;
     let task: PDFDocumentLoadingTask | undefined;
+    let controller: AbortController | undefined;
     try {
-      const result = await invoke<Opened | null>("open_score", { request: job });
-      if (!result) return;
-      handle = result.handle;
-      if (job !== request.current) return;
-      const bytes = await invoke<ArrayBuffer>("read_score_pdf", { handle });
+      let score: ScoreDocument;
+      let cacheHit = false;
+      let bytes: ArrayBuffer;
+      if (webBuild) {
+        if (!source) return;
+        browserImport.current?.abort();
+        controller = new AbortController();
+        browserImport.current = controller;
+        let file: File;
+        if (source === "sample") {
+          const response = await fetch(new URL("./web/sample.pdf", window.location.href), { signal: controller.signal });
+          if (!response.ok) throw new Error("The sample score could not be loaded.");
+          file = new File([await response.blob()], "sample.pdf", { type: "application/pdf" });
+        } else {
+          file = source;
+        }
+        const result = await importBrowserScore(file, controller.signal);
+        score = result.document;
+        bytes = result.bytes;
+      } else {
+        const result = await invoke<Opened | null>("open_score", { request: job });
+        if (!result) return;
+        handle = result.handle;
+        if (job !== request.current) return;
+        bytes = await invoke<ArrayBuffer>("read_score_pdf", { handle });
+        score = result.document;
+        cacheHit = result.cacheHit;
+      }
       if (job !== request.current) return;
       const { getDocument, GlobalWorkerOptions } = await import("pdfjs-dist");
       if (job !== request.current) return;
@@ -142,16 +182,16 @@ export default function App() {
       });
       const pdf = await task.promise;
       if (job !== request.current) return;
-      const model = practiceModel(result.document);
+      const model = practiceModel(score);
       const before = latest.current;
-      const current = { ...result, pdf, task, model };
+      const current = { key: job, handle, document: score, cacheHit, pdf, task, model };
       latest.current = current;
       handle = undefined;
       task = undefined;
       setLoaded(current);
       setPartId(model.defaultPart);
       const chosen = model.parts.get(model.defaultPart);
-      player.load(result.document.contextAvailable && chosen ? buildPlayback(model, chosen) : undefined);
+      player.load(score.contextAvailable && chosen ? buildPlayback(model, chosen) : undefined);
       setCursor(initialPosition(model, model.defaultPart));
       setReleased(false);
       setInspection(undefined);
@@ -159,14 +199,15 @@ export default function App() {
       setTarget(null);
       setPage(0);
       setLayouts(new Map());
-      setIssuesOpen(!result.document.notes.length && !!result.document.issues.length);
+      setIssuesOpen(!score.notes.length && !!score.issues.length);
       if (before) {
-        close(before.handle);
+        if (before.handle) close(before.handle);
         void before.task.destroy().catch(console.warn);
       }
     } catch (e) {
       if (job === request.current) setError(failureMessage(e));
     } finally {
+      if (browserImport.current === controller) browserImport.current = undefined;
       if (handle) close(handle);
       if (task) void task.destroy().catch(console.warn);
       if (job === request.current) setOpening(false);
@@ -321,13 +362,19 @@ export default function App() {
     : loaded?.document.parts.length ? "Reading ready" : loaded ? "PDF preview" : "";
 
   return (
-    <main className="app">
+    <main className={webBuild ? "app web-app" : "app"}>
+      {webBuild && <input ref={fileInput} type="file" accept="application/pdf,.pdf" hidden
+        aria-label="Choose a PDF" onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void open(file);
+        }} />}
       <header className="topbar">
         <div className="wordmark">
           <span className="brand-keys" aria-hidden="true"><i /><i /><i /></span>
           <span>Copyist <strong>Piano Reader</strong></span>
         </div>
-        <button type="button" className="open" onClick={() => void open()}>
+        <button type="button" className="open" onClick={choosePdf}>
           <span className="open-icon" aria-hidden="true" /> Open PDF
         </button>
         {loaded && <span className="file-name" title={loaded.document.sourceFileName}>{loaded.document.sourceFileName}</span>}
@@ -359,7 +406,7 @@ export default function App() {
         {error && <div className="import-error" role="alert"><div><strong>PDF could not be read</strong><p>{error}</p></div>
           <button type="button" onClick={() => setError("")} aria-label="Dismiss import error">×</button></div>}
         {loaded
-          ? <ScoreViewer key={loaded.handle} pdf={loaded.pdf} pageInfos={loaded.document.pages}
+          ? <ScoreViewer key={loaded.key} pdf={loaded.pdf} pageInfos={loaded.document.pages}
               model={loaded.model} issues={issues} zoom={zoom} crutches={crutches} target={target} partId={partId}
               selectedMarkId={inspection?.markId} activeNoteIds={activeNoteIds}
               playbackFrame={playbackFocus}
@@ -367,8 +414,12 @@ export default function App() {
           : <div className="empty">
               <div className="empty-score" aria-hidden="true"><i /><i /><i /><i /><i /><b>♪</b></div>
               <h1>Open a piano score</h1>
-              <p>Choose an engraved sheet music PDF. Click a note on the page to see where it sits on the piano.</p>
-              <button className="open" type="button" onClick={() => void open()}>Open PDF</button>
+              <p>{webBuild ? "Choose an engraved sheet music PDF to see note names beside the score. Your PDF stays on this device."
+                : "Choose an engraved sheet music PDF. Click a note on the page to see where it sits on the piano."}</p>
+              <div className="empty-actions">
+                <button className="open" type="button" onClick={choosePdf}>Open PDF</button>
+                {webBuild && <button className="sample" type="button" onClick={() => void open("sample")}>Try sample</button>}
+              </div>
             </div>}
         {issuesOpen && issues.size > 0 && <aside className="issue-panel" aria-label="Extraction issues">
           <header><h2>Extraction issues</h2><button type="button" onClick={() => setIssuesOpen(false)} aria-label="Close issues">×</button></header>
@@ -379,7 +430,7 @@ export default function App() {
           </li>)}</ul>
         </aside>}
       </section>
-      <section className="practice" aria-label="Piano practice">
+      <section className="practice" aria-label="Piano practice" hidden={webBuild && !loaded}>
         <div className="practice-bar">
           <div className="practice-position" aria-live={playback.mode === "playing" ? "off" : "polite"}>
             <div className="position-title">

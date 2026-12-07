@@ -26,3 +26,18 @@ Use **Open PDF** to try `crates\fm-vector\tests\fixtures\small.pdf` from the clo
 ![Windows release playing B4 over held G2 at 60 BPM](docs/playback.png)
 
 [Implementation and verification notes](docs/implementation-notes.md)
+
+## Browser preview
+
+Open the [GitHub Pages preview](https://aureau.github.io/copyist/) and choose **Try sample** or **Open PDF**. Crutches starts on, and the keyboard starts hidden on narrow screens. The browser runs Copyist in a dedicated Web Worker using WebAssembly. The selected file stays on-device, and the browser parses it when opened.
+
+With the pinned Rust toolchain and Node installed, run from `apps/piano-reader`:
+
+~~~sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+npm ci
+npm run build:web
+~~~
+
+Serve `dist-web/` over HTTP for a local preview. The relative URLs also work in a GitHub Pages project subdirectory.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fm-score", "crates/fm-vector", "crates/fm-transcribe", "crates/readback", "apps/piano-reader/core", "apps/piano-reader/src-tauri"]
+members = ["crates/fm-score", "crates/fm-vector", "crates/fm-transcribe", "crates/readback", "apps/piano-reader/core", "apps/piano-reader/src-tauri", "apps/piano-reader/web-reader"]
 
 [workspace.package]
 version = "0.1.0"

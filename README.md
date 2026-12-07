@@ -2,7 +2,7 @@
 
 Practice piano from the original sheet-music PDF. Click a printed note to see which keys are held, or play through the score at your own tempo with the page and keyboard in sync.
 
-**[Download for Windows x64](https://github.com/aureau/copyist/releases/latest/download/piano-reader.exe)** · [Release notes](https://github.com/aureau/copyist/releases/latest)
+**[Try the web preview](https://aureau.github.io/copyist/)** · **[Download for Windows x64](https://github.com/aureau/copyist/releases/latest/download/piano-reader.exe)** · [Release notes](https://github.com/aureau/copyist/releases/latest)
 
 ![A score playing at 60 BPM with B4 highlighted and G2 still held on the piano keyboard](apps/piano-reader/docs/playback.png)
 
@@ -14,6 +14,8 @@ Practice piano from the original sheet-music PDF. Click a printed note to see wh
 4. Set **BPM**, then press **Play**. Turn on **Sound** to hear the sampled Yamaha C5 grand piano. Use the slider to seek and **Stop** to return to the beginning.
 
 The Windows app runs offline. Digitally engraved PDFs work best. Scanned pages can be viewed, and unread passages in engraved scores are marked. Playback follows written order.
+
+On your phone, tap **Try sample** to see red note names immediately, or tap **Open PDF** to read your own score. The browser processes your PDF on-device.
 
 ## Build and credits
 

@@ -2631,6 +2631,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "piano-reader-web"
+version = "0.1.0"
+dependencies = [
+ "piano-reader-core",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

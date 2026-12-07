@@ -1,5 +1,6 @@
 /node_modules/
 /dist/
+/dist-web/
 /public/pdfjs/
 /test-results/
 /src-tauri/gen/

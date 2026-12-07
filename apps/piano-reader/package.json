@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test src/lib/*.test.ts",
     "build": "npm run typecheck && node scripts/pdfjs-assets.mjs && vite build",
+    "build:web": "node scripts/build-web.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
