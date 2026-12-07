@@ -63,11 +63,18 @@ export interface ScoreNote {
   unpitched: boolean;
 }
 
+export interface NoteheadAppearance {
+  widthPt: number;
+  heightPt: number;
+  hollow: boolean;
+}
+
 export interface SourceMark {
   id: Id;
   pageIndex: number;
   measureId: Id | null;
   atPt: [number, number];
+  head?: NoteheadAppearance;
   binding: Binding;
   noteIds: Id[];
   candidateNoteIds?: Id[];

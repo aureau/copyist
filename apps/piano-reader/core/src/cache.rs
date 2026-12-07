@@ -148,6 +148,11 @@ pub(crate) fn valid(doc: &ScoreDocument, key: &str, sha: &str) -> bool {
             record(&m.id)
                 && page(m.page_index)
                 && geometry(&m.at_pt)
+                && m.head.is_none_or(|head| {
+                    geometry(&[head.width_pt, head.height_pt])
+                        && head.width_pt > 0.0
+                        && head.height_pt > 0.0
+                })
                 && m.measure_id
                     .as_ref()
                     .is_none_or(|id| measure.contains_key(id))

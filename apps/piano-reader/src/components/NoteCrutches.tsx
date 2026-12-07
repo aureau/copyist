@@ -1,6 +1,6 @@
 import { memo } from "react";
 import type { Id } from "../types";
-import { crutchFontSize, placeCrutches, writtenNoteName } from "../lib/crutches";
+import { fitNoteName, NOTE_NAME_FONT, NOTE_NAME_FONT_SIZE, writtenNoteName } from "../lib/crutches";
 import { pagePoint } from "../lib/pdfCoordinates";
 import { selectMark, type PracticeModel } from "../lib/practice";
 
@@ -14,27 +14,31 @@ type Props = {
 };
 
 export const NoteCrutches = memo(function NoteCrutches({ model, partId, pageIndex, width, height, scale }: Props) {
-  const fontSize = crutchFontSize(scale);
   const measure = document.createElement("canvas").getContext("2d");
-  if (measure) measure.font = '700 ' + fontSize + 'px "Segoe UI", "Segoe UI Symbol", sans-serif';
+  if (!measure) return null;
+  measure.font = NOTE_NAME_FONT;
+  const metrics = new Map<string, TextMetrics>();
 
-  const heads = (model.marksByPage.get(pageIndex) ?? []).map((mark) => {
-    const pitched = selectMark(model, mark, partId).find(({ note }) => !note.unpitched);
-    return { ...pagePoint(mark.atPt, scale), id: mark.id, name: pitched && writtenNoteName(pitched.note.writtenPitch) };
-  });
-  const labels = placeCrutches(heads, { width, height }, scale,
-    (name) => measure?.measureText(name).width ?? name.length * fontSize);
   return (
-    <div className="crutches-layer" style={{ fontSize }} aria-hidden="true">
-      <svg className="crutch-connectors" width={width} height={height} viewBox={"0 0 " + width + " " + height}>
-        {labels.map(({ id, leader: { from, to } }) => (
-          <line key={id} data-crutch-leader={id} x1={from.x} y1={from.y} x2={to.x} y2={to.y} />
-        ))}
-      </svg>
-      {labels.map(({ id, name, left, top, right, bottom }) => (
-        <span key={id} className="crutch-label" data-crutch-mark={id}
-          style={{ left, top, width: right - left, height: bottom - top }}>{name}</span>
-      ))}
-    </div>
+    <svg className="crutches-layer" width={width} height={height} viewBox={"0 0 " + width + " " + height}
+      aria-hidden="true">
+      {(model.marksByPage.get(pageIndex) ?? []).map((mark) => {
+        if (!mark.head) return null;
+        const pitched = selectMark(model, mark, partId).find(({ note }) => !note.unpitched);
+        const name = pitched && writtenNoteName(pitched.note.writtenPitch);
+        if (!name) return null;
+        const ink = metrics.get(name) ?? measure.measureText(name);
+        metrics.set(name, ink);
+        const fit = fitNoteName(mark.head, scale, ink);
+        if (!fit) return null;
+        const { x, y } = pagePoint(mark.atPt, scale);
+        const { scaleX, scaleY, offsetX, offsetY } = fit;
+        return <text key={mark.id} data-crutch-mark={mark.id} fontSize={NOTE_NAME_FONT_SIZE}
+          className={mark.head.hollow ? "crutch-label hollow" : "crutch-label"}
+          transform={`translate(${x} ${y}) scale(${scaleX} ${scaleY}) translate(${offsetX} ${offsetY})`}>
+          {name}
+        </text>;
+      })}
+    </svg>
   );
 });

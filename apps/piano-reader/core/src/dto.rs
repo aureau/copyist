@@ -153,10 +153,20 @@ pub struct SourceMark {
     pub page_index: usize,
     pub measure_id: Option<Id>,
     pub at_pt: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<NoteheadAppearance>,
     pub binding: Binding,
     pub note_ids: Vec<Id>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_note_ids: Vec<Id>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteheadAppearance {
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub hollow: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -111,6 +111,12 @@ pub struct NoteMark {
     pub page: usize,
     /// The head's middle, in page points from the top left.
     pub at: [f64; 2],
+    /// The printed oval's width and its label height budget, both in page points.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub head: Option<NoteheadAppearance>,
     /// As written in the `.fmn` (`cs5`).
     pub pitch: String,
     /// As written in the `.fmn` (`4.`), or `grace`.
@@ -127,12 +133,22 @@ pub struct NoteMark {
     pub source_ambiguous: bool,
 }
 
+/// Presentation geometry for a conventional filled or open notehead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NoteheadAppearance {
+    pub width: f64,
+    pub height: f64,
+    pub hollow: bool,
+}
+
 /// The notes of a staff's bar as read, where they stand (`read.rs`, during a review).
 pub(crate) fn marks_of(
     vs: &[Vec<Ev>],
     bar: i64,
     staff: &str,
     page: usize,
+    staff_space: f64,
     fifths: i32,
     base: usize,
 ) -> (Vec<NoteMark>, BTreeMap<(usize, usize), usize>) {
@@ -162,11 +178,26 @@ pub(crate) fn marks_of(
         for (h, &p) in e.heads.iter().zip(&e.place_of) {
             let alt =
                 (force.get(&p).copied()).unwrap_or_else(|| crate::write::key_alter(fifths, p));
+            let head = crate::smufl::head(h.code)
+                .filter(|_| crate::smufl::head_shape(h.code).is_none())
+                .map(|length| NoteheadAppearance {
+                    width: h.x1 - h.x0,
+                    // A regular oval is about one staff space high. Small glyphs use their em.
+                    height: staff_space.min(h.size / 4.0),
+                    hollow: length > crate::frac::Q::ONE,
+                })
+                .filter(|head| {
+                    head.width.is_finite()
+                        && head.width > 0.0
+                        && head.height.is_finite()
+                        && head.height > 0.0
+                });
             out.push(NoteMark {
                 bar: bar.to_string(),
                 staff: staff.to_string(),
                 page,
                 at: [(h.x0 + h.x1) / 2.0, h.y],
+                head,
                 pitch: crate::write::pitch_name(p, alt),
                 length: length.clone(),
                 sources: e

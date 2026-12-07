@@ -2,7 +2,9 @@
 
 ## Copyist and source identity
 
-The app lives under `apps/piano-reader` in the local Copyist clone. Both Copyist crates resolve from the same workspace checkout, based on `6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0`. The cache records the patch as `+pdfsources.1` and the adapter and schema as version 1. The repository includes Copyist’s source and license files. [Pinned upstream revision](https://github.com/fermata-music/copyist/commit/6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0)
+The app lives under `apps/piano-reader` in the local Copyist clone. Both Copyist crates resolve from the same workspace checkout, based on `6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0`. The cache records the patch as `+pdfsources.2`, adapter version 2, and schema version 1. The repository includes Copyist’s source and license files. [Pinned upstream revision](https://github.com/fermata-music/copyist/commit/6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0)
+
+Inside-notehead labels use the existing exact source binding and the printed glyph’s width, filled or hollow classification, and a height budget based on staff spacing. They scale with the original PDF so stems, flags, and open noteheads stay visible. Conventional oval noteheads with verified geometry get the overlay.
 
 The importer calls `fm_vector::read_pdf_review`. The review’s original marks lose voice and event identity. In a review, the vector writer attaches a transient token to the exact note it emits after extraction resolves voices and forms chords. Each mark carries the matching pitch slot of that writer event. The FMN parser records the token on the final event arena entry after Copyist’s text repairs and bar joining. Removing a note along the way removes its token. The application reads the normal, stripped FMN. The adapter uses Copyist’s tie pairing and `sound::heard`. Cargo resolved one `fm-score` instance and enabled its `read` feature through `fm-transcribe`.
 

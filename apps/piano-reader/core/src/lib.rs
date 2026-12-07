@@ -8,8 +8,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub const COPYIST_REVISION: &str = "6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0+pdfsources.1";
-pub const ADAPTER_VERSION: &str = "1";
+pub const COPYIST_REVISION: &str = "6ba6e585f749c9b2d16d112c6d9dc3d82ed1b7b0+pdfsources.2";
+pub const ADAPTER_VERSION: &str = "2";
 pub const SCHEMA_VERSION: u32 = 1;
 const OPTIONS: &str = "written-order;copyist-review;grace-inspection";
 pub const MAX_PDF_BYTES: u64 = 128 * 1024 * 1024;

@@ -391,7 +391,7 @@ export default function App() {
             disabled={page >= loaded.pdf.numPages - 1}>›</button>
         </div>
         <div className="tool-items viewer-options" aria-label="Score view">
-          <button type="button" aria-pressed={crutches} title="Show written note names"
+          <button type="button" aria-pressed={crutches} title="Show written names inside noteheads"
             onClick={() => setCrutches(!crutches)}>Crutches</button>
           <button type="button" aria-pressed={showKeyboard} title="Show the piano keyboard"
             onClick={() => setShowKeyboard(!showKeyboard)}>Keyboard</button>
@@ -414,7 +414,7 @@ export default function App() {
           : <div className="empty">
               <div className="empty-score" aria-hidden="true"><i /><i /><i /><i /><i /><b>♪</b></div>
               <h1>Open a piano score</h1>
-              <p>{webBuild ? "Choose an engraved sheet music PDF to see note names beside the score. Your PDF stays on this device."
+              <p>{webBuild ? "Choose an engraved sheet music PDF to see names inside the noteheads. Your PDF stays on this device."
                 : "Choose an engraved sheet music PDF. Click a note on the page to see where it sits on the piano."}</p>
               <div className="empty-actions">
                 <button className="open" type="button" onClick={choosePdf}>Open PDF</button>

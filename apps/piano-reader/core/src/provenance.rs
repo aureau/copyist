@@ -1,5 +1,5 @@
 use crate::adapter::Musical;
-use crate::dto::{Binding, IssueCode, SourceMark};
+use crate::dto::{Binding, IssueCode, NoteheadAppearance, SourceMark};
 use fm_vector::NoteMark;
 use std::collections::{BTreeSet, HashMap};
 
@@ -32,7 +32,7 @@ pub(crate) fn bind(music: &mut Musical, raw: &[NoteMark]) {
         let mut unbound = false;
         let mut ambiguous = false;
         let mut indices = BTreeSet::new();
-        for mark in group {
+        for mark in &group {
             ambiguous |= mark.source_ambiguous;
             let mut found = false;
             for key in &mark.sources {
@@ -115,6 +115,14 @@ pub(crate) fn bind(music: &mut Musical, raw: &[NoteMark]) {
             page_index: first.page,
             measure_id,
             at_pt: first.at,
+            head: first
+                .head
+                .filter(|head| group.iter().all(|mark| mark.head == Some(*head)))
+                .map(|head| NoteheadAppearance {
+                    width_pt: head.width,
+                    height_pt: head.height,
+                    hollow: head.hollow,
+                }),
             binding,
             note_ids,
             candidate_note_ids,

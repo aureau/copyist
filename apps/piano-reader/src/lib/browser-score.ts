@@ -9,7 +9,8 @@ export async function importBrowserScore(file: File, signal: AbortSignal): Promi
   const bytes = await file.arrayBuffer();
   signal.throwIfAborted();
 
-  const workerUrl = new URL("./web/score-worker.mjs", window.location.href);
+  const parser = "parser-" + import.meta.env.VITE_SCORE_PARSER_REVISION;
+  const workerUrl = new URL("./web/" + parser + "/score-worker.mjs", window.location.href);
   const worker = new Worker(workerUrl, { type: "module" });
   let abort: (() => void) | undefined;
   try {

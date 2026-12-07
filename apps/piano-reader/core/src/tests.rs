@@ -45,6 +45,12 @@ fn repository_pdf_preserves_all_printed_heads_and_held_bass() {
         .marks
         .iter()
         .all(|m| m.binding == Binding::Exact && m.note_ids.len() == 1));
+    let heads: Vec<_> = doc.marks.iter().map(|mark| mark.head.unwrap()).collect();
+    assert!(heads.iter().any(|head| head.hollow));
+    assert!(heads.iter().any(|head| !head.hollow));
+    assert!(heads
+        .iter()
+        .all(|head| head.width_pt > 0.0 && head.height_pt > 0.0));
     let reference = fmn(include_str!(
         "../../../../crates/fm-vector/tests/fixtures/small.fmn"
     ));

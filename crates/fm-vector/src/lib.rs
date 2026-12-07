@@ -74,8 +74,8 @@ pub use page::Picture;
 pub use pictures::{shape as picture_shape, Shape as PictureShape};
 pub use read::{Place, Reading, Refusal, Unread};
 pub use review::{
-    bar_text_json, read_pdf_review, reading_json, BarPlace, BarText, Choice, NoteMark, Question,
-    Review,
+    bar_text_json, read_pdf_review, reading_json, BarPlace, BarText, Choice, NoteMark,
+    NoteheadAppearance, Question, Review,
 };
 pub use svg::page_svg;
 
