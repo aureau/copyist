@@ -18,8 +18,8 @@ export function fitNoteName(head: NoteheadAppearance, scale: number, ink: Ink) {
   if (width <= 0 || height <= 0) return;
 
   // An open notehead has less room inside its opening than a filled head.
-  const widthBudget = head.widthPt * scale * (head.hollow ? 0.53 : 0.77);
-  const heightBudget = head.heightPt * scale * (head.hollow ? 0.5 : 0.76);
+  const widthBudget = head.widthPt * scale * (head.hollow ? 0.64 : 0.77);
+  const heightBudget = head.heightPt * scale * (head.hollow ? 0.64 : 0.76);
   const scaleY = heightBudget / height;
   return {
     scaleX: Math.min(scaleY, widthBudget / width),

@@ -14,6 +14,8 @@ import { ScoreViewer, type ScrollTarget } from "./components/ScoreViewer";
 
 const assetRoot = new URL("./pdfjs/", window.location.href).href;
 const webBuild = import.meta.env.MODE === "web";
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 2.5;
 const issueLabels: Record<ImportIssue["code"], string> = {
   "unread-bar": "Unread passage",
   "ambiguous-source-link": "Ambiguous notehead",
@@ -338,7 +340,7 @@ export default function App() {
   }
 
   function changeZoom(change: number) {
-    setZoom((old) => Math.max(0.6, Math.min(1.8, Math.round((old + change) * 100) / 100)));
+    setZoom((old) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round((old + change) * 100) / 100)));
   }
 
   const outside = [...new Set([
@@ -397,9 +399,9 @@ export default function App() {
             onClick={() => setShowKeyboard(!showKeyboard)}>Keyboard</button>
         </div>
         <div className="tool-items" aria-label="Zoom">
-          <button type="button" aria-label="Zoom out" onClick={() => changeZoom(-0.15)} disabled={zoom <= 0.6}>−</button>
+          <button type="button" aria-label="Zoom out" onClick={() => changeZoom(-0.15)} disabled={zoom <= MIN_ZOOM}>−</button>
           <button type="button" className="zoom-value" title="Reset zoom" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-          <button type="button" aria-label="Zoom in" onClick={() => changeZoom(0.15)} disabled={zoom >= 1.8}>+</button>
+          <button type="button" aria-label="Zoom in" onClick={() => changeZoom(0.15)} disabled={zoom >= MAX_ZOOM}>+</button>
         </div>
       </div>}
       <section className="workbench">

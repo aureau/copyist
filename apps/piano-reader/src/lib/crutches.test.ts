@@ -32,3 +32,13 @@ test("wide accidental names fit the available width and open notes keep their op
   assert.ok(hollow.scaleY < filled.scaleY);
   assert.equal(fitNoteName(oval, 1, { ...ink, actualBoundingBoxRight: 1 }), undefined);
 });
+
+test("open noteheads give the label more room while keeping it inside at high zoom", () => {
+  const head = { ...oval, hollow: true };
+  const fit = fitNoteName(head, 1, ink)!;
+  const zoomed = fitNoteName(head, 2.5, ink)!;
+  const inkHeight = (value: typeof fit) => value.scaleY * ink.actualBoundingBoxAscent;
+  assert.ok(inkHeight(fit) > head.heightPt * 0.6);
+  assert.ok(inkHeight(zoomed) < head.heightPt * 2.5 * 0.7);
+  assert.equal(inkHeight(zoomed) / inkHeight(fit), 2.5);
+});
