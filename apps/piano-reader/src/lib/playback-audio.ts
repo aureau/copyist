@@ -44,6 +44,7 @@ export class VoiceSchedule {
 const ROOT_NAMES = ["A", "C", "Ds", "Fs"] as const;
 const ROOT_COUNT = 30;
 const LOW_ROOT = 21;
+const AUDIO_START_TIMEOUT_MS = 4000;
 
 export function grandSample(midi: number) {
   const index = Math.max(0, Math.min(ROOT_COUNT - 1, Math.round((midi - LOW_ROOT) / 3)));
@@ -59,14 +60,38 @@ export class SampledPiano {
   private buffers = new Map<number, AudioBuffer>();
   private loading?: Promise<void>;
 
-  constructor() {
+  constructor(onInterrupted: () => void) {
     this.output.connect(this.context.destination);
+    this.context.addEventListener("statechange", () => {
+      if (!this.running) onInterrupted();
+    });
   }
 
   get now() { return this.context.currentTime; }
+  get running() { return this.context.state === "running"; }
+
+  private async resume() {
+    try {
+      const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+      if (session) session.type = "playback";
+    } catch {
+      // Browsers can expose the optional API without allowing the page to set its type.
+    }
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const resume = this.context.resume();
+      await Promise.race([resume, new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Audio did not resume")), AUDIO_START_TIMEOUT_MS);
+      })]);
+      if (!this.running) throw new Error("Audio is interrupted");
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 
   async prepare() {
-    const resume = this.context.resume();
+    // Resume synchronously from the tap while the samples load in parallel.
+    const resume = this.resume();
     if (!this.loading) {
       const directory = new URL("./instruments/grand/", window.location.href);
       this.loading = Promise.all(Array.from({ length: ROOT_COUNT }, async (_, index) => {
@@ -83,6 +108,7 @@ export class SampledPiano {
       });
     }
     await Promise.all([resume, this.loading]);
+    if (!this.running) throw new Error("Audio was interrupted while loading");
   }
 
   schedule = ({ voice, start, end, resumed }: ScheduledTone) => {

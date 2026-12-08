@@ -21,14 +21,20 @@ export class Player {
   private visibilityFrame = 0;
   private audioTimer?: ReturnType<typeof setInterval>;
   private piano?: SampledPiano;
-  private sound = false;
+  private sound: boolean;
   private soundLoading = false;
+  private playAfterAudio = false;
   private usingAudio = false;
   private soundError = "";
   private soundRequest = 0;
   private generation = 0;
   private shownAt = -Infinity;
-  private snapshot: PlaybackSnapshot = { mode: "stopped", q: 0, bpm: DEFAULT_BPM, end: 0, sound: false, soundLoading: false, soundError: "" };
+  private snapshot: PlaybackSnapshot;
+
+  constructor(sound = false) {
+    this.sound = sound;
+    this.snapshot = { mode: "stopped", q: 0, bpm: DEFAULT_BPM, end: 0, sound, soundLoading: false, soundError: "" };
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -40,18 +46,25 @@ export class Player {
   position() { return this.clock.position(this.now()); }
 
   load(plan?: PlaybackPlan, q = 0) {
+    this.playAfterAudio = false;
     this.plan = plan;
     this.clock.load(plan?.end ?? 0, q);
     this.restart();
   }
 
   play() {
-    if (this.soundLoading) return;
+    if (!this.plan) return;
+    if (this.sound && (!this.usingAudio || !this.piano?.running)) {
+      this.playAfterAudio = true;
+      if (!this.soundLoading) this.enableAudio();
+      return;
+    }
     this.clock.play(this.now());
     this.restart();
   }
 
   pause() {
+    this.playAfterAudio = false;
     if (this.clock.mode !== "playing") return;
     this.clock.pause(this.now());
     this.restart();
@@ -60,6 +73,7 @@ export class Player {
   stop() { this.cue(0); }
 
   cue(q: number) {
+    this.playAfterAudio = false;
     this.clock.seek(q, this.now(), true);
     this.restart();
   }
@@ -77,16 +91,16 @@ export class Player {
   setSound(enabled: boolean) {
     if (this.sound === enabled) return;
     this.sound = enabled;
-    this.soundLoading = enabled;
     this.soundError = "";
-    const request = ++this.soundRequest;
     if (enabled) {
-      void this.startAudio(request);
-      this.publish(true);
+      this.enableAudio();
     } else {
+      this.soundRequest++;
+      this.soundLoading = false;
       const before = this.now();
       this.usingAudio = false;
       this.clock.rebase(before, this.now());
+      this.playIfRequested();
       this.restart();
     }
   }
@@ -103,21 +117,46 @@ export class Player {
     return this.usingAudio && this.piano ? this.piano.now : performance.now() / 1000;
   }
 
+  private enableAudio() {
+    this.soundLoading = true;
+    this.soundError = "";
+    void this.startAudio(++this.soundRequest);
+    this.publish(true);
+  }
+
+  private playIfRequested() {
+    if (!this.playAfterAudio) return;
+    this.playAfterAudio = false;
+    this.clock.play(this.now());
+  }
+
+  private audioInterrupted = () => {
+    if (!this.usingAudio) return;
+    const before = this.now();
+    this.clock.pause(before);
+    this.usingAudio = false;
+    this.clock.rebase(before, this.now());
+    this.restart();
+  };
+
   private async startAudio(request: number) {
     try {
-      const piano = this.piano ??= new SampledPiano();
+      const piano = this.piano ??= new SampledPiano(this.audioInterrupted);
       await piano.prepare();
       if (request !== this.soundRequest) return;
       const before = this.now();
       this.soundLoading = false;
       this.usingAudio = true;
       this.clock.rebase(before, piano.now);
+      this.playIfRequested();
       this.restart();
     } catch {
       if (request !== this.soundRequest) return;
-      this.sound = false;
       this.soundLoading = false;
-      this.soundError = "The grand piano could not load. Playback can continue silently.";
+      this.playAfterAudio = false;
+      this.soundError = typeof AudioContext === "undefined"
+        ? "Piano audio is unavailable in this browser. Turn Sound off for visual playback."
+        : "Piano audio couldn’t start. Tap Play to retry, or turn Sound off.";
       this.publish(true);
     }
   }

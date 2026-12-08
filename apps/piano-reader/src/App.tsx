@@ -57,7 +57,7 @@ export default function App() {
   const [partId, setPartId] = useState<Id>("");
   const [manualCursor, setCursor] = useState<Position>();
   const [released, setReleased] = useState(false);
-  const [player] = useState(() => new Player());
+  const [player] = useState(() => new Player(webBuild));
   const playback = useSyncExternalStore(player.subscribe, player.read);
   const cursor = playback.frame?.position ?? manualCursor;
   const [inspection, setInspection] = useState<Inspection>();

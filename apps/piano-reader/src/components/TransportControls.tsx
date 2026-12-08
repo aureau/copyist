@@ -29,7 +29,7 @@ export function TransportControls({ snapshot, measure, onPlay, onStop, onSeek, o
     <button type="button" className="transport-play" disabled={!enabled || (soundLoading && !playing)} onClick={onPlay}>
       <span aria-hidden="true">{playing ? "Ⅱ" : "▶"}</span> {playing ? "Pause" : "Play"}
     </button>
-    <button type="button" className="transport-stop" disabled={!enabled || (mode === "stopped" && q === 0)} onClick={onStop}>
+    <button type="button" className="transport-stop" disabled={!enabled || (!soundLoading && mode === "stopped" && q === 0)} onClick={onStop}>
       <span aria-hidden="true">■</span> Stop
     </button>
     <input type="range" className="transport-seek" aria-label="Playback position"

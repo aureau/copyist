@@ -29,7 +29,7 @@ Use **Open PDF** to try `crates\fm-vector\tests\fixtures\small.pdf` from the clo
 
 ## Browser preview
 
-Open the [GitHub Pages preview](https://aureau.github.io/copyist/) and choose **Try sample** or **Open PDF**. Crutches starts on, and the keyboard starts hidden on narrow screens. The browser runs Copyist in a dedicated Web Worker using WebAssembly. The selected file stays on-device, and the browser parses it when opened.
+Open the [GitHub Pages preview](https://aureau.github.io/copyist/) and choose **Try sample** or **Open PDF**. Crutches starts on, and the keyboard starts hidden on narrow screens. Tap **Play** to hear the grand piano, or switch off **Sound** for silent playback. The browser runs Copyist in a dedicated Web Worker using WebAssembly. The selected file stays on-device, and the browser parses it when opened.
 
 With the pinned Rust toolchain and Node installed, run from `apps/piano-reader`:
 
