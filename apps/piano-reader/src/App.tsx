@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -10,7 +10,8 @@ import { importBrowserScore } from "./lib/browser-score";
 import { Player } from "./lib/player";
 import { TransportControls } from "./components/TransportControls";
 import { Piano } from "./components/Piano";
-import { ScoreViewer, type ScrollTarget } from "./components/ScoreViewer";
+import { ScoreViewer } from "./components/ScoreViewer";
+import { scoreTarget, type ScrollTarget } from "./lib/score-follow";
 
 const assetRoot = new URL("./pdfjs/", window.location.href).href;
 const webBuild = import.meta.env.MODE === "web";
@@ -120,13 +121,10 @@ export default function App() {
     };
   }, [player]);
 
-  useEffect(() => {
-    if (!playbackFocus || !model) return;
-    const mark = playbackFocus.noteIds.map((id) => model.markByNote.get(id)).find(Boolean);
-    const region = model.regionByMeasure.get(playbackFocus.position.measureId)?.[0];
-    if (mark) setTarget({ page: mark.pageIndex, yPt: mark.atPt[1] });
-    else if (region) setTarget({ page: region.pageIndex, yPt: region.boundsPt[1] });
-  }, [model, playbackFocus]);
+  const playbackTarget = playbackFocus?.target;
+  useLayoutEffect(() => {
+    if (playbackTarget) setTarget(playbackTarget);
+  }, [playbackTarget]);
 
   function choosePdf() {
     if (webBuild) fileInput.current?.click();
@@ -228,9 +226,8 @@ export default function App() {
       && n.onsetQ.n === String(position.offset.n) && n.onsetQ.d === String(position.offset.d)
       && model.markByNote.has(n.id));
     const mark = noteHere ? model.markByNote.get(noteHere.id) : undefined;
-    const region = model.regionByMeasure.get(position.measureId)?.[0];
-    if (mark) setTarget({ page: mark.pageIndex, yPt: mark.atPt[1] });
-    else if (region) setTarget({ page: region.pageIndex, yPt: region.boundsPt[1] });
+    const nextTarget = scoreTarget(mark, model.regionByMeasure.get(position.measureId));
+    if (nextTarget) setTarget(nextTarget);
   }, [model, partId, player]);
 
   const togglePlayback = useCallback(() => {
@@ -254,8 +251,8 @@ export default function App() {
     if (!model) return;
     const position = initialPosition(model, partId);
     setCursor(position);
-    const beginning = position && model.regionByMeasure.get(position.measureId)?.[0];
-    if (beginning) setTarget({ page: beginning.pageIndex, yPt: beginning.boundsPt[1] });
+    const beginning = position && scoreTarget(undefined, model.regionByMeasure.get(position.measureId));
+    if (beginning) setTarget(beginning);
   }
 
   function seekPlayback(q: number) {
@@ -393,7 +390,7 @@ export default function App() {
             disabled={page >= loaded.pdf.numPages - 1}>›</button>
         </div>
         <div className="tool-items viewer-options" aria-label="Score view">
-          <button type="button" aria-pressed={crutches} title="Show written names inside noteheads"
+          <button type="button" aria-pressed={crutches} title="Show written note names"
             onClick={() => setCrutches(!crutches)}>Crutches</button>
           <button type="button" aria-pressed={showKeyboard} title="Show the piano keyboard"
             onClick={() => setShowKeyboard(!showKeyboard)}>Keyboard</button>
@@ -416,7 +413,7 @@ export default function App() {
           : <div className="empty">
               <div className="empty-score" aria-hidden="true"><i /><i /><i /><i /><i /><b>♪</b></div>
               <h1>Open a piano score</h1>
-              <p>{webBuild ? "Choose an engraved sheet music PDF to see names inside the noteheads. Your PDF stays on this device."
+              <p>{webBuild ? "Choose an engraved sheet music PDF to see note names as you read. Your PDF stays on this device."
                 : "Choose an engraved sheet music PDF. Click a note on the page to see where it sits on the piano."}</p>
               <div className="empty-actions">
                 <button className="open" type="button" onClick={choosePdf}>Open PDF</button>

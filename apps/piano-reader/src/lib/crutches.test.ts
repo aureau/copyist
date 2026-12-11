@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { placeCallouts } from "./crutch-callouts";
 import { fitNoteName, writtenNoteName } from "./crutches";
 
 const oval = { widthPt: 10, heightPt: 8, hollow: false };
@@ -41,4 +42,20 @@ test("open noteheads give the label more room while keeping it inside at high zo
   assert.ok(inkHeight(fit) > head.heightPt * 0.6);
   assert.ok(inkHeight(zoomed) < head.heightPt * 2.5 * 0.7);
   assert.equal(inkHeight(zoomed) / inkHeight(fit), 2.5);
+});
+
+test("larger chord names stay separate and point to their own heads", () => {
+  const heads = ["G", "E", "C♯"].map((name, index) => ({
+    id: name, name, x: 48, y: 32 + index * 5, headWidth: 3, headHeight: 2,
+  }));
+  const labels = placeCallouts(heads, { width: 180, height: 120 }, 11, (text) => text.length * 7);
+  assert.equal(labels.length, heads.length);
+  for (const [index, label] of labels.entries()) {
+    const head = heads.find(({ id }) => label.id === id)!;
+    assert.ok(Math.hypot(label.leader.from.x - head.x, label.leader.from.y - head.y) <= 2);
+    for (const other of labels.slice(index + 1)) {
+      assert.ok(label.right <= other.left || other.right <= label.left
+        || label.bottom <= other.top || other.bottom <= label.top);
+    }
+  }
 });

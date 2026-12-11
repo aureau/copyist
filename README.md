@@ -15,7 +15,7 @@ Practice piano from the original sheet-music PDF. Click a printed note to see wh
 
 The Windows app runs offline. Digitally engraved PDFs work best. Scanned pages can be viewed, and unread passages in engraved scores are marked. Playback follows written order.
 
-On your phone, tap **Try sample** to see names inside the printed noteheads, or tap **Open PDF** to read your own score. Zoom in for larger labels. The browser processes your PDF on-device. [Chord close-up](apps/piano-reader/docs/crutches-in-noteheads.png)
+On your phone, tap **Try sample** to see note names, or tap **Open PDF** to read your own score. Crutches puts larger labels beside small noteheads and links each label to its note. During playback, the view follows the highlighted notes across lines and pages. The browser processes your PDF on-device. [Chord close-up](apps/piano-reader/docs/crutches-readable-labels.png)
 
 ## Build and credits
 

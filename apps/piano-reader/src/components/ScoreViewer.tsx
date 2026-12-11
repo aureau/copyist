@@ -1,12 +1,12 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import type { Id, ImportIssue, PageInfo, PageRegion, SourceMark } from "../types";
 import { nearest, overlaySupported, pagePoint } from "../lib/pdfCoordinates";
 import type { PlaybackFrame } from "../lib/playback-plan";
 import { selectMark, type PracticeModel } from "../lib/practice";
+import { followOffset, type ScrollTarget } from "../lib/score-follow";
 import { NoteCrutches } from "./NoteCrutches";
 
-export type ScrollTarget = { page: number; yPt?: number };
 type ViewerProps = {
   pdf: PDFDocumentProxy;
   pageInfos: PageInfo[];
@@ -60,24 +60,29 @@ export const ScoreViewer = memo(function ScoreViewer(props: ViewerProps) {
     return () => observer.disconnect();
   }, [pdf]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!target) return;
     const scroll = root.current;
     const paper = pages.current.get(target.page);
     if (!scroll || !paper) return;
-    const bounds = scroll.getBoundingClientRect();
-    const position = paper.getBoundingClientRect();
-    if (target.yPt === undefined) {
-      scroll.scrollBy({ top: position.top - bounds.top - 22 });
+    const view = scroll.getBoundingClientRect();
+    const page = paper.getBoundingClientRect();
+    const top = page.top - view.top;
+    if (!target.atPt) {
+      scroll.scrollTo({ top: scroll.scrollTop + top - 22, left: 0, behavior: "instant" });
     } else {
       const metric = pageInfos[target.page];
       if (!metric) return;
-      const y = position.top + target.yPt * (position.width / metric.widthPt);
-      if (y < bounds.top + 44 || y > bounds.bottom - 44) {
-        scroll.scrollBy({ top: y - bounds.top - bounds.height * 0.35 });
-      }
+      const scale = page.width / metric.widthPt;
+      const x = page.left - view.left + target.atPt[0] * scale;
+      const y = top + target.atPt[1] * scale;
+      const staff = target.staffPt && [top + target.staffPt[0] * scale, top + target.staffPt[1] * scale] as const;
+      const left = followOffset(x, scroll.clientWidth);
+      const down = followOffset(y, scroll.clientHeight, staff);
+      if (left || down) scroll.scrollBy({ left, top: down, behavior: "instant" });
+      if (down) onPage(target.page);
     }
-  }, [target, pageInfos]);
+  }, [target, pageInfos, displayWidth, onPage]);
 
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
 
@@ -119,7 +124,7 @@ export const ScoreViewer = memo(function ScoreViewer(props: ViewerProps) {
               }}
               style={{ width: displayWidth, height: displayWidth * h / w }}
             >
-              {nearby.has(index) && (
+              {(nearby.has(index) || target?.page === index) && (
                 <RenderedPage
                   {...props}
                   index={index}

@@ -1,8 +1,9 @@
 import type { Id } from "../types";
 import type { PartPractice, Position, PracticeModel } from "./practice";
+import { scoreTarget, type ScrollTarget } from "./score-follow";
 import { add, bound, compare, decode, type Time } from "./time";
 
-export type PlaybackFrame = { q: number; position: Position; noteIds: Id[] };
+export type PlaybackFrame = { q: number; position: Position; noteIds: Id[]; target?: ScrollTarget };
 export type Voice = { id: Id; midi: number; start: number; end: number };
 export type PlaybackPlan = {
   end: number;
@@ -74,7 +75,13 @@ export function buildPlayback(model: PracticeModel, part: PartPractice): Playbac
     if (!Number.isFinite(q) || (frames.length && q <= frames[frames.length - 1].q)) return;
     const bar = bars[bound(bars, at, (m) => m.at, true) - 1] ?? bars[0];
     const offset = add(at, { n: -bar.at.n, d: bar.at.d });
-    frames.push({ q, position: { at, offset, measureId: bar.measure.id }, noteIds });
+    const measureId = bar.measure.id;
+    const previous = frames.at(-1);
+    const mark = noteIds.map((id) => model.markByNote.get(id)).find(Boolean);
+    const target = mark || previous?.position.measureId !== measureId
+      ? scoreTarget(mark, model.regionByMeasure.get(measureId))
+      : previous.target;
+    frames.push({ q, position: { at, offset, measureId }, noteIds, target });
   }
 
   // The end frame clears all held keys even when the score ends with a rest.

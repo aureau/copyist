@@ -74,7 +74,7 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
   background: #eee6fa; border-color: #d4c2ed; color: #532f89;
 }
 .workbench { flex: 1 1 auto; min-height: 0; position: relative; }
-.score-scroll { overflow: auto; width: 100%; height: 100%; position: relative; overscroll-behavior: contain; }
+.score-scroll { overflow: auto; width: 100%; height: 100%; position: relative; overscroll-behavior: contain; overflow-anchor: none; }
 .paper-column {
   min-width: min-content; width: fit-content; margin: 0 auto;
   padding: 24px 24px 36px; display: flex; flex-direction: column; align-items: center; gap: 24px;
@@ -91,6 +91,10 @@ button:focus-visible, select:focus-visible, .piano-scroll:focus-visible {
 .crutch-label.hollow {
   fill: #17141b; stroke: #fff; stroke-width: 1.8px; stroke-linejoin: round; paint-order: stroke;
 }
+.crutch-label.callout {
+  fill: #48246d; stroke: #fff; stroke-width: 2.4px; stroke-linejoin: round; paint-order: stroke;
+}
+.crutch-leader { stroke: #7751a2; stroke-width: 1; stroke-linecap: round; }
 .note-target {
   position: absolute; translate: -50% -50%; width: 31px; height: 31px; padding: 0;
   border: 0; background: transparent; border-radius: 50%;

@@ -105,6 +105,23 @@ test("Previous and Next use the actual playhead between practice steps", () => {
   assert.equal(playbackStep(part, 4, 1)?.measureId, "m2");
 });
 
+test("note releases keep their scroll anchor and an empty measure advances it", () => {
+  const marked = practiceModel({
+    ...doc,
+    marks: [{ id: "mark", pageIndex: 0, measureId: "m0", atPt: [90, 40], binding: "exact", noteIds: ["tuplet"] }],
+    regions: [
+      { pageIndex: 0, boundsPt: [30, 20, 120, 65], measureId: "m0", issueId: null, staffId: null },
+      { pageIndex: 1, boundsPt: [45, 70, 180, 118], measureId: "m2", issueId: null, staffId: null },
+    ],
+  });
+  const frames = buildPlayback(marked, marked.parts.get("p")!)!.frames;
+  const attack = frames.find((frame) => frame.noteIds.includes("tuplet"))!;
+  const release = frames.find((frame) => Math.abs(frame.q - 2 / 3) < epsilon)!;
+  assert.equal(release.target, attack.target);
+  assert.deepEqual(attack.target, { page: 0, atPt: [90, 40], staffPt: [20, 65] });
+  assert.deepEqual(frames.find((frame) => frame.q === 8)?.target, { page: 1, atPt: [45, 70], staffPt: [70, 118] });
+});
+
 test("audio batches schedule ahead and a held span resumes once after a seek", () => {
   const scheduler = new VoiceSchedule();
   const events: ScheduledTone[] = [];
